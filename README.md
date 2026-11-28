@@ -16,23 +16,23 @@ A native Metal renderer for Minecraft on Apple Silicon Macs. Same visuals as van
 
 ## Performance
 
-*Measured on Pure Metal 0.4.5 with its default settings. MacBook Air M2 (fanless), render distance 16, VSync off, no FPS cap. Every run starts at the same spot and view: 8 seconds of warm-up, then 20 seconds measured. Medians of 3 runs in alternating order.*
+*Default settings, render distance 16, VSync off, no FPS cap. Every run starts at the same spot and view: 8 seconds of warm-up, then 20 seconds measured. Medians of 3 runs in alternating order.*
 
-**With Sodium (fullscreen 3420x2148)**
+**With Sodium (Pure Metal 0.6.0, MacBook Air M5, fullscreen 2940x1846)**
 
-| Renderer | Avg FPS | 1-in-50 slowest frame (p98) |
-| --- | --- | --- |
-| Pure Metal | <strong>216</strong> | <strong>5.0 ms</strong> |
-| OpenGL | 111 | 14.2 ms |
+| Renderer | Avg FPS | 1-in-50 slowest frame (p98) | 1-in-200 slowest frame (p99.5) |
+| --- | --- | --- | --- |
+| Pure Metal | <strong>315</strong> | <strong>5.2 ms</strong> | <strong>6.4 ms</strong> |
+| OpenGL | 117 | 11.0 ms | 11.9 ms |
 
-**Without Sodium (fullscreen 3420x2148)**
+**Without Sodium (Pure Metal 0.4.5, MacBook Air M2, fullscreen 3420x2148)**
 
 | Renderer | Avg FPS | 1-in-50 slowest frame (p98) |
 | --- | --- | --- |
 | Pure Metal | <strong>147</strong> | <strong>7.1 ms</strong> |
 | OpenGL | 58 | 25.0 ms |
 
-**Pure Metal vs mcopt (1920x1080)**
+**Pure Metal vs mcopt (Pure Metal 0.4.5, MacBook Air M2, 1920x1080)**
 
 *mcopt runs without Sodium, since the two are incompatible.*
 
