@@ -5,7 +5,7 @@ A native Metal renderer for Minecraft on Apple Silicon Macs. Same visuals as van
 [Install](#install) · [Performance](#performance) · [Requirements](#requirements)
 
 - **Faster terrain:** [Fast Terrain](#fast-terrain) (macOS 15+) and [Terrain LOD](#more-options) at render distance 16+, on by default. Fast Terrain cuts terrain GPU work roughly in half with the same visuals, and Terrain LOD simplifies distant blocks and foliage.
-- **Smoother chunk loading:** Cuts stutter while [exploring and flying](#smoother-chunk-loading), plus optional **Faster World Generation** for singleplayer. Paces background chunk builds and finishes terrain uploads between frames.
+- **[Smoother chunk loading](#smoother-chunk-loading):** Cuts stutter while exploring and flying, plus optional **Faster World Generation** for singleplayer. Paces background chunk builds and finishes terrain uploads between frames.
 - **MetalFX upscaling:** Optional [Render Scale](#render-scale) with MetalFX Temporal upscaling and an Auto mode that keeps menus and the HUD sharp and visible.
 - **HDR Highlights:** Makes the sun, bright sky, lava, and glowing blocks brighter on HDR Mac displays without boosting menus or the HUD (optional).
 - **Frame pacing & battery:** Tear-free uncapped FPS by default (macOS shows only completed frames on each refresh), optional **Smooth Frame Pacing** with VSync, and **Battery Saver** to keep your Mac cooler.
