@@ -18,21 +18,21 @@ A native Metal renderer for Minecraft on Apple Silicon Macs. Same visuals as van
 
 *Default settings, render distance 16, VSync off, no FPS cap. Every run starts at the same spot and view: 8 seconds of warm-up, then 20 seconds measured. Medians of 3 runs in alternating order.*
 
-**With Sodium (Pure Metal 0.6.0, MacBook Air M5, fullscreen 2940x1846)**
+**With Sodium (v0.6.0, M5 Air, 2940x1846)**
 
 | Renderer | Avg FPS | 1-in-50 slowest frame (p98) | 1-in-200 slowest frame (p99.5) |
 | --- | --- | --- | --- |
 | Pure Metal | <strong>315</strong> | <strong>5.2 ms</strong> | <strong>6.4 ms</strong> |
 | OpenGL | 117 | 11.0 ms | 11.9 ms |
 
-**Without Sodium (Pure Metal 0.4.5, MacBook Air M2, fullscreen 3420x2148)**
+**Without Sodium (v0.4.5, M2 Air, 3420x2148)**
 
 | Renderer | Avg FPS | 1-in-50 slowest frame (p98) |
 | --- | --- | --- |
 | Pure Metal | <strong>147</strong> | <strong>7.1 ms</strong> |
 | OpenGL | 58 | 25.0 ms |
 
-**Pure Metal vs mcopt (Pure Metal 0.4.5, MacBook Air M2, 1920x1080)**
+**Pure Metal vs mcopt (v0.4.5, M2 Air, 1920x1080)**
 
 *mcopt runs without Sodium, since the two are incompatible.*
 
