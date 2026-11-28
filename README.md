@@ -12,7 +12,7 @@ A native Metal renderer for Minecraft on Apple Silicon Macs. Same visuals as van
 - **Mod support:** Works on **Fabric** and **NeoForge** with **Sodium**, plus out-of-the-box [Distant Horizons](#distant-horizons) support on Fabric.
 - **Metal 4 & F3 info:** Experimental **Metal 4** mode (macOS 26+) and native GPU % timing on the F3 screen.
 
-![Pure Metal vs OpenGL with Sodium: 216 vs 111 FPS](docs/gallery/1-sodium.webp)
+![Pure Metal vs OpenGL with Sodium: 315 vs 117 FPS](docs/gallery/1-sodium.webp)
 
 ## Performance
 
