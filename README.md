@@ -1,16 +1,16 @@
 # Pure Metal
 
-A native Metal renderer for Minecraft on Apple Silicon Macs. Vanilla visuals through Apple's Metal API instead of OpenGL, with full Sodium support.
+A native Metal renderer for Minecraft on Apple Silicon Macs. Same visuals as vanilla, running on Apple's Metal API instead of OpenGL.
 
 [Install](#install) · [Performance](#performance) · [Requirements](#requirements)
 
-- **GPU-accelerated terrain:** [Fast Terrain](#fast-terrain) (macOS 15+) and [Terrain LOD](#more-options) at 16+ render distance, on by default.
-- **Smoother chunk loading:** [Paces background chunk builds](#smoother-chunk-loading), finishes uploads between frames, and adds optional **Faster World Generation** in singleplayer.
-- **MetalFX upscaling:** Optional [Render Scale](#render-scale) with MetalFX Temporal upscaling and an Auto mode, keeping menus and the HUD sharp.
-- **HDR Highlights:** Optional brighter sun, sky, lava, and glowing blocks on Mac HDR displays without boosting the HUD, toggleable live.
-- **Smooth & power-friendly:** Tear-free uncapped FPS by default, optional **Smooth Frame Pacing** with VSync, and **Battery Saver** to reduce heat and power draw.
-- **Mod support:** Works on **Fabric** and **NeoForge**, alongside **Sodium**, with [Distant Horizons](#distant-horizons) supported on Fabric out of the box.
-- **Metal 4 & diagnostics:** Experimental **Metal 4** mode (macOS 26+) and native F3 GPU % timing and status.
+- **Faster terrain:** [Fast Terrain](#fast-terrain) (macOS 15+) and [Terrain LOD](#more-options) at render distance 16+, on by default. Fast Terrain cuts terrain GPU work roughly in half with the same visuals, and Terrain LOD simplifies distant blocks and foliage.
+- **Smoother chunk loading:** Cuts stutter while [exploring and flying](#smoother-chunk-loading), plus optional **Faster World Generation** for singleplayer. Paces background chunk builds and finishes terrain uploads between frames.
+- **MetalFX upscaling:** Optional [Render Scale](#render-scale) with MetalFX Temporal upscaling and an Auto mode that keeps menus and the HUD sharp and visible.
+- **HDR Highlights:** Makes the sun, bright sky, lava, and glowing blocks brighter on HDR Mac displays without boosting menus or the HUD (optional).
+- **Frame pacing & battery:** Tear-free uncapped FPS by default (macOS shows only completed frames on each refresh), optional **Smooth Frame Pacing** with VSync, and **Battery Saver** to keep your Mac cooler.
+- **Mod support:** Works on **Fabric** and **NeoForge** with **Sodium**, plus out-of-the-box [Distant Horizons](#distant-horizons) support on Fabric.
+- **Metal 4 & F3 info:** Experimental **Metal 4** mode (macOS 26+) and native GPU % timing on the F3 screen.
 
 ![Pure Metal vs OpenGL with Sodium: 216 vs 111 FPS](docs/gallery/1-sodium.webp)
 
