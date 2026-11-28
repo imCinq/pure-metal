@@ -1,6 +1,6 @@
 # Pure Metal
 
-A native Metal renderer for Minecraft on Apple Silicon Macs — vanilla visuals through Apple's Metal API instead of OpenGL, with full Sodium support.
+A native Metal renderer for Minecraft on Apple Silicon Macs. Vanilla visuals through Apple's Metal API instead of OpenGL, with full Sodium support.
 
 [Install](#install) · [Performance](#performance) · [Requirements](#requirements)
 
