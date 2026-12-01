@@ -1862,7 +1862,7 @@ static MTLGPUAddress m4_inline(PMDevice *d, const void *data, NSUInteger length)
         d->m4ChunkUsed = 0;
     }
     uint32_t offset = (d->m4ChunkUsed + 255u) & ~255u;
-    if (d->m4ChunkCur < 0 || offset > PM_M4_CHUNK_BYTES || length > PM_M4_CHUNK_BYTES - offset) {
+    if (d->m4ChunkCur < 0 || offset >= PM_M4_CHUNK_BYTES || length > PM_M4_CHUNK_BYTES - offset) {
         int next = d->m4ChunkCur + 1;
         if (next >= PM_M4_CHUNKS) { set_error(d, @"too many inline constants in one frame"); return 0; }
         if (next >= d->m4ChunkCount[slot]) {
@@ -2046,22 +2046,24 @@ static void m4_signal_frame(PMDevice *d, uint64_t frame, uint64_t index, PMQuery
     atomic_fetch_add(&d->handlers, 1);
     [event notifyListener:PM_OBJ(MTLSharedEventListener *, d->m4CompletionListener) atValue:frame
                     block:^(id<MTLSharedEvent> signaled, uint64_t value) {
-        (void)signaled;
-        trace_ev(16, (int64_t)value, 0, 0); // the frame's completion event fired on the listener queue
-        if (eventQueries) {
-            // Only publish genuine Metal 4 GPU counter-heap entries here; if any entry failed to resolve, leave the
-            // batch untouched so MTL4CommitFeedback can apply real GPUStartTime/GPUEndTime instead of CPU time.
-            query_batch_finish(d, eventQueries, 0.0, 0.0, false, false);
-            query_batch_release(eventQueries);
+        @autoreleasepool {
+            (void)signaled;
+            trace_ev(16, (int64_t)value, 0, 0); // the frame's completion event fired on the listener queue
+            if (eventQueries) {
+                // Only publish genuine Metal 4 GPU counter-heap entries here; if any entry failed to resolve, leave the
+                // batch untouched so MTL4CommitFeedback can apply real GPUStartTime/GPUEndTime instead of CPU time.
+                query_batch_finish(d, eventQueries, 0.0, 0.0, false, false);
+                query_batch_release(eventQueries);
+            }
+            pthread_mutex_lock(&d->lock);
+            int64_t doneIndex = (int64_t)value + d->m4IndexBase;
+            if (doneIndex > 0) done_mark_through(d->doneMark, &d->completed, (uint64_t)doneIndex);
+            // The timeline is a completed prefix: every frame before this one has finished. (The feedback handler may have got there first.)
+            done_mark_through(d->m4DoneMark, &d->m4Done, value);
+            pthread_cond_broadcast(&d->cond);
+            pthread_mutex_unlock(&d->lock);
+            atomic_fetch_sub(&d->handlers, 1);
         }
-        pthread_mutex_lock(&d->lock);
-        int64_t doneIndex = (int64_t)value + d->m4IndexBase;
-        if (doneIndex > 0) done_mark_through(d->doneMark, &d->completed, (uint64_t)doneIndex);
-        // The timeline is a completed prefix: every frame before this one has finished. (The feedback handler may have got there first.)
-        done_mark_through(d->m4DoneMark, &d->m4Done, value);
-        pthread_cond_broadcast(&d->cond);
-        pthread_mutex_unlock(&d->lock);
-        atomic_fetch_sub(&d->handlers, 1);
     }];
     [PM_OBJ(id<MTL4CommandQueue>, d->m4Queue) signalEvent:event value:frame];
 }
@@ -2179,7 +2181,10 @@ static bool m4_setup(PMDevice *d, id<MTLDevice> device, NSString **why) {
 
 // 1 when the Metal 4 command model is active; reason says why it is not (empty when it was not asked for).
 PM_EXPORT int pm_metal4_encoding(PMDevice *d, char *reason, int cap) {
-    pm_copy_string([NSString stringWithUTF8String:d->m4Reason], reason, cap);
+    if (reason && cap > 0) {
+        strncpy(reason, d->m4Reason, (size_t)cap - 1);
+        reason[cap - 1] = 0;
+    }
     return d->m4;
 }
 
@@ -2820,7 +2825,9 @@ PM_EXPORT void pm_set_option(PMDevice *d, int which, int value) {
             d->m4TileSize = (uint32_t)value;
         } else if (!d->m4TileWarned) {
             d->m4TileWarned = true;
-            NSLog(@"Pure Metal: ignoring -Dpuremetal.m4TileSize=%d (valid: 16, 32, 64)", value);
+            @autoreleasepool {
+                NSLog(@"Pure Metal: ignoring -Dpuremetal.m4TileSize=%d (valid: 16, 32, 64)", value);
+            }
         }
     }
 }
@@ -3816,6 +3823,10 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
             }
         } else {
             id<MTLCommandBuffer> last = [PM_OBJ(id<MTLCommandQueue>, d->queue) commandBuffer];
+            if (!last) {
+                NSLog(@"Pure Metal: GPU did not go idle; leaking the device state");
+                return;
+            }
             dispatch_semaphore_t finished = dispatch_semaphore_create(0);
             [last addCompletedHandler:^(id<MTLCommandBuffer> done) { dispatch_semaphore_signal(finished); }];
             [last commit];
@@ -3909,7 +3920,11 @@ PM_EXPORT void *pm_buffer_create(PMDevice *d, uint64_t size) {
     }
 }
 
-PM_EXPORT void *pm_buffer_contents(void *buffer) { return [PM_OBJ(id<MTLBuffer>, buffer) contents]; }
+PM_EXPORT void *pm_buffer_contents(void *buffer) {
+    @autoreleasepool {
+        return [PM_OBJ(id<MTLBuffer>, buffer) contents];
+    }
+}
 
 // Bytes the device currently holds for every resource it has allocated (MTLDevice.currentAllocatedSize).
 PM_EXPORT uint64_t pm_device_allocated_size(PMDevice *d) { return (uint64_t)DEV_MTL(d).currentAllocatedSize; }
@@ -4405,7 +4420,8 @@ PM_EXPORT void pm_clear_texture(PMDevice *d, void *texture, float r, float g, fl
         id<MTLTexture> t = PM_OBJ(id<MTLTexture>, texture);
         float color[4] = { r, g, b, a };
         if (t.textureType == MTLTextureType2D && t.mipmapLevelCount == 1) {
-            if (d->bgDst && depth < 0.0 && root_texture(texture) == d->bgDst) drop_backdrop(d); // cleared over anyway
+            if (d->bgDst && depth < 0.0 && !is_depth_format(t.pixelFormat) && !is_stencil_format(t.pixelFormat)
+                    && root_texture(texture) == d->bgDst) drop_backdrop(d); // cleared over anyway
             // The pending stretch still has to read this texture as it is now; a clear queued first would be encoded ahead of it.
             if (d->bgDst && d->bgSrc && root_texture(d->bgSrc) == root_texture(texture)) flush_backdrop(d);
             // Deferred: folded into the next pass that attaches it, or encoded before anything else runs.
@@ -5635,6 +5651,7 @@ PM_EXPORT void pm_clear_alpha(PMDevice *d, void *colorView) {
         // Native 100% scale hot path: the world's last render pass is still parked on this exact subresource and full extent.
         if (!d->render && d->parked && d->parkedColors[0]
             && same_texture_view(d->parkedColors[0], colorView)
+            && find_clear(d, colorView) < 0
             && d->parkedWidth == (int)color.width && d->parkedHeight == (int)color.height) {
             bool singleColor = true;
             for (int i = 1; i < PM_MAX_COLOR; i++) if (d->parkedColors[i]) { singleColor = false; break; }
@@ -6211,26 +6228,28 @@ static void diag_stage(PMDevice *d, int stage, bool last, int piece) {
     if (!cb) return;
     atomic_fetch_add(&d->handlers, 1);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        double start = done.GPUStartTime, end = done.GPUEndTime;
-        if (end > start && start > 0) {
-            uint64_t ns = (uint64_t)((end - start) * 1e9);
-            atomic_fetch_add(&d->txDiagStats[8 + stage], ns);
-            if (piece >= 0) {
-                atomic_fetch_add(&d->txPieces[piece].ns, ns);
-                atomic_fetch_add(&d->txPieces[piece].count, 1);
+        @autoreleasepool {
+            double start = done.GPUStartTime, end = done.GPUEndTime;
+            if (end > start && start > 0) {
+                uint64_t ns = (uint64_t)((end - start) * 1e9);
+                atomic_fetch_add(&d->txDiagStats[8 + stage], ns);
+                if (piece >= 0) {
+                    atomic_fetch_add(&d->txPieces[piece].ns, ns);
+                    atomic_fetch_add(&d->txPieces[piece].count, 1);
+                }
+                if (stage == 0) atomic_store(&d->txChainStart, (uint64_t)(start * 1e9));
+                if (stage > 0) atomic_fetch_add(&d->txDiagStats[4], ns);
+                if (last) {
+                    uint64_t first = atomic_load(&d->txChainStart);
+                    uint64_t endNs = (uint64_t)(end * 1e9);
+                    if (first && endNs > first) atomic_fetch_add(&d->txDiagStats[7], endNs - first);
+                    atomic_fetch_add(&d->txDiagStats[5], 1);
+                    atomic_fetch_add(&d->txPieceSpans, 1);
+                    diag_report_pieces(d);
+                }
             }
-            if (stage == 0) atomic_store(&d->txChainStart, (uint64_t)(start * 1e9));
-            if (stage > 0) atomic_fetch_add(&d->txDiagStats[4], ns);
-            if (last) {
-                uint64_t first = atomic_load(&d->txChainStart);
-                uint64_t endNs = (uint64_t)(end * 1e9);
-                if (first && endNs > first) atomic_fetch_add(&d->txDiagStats[7], endNs - first);
-                atomic_fetch_add(&d->txDiagStats[5], 1);
-                atomic_fetch_add(&d->txPieceSpans, 1);
-                diag_report_pieces(d);
-            }
+            atomic_fetch_sub(&d->handlers, 1);
         }
-        atomic_fetch_sub(&d->handlers, 1);
     }];
     [cb commit];
     PM_ENC_COUNT(PM_ENC_CBS_COMMITTED, 1);
@@ -6262,6 +6281,10 @@ static void diag_split_pass(PMDevice *d, const char *label, int width, int heigh
     d->txPiece = index;
 }
 
+static BOOL temporal_depth_ok(MTLPixelFormat f) {
+    return f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth32Float_Stencil8;
+}
+
 // Before the hand: `params` is 38 floats (36 used by the shader), column-major: inverse of the current unjittered view-projection (16), the
 // previous frame's view-projection (16), the current minus previous camera position (xyz, w unused), the scaler's output
 // size as a fraction of the target (1 = full) and the diagnostics flag. `srcView` is the
@@ -6275,7 +6298,7 @@ PM_EXPORT int pm_temporal_prepare(PMDevice *d, void *depthView, void *srcView, v
         id<MTLTexture> dst = PM_OBJ(id<MTLTexture>, dstView);
         d->txPrepared = 0;
         d->txSpan = 0;
-        if (d->txUnsupported || depth.pixelFormat != MTLPixelFormatDepth32Float || !(depth.usage & MTLTextureUsageShaderRead)
+        if (d->txUnsupported || !temporal_depth_ok(depth.pixelFormat) || !(depth.usage & MTLTextureUsageShaderRead)
                 || depth.storageMode == MTLStorageModeMemoryless || depth.width != src.width || depth.height != src.height) return 0;
         end_blit(d);
         id<MTLCommandBuffer> cb = current_cb(d);
@@ -6324,7 +6347,7 @@ PM_EXPORT int pm_temporal_upscale(PMDevice *d, void *srcView, void *handDepthVie
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return -1;
         id<MTLTexture> handTex = handDepthView ? PM_OBJ(id<MTLTexture>, handDepthView) : nil;
-        if (handTex && (handTex.pixelFormat != MTLPixelFormatDepth32Float || !(handTex.usage & MTLTextureUsageShaderRead)
+        if (handTex && (!temporal_depth_ok(handTex.pixelFormat) || !(handTex.usage & MTLTextureUsageShaderRead)
                 || handTex.width != src.width || handTex.height != src.height)) handTex = nil; // unreadable: the hand is left unpatched
         if (handTex) {
             id<MTLTexture> hand = handTex;
@@ -7437,33 +7460,33 @@ static int surface_dispatch_wait(PMSurface *s, uint64_t timeoutNs, void (^block)
 
 // Returns 1 when fully drained and freed, or 0 when a drain/wait timed out and the surface (and caller's view/device) must be leaked.
 PM_EXPORT int pm_surface_destroy(PMSurface *s) {
-    // From here on callbacks release their slots without presenting, so no new listener or presented handler work starts.
-    atomic_store(&s->shutdown, 1);
-    pthread_mutex_lock(&s->cfgLock);
-    PMHdrWatcher *w = s->hdrWatcher ? (__bridge PMHdrWatcher *)s->hdrWatcher : nil;
-    pthread_mutex_unlock(&s->cfgLock);
-    if (w) [w stop];
     PMShownContext *shownContext = s->shownContext;
-    if (shownContext) {
-        pthread_mutex_lock(&shownContext->lock);
-        shownContext->surface = NULL;
-        pthread_mutex_unlock(&shownContext->lock);
-    }
-    // Wait for callbacks already running or queued. Frames never submitted never fire, so after a generous wait
-    // leak the struct rather than free memory those callbacks may still touch.
-    int drained = 0;
-    for (int i = 0; i < 5000; i++) {
-        if (atomic_load(&s->pending) == 0 && (shownContext || atomic_load(&s->onScreenPending) == 0) && atomic_load(&s->presentsPending) == 0) {
-            drained = 1;
-            break;
-        }
-        usleep(1000);
-    }
-    if (!drained) {
-        NSLog(@"Pure Metal: surface frames did not drain; leaking the surface state");
-        return 0;
-    }
     @autoreleasepool {
+        // From here on callbacks release their slots without presenting, so no new listener or presented handler work starts.
+        atomic_store(&s->shutdown, 1);
+        pthread_mutex_lock(&s->cfgLock);
+        PMHdrWatcher *w = s->hdrWatcher ? (__bridge PMHdrWatcher *)s->hdrWatcher : nil;
+        pthread_mutex_unlock(&s->cfgLock);
+        if (w) [w stop];
+        if (shownContext) {
+            pthread_mutex_lock(&shownContext->lock);
+            shownContext->surface = NULL;
+            pthread_mutex_unlock(&shownContext->lock);
+        }
+        // Wait for callbacks already running or queued. Frames never submitted never fire, so after a generous wait
+        // leak the struct rather than free memory those callbacks may still touch.
+        int drained = 0;
+        for (int i = 0; i < 5000; i++) {
+            if (atomic_load(&s->pending) == 0 && (shownContext || atomic_load(&s->onScreenPending) == 0) && atomic_load(&s->presentsPending) == 0) {
+                drained = 1;
+                break;
+            }
+            usleep(1000);
+        }
+        if (!drained) {
+            NSLog(@"Pure Metal: surface frames did not drain; leaking the surface state");
+            return 0;
+        }
         if (!surface_dispatch_wait(s, 5 * NSEC_PER_SEC, ^{
             if (s->waitingSlot >= 0) { release_slot(s, s->waitingSlot); s->waitingSlot = -1; }
             pthread_mutex_lock(&s->cfgLock);
@@ -7475,14 +7498,34 @@ PM_EXPORT int pm_surface_destroy(PMSurface *s) {
             NSLog(@"Pure Metal: surface present queue did not drain; leaking the surface state");
             return 0;
         }
-        id<MTLCommandBuffer> last = [PM_OBJ(id<MTLCommandQueue>, s->presentQueue) commandBuffer];
-        dispatch_semaphore_t finished = dispatch_semaphore_create(0);
-        [last addCompletedHandler:^(id<MTLCommandBuffer> done) { dispatch_semaphore_signal(finished); }];
-        [last commit];
-        // Bounded like pm_wait_idle, so a stuck GPU cannot hang shutdown; the leak matches the drain failure above.
-        if (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
-            NSLog(@"Pure Metal: surface present work did not finish; leaking the surface state");
+        // A frame_shown() already inside draw_and_present() before the barrier above may have incremented presentsPending
+        // just after the first drain check; now that s->dispatch is fenced with shutdown=1, wait for all feedback handlers.
+        drained = 0;
+        for (int i = 0; i < 5000; i++) {
+            if (atomic_load(&s->pending) == 0 && (shownContext || atomic_load(&s->onScreenPending) == 0) && atomic_load(&s->presentsPending) == 0) {
+                drained = 1;
+                break;
+            }
+            usleep(1000);
+        }
+        if (!drained) {
+            NSLog(@"Pure Metal: surface present callbacks did not drain; leaking the surface state");
             return 0;
+        }
+        if (!s->device->m4) {
+            id<MTLCommandBuffer> last = [PM_OBJ(id<MTLCommandQueue>, s->presentQueue) commandBuffer];
+            if (!last) {
+                NSLog(@"Pure Metal: surface present work did not finish; leaking the surface state");
+                return 0;
+            }
+            dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+            [last addCompletedHandler:^(id<MTLCommandBuffer> done) { dispatch_semaphore_signal(finished); }];
+            [last commit];
+            // Bounded like pm_wait_idle, so a stuck GPU cannot hang shutdown; the leak matches the drain failure above.
+            if (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
+                NSLog(@"Pure Metal: surface present work did not finish; leaking the surface state");
+                return 0;
+            }
         }
         if (!surface_dispatch_wait(s, 5 * NSEC_PER_SEC, nil)) {
             NSLog(@"Pure Metal: surface present queue did not drain after present completion; leaking the surface state");

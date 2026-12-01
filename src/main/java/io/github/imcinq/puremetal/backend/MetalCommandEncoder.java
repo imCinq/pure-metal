@@ -220,6 +220,7 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
             io.github.imcinq.puremetal.scale.AutoScale.addGpuNs(MetalNative.takeGpuNs(this.handle()) + MetalNative.takeUploadGpuNs(this.handle()));
         }
         this.runCompleted();
+        this.device.sweepBufferPool();
     }
 
     private String lastError() {
@@ -277,7 +278,7 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
                 MetalTextureView view = (MetalTextureView)depth.textureView();
                 depthHandle = view.handle();
                 depthFormat = MetalConst.format(view.texture().getFormat());
-                if (n == 0) {
+                if (width == 0 && height == 0) {
                     width = view.getWidth(0);
                     height = view.getHeight(0);
                 }
@@ -314,7 +315,7 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
     public void clearColorTexture(final GpuTexture texture, final Vector4fc color) {
         this.checkNotInRenderPass("clear a texture");
         ((MetalTexture)texture).beforeWrite(true);
-        MetalNative.clearTexture(this.handle(), ((MetalTexture)texture).handle(), color.x(), color.y(), color.z(), color.w(), 0.0);
+        MetalNative.clearTexture(this.handle(), ((MetalTexture)texture).handle(), color.x(), color.y(), color.z(), color.w(), -1.0);
     }
 
     @Override

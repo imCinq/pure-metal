@@ -282,6 +282,31 @@ static void test_backend(int metal4) {
         assert(rb[x * 4 + 0] == 255 && rb[x * 4 + 1] >= 165 && rb[x * 4 + 1] <= 167 && rb[x * 4 + 2] == 0 && rb[x * 4 + 3] == 0);
     }
     printf("PASS %s fallback-alpha-mask: RGB untouched, alpha=(1-w)=0 across lava pixels\n", metal4 ? "Metal4" : "Metal3");
+
+    // 4. Parked pass + pending deferred color clear must not run pm_clear_alpha before the deferred clear.
+    float zeroCol[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    assert(pm_pass_begin(d, 1, colors, &loadClear, zeroCol, NULL, 0, 0.0, 8, 1, 0, 0, 8, 1, "Parked"));
+    pm_pass_end(d);
+    assert(d->parked != NULL);
+    pm_clear_texture(d, colors[0], lava[0], lava[1], lava[2], lava[3], -1.0);
+    pm_clear_alpha(d, colors[0]);
+    pm_copy_texture_to_buffer(d, colors[0], 0, 0, 0, 0, 8, 1, readback, 0, 32);
+    pm_submit(d, ++submit);
+    assert(pm_wait(d, submit, 5000000000LL) && !pm_device_failed(d));
+    for (int x = 0; x < 8; x++) {
+        assert(rb[x * 4 + 0] == 255 && rb[x * 4 + 1] >= 165 && rb[x * 4 + 1] <= 167 && rb[x * 4 + 2] == 0 && rb[x * 4 + 3] == 0);
+    }
+    printf("PASS %s parked-deferred-clear: deferred clear ordered before pm_clear_alpha\n", metal4 ? "Metal4" : "Metal3");
+
+    // 5. Color clear with depth < 0 drops a superseded pending backdrop upscale instead of flushing it.
+    assert(pm_upscale(d, (__bridge void *)worldTex, colors[0], 0, 0.0f) >= 0);
+    assert(d->bgDst != NULL);
+    pm_clear_texture(d, colors[0], zeroCol[0], zeroCol[1], zeroCol[2], zeroCol[3], -1.0);
+    assert(d->bgDst == NULL);
+    pm_submit(d, ++submit);
+    assert(pm_wait(d, submit, 5000000000LL) && !pm_device_failed(d));
+    printf("PASS %s clear-drops-backdrop: pm_clear_texture(depth=-1) dropped pending upscale\n", metal4 ? "Metal4" : "Metal3");
+
     pm_release(readback);
     if (d->m4) {
         pm_release((__bridge void *)mainTex); pm_release((__bridge void *)depthTex);

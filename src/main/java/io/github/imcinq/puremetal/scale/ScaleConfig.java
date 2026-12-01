@@ -305,7 +305,11 @@ public final class ScaleConfig {
         update.accept(p);
         Path tmp = null;
         try {
-            tmp = Files.createTempFile(FILE.toAbsolutePath().getParent(), "puremetal", ".tmp");
+            Path parent = FILE.toAbsolutePath().getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            tmp = Files.createTempFile(parent, "puremetal", ".tmp");
             try (Writer out = Files.newBufferedWriter(tmp)) {
                 p.store(out, "Pure Metal settings");
             }

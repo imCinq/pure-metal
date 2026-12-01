@@ -306,7 +306,11 @@ public final class StartupGuard {
             p.setProperty("pid", Long.toString(PID));
             p.setProperty("setting", setting);
             p.setProperty("metal", Boolean.toString(metal));
-            tmp = Files.createTempFile(FILE.toAbsolutePath().getParent(), "puremetal", ".tmp");
+            Path parent = FILE.toAbsolutePath().getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            tmp = Files.createTempFile(parent, "puremetal", ".tmp");
             try (Writer out = Files.newBufferedWriter(tmp)) {
                 p.store(out, "Pure Metal startup marker; removed when the game finishes loading");
             }
@@ -342,6 +346,10 @@ public final class StartupGuard {
         static @Nullable Lock acquire() {
             FileChannel channel = null;
             try {
+                Path parent = LOCK_FILE.toAbsolutePath().getParent();
+                if (parent != null) {
+                    Files.createDirectories(parent);
+                }
                 channel = FileChannel.open(LOCK_FILE, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
                 FileLock lock = channel.tryLock();
                 if (lock != null) {

@@ -152,7 +152,7 @@ public final class MetalNative {
         H_metal4Encoding = fn("pm_metal4_encoding", false, I, L, L, I);
 
         H_bufferCreate = fn("pm_buffer_create", false, L, L, L);
-        H_bufferContents = fn("pm_buffer_contents", true, L, L);
+        H_bufferContents = fn("pm_buffer_contents", false, L, L);
         H_deviceAllocatedSize = fn("pm_device_allocated_size", true, L, L);
         H_textureCreate = fn("pm_texture_create", false, L, L, I, I, I, I, I, I);
         H_textureView = fn("pm_texture_view", false, L, L, I, I, I);

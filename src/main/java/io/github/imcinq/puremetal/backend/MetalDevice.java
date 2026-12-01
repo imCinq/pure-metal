@@ -25,9 +25,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
@@ -56,15 +56,40 @@ final class MetalDevice implements GpuDeviceBackend {
     private volatile boolean shuttingDown;
     private final MetalResourceCache<SamplerKey> samplers = new MetalResourceCache<>();
     private record ShaderKey(String sourceHash, String entryPoint, boolean safeMath, int constantId, int constantValue) {}
-    private record DepthKey(int enabled, int compare, int write, io.github.imcinq.puremetal.ModPlatform.@Nullable StencilState stencil) {}
+    /** Stencil state fields baked into MTLDepthStencilState (referenceValue is dynamic via setStencilReferenceValue). */
+    private record StencilKey(
+        int frontFail, int frontDepthFail, int frontPass, int frontCompare,
+        int backFail, int backDepthFail, int backPass, int backCompare,
+        int readMask, int writeMask
+    ) {}
+    private record DepthKey(int enabled, int compare, int write, @Nullable StencilKey stencil) {}
     private final MetalResourceCache<ShaderKey> functions = new MetalResourceCache<>();
     private final MetalResourceCache<DepthKey> depthStates = new MetalResourceCache<>();
     /** A closed native buffer, reusable once the submit that last referenced it (tag) has completed. */
-    private record PooledBuffer(long handle, long tag) {}
+    private static final class PooledBuffer {
+        final long handle;
+        final long paddedSize;
+        final long tag;
+        final long parkedAtNs;
+        PooledBuffer prev;
+        PooledBuffer next;
+
+        PooledBuffer(final long handle, final long paddedSize, final long tag, final long parkedAtNs) {
+            this.handle = handle;
+            this.paddedSize = paddedSize;
+            this.tag = tag;
+            this.parkedAtNs = parkedAtNs;
+        }
+    }
     private static final long POOL_CAP_BYTES = 512L << 20;
     private static final long POOL_MAX_BUFFER_BYTES = 64L << 20;
-    /** Guarded by itself. Keyed by padded size; FIFO, so tags are non-decreasing and the head is the oldest. */
+    private static final long POOL_IDLE_NS = 15_000_000_000L;
+    private static final long POOL_SWEEP_INTERVAL_NS = 2_000_000_000L;
+    /** Guarded by itself. Keyed by padded size; FIFO per size and linked globally from oldest to newest for eviction. */
     private final Map<Long, ArrayDeque<PooledBuffer>> bufferPool = new HashMap<>();
+    private @Nullable PooledBuffer poolOldest;
+    private @Nullable PooledBuffer poolNewest;
+    private volatile long lastPoolSweepNs = System.nanoTime();
     private long bufferPoolBytes;
     private boolean bufferPoolClosed;
     /** The running Metal device, or null when Minecraft uses another backend. */
@@ -328,7 +353,12 @@ final class MetalDevice implements GpuDeviceBackend {
 
     long acquireDepthState(final int enabled, final int compare, final int write,
                            final io.github.imcinq.puremetal.ModPlatform.@Nullable StencilState stencil) {
-        return this.depthStates.acquire(new DepthKey(enabled, compare, write, stencil), () -> stencil == null
+        StencilKey stencilKey = stencil == null ? null : new StencilKey(
+            stencil.frontFail(), stencil.frontDepthFail(), stencil.frontPass(), stencil.frontCompare(),
+            stencil.backFail(), stencil.backDepthFail(), stencil.backPass(), stencil.backCompare(),
+            stencil.readMask(), stencil.writeMask()
+        );
+        return this.depthStates.acquire(new DepthKey(enabled, compare, write, stencilKey), () -> stencil == null
             ? MetalNative.depthStateCreate(this.handle, enabled, compare, write)
             : MetalNative.depthStencilStateCreate(
                 this.handle, enabled, compare, write,
@@ -419,18 +449,107 @@ final class MetalDevice implements GpuDeviceBackend {
         return new MetalTextureView((MetalTexture)texture, baseMipLevel, mipLevels);
     }
 
+    private void linkNewestLocked(final PooledBuffer node) {
+        node.prev = this.poolNewest;
+        node.next = null;
+        if (this.poolNewest != null) {
+            this.poolNewest.next = node;
+        } else {
+            this.poolOldest = node;
+        }
+        this.poolNewest = node;
+    }
+
+    private void unlinkPooledLocked(final PooledBuffer node) {
+        PooledBuffer prev = node.prev;
+        PooledBuffer next = node.next;
+        if (prev != null) {
+            prev.next = next;
+        } else {
+            this.poolOldest = next;
+        }
+        if (next != null) {
+            next.prev = prev;
+        } else {
+            this.poolNewest = prev;
+        }
+        node.prev = null;
+        node.next = null;
+    }
+
+    private void removePooledLocked(final PooledBuffer node) {
+        ArrayDeque<PooledBuffer> deque = this.bufferPool.get(node.paddedSize);
+        if (deque != null) {
+            if (deque.peekFirst() == node) {
+                deque.pollFirst();
+            } else {
+                deque.remove(node);
+            }
+            if (deque.isEmpty()) {
+                this.bufferPool.remove(node.paddedSize);
+            }
+        }
+        this.unlinkPooledLocked(node);
+        this.bufferPoolBytes -= node.paddedSize;
+        Debug.pooledBytes.addAndGet(-node.paddedSize);
+    }
+
+    private @Nullable ArrayList<Long> evictExpiredLocked(final long now, final long knownCompleted) {
+        if (this.poolOldest == null || now - this.poolOldest.parkedAtNs < POOL_IDLE_NS) {
+            return null;
+        }
+        long completed = knownCompleted >= 0L ? knownCompleted : MetalNative.completed(this.handle);
+        ArrayList<Long> evicted = null;
+        PooledBuffer node = this.poolOldest;
+        while (node != null && now - node.parkedAtNs >= POOL_IDLE_NS) {
+            // poolOldest..poolNewest is ordered by non-decreasing submit tag (captured under bufferPool), so stop at the first in-flight entry.
+            if (node.tag > completed) break;
+            PooledBuffer next = node.next;
+            this.removePooledLocked(node);
+            if (evicted == null) evicted = new ArrayList<>();
+            evicted.add(node.handle);
+            node = next;
+        }
+        return evicted;
+    }
+
+    /** Called on frame submits: expires long-idle pooled buffers even when no new buffers are being closed. */
+    void sweepBufferPool() {
+        long now = System.nanoTime();
+        if (now - this.lastPoolSweepNs < POOL_SWEEP_INTERVAL_NS) {
+            return;
+        }
+        ArrayList<Long> evicted = null;
+        synchronized (this.bufferPool) {
+            if (this.bufferPoolClosed || now - this.lastPoolSweepNs < POOL_SWEEP_INTERVAL_NS) {
+                return;
+            }
+            this.lastPoolSweepNs = now;
+            evicted = this.evictExpiredLocked(now, -1L);
+        }
+        if (evicted != null) {
+            for (long old : evicted) {
+                MetalNative.release(old);
+            }
+        }
+    }
+
     /**
      * Returns a zeroed MTLBuffer of exactly {@code paddedSize} bytes: a pooled one the GPU has finished with, else a new one.
-     * Apple's driver keeps a released MTLBuffer's memory alive, so reuse avoids a leak per create/close cycle.
+     * Pooling avoids repeated buffer allocation and page-fault overhead for common sizes.
      */
     long acquireBuffer(final long paddedSize) {
         long reused = 0L;
         synchronized (this.bufferPool) {
             ArrayDeque<PooledBuffer> deque = this.bufferPool.get(paddedSize);
-            if (deque != null && !deque.isEmpty() && deque.peekFirst().tag() <= MetalNative.completed(this.handle)) {
-                reused = deque.pollFirst().handle();
+            // Each deque is ordered by non-decreasing submit tag (captured under bufferPool), so the head is always the earliest-completing entry.
+            if (deque != null && !deque.isEmpty() && deque.peekFirst().tag <= MetalNative.completed(this.handle)) {
+                PooledBuffer hit = deque.pollFirst();
                 if (deque.isEmpty()) this.bufferPool.remove(paddedSize);
+                this.unlinkPooledLocked(hit);
                 this.bufferPoolBytes -= paddedSize;
+                Debug.pooledBytes.addAndGet(-paddedSize);
+                reused = hit.handle;
             }
         }
         if (reused == 0L) {
@@ -438,62 +557,106 @@ final class MetalDevice implements GpuDeviceBackend {
             return MetalNative.bufferCreate(this.handle, paddedSize);
         }
         Debug.poolHits.incrementAndGet();
-        Debug.pooledBytes.addAndGet(-paddedSize);
         // Fresh buffers are zeroed (enableShadow assumes it), so a reused one is cleared too. The GPU is done with it.
         MemoryUtil.memSet(MetalNative.bufferContents(reused), 0, paddedSize);
         return reused;
     }
 
-    /** Takes back a closed buffer. It is parked for reuse, or released now if the pool is full, too big, or closed. */
+    /**
+     * Takes back a closed buffer. Periodically expires long-idle completed buffers and evicts the oldest completed ones
+     * if needed to stay within {@link #POOL_CAP_BYTES}, releasing the incoming buffer only if it is too large, the pool
+     * is closed, or in-flight buffers fill the cap.
+     */
     void recycleBuffer(final long handle, final long paddedSize) {
-        // The GPU may still read it in the submit being recorded, so it is reusable only once that submit completes.
-        long tag = MetalBuffer.recordingSubmit;
+        if (paddedSize > POOL_MAX_BUFFER_BYTES) {
+            MetalNative.release(handle);
+            return;
+        }
+        ArrayList<Long> evicted = null;
+        boolean parked = false;
         synchronized (this.bufferPool) {
-            if (!this.bufferPoolClosed && paddedSize <= POOL_MAX_BUFFER_BYTES && this.bufferPoolBytes + paddedSize <= POOL_CAP_BYTES) {
-                this.bufferPool.computeIfAbsent(paddedSize, k -> new ArrayDeque<>()).addLast(new PooledBuffer(handle, tag));
-                this.bufferPoolBytes += paddedSize;
-                Debug.pooledBytes.addAndGet(paddedSize);
-                return;
+            if (!this.bufferPoolClosed) {
+                // Capture tag and timestamp under the pool lock so each size deque stays ordered by non-decreasing submit tag.
+                long tag = MetalBuffer.recordingSubmit;
+                long now = System.nanoTime();
+                long completed = -1L;
+                if (this.poolOldest != null && now - this.lastPoolSweepNs >= POOL_SWEEP_INTERVAL_NS) {
+                    this.lastPoolSweepNs = now;
+                    if (now - this.poolOldest.parkedAtNs >= POOL_IDLE_NS) {
+                        completed = MetalNative.completed(this.handle);
+                        evicted = this.evictExpiredLocked(now, completed);
+                    }
+                }
+                if (this.bufferPoolBytes + paddedSize > POOL_CAP_BYTES && this.poolOldest != null) {
+                    if (completed < 0L) completed = MetalNative.completed(this.handle);
+                    long need = this.bufferPoolBytes + paddedSize - POOL_CAP_BYTES;
+                    long reclaimable = 0L;
+                    for (PooledBuffer node = this.poolOldest; node != null && node.tag <= completed && reclaimable < need; node = node.next) {
+                        reclaimable += node.paddedSize;
+                    }
+                    if (reclaimable >= need) {
+                        PooledBuffer node = this.poolOldest;
+                        while (node != null && node.tag <= completed && this.bufferPoolBytes + paddedSize > POOL_CAP_BYTES) {
+                            PooledBuffer next = node.next;
+                            this.removePooledLocked(node);
+                            if (evicted == null) evicted = new ArrayList<>();
+                            evicted.add(node.handle);
+                            node = next;
+                        }
+                    }
+                }
+                if (this.bufferPoolBytes + paddedSize <= POOL_CAP_BYTES) {
+                    PooledBuffer node = new PooledBuffer(handle, paddedSize, tag, now);
+                    this.bufferPool.computeIfAbsent(paddedSize, k -> new ArrayDeque<>()).addLast(node);
+                    this.linkNewestLocked(node);
+                    this.bufferPoolBytes += paddedSize;
+                    Debug.pooledBytes.addAndGet(paddedSize);
+                    parked = true;
+                }
             }
         }
-        MetalNative.release(handle);
+        if (!parked) {
+            MetalNative.release(handle);
+        }
+        if (evicted != null) {
+            for (long old : evicted) {
+                MetalNative.release(old);
+            }
+        }
     }
 
     /** Releases every parked buffer and refuses new ones. Call only after the GPU has drained. */
     private void closeBufferPool() {
-        ArrayDeque<PooledBuffer> all = new ArrayDeque<>();
+        ArrayList<Long> all = new ArrayList<>();
         synchronized (this.bufferPool) {
             this.bufferPoolClosed = true;
-            for (ArrayDeque<PooledBuffer> deque : this.bufferPool.values()) all.addAll(deque);
+            for (PooledBuffer node = this.poolOldest; node != null; node = node.next) {
+                all.add(node.handle);
+            }
+            this.poolOldest = null;
+            this.poolNewest = null;
             this.bufferPool.clear();
             this.bufferPoolBytes = 0L;
             Debug.pooledBytes.set(0L);
         }
-        for (PooledBuffer pooled : all) MetalNative.release(pooled.handle());
+        for (long handle : all) MetalNative.release(handle);
     }
 
     /** Releases parked buffers the GPU has finished with, so leaving a world does not keep its memory in the pool. */
     void trimBufferPool() {
-        ArrayDeque<PooledBuffer> released = new ArrayDeque<>();
+        ArrayList<Long> released = new ArrayList<>();
         synchronized (this.bufferPool) {
             if (this.bufferPoolClosed) return;
             long completed = MetalNative.completed(this.handle);
-            Iterator<Map.Entry<Long, ArrayDeque<PooledBuffer>>> sizes = this.bufferPool.entrySet().iterator();
-            while (sizes.hasNext()) {
-                Map.Entry<Long, ArrayDeque<PooledBuffer>> entry = sizes.next();
-                Iterator<PooledBuffer> buffers = entry.getValue().iterator();
-                while (buffers.hasNext()) {
-                    PooledBuffer pooled = buffers.next();
-                    if (pooled.tag() > completed) continue;
-                    buffers.remove();
-                    released.add(pooled);
-                    this.bufferPoolBytes -= entry.getKey();
-                    Debug.pooledBytes.addAndGet(-entry.getKey());
-                }
-                if (entry.getValue().isEmpty()) sizes.remove();
+            PooledBuffer node = this.poolOldest;
+            while (node != null && node.tag <= completed) {
+                PooledBuffer next = node.next;
+                this.removePooledLocked(node);
+                released.add(node.handle);
+                node = next;
             }
         }
-        for (PooledBuffer pooled : released) MetalNative.release(pooled.handle());
+        for (long handle : released) MetalNative.release(handle);
     }
 
     @Override

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.1
+
+**Fixes**
+- Fixed a native Metal buffer memory leak that could cause RAM and swap usage to grow unboundedly over long play sessions, especially with Distant Horizons and Sodium ([#6](https://github.com/imCinq/pure-metal/issues/6)).
+- Render Scale below 100% now keeps the main target's depth-stencil format instead of replacing it with a depth-only target, fixing stencil crashes and missing stencil effects for NeoForge mods. MetalFX Temporal now works on depth-stencil targets on both Metal 3 and Metal 4, and mid-frame resizes triggered by mods no longer leave mismatched render targets.
+- Fixed a Metal 4 shutdown race where a presentation callback could run after the surface was torn down, and hardened shutdown when the GPU fails to allocate a drain command buffer.
+- Fixed first-launch startup recovery, OpenGL crash attribution, and saving Pure Metal settings on fresh profiles where the `config/` directory does not exist yet.
+- Fixed depth/stencil-only render passes with unused color attachment slots receiving `0x0` dimensions, dropped obsolete deferred Render Scale upscales when a color clear overwrites them, and ordered pending clears ahead of the HDR Highlights world mask pass.
+- Deduplicated native depth-stencil state caching across different stencil reference values and fixed a rare depth-state leak on failed pipeline creation.
+
+**Improvements**
+- The GPU buffer pool now expires idle buffers during gameplay and evicts the oldest unused entries when full, keeping memory usage steadier and preventing one-off buffer sizes (such as from Distant Horizons) from starving common sizes of pooling.
+
 ## 0.6.0
 
 **New**

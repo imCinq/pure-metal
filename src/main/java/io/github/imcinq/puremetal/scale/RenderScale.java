@@ -4,6 +4,7 @@ import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.GpuFormat;
+import com.mojang.renderpearl.api.textures.GpuTexture;
 import io.github.imcinq.puremetal.backend.MetalUpscaler;
 import net.minecraft.client.renderer.LevelRenderer;
 import org.joml.Vector4fc;
@@ -20,6 +21,8 @@ import org.jspecify.annotations.Nullable;
 public final class RenderScale {
     private static @Nullable TextureTarget world;
     private static boolean swapped;
+    /** Set by beforeResize when a mod resizes mid-world so resized() leaves all targets full-size until the next frame. */
+    private static boolean deferredResize;
     /** Starts set so the first frame sizes the world targets for the saved scale. */
     private static boolean dirty = true;
     private static boolean hadLevel;
@@ -54,9 +57,33 @@ public final class RenderScale {
         return d;
     }
 
+    /**
+     * Restores main's full-size textures before GameRenderer.resize runs if a mod triggers a resize mid-world.
+     * The remainder of that single frame may draw into an uncleared full-size main target (its clear was skipped while
+     * scaling was active) rather than crashing on mismatched attachments; the next frame recovers via {@link #dirty}.
+     */
+    public static void beforeResize(final RenderTarget main) {
+        if (swapped && world != null) {
+            ((TargetSwap)main).puremetal$swapWith(world);
+            swapped = false;
+            deferredResize = true;
+            dirty = true;
+            temporal = false;
+            temporalBegun = false;
+            handTarget = null;
+            TemporalUpscaler.cancel();
+        }
+    }
+
     /** After GameRenderer.resize: size the world's own targets (3D HUD depth, entity outlines) to the render scale. */
     public static void resized(final RenderTarget main, final RenderTarget hud3dTarget, final LevelRenderer levelRenderer,
                                final int width, final int height, final boolean hasLevel) {
+        if (deferredResize) {
+            // Leave main, hud3dTarget and levelRenderer at matching full size for the rest of this frame; next frame re-applies scale.
+            deferredResize = false;
+            dirty = true;
+            return;
+        }
         if (!enabled() || !hasLevel) {
             releaseWorld(main);
             return;
@@ -65,8 +92,18 @@ public final class RenderScale {
         int h = scaled(height);
         hud3dTarget.resize(w, h);
         levelRenderer.resize(w, h);
+        if (swapped && world != null) {
+            ((TargetSwap)main).puremetal$swapWith(world);
+            swapped = false;
+        }
+        GpuFormat colorFormat = main.getColorTexture() != null ? main.getColorTexture().getFormat() : GpuFormat.RGBA8_UNORM;
+        GpuFormat depthFormat = main.getDepthTexture() != null ? main.getDepthTexture().getFormat() : GpuFormat.D32_FLOAT;
+        if (world != null && !formatsMatch(world, colorFormat, depthFormat)) {
+            world.destroyBuffers();
+            world = null;
+        }
         if (world == null) {
-            world = new TextureTarget("Pure Metal world", w, h, GpuFormat.RGBA8_UNORM, GpuFormat.D32_FLOAT);
+            world = new TextureTarget("Pure Metal world", w, h, colorFormat, depthFormat);
         } else {
             world.resize(w, h);
         }
@@ -74,6 +111,7 @@ public final class RenderScale {
 
     /** Render-thread lifecycle: menus do not need scaled world targets or an upscale pipeline. */
     public static void prepareFrame(final RenderTarget main, final boolean hasLevel) {
+        deferredResize = false;
         if (ScaleConfig.refreshEffective()) {
             dirty = true; // the upscaler that really runs (or the Temporal output size) changed under the same settings
         }
@@ -113,9 +151,21 @@ public final class RenderScale {
         return lastUsed;
     }
 
+    private static boolean formatsMatch(final RenderTarget target, final GpuFormat colorFormat, final GpuFormat depthFormat) {
+        GpuTexture color = target.getColorTexture();
+        GpuTexture depth = target.getDepthTexture();
+        return color != null && color.getFormat() == colorFormat
+            && depth != null && depth.getFormat() == depthFormat;
+    }
+
     /** The world targets match the main target at the current scale, so this frame can be scaled. */
     public static boolean ready(final RenderTarget main) {
-        return enabled() && world != null && world.width == scaled(main.width) && world.height == scaled(main.height);
+        if (!enabled() || world == null || world.width != scaled(main.width) || world.height != scaled(main.height)) {
+            return false;
+        }
+        GpuTexture mainColor = main.getColorTexture();
+        GpuTexture mainDepth = main.getDepthTexture();
+        return mainColor != null && mainDepth != null && formatsMatch(world, mainColor.getFormat(), mainDepth.getFormat());
     }
 
     /** Before the world renders: point the main target at the smaller textures and clear them. */
@@ -128,7 +178,7 @@ public final class RenderScale {
             return;
         }
         // Decide while main is still full-size and world is input-size; the swap exchanges their sizes.
-        temporal = ScaleConfig.effectiveUpscaler() == ScaleConfig.Upscaler.TEMPORAL && temporalUpscales(main);
+        temporal = ScaleConfig.effectiveUpscaler() == ScaleConfig.Upscaler.TEMPORAL && temporalDepthSupported(main) && temporalUpscales(main);
         ((TargetSwap)main).puremetal$swapWith(world);
         swapped = true;
         temporalBegun = temporal;
@@ -139,6 +189,15 @@ public final class RenderScale {
             TemporalUpscaler.cancel();
         }
         RenderSystem.getDevice().createCommandEncoder().clearColorAndDepthTextures(main.getColorTexture(), clearColor, main.getDepthTexture(), 0.0);
+    }
+
+    private static boolean temporalDepthSupported(final RenderTarget main) {
+        GpuTexture depth = main.getDepthTexture();
+        if (depth == null) {
+            return false;
+        }
+        GpuFormat format = depth.getFormat();
+        return format == GpuFormat.D32_FLOAT || format == GpuFormat.D32_FLOAT_S8_UINT;
     }
 
     /** Call before the swap (main full-size, world input-size). MetalFX Temporal needs an output larger than the world's image; at 1:1 (rounding at very small sizes) it is skipped. */

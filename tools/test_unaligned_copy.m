@@ -159,11 +159,32 @@ static void test_temporal_motion_y(PMDevice *d, uint64_t *seq) {
     float mvy = (float)mv[(4 * 8 + 4) * 2 + 1];
     assert(fabsf(mvx) < 0.01f);
     assert(mvy > 0.35f && mvy < 0.45f);
+
+    // Also verify Depth32Float_Stencil8 (NeoForge stencil MainTarget) works for temporal prepare + hand patch + upscale.
+    MTLTextureDescriptor *dsd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:8 height:8 mipmapped:NO];
+    dsd.storageMode = MTLStorageModePrivate;
+    dsd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> depthStencil = [DEV_MTL(d) newTextureWithDescriptor:dsd];
+    void *dsHandle = pm_retain(depthStencil);
+    pm_clear_texture(d, dsHandle, 0.0f, 0.0f, 0.0f, 0.0f, 0.01);
+    ok = pm_temporal_prepare(d, dsHandle, srcHandle, dstHandle, params);
+    assert(ok == 1);
+    pm_copy_texture_to_buffer(d, d->txMotion, 0, 0, 0, 0, 8, 8, readback, 0, 8 * 4);
+    submit_and_wait(d, seq);
+    float dsMvx = (float)mv[(4 * 8 + 4) * 2 + 0];
+    float dsMvy = (float)mv[(4 * 8 + 4) * 2 + 1];
+    assert(fabsf(dsMvx) < 0.01f);
+    assert(dsMvy > 0.35f && dsMvy < 0.45f);
+    assert(pm_temporal_upscale(d, srcHandle, dsHandle, dstHandle, 0.0f, 0.0f, 1) == 1);
+    submit_and_wait(d, seq);
+    pm_release(dsHandle);
+
     pm_release(readback);
     pm_release(dstHandle);
     pm_release(srcHandle);
     pm_release(depthHandle);
-    printf("PASS temporal motion Y orientation (%s, mv=(%.3f, %.3f))\n", d->m4 ? "Metal 4" : "Metal 3", mvx, mvy);
+    printf("PASS temporal motion Y orientation (%s, mv=(%.3f, %.3f), d32s8_mv=(%.3f, %.3f))\n",
+           d->m4 ? "Metal 4" : "Metal 3", mvx, mvy, dsMvx, dsMvy);
 }
 
 static float halton_seq(int index, int base) {

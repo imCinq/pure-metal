@@ -198,9 +198,16 @@ final class MetalPipeline implements BackendRenderPipeline {
         this.depthState = depth == null
             ? device.acquireDepthState(0, 0, 0)
             : device.acquireDepthState(1, MetalConst.compare(depth.depthTest()), depth.writeDepth() ? 1 : 0, stencil);
-        this.stencilOnlyDepthState = depth == null
-            ? 0L
-            : device.acquireDepthState(0, 0, 0, stencil);
+        if (depth == null) {
+            this.stencilOnlyDepthState = 0L;
+        } else {
+            try {
+                this.stencilOnlyDepthState = device.acquireDepthState(0, 0, 0, stencil);
+            } catch (RuntimeException | Error failure) {
+                device.releaseDepthState(this.depthState);
+                throw failure;
+            }
+        }
     }
 
     /** Compiles everything on the calling (worker) thread. Returns null, with a logged reason, if it can't. */

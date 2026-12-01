@@ -57,6 +57,11 @@ public abstract class GameRendererMixin {
     @Shadow
     public abstract void resize(int width, int height);
 
+    @Inject(method = "resize", at = @At("HEAD"))
+    private void puremetal$restoreBeforeResize(final int width, final int height, final CallbackInfo ci) {
+        RenderScale.beforeResize(this.mainRenderTarget);
+    }
+
     @Inject(method = "resize", at = @At("TAIL"))
     private void puremetal$resizeWorldTargets(final int width, final int height, final CallbackInfo ci) {
         RenderScale.resized(this.mainRenderTarget, this.hud3DTarget, this.minecraft.levelRenderer, width, height,
