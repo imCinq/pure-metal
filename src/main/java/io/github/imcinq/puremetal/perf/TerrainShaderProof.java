@@ -117,10 +117,27 @@ public final class TerrainShaderProof implements AutoCloseable {
         final java.lang.ref.WeakReference<ShaderSource> source;
         final FamilyState state;
         private Boolean stock;
+        /** Canonical program verdicts of this resource generation, per define set (both stages): computed once, not per pipeline or frame. */
+        private final Map<String,Boolean> canonical=new java.util.HashMap<>();
         Generation(ShaderSource source,FamilyState state) {this.source=new java.lang.ref.WeakReference<>(source);this.state=state;}
         synchronized boolean stock(Family family,ShaderSource original) throws Exception {
-            if(stock==null) stock=sourceStock(family,original);
+            if(stock==null) {
+                stock=sourceStock(family,original);
+                if(stock) LOGGER.info("Pure Metal: terrain shader family {} accepted as stock by text hashes",family.shader());
+            }
             return stock;
+        }
+        /** The canonical program verdict for one define set; computed by {@code proof} the first time only. A failure is a refusal. */
+        synchronized boolean canonical(String key,java.util.concurrent.Callable<Boolean> proof) {
+            Boolean known=canonical.get(key);
+            if(known==null) {
+                try {known=proof.call();} catch(Throwable failed) {
+                    LOGGER.info("Pure Metal: canonical program proof failed, strict math kept: {}",failed.toString());
+                    known=false;
+                }
+                canonical.put(key,known);
+            }
+            return known;
         }
     }
     /**
@@ -348,11 +365,84 @@ public final class TerrainShaderProof implements AutoCloseable {
         }
         return false;
     }
+    /** Macros GlslCompiler.createBaseShaderOptions adds for the live device (Minecraft 26.3); the same ones the canonical table was compiled with. */
+    private static Map<String,String> deviceMacros() {
+        var info=com.mojang.blaze3d.systems.RenderSystem.getDevice().getDeviceInfo();
+        java.util.LinkedHashMap<String,String> macros=new java.util.LinkedHashMap<>();
+        if(info.isZZeroToOne()) macros.put("RENDERPEARL_DEPTH_IS_ZERO_TO_ONE","");
+        if(info.hintsAndWorkarounds().isExplicitDepthRequired()) macros.put("RENDERPEARL_EXPLICIT_DEPTH_INVARIANCE","");
+        if(info.features().shaderDrawParameters()) macros.put("RENDERPEARL_INSTANCE_INDEX_INCLUDES_BASE_INSTANCE","");
+        return macros;
+    }
+    /** The game's own include resolution (GlslCompiler.processInclude): the ShaderSource's cached result, or an error result for a malformed or missing id. */
+    private static final class SourceIncludes implements CanonicalProgram.Includes,AutoCloseable {
+        private final ShaderSource source;
+        private final ShaderSource.CachedIncludeSource missing=ShaderSource.CachedIncludeSource.createError("not found");
+        private final ShaderSource.CachedIncludeSource malformed=ShaderSource.CachedIncludeSource.createError("malformed id");
+        SourceIncludes(ShaderSource source) {this.source=source;}
+        @Override public long resolve(String requested) {
+            Identifier id=Identifier.tryParse(requested);
+            if(id==null) return malformed.includeResultPtr();
+            var include=source.getInclude(id);
+            return include==null ? missing.includeResultPtr() : include.includeResultPtr();
+        }
+        @Override public void release(long result) {}
+        @Override public void close() {missing.close();malformed.close();}
+    }
+    /**
+     * Second acceptance path, tried only when the text hashes do not match: the shader is stock when its compiled program is a pinned stock program, whatever its
+     * comments, whitespace, names, dead code or unused locals. Both stages must be proven, with this pipeline's exact define set:
+     * 1. The canonical program hash (game options at level 0 without debug info, then conservative dead code removal and canonical ids, see CanonicalSpirv) of the original (unpatched) text of each
+     *    stage, compiled with the pipeline's defines, the device macros and the ShaderSource's includes, must be pinned for the family (CanonicalTerrainPins).
+     *    Cached per generation and define set.
+     * 2. The SPIR-V this pipeline is about to translate (CreateInfo) must be byte-identical to compiling the ShaderSource's text with the game's exact options, and
+     *    that text must be the original text (a text Pure Metal's own LOD or early-out patch changed is left to the text hashes).
+     * Any difference, missing piece or exception is a refusal.
+     */
+    private static boolean canonicalStock(RenderPipeline pipeline,ShaderSource borrowed,ShaderSource original,CreateInfo info,Family family,Generation generation) {
+        try {
+            Identifier id=family.shader();
+            var defines=pipeline.getShaderDefines();
+            Map<String,String> values=new java.util.TreeMap<>(defines.values());
+            java.util.Set<String> flags=new java.util.TreeSet<>(defines.flags());
+            Map<String,String> macros=deviceMacros();
+            String key=values+"|"+flags+"|"+macros;
+            if(!generation.canonical(key,()->{
+                try(var includes=new SourceIncludes(original)) {
+                    for(ShaderType type:new ShaderType[] {ShaderType.VERTEX,ShaderType.FRAGMENT}) {
+                        String text=original.getShader(id,type);
+                        if(text==null) return false;
+                        boolean fragment=type==ShaderType.FRAGMENT;
+                        String hash=CanonicalProgram.canonicalHash(text,id.toString(),fragment,values,flags,macros,includes);
+                        if(!CanonicalTerrainPins.accepts(id.toString(),fragment,hash)) return false;
+                    }
+                }
+                LOGGER.info("Pure Metal: terrain shader family {} accepted as stock by canonical program (defines {} {})",id,values,flags);
+                return true;
+            })) return false;
+            // The SPIR-V about to be translated is the compile of the ShaderSource's own text with the game's options, and that text is the proven original.
+            try(var includes=new SourceIncludes(borrowed)) {
+                for(var shader:info.shaders()) {
+                    ShaderType type=shader.module().type();
+                    if(!"main".equals(shader.entryPoint()) || (type!=ShaderType.VERTEX && type!=ShaderType.FRAGMENT)) return false;
+                    String text=borrowed.getShader(id,type);
+                    if(text==null || !text.equals(original.getShader(id,type))) return false;
+                    java.nio.ByteBuffer actual=shader.module().spv();
+                    java.nio.ByteBuffer exact=CanonicalProgram.compile(text,id.toString(),type==ShaderType.FRAGMENT,values,flags,macros,includes,true);
+                    if(actual==null || !actual.duplicate().rewind().equals(exact)) return false;
+                }
+            }
+            return true;
+        } catch(Throwable failed) {
+            LOGGER.info("Pure Metal: canonical program proof failed for {}, strict math kept: {}",info.name(),failed.toString());
+            return false;
+        }
+    }
     /**
      * Stock terrain shader of any family (vanilla terrain, Sodium terrain, vanilla block): no resource pack, mod or Iris edit, both stages and every include
      * hashed, only the define sets the stock pipelines use, and the compile input ({@code info}) names exactly the proven shaders. Pure Metal's own texture-repeat
      * and RGSS early-out patch is accepted: it wraps the source and only patches text it has itself proven stock, so the hashes are checked on the unpatched original.
-     * Limit: the proof covers the GLSL source, defines and shader names; the SPIR-V that PipelineBuilder compiled from them is not re-derived.
+     * The text hashes cover the GLSL source, defines and shader names; the canonical program path additionally re-derives the SPIR-V (see canonicalStock).
      * Cheap for every other pipeline: the shader id is compared first.
      */
     private static Accepted relaxedTerrain(RenderPipeline pipeline,ShaderSource borrowed,CreateInfo info) {
@@ -372,7 +462,7 @@ public final class TerrainShaderProof implements AutoCloseable {
         // (afterwards the proof object owns it and releases it on close).
         try {
             Why[] why={Why.OTHER};
-            String reason=reject(pipeline,original,info,family,vertex,generation,why);
+            String reason=reject(pipeline,borrowed,original,info,family,vertex,generation,why);
             if(reason==null) return new Accepted(info,state,true);
             LOGGER.info("Pure Metal: strict math kept for terrain pipeline {}: {}",info.name(),reason);
             // A refused member switches the whole family: this pipeline compiles strict and waits, the relaxed ones switch together with it.
@@ -383,7 +473,7 @@ public final class TerrainShaderProof implements AutoCloseable {
             throw failed;
         }
     }
-    private static String reject(RenderPipeline pipeline,ShaderSource source,CreateInfo info,Family family,Identifier vertex,Generation generation,Why[] why) {
+    private static String reject(RenderPipeline pipeline,ShaderSource borrowed,ShaderSource source,CreateInfo info,Family family,Identifier vertex,Generation generation,Why[] why) {
         try {
             if(!vertex.equals(pipeline.getShaders().get(ShaderType.FRAGMENT))) return "vertex and fragment shaders differ";
             if(generation.state.requested()) return "its shader family is switching to strict ("+generation.state.because+")";
@@ -406,7 +496,7 @@ public final class TerrainShaderProof implements AutoCloseable {
                     if(!known) return "unknown ALPHA_CUTOUT="+define.getValue();
                 } else if(!oitValue(key,define.getValue())) return "unknown define "+key+"="+define.getValue();
             }
-            if(!generation.stock(family,source)) {
+            if(!generation.stock(family,source) && !canonicalStock(pipeline,borrowed,source,info,family,generation)) {
                 // Sodium shaders that differ on a Sodium version we pin were changed by a pack or mod; "unknown Sodium version" only when the version itself is not pinned.
                 why[0]=generation.state.sodium && !pinnedSodiumVersion() ? Why.SODIUM_VERSION : Why.PACK;
                 return "shader sources are not the stock ones (resource pack, mod, Iris or an unknown version)";
