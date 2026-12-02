@@ -130,10 +130,13 @@ public final class TemporalUpscaler {
 
     /**
      * After translucent terrain (water, glass, ice) and before particles, clouds, weather and the world border (classic transparency path):
-     * clears world alpha so only those later draws record reactive coverage. Large static translucent surfaces like water must keep
+     * clears world alpha so only those later draws record reactive coverage (translucent entities and items drawn before the terrain are cleared too). Large static translucent surfaces like water must keep
      * temporal accumulation, or the jitter shows as shimmer at reduced Render Scale. Under OIT this hook does not run and the mask stays zero.
      */
     public static void afterTranslucentTerrain(final @Nullable GpuTextureView color) {
+        if (active) {
+            translucentPathSeen = true;
+        }
         if (!active || !reactiveHookRan || !reactiveEnabled() || color == null) {
             return;
         }
@@ -144,6 +147,17 @@ public final class TemporalUpscaler {
         }
     }
     private static boolean reactiveLogged;
+    // This frame reached a known translucent path: the classic hook above, or OIT (which keeps the mask zero by design).
+    private static boolean translucentPathSeen;
+    private static int translucentHookMisses;
+    private static final int TRANSLUCENT_MISS_LIMIT = 600;
+
+    /** OIT transparency ran this frame: the alpha clear is skipped on purpose, so the mask stays zero without a warning. */
+    public static void oitPass() {
+        if (active) {
+            translucentPathSeen = true;
+        }
+    }
 
     static void onPrewarm() {
         if (!DIAG) {
@@ -262,6 +276,7 @@ public final class TemporalUpscaler {
         hookLevel = hookPrepare = hookHand = false;
         reactiveHookRan = false;
         opaqueMarked = false;
+        translucentPathSeen = false;
     }
 
     /** The frame is not drawn temporally (scale 100%, another upscaler, menus): the next temporal frame starts fresh. */
@@ -272,6 +287,7 @@ public final class TemporalUpscaler {
         previousLevel = null;
         reactiveHookRan = false;
         opaqueMarked = false;
+        translucentPathSeen = false;
     }
 
     public static final int HOOK_LEVEL = 0;
@@ -390,6 +406,13 @@ public final class TemporalUpscaler {
             LOGGER.warn("Pure Metal: MetalFX Temporal reactive mask paused, the solid-pass hook did not run; another mod changed level rendering");
         }
         boolean wantReactive = reactiveEnabled();
+        if (reactiveHookRan && wantReactive && !translucentPathSeen) {
+            if (++translucentHookMisses == TRANSLUCENT_MISS_LIMIT) {
+                LOGGER.warn("Pure Metal: MetalFX Temporal reactive mask off, the translucent terrain hook did not run; another mod changed level rendering");
+            }
+        } else if (translucentPathSeen) {
+            translucentHookMisses = 0;
+        }
         // Without the hook this frame the alpha is not a coverage mask: the mask is zero (plain temporal) for this frame.
         boolean marked = wantReactive && reactiveHookRan && opaqueMarked;
         inverseScratch.set(inverseDouble.set(currentVp).invert()).get(params, 0);

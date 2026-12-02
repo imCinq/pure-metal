@@ -7,7 +7,7 @@
 
 **Improvements**
 - Auto Render Scale no longer hitches when it changes scale with MetalFX Temporal: the upscaler is kept and resized in place instead of being rebuilt, so the image stays steady and temporal history is not lost.
-- MetalFX Temporal now ghosts less behind rain, snow, particles and clouds.
+- MetalFX Temporal now ghosts less behind rain, snow, particles and clouds (water and glass stay steady).
 - Smooth Frame Pacing now works with FPS caps below the display's refresh rate, pacing frames evenly at the cap instead of only at full refresh.
 
 ## 0.6.1

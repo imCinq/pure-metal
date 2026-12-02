@@ -358,6 +358,12 @@ public final class RenderScale {
         }
     }
 
+    public static void oitPass() {
+        if (swapped && temporal) {
+            TemporalUpscaler.oitPass();
+        }
+    }
+
     public static void afterTranslucentTerrain(final RenderTarget main) {
         if (swapped && temporal) {
             TemporalUpscaler.afterTranslucentTerrain(main.getColorTextureView());
