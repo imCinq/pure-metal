@@ -152,6 +152,30 @@ static void timing(NSUInteger w, NSUInteger h) API_AVAILABLE(macos(26.0)) {
     printf("timing %lux%lu: isolated avg %.2f ms (best %.2f), back-to-back %.2f ms per interpolated frame (GPU)\n", (unsigned long)w, (unsigned long)h, total / n, best, batched);
 }
 
+// Depth/motion at (iw, ih), color/output at (w, h): what a Temporal-upscaled world would feed in.
+static void timingSplit(NSUInteger iw, NSUInteger ih, NSUInteger w, NSUInteger h) API_AVAILABLE(macos(26.0)) {
+    MTLFXFrameInterpolatorDescriptor *d = [MTLFXFrameInterpolatorDescriptor new];
+    d.colorTextureFormat = MTLPixelFormatRGBA8Unorm; d.outputTextureFormat = MTLPixelFormatRGBA8Unorm;
+    d.depthTextureFormat = MTLPixelFormatDepth32Float; d.motionTextureFormat = MTLPixelFormatRG16Float;
+    d.uiTextureFormat = MTLPixelFormatRGBA8Unorm;
+    d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = w; d.outputHeight = h;
+    id<MTLFXFrameInterpolator> fi = [d newFrameInterpolatorWithDevice:dev];
+    if (!fi) { printf("split %lux%lu -> %lux%lu: creation FAILED\n", (unsigned long)iw, (unsigned long)ih, (unsigned long)w, (unsigned long)h); return; }
+    Frame small = makeFrame(iw, ih, fi);
+    render(small, 1, iw, ih, 1);
+    id<MTLTexture> c0 = tex(MTLPixelFormatRGBA8Unorm, w, h, MTLTextureUsageRenderTarget | fi.colorTextureUsage, MTLStorageModePrivate);
+    id<MTLTexture> c1 = tex(MTLPixelFormatRGBA8Unorm, w, h, MTLTextureUsageRenderTarget | fi.colorTextureUsage, MTLStorageModePrivate);
+    id<MTLTexture> out = tex(MTLPixelFormatRGBA8Unorm, w, h, fi.outputTextureUsage, MTLStorageModePrivate);
+    Frame a = { c0, small.depth, small.motion }, b = { c1, small.depth, small.motion };
+    configure(fi, w, h, a, b, out, YES);
+    id<MTLCommandBuffer> warm = [queue commandBuffer]; [fi encodeToCommandBuffer:warm]; [warm commit]; [warm waitUntilCompleted];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    for (int i = 0; i < 30; i++) { configure(fi, w, h, (i & 1) ? b : a, (i & 1) ? a : b, out, NO); [fi encodeToCommandBuffer:cb]; }
+    [cb commit]; [cb waitUntilCompleted];
+    if (cb.error) { printf("split error: %s\n", cb.error.localizedDescription.UTF8String); return; }
+    printf("split depth/motion %lux%lu -> output %lux%lu: %.2f ms per interpolated frame (GPU)\n", (unsigned long)iw, (unsigned long)ih, (unsigned long)w, (unsigned long)h, (cb.GPUEndTime - cb.GPUStartTime) * 1000.0 / 30.0);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (@available(macOS 26.0, *)) {} else { printf("SKIP: needs macOS 26\n"); return 0; }
@@ -177,6 +201,8 @@ int main(int argc, char **argv) {
         timing(1710, 1112);
         timing(2560, 1664);
         timing(3420, 2224);
+        timingSplit(1710, 1112, 3420, 2224);
+        timingSplit(1280, 832, 2560, 1664);
 
         // Quality at 2560x1664: interpolate between frame t=9 and t=10, compare with ground truth at t=9.5.
         NSUInteger w = 2560, h = 1664;
