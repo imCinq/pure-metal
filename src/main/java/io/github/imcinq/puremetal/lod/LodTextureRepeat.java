@@ -2,7 +2,6 @@ package io.github.imcinq.puremetal.lod;
 
 import com.mojang.renderpearl.api.pipeline.ShaderSource;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -21,7 +20,7 @@ public final class LodTextureRepeat {
     /** Specialization constant id of PM_RGSS_EARLY_OUT in the injected shader text. */
     public static final int EARLY_OUT_CONSTANT_ID = 77;
     private static final String VANILLA_SAMPLING_INCLUDE = "ffd52a2ed71dc43f83295c71ba7648e20b5b81d3ae43b8d64b027b1881c55c7b";
-    public static final int SODIUM_FLAG = 128; // Pinned Sodium 0.9.2 uses material bits 0..2.
+    public static final int SODIUM_FLAG = 128; // Sodium's shaders never read the material byte (checked by SodiumLodShape); its Java side uses bits 0..2.
     private static final Identifier VANILLA = Identifier.fromNamespaceAndPath("minecraft", "core/terrain");
     private static final Identifier SODIUM = Identifier.fromNamespaceAndPath("sodium", "blocks/block_layer_opaque");
     private static volatile Source current;
@@ -99,14 +98,26 @@ public final class LodTextureRepeat {
     }
 
     public static String helper() {
-        return resource("lod_repeat.glsl");
+        return LodShaderPatch.helper();
     }
 
-    private static String resource(String name) {
-        try (var in = LodTextureRepeat.class.getResourceAsStream("/assets/puremetal/shaders/" + name)) {
-            if (in == null) throw new IllegalStateException("Missing shader resource " + name);
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
-        } catch (IOException e) { throw new IllegalStateException(e); }
+    private static final org.slf4j.Logger LOGGER = com.mojang.logging.LogUtils.getLogger();
+
+    /** The ShaderSource's include text, or null when it is missing or malformed. */
+    private static String includeText(ShaderSource source, String id) {
+        var include = source.getInclude(Identifier.parse(id));
+        if (include == null || include.includeResultPtr() == 0) return null;
+        var result = ShadercIncludeResult.create(include.includeResultPtr());
+        long length = result.content_length();
+        long address = MemoryUtil.memGetAddress(result.address() + ShadercIncludeResult.CONTENT);
+        if (address == 0 || length <= 0 || length > 1048576) return null;
+        // shaderc includes have an explicit byte length; they need not be NUL terminated.
+        return StandardCharsets.UTF_8.decode(MemoryUtil.memByteBuffer(address, (int) length)).toString();
+    }
+
+    /** True when {@code borrowed} is this patch's wrapper of {@code original} (its text is LodTextureRepeat.patch of the original). */
+    public static boolean ownPatch(ShaderSource borrowed, ShaderSource original) {
+        return borrowed instanceof Source wrapped && wrapped.original == original;
     }
 
     /** True when the stock vanilla texture_sampling.glsl include (which our early-out copy replaces) is unmodified. */
@@ -123,37 +134,9 @@ public final class LodTextureRepeat {
         } catch (RuntimeException unsupported) { return false; }
     }
 
-    /** lod: 2x2 face repetition; earlyOut: bit-identical RGSS early-outs. The caller has proven the source stock. */
+    /** lod: 2x2 face repetition; earlyOut: bit-identical RGSS early-outs. The caller has proven the source stock (see LodShaderPatch). */
     public static String patch(String source, boolean sodium, ShaderType type, boolean lod, boolean earlyOut) {
-        int location = sodium ? 4 : 5;
-        String qualifiers = type == ShaderType.VERTEX ? "out" : "in";
-        String varyings = "\nlayout(location = " + location + ") " + qualifiers + " vec3 pmLocalPos;\n"
-            + "layout(location = " + (location+1) + ") flat " + qualifiers + " uint pmRepeatFace;\n";
-        if (type == ShaderType.VERTEX) {
-            if (!lod) return source;
-            String init = sodium ? "pmLocalPos = _vert_position; pmRepeatFace = (_material_params & 128u) != 0u ? 1u : 0u;"
-                : "pmLocalPos = Position; pmRepeatFace = UV0.x >= 2.0 && UV0.x <= 3.0 ? 1u : 0u;";
-            source = source.replace("void main() {", varyings + "\nvoid main() {");
-            source = sodium ? source.replace("_vert_init();", "_vert_init();\n" + init)
-                : source.replace("texCoord0 = UV0;", init + "\ntexCoord0 = UV0 - vec2(pmRepeatFace != 0u ? 2.0 : 0.0, 0.0);");
-        } else {
-            String rgss = earlyOut ? resource(sodium ? "rgss_early_out_sodium.glsl" : "rgss_early_out_vanilla.glsl")
-                : "const bool PM_RGSS_EARLY_OUT = false;\nvec4 pmSampleRGSS(sampler2D s, vec2 uv, vec2 p) { return sampleRGSS(s, uv, p); }\n";
-            String old = sodium ? "u_UseRGSS ? sampleRGSS(u_BlockTex, v_TexCoord, u_TexelSize) : sampleNearest(u_BlockTex, v_TexCoord, u_TexelSize)"
-                : "(UseRgss == 1 ? sampleRGSS(Sampler0, texCoord0, 1.0f / TextureSize) : sampleNearest(Sampler0, texCoord0, 1.0f / TextureSize))";
-            String replacement;
-            if (lod) {
-                source = source.replace("void main() {", varyings + rgss + helper() + "\nvoid main() {");
-                replacement = sodium ? "pmSampleLod(u_BlockTex, v_TexCoord, u_TexelSize, u_UseRGSS, pmLocalPos, pmRepeatFace)"
-                    : "pmSampleLod(Sampler0, texCoord0, 1.0f / TextureSize, UseRgss == 1, pmLocalPos, pmRepeatFace)";
-            } else {
-                source = source.replace("void main() {", rgss + "\nvoid main() {");
-                replacement = old.replace("sampleRGSS(", "pmSampleRGSS(");
-            }
-            if (!source.contains(old)) throw new IllegalArgumentException("Unsupported LOD shader sample expression");
-            source = source.replace(old, replacement);
-        }
-        return source;
+        return LodShaderPatch.patch(source, sodium, type == ShaderType.VERTEX, lod, earlyOut);
     }
 
     private static final class Source implements ShaderSource {
@@ -168,8 +151,18 @@ public final class LodTextureRepeat {
         }
         /** Lazy: vanilla's early preload source cannot see Sodium's shader resources yet. */
         synchronized boolean sodium() {
-            if (sodiumStock == null) sodiumStock = stock(original.getShader(SODIUM, ShaderType.VERTEX), "eb663f22c1be14a3a1e391601e466a77b420f8e087f2edf2b06c0c9e64342ce8")
-                && stock(original.getShader(SODIUM, ShaderType.FRAGMENT), "380c49c7463bed6382cb993e39a55e4a07e4c00462f8980fc020b66e29bd27a1");
+            if (sodiumStock == null) {
+                String refusal;
+                try {
+                    refusal = SodiumLodShape.refusal(original.getShader(SODIUM, ShaderType.VERTEX), original.getShader(SODIUM, ShaderType.FRAGMENT),
+                        includeText(original, "sodium:chunk_vertex.glsl"), includeText(original, "sodium:globals.glsl"));
+                } catch (RuntimeException failed) {
+                    refusal = "check failed: " + failed;
+                }
+                sodiumStock = refusal == null;
+                if (refusal == null) LOGGER.info("Pure Metal: Sodium terrain shader patch (LOD texture repeat, RGSS early-out) applied");
+                else LOGGER.info("Pure Metal: Sodium terrain shader left unpatched (LOD texture repeat and RGSS early-out off): {}", refusal);
+            }
             return sodiumStock;
         }
         @Override public String getShader(Identifier id, ShaderType type) {

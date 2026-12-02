@@ -481,7 +481,8 @@ public final class TerrainShaderProof implements AutoCloseable {
                     ShaderType type=shader.module().type();
                     if(!"main".equals(shader.entryPoint()) || (type!=ShaderType.VERTEX && type!=ShaderType.FRAGMENT)) return false;
                     String text=borrowed.getShader(id,type);
-                    if(text==null || !text.equals(original.getShader(id,type))) {
+                    // The proven original text, or Pure Metal's own LOD/early-out patch of it (the same patch the text hash path accepts).
+                    if(text==null || !(text.equals(original.getShader(id,type)) || LodTextureRepeat.ownPatch(borrowed,original))) {
                         LOGGER.info("Pure Metal: canonical program proof refused {} {}: the source is patched or differs from the proven text",info.name(),type);
                         return false;
                     }
