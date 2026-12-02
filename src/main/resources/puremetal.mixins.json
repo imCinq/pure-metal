@@ -14,7 +14,8 @@
     "OptionsSubScreenAccessor",
     "DebugScreenEntriesMixin",
     "DebugScreenEntryListMixin",
-    "LevelRendererAccessor"
+    "LevelRendererAccessor",
+    "LevelRendererReactiveMixin"
   ],
   "injectors": {
     "defaultRequire": 1

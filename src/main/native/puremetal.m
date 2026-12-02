@@ -21,6 +21,7 @@
 
 #ifdef PM_TEST_FAIL_INJECT
 static int pm_test_fail_temporal_alloc = 0;
+static int pm_test_fail_temporal_reactive_alloc = 0;
 #endif
 
 // Opt-in frame trace (-Dpuremetal.frameTrace=true): a bounded ring of timestamped events, read back by the bench.
@@ -464,6 +465,7 @@ typedef struct PMDevice {
     void *passColors[PM_MAX_COLOR], *parkedColors[PM_MAX_COLOR];
     void *passDepth, *parkedDepth;
     int passWidth, passHeight, parkedWidth, parkedHeight;
+    int passViewport[4], passScissor[4], passArea[4]; // passArea: the render area given to pm_pass_begin
     // Whole-texture clears not encoded yet. The next pass that attaches the texture clears it through its load
     // action instead (a separate clear pass writes the full target and the next pass reads it straight back: at 4K
     // that is ~116 MB per frame for the main color + depth). Anything else that could observe it encodes them first.
@@ -478,6 +480,9 @@ typedef struct PMDevice {
     void *alphaZeroPipelines[3]; // keyed by depth format slot: 0 invalid, 1 Depth32Float, 2 Depth32Float_Stencil8
     MTLPixelFormat alphaZeroColorFormats[3];
     void *alphaZeroDepthState;
+    // Temporal reactive mask: zeroes the world target's alpha channel in-pass after opaque draws.
+    void *txAlphaClearPipelines[3]; // keyed by depth format slot: 0 invalid, 1 Depth32Float, 2 Depth32Float_Stencil8
+    MTLPixelFormat txAlphaClearColorFormats[3];
     // Keep identical attachments open across a full depth-only clear; on by default (depthClearFold A/B switch).
     // PUREMETAL_DEPTH_CLEAR_FOLD=0 disables it.
     bool foldDepthClears;
@@ -505,16 +510,20 @@ typedef struct PMDevice {
     int fxUnsupported;
     int fxAllocFailed;       // the output texture could not be allocated for the fx* sizes (retried when they change)
     // MetalFX temporal upscaling (pm_temporal_*): the scaler, its world-sized inputs and the compute pipelines that fill them.
-    void *txScaler, *txColor, *txMotion, *txDepth, *txOut, *txExposure;
+    void *txScaler, *txColor, *txMotion, *txDepth, *txOut, *txExposure, *txReactive;
     void *txLibrary, *txMotionPipeline, *txHandPipeline, *txHandCopyPipeline, *txCopyPipeline;
+    void *txMotionReactivePipeline, *txHandReactivePipeline, *txHandCopyReactivePipeline;
     uint64_t txScalerGen;    // incremented each time a temporal scaler is created (detects recreations without pointer comparison)
     NSUInteger txInW, txInH, txDstW, txDstH; // txDst* is the full-size target
     NSUInteger txCapW, txCapH, txOutW, txOutH;
     float txMinScale, txMaxScale;
     MTLPixelFormat txColorFormat, txOutFormat;
     int txUnsupported, txPrepared, txFresh, txDirect, txDynamic, txDynamicAttempted, txColorWrite, txDiag;
+    int txReactiveEnabled, txReactiveAttempted;
+    int txReactiveUnsupported; // a reactive scaler descriptor was refused (or its helper kernels failed): not retried until pm_upscale_reset
+    int txReactivePipelinesFailed, txAlphaClearFailed;
     // A texture allocation failed for these sizes (not a missing capability): skipped until they change or the state is reset.
-    int txAllocFailed, txFailDynamic;
+    int txAllocFailed, txFailDynamic, txFailReactive;
     NSUInteger txFailInW, txFailInH, txFailCapW, txFailCapH, txFailDstW, txFailDstH;
     MTLPixelFormat txFailColorFormat, txFailOutFormat;
     float txFailOutScale;
@@ -3872,7 +3881,10 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->presentHdrPipeline);
         pm_release(d->presentHdrLibrary);
         pm_release(d->alphaZeroLibrary);
-        for (int i = 0; i < 3; i++) pm_release(d->alphaZeroPipelines[i]);
+        for (int i = 0; i < 3; i++) {
+            pm_release(d->alphaZeroPipelines[i]);
+            pm_release(d->txAlphaClearPipelines[i]);
+        }
         pm_release(d->alphaZeroDepthState);
         pm_release(d->depthClearLibrary);
         pm_release(d->depthClearPipeline);
@@ -3890,6 +3902,9 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->txHandPipeline);
         pm_release(d->txHandCopyPipeline);
         pm_release(d->txCopyPipeline);
+        pm_release(d->txMotionReactivePipeline);
+        pm_release(d->txHandReactivePipeline);
+        pm_release(d->txHandCopyReactivePipeline);
         pm_release(d->profileCounterSet);
         if (d->passSamples) {
             pm_release(d->passSamples->buffer);
@@ -4817,6 +4832,9 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
             d->passDepth = depth;
             d->passWidth = width;
             d->passHeight = height;
+            d->passViewport[0] = 0; d->passViewport[1] = 0; d->passViewport[2] = width; d->passViewport[3] = height;
+            d->passScissor[0] = sx; d->passScissor[1] = sy; d->passScissor[2] = sw; d->passScissor[3] = sh;
+            memcpy(d->passArea, d->passScissor, sizeof(d->passArea));
             d->indexBuffer = NULL;
             d->indexAddress = d->indexLength = 0;
             return 1;
@@ -4926,6 +4944,9 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
         // therefore clockwise, matching VulkanRenderPipeline's frontFace(CLOCKWISE).
         [enc setFrontFacingWinding:MTLWindingClockwise];
         d->render = pm_retain(enc);
+        d->passViewport[0] = 0; d->passViewport[1] = 0; d->passViewport[2] = width; d->passViewport[3] = height;
+        d->passScissor[0] = sx; d->passScissor[1] = sy; d->passScissor[2] = sw; d->passScissor[3] = sh;
+        memcpy(d->passArea, d->passScissor, sizeof(d->passArea));
         d->stateSet = 0;
         memset(&d->bindings, 0, sizeof(d->bindings));
         d->inlineValid = 0;
@@ -5006,6 +5027,7 @@ PM_EXPORT void pm_pass_set_scissor(PMDevice *d, int x, int y, int w, int h) {
     PM_ENC_SCOPE(PM_ENC_PASS);
     @autoreleasepool {
         [REN(d) setScissorRect:(MTLScissorRect){ (NSUInteger)x, (NSUInteger)y, (NSUInteger)w, (NSUInteger)h }];
+        d->passScissor[0] = x; d->passScissor[1] = y; d->passScissor[2] = w; d->passScissor[3] = h;
     }
 }
 
@@ -5014,6 +5036,7 @@ PM_EXPORT void pm_pass_set_viewport(PMDevice *d, int x, int y, int w, int h) {
     @autoreleasepool {
         if (!d->render || w <= 0 || h <= 0) return;
         [REN(d) setViewport:(MTLViewport){ (double)x, (double)y, (double)w, (double)h, 0.0, 1.0 }];
+        d->passViewport[0] = x; d->passViewport[1] = y; d->passViewport[2] = w; d->passViewport[3] = h;
     }
 }
 
@@ -5595,6 +5618,10 @@ static NSString *const ALPHA_ZERO_SHADER =
      // Apple Silicon tile-memory framebuffer fetch: computes world highlight weight before HUD draws and stores (1 - w) in alpha.
      "fragment float4 pm_alpha_zero_fs(float4 cur [[color(0)]]) {\n"
      "  return float4(0.0, 0.0, 0.0, 1.0 - pm_hdr_world_weight(cur.rgb));\n"
+     "}\n"
+     // Zeroes world target alpha in-pass after opaque draws so translucent draws accumulate coverage into alpha cleanly.
+     "fragment float4 pm_zero_alpha_only_fs() {\n"
+     "  return float4(0.0);\n"
      "}\n";
 
 static int alpha_zero_depth_slot(MTLPixelFormat depthFormat) {
@@ -5604,16 +5631,23 @@ static int alpha_zero_depth_slot(MTLPixelFormat depthFormat) {
     return -1;
 }
 
-static id<MTLRenderPipelineState> ensure_alpha_zero_pipeline(PMDevice *d, MTLPixelFormat colorFormat, MTLPixelFormat depthFormat) {
+static id<MTLRenderPipelineState> ensure_alpha_write_pipeline(
+    PMDevice *d, void **cache, MTLPixelFormat *cacheFormats,
+    MTLPixelFormat colorFormat, MTLPixelFormat depthFormat, NSString *fragName, NSString *label, bool optional
+) {
     int slot = alpha_zero_depth_slot(depthFormat);
     if (slot < 0) return nil;
-    if (d->alphaZeroPipelines[slot] && d->alphaZeroColorFormats[slot] == colorFormat) {
-        return PM_OBJ(id<MTLRenderPipelineState>, d->alphaZeroPipelines[slot]);
+    if (cache[slot] && cacheFormats[slot] == colorFormat) {
+        return PM_OBJ(id<MTLRenderPipelineState>, cache[slot]);
     }
     NSError *error = nil;
     if (!d->alphaZeroLibrary) {
         id<MTLLibrary> lib = pm_new_library(d, ALPHA_ZERO_SHADER, nil, &error);
-        if (!lib) { set_error(d, error.localizedDescription); return nil; }
+        if (!lib) {
+            if (optional) NSLog(@"Pure Metal: %@ shaders failed to compile (%@)", label, error.localizedDescription);
+            else set_error(d, error.localizedDescription);
+            return nil;
+        }
         d->alphaZeroLibrary = pm_retain(lib);
     }
     if (!d->alphaZeroDepthState) {
@@ -5626,9 +5660,9 @@ static id<MTLRenderPipelineState> ensure_alpha_zero_pipeline(PMDevice *d, MTLPix
     }
     id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->alphaZeroLibrary);
     MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
-    p.label = @"Pure Metal HDR world mask";
+    p.label = label;
     p.vertexFunction = [lib newFunctionWithName:@"pm_alpha_vs"];
-    p.fragmentFunction = [lib newFunctionWithName:@"pm_alpha_zero_fs"];
+    p.fragmentFunction = [lib newFunctionWithName:fragName];
     p.colorAttachments[0].pixelFormat = colorFormat;
     p.colorAttachments[0].writeMask = MTLColorWriteMaskAlpha;
     if (depthFormat != MTLPixelFormatInvalid) {
@@ -5636,11 +5670,46 @@ static id<MTLRenderPipelineState> ensure_alpha_zero_pipeline(PMDevice *d, MTLPix
         if (depthFormat == MTLPixelFormatDepth32Float_Stencil8) p.stencilAttachmentPixelFormat = depthFormat;
     }
     id<MTLRenderPipelineState> state = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error];
-    if (!state) { set_error(d, error.localizedDescription); return nil; }
-    pm_release(d->alphaZeroPipelines[slot]);
-    d->alphaZeroPipelines[slot] = pm_retain(state);
-    d->alphaZeroColorFormats[slot] = colorFormat;
+    if (!state) {
+        if (optional) NSLog(@"Pure Metal: %@ pipeline failed to build (%@)", label, error.localizedDescription);
+        else set_error(d, error.localizedDescription);
+        return nil;
+    }
+    pm_release(cache[slot]);
+    cache[slot] = pm_retain(state);
+    cacheFormats[slot] = colorFormat;
     return state;
+}
+
+static id<MTLRenderPipelineState> ensure_alpha_zero_pipeline(PMDevice *d, MTLPixelFormat colorFormat, MTLPixelFormat depthFormat) {
+    return ensure_alpha_write_pipeline(
+        d, d->alphaZeroPipelines, d->alphaZeroColorFormats,
+        colorFormat, depthFormat, @"pm_alpha_zero_fs", @"Pure Metal HDR world mask", false
+    );
+}
+
+static id<MTLRenderPipelineState> ensure_tx_alpha_clear_pipeline(PMDevice *d, MTLPixelFormat colorFormat, MTLPixelFormat depthFormat) {
+    if (d->txAlphaClearFailed) return nil;
+    id<MTLRenderPipelineState> state = ensure_alpha_write_pipeline(
+        d, d->txAlphaClearPipelines, d->txAlphaClearColorFormats,
+        colorFormat, depthFormat, @"pm_zero_alpha_only_fs", @"Pure Metal temporal opaque mark", true
+    );
+    // Optional: a build failure only turns the reactive mask off (zero mask), it is not retried every frame.
+    if (!state && alpha_zero_depth_slot(depthFormat) >= 0) d->txAlphaClearFailed = 1;
+    return state;
+}
+
+// Color formats whose alpha channel the reactive mark can clear and the reactive kernel can read back.
+static bool tx_alpha_format(MTLPixelFormat f) {
+    switch (f) {
+        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB:
+        case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
+        case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatBGR10A2Unorm:
+        case MTLPixelFormatRGBA16Float: case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA32Float:
+            return true;
+        default:
+            return false;
+    }
 }
 
 static bool same_texture_view(void *a, void *b) {
@@ -5873,8 +5942,10 @@ static void reset_temporal(PMDevice *d) {
         pm_release(d->txDepth);
         pm_release(d->txOut);
         pm_release(d->txExposure);
-        d->txScaler = d->txColor = d->txMotion = d->txDepth = d->txOut = d->txExposure = NULL;
+        pm_release(d->txReactive);
+        d->txScaler = d->txColor = d->txMotion = d->txDepth = d->txOut = d->txExposure = d->txReactive = NULL;
         d->txPrepared = d->txDirect = d->txDynamic = d->txDynamicAttempted = d->txColorWrite = 0;
+        d->txReactiveEnabled = d->txReactiveAttempted = 0;
         d->txSpan = 0;
         d->txCapW = d->txCapH = d->txOutW = d->txOutH = 0;
         d->txMinScale = d->txMaxScale = 0.0f;
@@ -5888,6 +5959,8 @@ PM_EXPORT void pm_upscale_reset(PMDevice *d) {
         reset_temporal(d);
         d->txAllocFailed = 0;
         d->txFailDynamic = 0;
+        d->txFailReactive = 0;
+        d->txReactiveUnsupported = 0;
         if (d->bgDst) current_cb(d); // encodes the pending stretch with the pipeline that is about to go
         pm_release(d->upscalePipeline);
         pm_release(d->upscaleDepthPipeline);
@@ -6006,13 +6079,7 @@ static NSString *const TEMPORAL_SHADER =
     @"#include <metal_stdlib>\n"
      "using namespace metal;\n"
      "struct TxParams { float4x4 invCur; float4x4 prevVP; float4 camDelta; };\n"
-     "kernel void pm_tx_motion(texture2d<float, access::read> depth [[texture(0)]],\n"
-     "                         texture2d<float, access::write> motion [[texture(1)]],\n"
-     "                         texture2d<float, access::write> depthOut [[texture(2)]],\n"
-     "                         constant TxParams &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {\n"
-     "  float2 size = float2(depth.get_width(), depth.get_height());\n"
-     "  if (gid.x >= depth.get_width() || gid.y >= depth.get_height()) return;\n"
-     "  float d = depth.read(gid).r;\n"
+     "inline float2 pm_tx_reproject(uint2 gid, float2 size, float d, constant TxParams &p) {\n"
      "  float2 uv = (float2(gid) + 0.5) / size;\n"
      "  float2 ndc = float2(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0);\n"
      "  float4 rel = p.invCur * float4(ndc, d, 1.0);\n"
@@ -6029,8 +6096,33 @@ static NSString *const TEMPORAL_SHADER =
      "    float2 n = prev.xy / prev.w;\n"
      "    mv = clamp((float2(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5) - uv) * size, -size, size);\n"
      "  }\n"
-     "  motion.write(float4(mv, 0.0, 0.0), gid);\n"
+     "  return mv;\n"
+     "}\n"
+     "kernel void pm_tx_motion(texture2d<float, access::read> depth [[texture(0)]],\n"
+     "                         texture2d<float, access::write> motion [[texture(1)]],\n"
+     "                         texture2d<float, access::write> depthOut [[texture(2)]],\n"
+     "                         constant TxParams &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {\n"
+     "  if (gid.x >= depth.get_width() || gid.y >= depth.get_height()) return;\n"
+     "  float d = depth.read(gid).r;\n"
+     "  motion.write(float4(pm_tx_reproject(gid, float2(depth.get_width(), depth.get_height()), d, p), 0.0, 0.0), gid);\n"
      "  depthOut.write(float4(d, 0.0, 0.0, 0.0), gid);\n"
+     "}\n"
+     "kernel void pm_tx_motion_reactive(texture2d<float, access::read> depth [[texture(0)]],\n"
+     "                                  texture2d<float, access::write> motion [[texture(1)]],\n"
+     "                                  texture2d<float, access::write> depthOut [[texture(2)]],\n"
+     "                                  texture2d<float, access::read> colorIn [[texture(3)]],\n"
+     "                                  texture2d<float, access::write> reactiveOut [[texture(5)]],\n"
+     "                                  constant TxParams &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {\n"
+     "  if (gid.x >= depth.get_width() || gid.y >= depth.get_height()) return;\n"
+     "  float d = depth.read(gid).r;\n"
+     "  motion.write(float4(pm_tx_reproject(gid, float2(depth.get_width(), depth.get_height()), d, p), 0.0, 0.0), gid);\n"
+     "  depthOut.write(float4(d, 0.0, 0.0, 0.0), gid);\n"
+     "  float r = 0.0;\n"
+     "  if (p.camDelta.w > 0.0) {\n"
+     "    float a = saturate(colorIn.read(gid).a);\n"
+     "    if (a > 0.001) r = saturate(sqrt(a) * p.camDelta.w);\n"
+     "  }\n"
+     "  reactiveOut.write(float4(r, 0.0, 0.0, 0.0), gid);\n"
      "}\n"
      "kernel void pm_tx_hand(texture2d<float, access::read> depth [[texture(0)]],\n"
      "                       texture2d<float, access::write> motion [[texture(1)]],\n"
@@ -6041,6 +6133,19 @@ static NSString *const TEMPORAL_SHADER =
      "  if (d > 0.0) {\n"
      "    motion.write(float4(0.0), gid);\n"
      "    depthOut.write(float4(d, 0.0, 0.0, 0.0), gid);\n"
+     "  }\n"
+     "}\n"
+     "kernel void pm_tx_hand_reactive(texture2d<float, access::read> depth [[texture(0)]],\n"
+     "                                texture2d<float, access::write> motion [[texture(1)]],\n"
+     "                                texture2d<float, access::write> depthOut [[texture(2)]],\n"
+     "                                texture2d<float, access::write> reactiveOut [[texture(5)]],\n"
+     "                                uint2 gid [[thread_position_in_grid]]) {\n"
+     "  if (gid.x >= depth.get_width() || gid.y >= depth.get_height()) return;\n"
+     "  float d = depth.read(gid).r;\n"
+     "  if (d > 0.0) {\n"
+     "    motion.write(float4(0.0), gid);\n"
+     "    depthOut.write(float4(d, 0.0, 0.0, 0.0), gid);\n"
+     "    reactiveOut.write(float4(0.0), gid);\n"
      "  }\n"
      "}\n"
      "kernel void pm_tx_hand_copy(texture2d<float, access::read> depth [[texture(0)]],\n"
@@ -6057,12 +6162,87 @@ static NSString *const TEMPORAL_SHADER =
      "  }\n"
      "  colorOut.write(colorIn.read(gid), gid);\n"
      "}\n"
+     "kernel void pm_tx_hand_copy_reactive(texture2d<float, access::read> depth [[texture(0)]],\n"
+     "                                     texture2d<float, access::write> motion [[texture(1)]],\n"
+     "                                     texture2d<float, access::write> depthOut [[texture(2)]],\n"
+     "                                     texture2d<float, access::read> colorIn [[texture(3)]],\n"
+     "                                     texture2d<float, access::write> colorOut [[texture(4)]],\n"
+     "                                     texture2d<float, access::write> reactiveOut [[texture(5)]],\n"
+     "                                     uint2 gid [[thread_position_in_grid]]) {\n"
+     "  if (gid.x >= depth.get_width() || gid.y >= depth.get_height()) return;\n"
+     "  float d = depth.read(gid).r;\n"
+     "  if (d > 0.0) {\n"
+     "    motion.write(float4(0.0), gid);\n"
+     "    depthOut.write(float4(d, 0.0, 0.0, 0.0), gid);\n"
+     "    reactiveOut.write(float4(0.0), gid);\n"
+     "  }\n"
+     "  colorOut.write(colorIn.read(gid), gid);\n"
+     "}\n"
      "kernel void pm_tx_copy(texture2d<float, access::read> colorIn [[texture(0)]],\n"
      "                       texture2d<float, access::write> colorOut [[texture(1)]],\n"
      "                       uint2 gid [[thread_position_in_grid]]) {\n"
      "  if (gid.x >= colorIn.get_width() || gid.y >= colorIn.get_height()) return;\n"
      "  colorOut.write(colorIn.read(gid), gid);\n"
      "}\n";
+
+// Called in-pass after opaque draws and before classic transparency (or at the end of Solid under OIT).
+// Clears world target alpha to 0.0 using a fullscreen triangle in the active encoder so later translucent
+// draws accumulate alpha coverage for MetalFX's reactive mask with zero pass splits. Returns 1 when marked.
+PM_EXPORT int pm_temporal_mark_opaque(PMDevice *d, void *colorView) {
+    PM_ENC_SCOPE(PM_ENC_UPSCALE);
+    @autoreleasepool {
+        // Only once the current scaler takes a reactive mask: otherwise the clear is wasted (no mask, macOS < 14.4, fallback
+        // scaler) and the first frame's pipeline build happens in pm_temporal_prepare next to the scaler creation instead.
+        if (!d || !colorView || !d->render || !d->txReactiveEnabled || !d->txReactive || d->txAlphaClearFailed) return 0;
+        if (!d->passColors[0] || !same_texture_view(d->passColors[0], colorView)) return 0;
+        for (int i = 1; i < PM_MAX_COLOR; i++) if (d->passColors[i]) return 0;
+        id<MTLTexture> color = PM_OBJ(id<MTLTexture>, colorView);
+        if (d->passWidth != (int)color.width || d->passHeight != (int)color.height) return 0;
+        if (color.sampleCount != 1 || !tx_alpha_format(color.pixelFormat)) return 0;
+        if (d->passDepth && PM_OBJ(id<MTLTexture>, d->passDepth).sampleCount != 1) return 0;
+        // Stay inside the pass's render area: pixels outside it are not this pass's to write.
+        int ax = d->passArea[0], ay = d->passArea[1], aw = d->passArea[2], ah = d->passArea[3];
+        if (ax < 0 || ay < 0 || aw <= 0 || ah <= 0 || ax >= d->passWidth || ay >= d->passHeight) return 0;
+        if (aw > d->passWidth - ax) aw = d->passWidth - ax;
+        if (ah > d->passHeight - ay) ah = d->passHeight - ay;
+        MTLPixelFormat dfmt = d->passDepth ? PM_OBJ(id<MTLTexture>, d->passDepth).pixelFormat : MTLPixelFormatInvalid;
+        id<MTLRenderPipelineState> pipe = ensure_tx_alpha_clear_pipeline(d, color.pixelFormat, dfmt);
+        if (!pipe) return 0;
+        void *prevPipe = d->bindings.pipeline;
+        void *prevDepth = d->bindings.depth;
+        int hadState = d->stateSet, prevCull = d->cullSet, prevWire = d->wireSet;
+        int prevVp[4], prevSc[4];
+        memcpy(prevVp, d->passViewport, sizeof(prevVp));
+        memcpy(prevSc, d->passScissor, sizeof(prevSc));
+        id<MTLRenderCommandEncoder> enc = REN(d);
+        [enc setRenderPipelineState:pipe];
+        if (dfmt != MTLPixelFormatInvalid) [enc setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->alphaZeroDepthState)];
+        [enc setViewport:(MTLViewport){ 0.0, 0.0, (double)d->passWidth, (double)d->passHeight, 0.0, 1.0 }];
+        [enc setScissorRect:(MTLScissorRect){ (NSUInteger)ax, (NSUInteger)ay, (NSUInteger)aw, (NSUInteger)ah }];
+        [enc setCullMode:MTLCullModeNone];
+        [enc setTriangleFillMode:MTLTriangleFillModeFill];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        if (prevPipe) [enc setRenderPipelineState:PM_OBJ(id<MTLRenderPipelineState>, prevPipe)];
+        else d->bindings.pipeline = NULL;
+        if (dfmt != MTLPixelFormatInvalid) {
+            if (prevDepth) [enc setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, prevDepth)];
+            else d->bindings.depth = NULL;
+        }
+        if (hadState) {
+            [enc setCullMode:prevCull ? MTLCullModeBack : MTLCullModeNone];
+            [enc setTriangleFillMode:prevWire ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+        } else {
+            d->stateSet = 0;
+        }
+        [enc setViewport:(MTLViewport){ (double)prevVp[0], (double)prevVp[1], (double)prevVp[2], (double)prevVp[3], 0.0, 1.0 }];
+        int sx = prevSc[0] < 0 ? 0 : (prevSc[0] > d->passWidth ? d->passWidth : prevSc[0]);
+        int sy = prevSc[1] < 0 ? 0 : (prevSc[1] > d->passHeight ? d->passHeight : prevSc[1]);
+        int sw = prevSc[2] < 0 ? 0 : (prevSc[2] > d->passWidth - sx ? d->passWidth - sx : prevSc[2]);
+        int sh = prevSc[3] < 0 ? 0 : (prevSc[3] > d->passHeight - sy ? d->passHeight - sy : prevSc[3]);
+        [enc setScissorRect:(MTLScissorRect){ (NSUInteger)sx, (NSUInteger)sy, (NSUInteger)sw, (NSUInteger)sh }];
+        return 1;
+    }
+}
 
 PM_EXPORT int pm_temporal_supported(PMDevice *d) {
     @autoreleasepool {
@@ -6071,20 +6251,41 @@ PM_EXPORT int pm_temporal_supported(PMDevice *d) {
 }
 
 static int ensure_temporal_pipelines(PMDevice *d) {
-    if (d->txMotionPipeline && d->txHandPipeline && d->txHandCopyPipeline && d->txCopyPipeline) return 1;
+    bool base = d->txMotionPipeline && d->txHandPipeline && d->txHandCopyPipeline && d->txCopyPipeline;
+    bool reactive = d->txMotionReactivePipeline && d->txHandReactivePipeline && d->txHandCopyReactivePipeline;
+    if (base && (reactive || d->txReactivePipelinesFailed)) return 1;
     NSError *error = nil;
-    id<MTLLibrary> lib = pm_new_library(d, TEMPORAL_SHADER, nil, &error);
+    id<MTLLibrary> lib = d->txLibrary ? PM_OBJ(id<MTLLibrary>, d->txLibrary) : pm_new_library(d, TEMPORAL_SHADER, nil, &error);
     if (!lib) { NSLog(@"Pure Metal: MetalFX temporal helper shaders failed to compile (%@); using bilinear", error.localizedDescription); return 0; }
-    id<MTLComputePipelineState> motion = pm_new_compute_pipeline(d, lib, @"pm_tx_motion", &error);
-    id<MTLComputePipelineState> hand = motion ? pm_new_compute_pipeline(d, lib, @"pm_tx_hand", &error) : nil;
-    id<MTLComputePipelineState> handCopy = hand ? pm_new_compute_pipeline(d, lib, @"pm_tx_hand_copy", &error) : nil;
-    id<MTLComputePipelineState> copy = handCopy ? pm_new_compute_pipeline(d, lib, @"pm_tx_copy", &error) : nil;
-    if (!motion || !hand || !handCopy || !copy) { NSLog(@"Pure Metal: MetalFX temporal helper pipelines failed to build (%@); using bilinear", error.localizedDescription); return 0; }
-    d->txLibrary = pm_retain(lib);
-    d->txMotionPipeline = pm_retain(motion);
-    d->txHandPipeline = pm_retain(hand);
-    d->txHandCopyPipeline = pm_retain(handCopy);
-    d->txCopyPipeline = pm_retain(copy);
+    if (!base) {
+        id<MTLComputePipelineState> motion = pm_new_compute_pipeline(d, lib, @"pm_tx_motion", &error);
+        id<MTLComputePipelineState> hand = motion ? pm_new_compute_pipeline(d, lib, @"pm_tx_hand", &error) : nil;
+        id<MTLComputePipelineState> handCopy = hand ? pm_new_compute_pipeline(d, lib, @"pm_tx_hand_copy", &error) : nil;
+        id<MTLComputePipelineState> copy = handCopy ? pm_new_compute_pipeline(d, lib, @"pm_tx_copy", &error) : nil;
+        if (!motion || !hand || !handCopy || !copy) {
+            NSLog(@"Pure Metal: MetalFX temporal helper pipelines failed to build (%@); using bilinear", error.localizedDescription);
+            return 0;
+        }
+        d->txMotionPipeline = pm_retain(motion);
+        d->txHandPipeline = pm_retain(hand);
+        d->txHandCopyPipeline = pm_retain(handCopy);
+        d->txCopyPipeline = pm_retain(copy);
+    }
+    if (!d->txLibrary) d->txLibrary = pm_retain(lib);
+    if (!reactive) {
+        // The reactive kernels are optional: if they fail, Temporal runs without a reactive mask.
+        id<MTLComputePipelineState> motionReactive = pm_new_compute_pipeline(d, lib, @"pm_tx_motion_reactive", &error);
+        id<MTLComputePipelineState> handReactive = motionReactive ? pm_new_compute_pipeline(d, lib, @"pm_tx_hand_reactive", &error) : nil;
+        id<MTLComputePipelineState> handCopyReactive = handReactive ? pm_new_compute_pipeline(d, lib, @"pm_tx_hand_copy_reactive", &error) : nil;
+        if (!motionReactive || !handReactive || !handCopyReactive) {
+            NSLog(@"Pure Metal: MetalFX temporal reactive pipelines failed to build (%@); the reactive mask is off", error.localizedDescription);
+            d->txReactivePipelinesFailed = 1;
+        } else {
+            d->txMotionReactivePipeline = pm_retain(motionReactive);
+            d->txHandReactivePipeline = pm_retain(handReactive);
+            d->txHandCopyReactivePipeline = pm_retain(handCopyReactive);
+        }
+    }
     return 1;
 }
 
@@ -6096,11 +6297,70 @@ static const char *pf_name(MTLPixelFormat f) {
         case MTLPixelFormatRGBA8Unorm_sRGB: return "RGBA8Unorm_sRGB";
         case MTLPixelFormatRGBA16Float: return "RGBA16Float";
         case MTLPixelFormatRGB10A2Unorm: return "RGB10A2Unorm";
+        case MTLPixelFormatR8Unorm: return "R8Unorm";
         case MTLPixelFormatRG16Float: return "RG16Float";
         case MTLPixelFormatR32Float: return "R32Float";
         case MTLPixelFormatDepth32Float: return "Depth32Float";
         default: return "other";
     }
+}
+
+static bool temporal_reactive_supported(void) {
+#if defined(__MAC_14_4)
+    if (@available(macOS 14.4, *)) return true;
+#endif
+    return false;
+}
+
+static MTLTextureUsage temporal_reactive_usage(id<MTLFXTemporalScalerBase> scaler) {
+#if defined(__MAC_27_0)
+    if (@available(macOS 27.0, *)) return scaler.reactiveMaskTextureUsage;
+#endif
+#if defined(__MAC_14_4)
+    if (@available(macOS 14.4, *)) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        return scaler.reactiveTextureUsage;
+#pragma clang diagnostic pop
+    }
+#endif
+    return MTLTextureUsageShaderRead;
+}
+
+static void set_desc_reactive(MTLFXTemporalScalerDescriptor *desc, BOOL enable) {
+#if defined(__MAC_14_4)
+    if (@available(macOS 14.4, *)) {
+        desc.reactiveMaskTextureEnabled = enable;
+        if (enable) desc.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
+    }
+#endif
+}
+
+static void set_scaler_reactive(id<MTLFXTemporalScalerBase> scaler, id<MTLTexture> tex) {
+#if defined(__MAC_14_4)
+    if (@available(macOS 14.4, *)) {
+        scaler.reactiveMaskTexture = tex;
+    }
+#endif
+}
+
+static id<MTLFXTemporalScalerBase> create_temporal_scaler_with_reactive(PMDevice *d, MTLFXTemporalScalerDescriptor *desc,
+                                                                         int wantReactive, int *outReactive) {
+    id<MTLFXTemporalScalerBase> scaler = nil;
+    if (wantReactive) {
+        set_desc_reactive(desc, YES);
+        scaler = new_temporal_scaler(d, desc);
+        if (scaler) {
+            *outReactive = 1;
+            return scaler;
+        }
+        set_desc_reactive(desc, NO);
+    }
+    *outReactive = 0;
+    scaler = new_temporal_scaler(d, desc);
+    // Reactive refused but plain Temporal works: later scaler creations (after resizes) skip the failing attempt.
+    if (scaler && wantReactive) d->txReactiveUnsupported = 1;
+    return scaler;
 }
 
 static id<MTLTexture> temporal_texture(PMDevice *d, MTLPixelFormat format, NSUInteger w, NSUInteger h, MTLTextureUsage required, NSString *label) {
@@ -6117,10 +6377,13 @@ static int ensure_temporal_spec(
     PMDevice *d, NSUInteger inW, NSUInteger inH, NSUInteger dstW, NSUInteger dstH,
     MTLPixelFormat colorFormat, MTLStorageMode colorStorage, MTLTextureUsage colorUsage,
     MTLPixelFormat outFormat, MTLStorageMode dstStorage, MTLTextureUsage dstUsage,
-    float outScale, int allowDynamic, bool speculative
+    float outScale, int allowDynamic, int allowReactive, bool speculative
 ) {
+    int wantReactive = (allowReactive && temporal_reactive_supported() && !d->txReactiveUnsupported
+                        && d->txMotionReactivePipeline && d->txHandReactivePipeline && d->txHandCopyReactivePipeline) ? 1 : 0;
     if (d->txScaler && d->txDstW == dstW && d->txDstH == dstH
-            && d->txColorFormat == colorFormat && d->txOutFormat == outFormat && d->txOutScale == outScale) {
+            && d->txColorFormat == colorFormat && d->txOutFormat == outFormat && d->txOutScale == outScale
+            && (d->txReactiveEnabled == wantReactive || (wantReactive && d->txReactiveAttempted && !d->txReactiveEnabled))) {
         if (d->txDynamic) {
             if (allowDynamic) {
                 float sx = (float)d->txOutW / (float)inW;
@@ -6140,7 +6403,7 @@ static int ensure_temporal_spec(
     }
     if (d->txAllocFailed && d->txFailDstW == dstW && d->txFailDstH == dstH
             && d->txFailColorFormat == colorFormat && d->txFailOutFormat == outFormat
-            && d->txFailOutScale == outScale) {
+            && d->txFailOutScale == outScale && d->txFailReactive == wantReactive) {
         if (d->txFailDynamic) {
             if (allowDynamic && inW <= d->txFailCapW && inH <= d->txFailCapH) return 0;
         } else if (d->txFailInW == inW && d->txFailInH == inH) {
@@ -6164,7 +6427,7 @@ static int ensure_temporal_spec(
     if (outW <= inW || outH <= inH) return 0; // not an upscale at this size: skipped, not unsupported
 
     id<MTLFXTemporalScalerBase> scaler = nil;
-    int dynamic = 0;
+    int dynamic = 0, reactive = 0;
     NSUInteger capW = inW, capH = inH;
     float minScale = 1.0f, maxScale = 1.0f;
     if (allowDynamic) {
@@ -6205,7 +6468,7 @@ static int ensure_temporal_spec(
             desc.inputContentPropertiesEnabled = YES;
             desc.inputContentMinScale = reqMin;
             desc.inputContentMaxScale = reqMax;
-            scaler = new_temporal_scaler(d, desc);
+            scaler = create_temporal_scaler_with_reactive(d, desc, wantReactive, &reactive);
             if (scaler) {
                 minScale = scaler.inputContentMinScale;
                 maxScale = scaler.inputContentMaxScale;
@@ -6215,6 +6478,7 @@ static int ensure_temporal_spec(
                     capH = dynCapH;
                 } else {
                     scaler = nil;
+                    reactive = 0;
                 }
             }
         }
@@ -6231,7 +6495,7 @@ static int ensure_temporal_spec(
         desc.outputTextureFormat = outFormat;
         // The exposure is a constant 1 (the image is already display-referred), so there is nothing to meter.
         desc.autoExposureEnabled = NO;
-        scaler = new_temporal_scaler(d, desc);
+        scaler = create_temporal_scaler_with_reactive(d, desc, wantReactive, &reactive);
         if (!scaler) { d->txUnsupported = 1; return 0; }
         capW = inW;
         capH = inH;
@@ -6257,6 +6521,9 @@ static int ensure_temporal_spec(
     }
     id<MTLTexture> depth = temporal_texture(d, MTLPixelFormatR32Float, texW, texH, scaler.depthTextureUsage, @"Pure Metal temporal depth");
     id<MTLTexture> motion = temporal_texture(d, MTLPixelFormatRG16Float, texW, texH, scaler.motionTextureUsage, @"Pure Metal temporal motion");
+    id<MTLTexture> reactiveTex = reactive
+        ? temporal_texture(d, MTLPixelFormatR8Unorm, texW, texH, temporal_reactive_usage(scaler), @"Pure Metal temporal reactive")
+        : nil;
     // When the full-size target can take the scaler's output itself, it is written directly (no extra texture, no copy pass).
     int direct = outW == dstW && outH == dstH && dstStorage == MTLStorageModePrivate && (dstUsage & scaler.outputTextureUsage) == scaler.outputTextureUsage;
     id<MTLTexture> out = direct ? nil : temporal_texture(d, outFormat, outW, outH, scaler.outputTextureUsage, @"Pure Metal temporal output");
@@ -6265,12 +6532,25 @@ static int ensure_temporal_spec(
     id<MTLTexture> exposure = [DEV_MTL(d) newTextureWithDescriptor:ed];
 #ifdef PM_TEST_FAIL_INJECT
     if (pm_test_fail_temporal_alloc) depth = nil;
+    if (pm_test_fail_temporal_reactive_alloc) reactiveTex = nil;
 #endif
-    if ((dynamic && !color) || !depth || !motion || (!direct && !out) || !exposure) {
+    if (reactive && !reactiveTex && !(dynamic && !color) && depth && motion && (direct || out) && exposure) {
+        // Only the mask failed: plain Temporal for this spec instead of bilinear. txReactiveAttempted keeps the
+        // non-reactive scaler accepted while reactive is still requested (cleared when the spec changes or resets).
+        NSLog(@"Pure Metal: could not allocate the MetalFX temporal reactive mask; using Temporal without it");
+        scaler = nil;
+        int ok = ensure_temporal_spec(d, inW, inH, dstW, dstH, colorFormat, colorStorage, colorUsage,
+                                      outFormat, dstStorage, dstUsage, outScale, allowDynamic, 0, speculative);
+        if (ok) d->txReactiveAttempted = 1;
+        else if (d->txAllocFailed) d->txFailReactive = wantReactive;
+        return ok;
+    }
+    if ((dynamic && !color) || !depth || !motion || (reactive && !reactiveTex) || (!direct && !out) || !exposure) {
         // Out of memory, not missing support: skipped until sizes change (dynamic skips smaller Auto steps too) or reset.
         NSLog(@"Pure Metal: could not allocate the MetalFX temporal textures; skipping the temporal upscale");
         if (!speculative) {
             d->txFailDynamic = dynamic;
+            d->txFailReactive = wantReactive;
             d->txFailInW = inW;
             d->txFailInH = inH;
             d->txFailCapW = texW;
@@ -6292,10 +6572,13 @@ static int ensure_temporal_spec(
     d->txColor = color ? pm_retain(color) : NULL;
     d->txDepth = pm_retain(depth);
     d->txMotion = pm_retain(motion);
+    d->txReactive = reactiveTex ? pm_retain(reactiveTex) : NULL;
     d->txOut = out ? pm_retain(out) : NULL;
     d->txDirect = direct;
     d->txDynamic = dynamic;
     d->txDynamicAttempted = allowDynamic ? 1 : 0;
+    d->txReactiveEnabled = reactive;
+    d->txReactiveAttempted = wantReactive;
     d->txColorWrite = colorWrite;
     d->txExposure = pm_retain(exposure);
     d->txInW = inW;
@@ -6313,24 +6596,26 @@ static int ensure_temporal_spec(
     d->txOutFormat = outFormat;
     d->txAllocFailed = 0;
     d->txFailDynamic = 0;
+    d->txFailReactive = 0;
     d->txFresh = 1;
     atomic_fetch_add(&d->txDiagStats[0], 1);
+    const char *reactiveName = reactive ? pf_name(MTLPixelFormatR8Unorm) : "off";
     if (dynamic) {
         snprintf(d->txInfo, sizeof(d->txInfo),
-                 "scaler in %lux%lu (dynamic cap %lux%lu scale %.2f..%.2f) color=%s depth=%s motion=%s -> out %lux%lu %s (%s, outScale=%.2f); "
+                 "scaler in %lux%lu (dynamic cap %lux%lu scale %.2f..%.2f) color=%s depth=%s motion=%s reactive=%s -> out %lux%lu %s (%s, outScale=%.2f); "
                  "world target %s %lux%lu storage=%lu; main target %s %lux%lu storage=%lu usage=%lu",
                  (unsigned long)inW, (unsigned long)inH, (unsigned long)texW, (unsigned long)texH, minScale, maxScale,
-                 pf_name(colorFormat), pf_name(MTLPixelFormatR32Float), pf_name(MTLPixelFormatRG16Float),
+                 pf_name(colorFormat), pf_name(MTLPixelFormatR32Float), pf_name(MTLPixelFormatRG16Float), reactiveName,
                  (unsigned long)outW, (unsigned long)outH, pf_name(outFormat),
                  direct ? "written straight into the main target" : "own texture + copy pass", outScale, pf_name(colorFormat),
                  (unsigned long)inW, (unsigned long)inH, (unsigned long)colorStorage, pf_name(outFormat),
                  (unsigned long)dstW, (unsigned long)dstH, (unsigned long)dstStorage, (unsigned long)dstUsage);
     } else {
         snprintf(d->txInfo, sizeof(d->txInfo),
-                 "scaler in %lux%lu (static) color=%s depth=%s motion=%s -> out %lux%lu %s (%s, outScale=%.2f); world target %s %lux%lu storage=%lu; "
+                 "scaler in %lux%lu (static) color=%s depth=%s motion=%s reactive=%s -> out %lux%lu %s (%s, outScale=%.2f); world target %s %lux%lu storage=%lu; "
                  "main target %s %lux%lu storage=%lu usage=%lu",
                  (unsigned long)inW, (unsigned long)inH, pf_name(colorFormat), pf_name(MTLPixelFormatR32Float),
-                 pf_name(MTLPixelFormatRG16Float), (unsigned long)outW, (unsigned long)outH, pf_name(outFormat),
+                 pf_name(MTLPixelFormatRG16Float), reactiveName, (unsigned long)outW, (unsigned long)outH, pf_name(outFormat),
                  direct ? "written straight into the main target" : "own texture + copy pass", outScale, pf_name(colorFormat),
                  (unsigned long)inW, (unsigned long)inH, (unsigned long)colorStorage, pf_name(outFormat),
                  (unsigned long)dstW, (unsigned long)dstH, (unsigned long)dstStorage, (unsigned long)dstUsage);
@@ -6339,11 +6624,11 @@ static int ensure_temporal_spec(
     return 1;
 }
 
-static int ensure_temporal(PMDevice *d, id<MTLTexture> src, id<MTLTexture> dst, float outScale, int allowDynamic) {
+static int ensure_temporal(PMDevice *d, id<MTLTexture> src, id<MTLTexture> dst, float outScale, int allowDynamic, int allowReactive) {
     return ensure_temporal_spec(
         d, src.width, src.height, dst.width, dst.height,
         src.pixelFormat, src.storageMode, src.usage,
-        dst.pixelFormat, dst.storageMode, dst.usage, outScale, allowDynamic, false
+        dst.pixelFormat, dst.storageMode, dst.usage, outScale, allowDynamic, allowReactive, false
     );
 }
 
@@ -6353,6 +6638,7 @@ static void prime_temporal_scaler(PMDevice *d, id<MTLTexture> dst) {
     s.colorTexture = PM_OBJ(id<MTLTexture>, d->txColor);
     s.depthTexture = PM_OBJ(id<MTLTexture>, d->txDepth);
     s.motionTexture = PM_OBJ(id<MTLTexture>, d->txMotion);
+    if (d->txReactive) set_scaler_reactive(s, PM_OBJ(id<MTLTexture>, d->txReactive));
     s.exposureTexture = PM_OBJ(id<MTLTexture>, d->txExposure);
     s.outputTexture = d->txDirect ? dst : PM_OBJ(id<MTLTexture>, d->txOut);
     s.inputContentWidth = d->txCapW;
@@ -6384,12 +6670,13 @@ static void prime_temporal_scaler(PMDevice *d, id<MTLTexture> dst) {
     s.colorTexture = nil;
     s.depthTexture = nil;
     s.motionTexture = nil;
+    if (d->txReactive) set_scaler_reactive(s, nil);
     s.exposureTexture = nil;
     s.outputTexture = nil;
 }
 
 // Pre-builds the temporal helper pipelines, dynamic 85% Auto scaler, and (when indirect) stretch pipelines at 100%.
-PM_EXPORT int pm_temporal_prewarm(PMDevice *d, void *srcView, void *dstView, float outScale) {
+PM_EXPORT int pm_temporal_prewarm(PMDevice *d, void *srcView, void *dstView, float outScale, int reactive) {
     @autoreleasepool {
         if (!d || !srcView || !dstView || d->txUnsupported) return 0;
         if (!ensure_temporal_pipelines(d)) {
@@ -6406,13 +6693,17 @@ PM_EXPORT int pm_temporal_prewarm(PMDevice *d, void *srcView, void *dstView, flo
         if (!ensure_temporal_spec(
                 d, autoW, autoH, dst.width, dst.height,
                 src.pixelFormat, src.storageMode, src.usage,
-                dst.pixelFormat, dst.storageMode, dst.usage, scale, 1, true)) return 0;
+                dst.pixelFormat, dst.storageMode, dst.usage, scale, 1, reactive != 0, true)) return 0;
+        if (d->txReactiveEnabled) {
+            (void)ensure_tx_alpha_clear_pipeline(d, src.pixelFormat, MTLPixelFormatDepth32Float);
+            (void)ensure_tx_alpha_clear_pipeline(d, src.pixelFormat, MTLPixelFormatDepth32Float_Stencil8);
+        }
         if (!d->txDirect && !ensure_upscale_depth_pipeline(d, dst.pixelFormat)) {
             reset_temporal(d);
             return 0;
         }
         if (d->txScaler && d->txScalerGen != prevGen && d->txColor && d->txDepth && d->txMotion
-                && d->txExposure && (d->txDirect || d->txOut)) {
+                && (!d->txReactiveEnabled || d->txReactive) && d->txExposure && (d->txDirect || d->txOut)) {
             prime_temporal_scaler(d, dst);
         }
         return 1;
@@ -6428,19 +6719,21 @@ PM_EXPORT int pm_temporal_info(PMDevice *d, char *out, int cap) {
     return 1;
 }
 
-// A compute encoder for the temporal helper passes: binds 2..5 textures (t3 read, t4 write when provided) and optional 36-float params.
+// A compute encoder for the temporal helper passes: binds 2..6 textures and optional 36-float params.
 static id<MTLComputeCommandEncoder> temporal_encoder(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> t0, id<MTLTexture> t1,
-                                                     id<MTLTexture> t2, id<MTLTexture> t3, id<MTLTexture> t4, const float *params) {
+                                                     id<MTLTexture> t2, id<MTLTexture> t3, id<MTLTexture> t4,
+                                                     id<MTLTexture> t5, bool t5ReadModify, const float *params) {
     PM_IF_M4(d) {
         id<MTL4ComputeCommandEncoder> e = m4_compute_encoder(d, (id<MTL4CommandBuffer>)cb, true, true, "compute temporal");
         if (!e) return nil;
         if (!d->m4FullBarriers) {
-            // t0 (and t3 if given) are read; t1 (and t2 when present) are motion/depth (or t1 alone is color write); t4 is color write.
+            // t0 (and t3 if given) are read; t1 (and t2 when present) are motion/depth (or t1 alone is color write); t4 is color write; t5 is reactive write/update.
             m4_use(d, e, tex_key(t0), MTLStageDispatch, true, false, "temporal read");
             if (t1) m4_use(d, e, tex_key(t1), MTLStageDispatch, t2 != nil, true, "temporal write");
             if (t2) m4_use(d, e, tex_key(t2), MTLStageDispatch, true, true, "temporal motion/depth");
             if (t3) m4_use(d, e, tex_key(t3), MTLStageDispatch, true, false, "temporal color read");
             if (t4) m4_use(d, e, tex_key(t4), MTLStageDispatch, false, true, "temporal color write");
+            if (t5) m4_use(d, e, tex_key(t5), MTLStageDispatch, t5ReadModify, true, "temporal reactive");
         }
         [e setArgumentTable:PM_OBJ(id<MTL4ArgumentTable>, d->m4Table)];
         m4_table_texture(d, 0, t0);
@@ -6448,6 +6741,7 @@ static id<MTLComputeCommandEncoder> temporal_encoder(PMDevice *d, id<MTLCommandB
         if (t2) m4_table_texture(d, 2, t2);
         if (t3) m4_table_texture(d, 3, t3);
         if (t4) m4_table_texture(d, 4, t4);
+        if (t5) m4_table_texture(d, 5, t5);
         if (params) m4_set_bytes(d, 0, params, 36 * sizeof(float));
         atomic_fetch_add(&d->encCounts[4], 1);
         return (id)e;
@@ -6460,6 +6754,7 @@ static id<MTLComputeCommandEncoder> temporal_encoder(PMDevice *d, id<MTLCommandB
     if (t2) [e setTexture:t2 atIndex:2];
     if (t3) [e setTexture:t3 atIndex:3];
     if (t4) [e setTexture:t4 atIndex:4];
+    if (t5) [e setTexture:t5 atIndex:5];
     if (params) [e setBytes:params length:36 * sizeof(float) atIndex:0];
     return e;
 }
@@ -6554,11 +6849,11 @@ static BOOL temporal_depth_ok(MTLPixelFormat f) {
 }
 
 // Before the hand: `params` is 38 floats (36 used by the shader), column-major: inverse of the current unjittered view-projection (16), the
-// previous frame's view-projection (16), the current minus previous camera position (xyz, w unused), the scaler's output
-// size as a fraction of the target (1 = full) and the diagnostics flag. `srcView` is the
-// world color and `dstView` the full-size target (their sizes and formats shape the scaler). Returns 1 when motion and
-// depth are ready, 0 when temporal is unavailable, -1 on failure (device error set).
-PM_EXPORT int pm_temporal_prepare(PMDevice *d, void *depthView, void *srcView, void *dstView, const float *params, int dynamic) {
+// previous frame's view-projection (16), the current minus previous camera position (xyz) + reactive strength (w), the scaler's output
+// size as a fraction of the target (1 = full) and the diagnostics flag. `flags`: bit 0 = allow dynamic scaler, bit 1 = allow reactive mask,
+// bit 2 = world alpha was marked after opaque draws. `srcView` is the world color and `dstView` the full-size target (their sizes and
+// formats shape the scaler). Returns 1 when motion and depth are ready, 0 when temporal is unavailable, -1 on failure (device error set).
+PM_EXPORT int pm_temporal_prepare(PMDevice *d, void *depthView, void *srcView, void *dstView, const float *params, int flags) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
         id<MTLTexture> depth = PM_OBJ(id<MTLTexture>, depthView);
@@ -6576,20 +6871,45 @@ PM_EXPORT int pm_temporal_prepare(PMDevice *d, void *depthView, void *srcView, v
             return 0;
         }
         float outScale = params[36] > 0.0f ? params[36] : 1.0f;
-        if (!ensure_temporal(d, src, dst, outScale, dynamic != 0)) return 0;
+        int allowDynamic = (flags & 1) != 0;
+        int allowReactive = (flags & 2) != 0;
+        int reactiveMarked = (flags & 4) != 0;
+        if (!ensure_temporal(d, src, dst, outScale, allowDynamic, allowReactive)) return 0;
+        // Builds the in-pass opaque mark pipeline here (with the scaler) so the first marked world pass does not compile it.
+        if (d->txReactiveEnabled) (void)ensure_tx_alpha_clear_pipeline(d, src.pixelFormat, depth.pixelFormat);
         d->txDiag = params[37] != 0.0f && !d->m4; // the stage timing commits command buffers mid-frame: Metal 3 only
         if (d->txDiag) {
             diag_stage(d, 0, false, -1);
             cb = current_cb(d);
             if (!cb) return -1;
         }
-        id<MTLComputeCommandEncoder> e = temporal_encoder(d, cb, depth, PM_OBJ(id<MTLTexture>, d->txMotion), PM_OBJ(id<MTLTexture>, d->txDepth), nil, nil, params);
+        float shaderParams[36];
+        memcpy(shaderParams, params, sizeof(shaderParams));
+        id<MTLComputeCommandEncoder> e = nil;
+        id<MTLComputePipelineState> pipe = nil;
+        if (d->txReactive) {
+            bool canReadSrc = reactiveMarked && (src.usage & MTLTextureUsageShaderRead) != 0;
+            // NaN and <= 0 give no mask; the default strength lives in Java.
+            float strength = canReadSrc && shaderParams[35] > 0.0f ? fminf(shaderParams[35], 1.0f) : 0.0f;
+            shaderParams[35] = strength;
+            e = temporal_encoder(
+                d, cb, depth, PM_OBJ(id<MTLTexture>, d->txMotion), PM_OBJ(id<MTLTexture>, d->txDepth),
+                strength > 0.0f ? src : depth, nil, PM_OBJ(id<MTLTexture>, d->txReactive), false, shaderParams
+            );
+            pipe = PM_OBJ(id<MTLComputePipelineState>, d->txMotionReactivePipeline);
+        } else {
+            e = temporal_encoder(
+                d, cb, depth, PM_OBJ(id<MTLTexture>, d->txMotion), PM_OBJ(id<MTLTexture>, d->txDepth),
+                nil, nil, nil, false, shaderParams
+            );
+            pipe = PM_OBJ(id<MTLComputePipelineState>, d->txMotionPipeline);
+        }
         if (!e) { NSLog(@"Pure Metal: could not create the temporal motion encoder; using bilinear this frame"); return -1; }
         e.label = @"Pure Metal temporal motion";
         d->stats[0]++;
         PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
         if (d->txDiag) atomic_fetch_add(&d->txDiagStats[2], 1);
-        dispatch_temporal(e, PM_OBJ(id<MTLComputePipelineState>, d->txMotionPipeline), depth.width, depth.height);
+        dispatch_temporal(e, pipe, depth.width, depth.height);
         [e endEncoding];
         if (d->txDiag) { diag_stage(d, 1, false, -1); d->txSpan = 1; d->txPiece = -1; }
         d->txPrepared = 1;
@@ -6625,17 +6945,21 @@ PM_EXPORT int pm_temporal_upscale(PMDevice *d, void *srcView, void *handDepthVie
         if (handTex) {
             id<MTLTexture> hand = handTex;
             BOOL fuseCopy = needCopy && canComputeCopy;
+            BOOL hasReactive = d->txReactive != NULL;
             id<MTLTexture> dstColor = fuseCopy ? PM_OBJ(id<MTLTexture>, d->txColor) : nil;
             id<MTLComputeCommandEncoder> e = temporal_encoder(
                 d, cb, hand, PM_OBJ(id<MTLTexture>, d->txMotion), PM_OBJ(id<MTLTexture>, d->txDepth),
-                fuseCopy ? src : nil, dstColor, NULL
+                fuseCopy ? src : nil, dstColor, hasReactive ? PM_OBJ(id<MTLTexture>, d->txReactive) : nil, hasReactive, NULL
             );
             if (!e) { NSLog(@"Pure Metal: could not create the temporal hand encoder; using bilinear this frame"); return -1; }
             e.label = fuseCopy ? @"Pure Metal temporal hand+copy" : @"Pure Metal temporal hand";
             d->stats[0]++;
             PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
             if (d->txDiag) atomic_fetch_add(&d->txDiagStats[2], 1);
-            dispatch_temporal(e, PM_OBJ(id<MTLComputePipelineState>, fuseCopy ? d->txHandCopyPipeline : d->txHandPipeline), hand.width, hand.height);
+            id<MTLComputePipelineState> handPipe = fuseCopy
+                ? PM_OBJ(id<MTLComputePipelineState>, hasReactive ? d->txHandCopyReactivePipeline : d->txHandCopyPipeline)
+                : PM_OBJ(id<MTLComputePipelineState>, hasReactive ? d->txHandReactivePipeline : d->txHandPipeline);
+            dispatch_temporal(e, handPipe, hand.width, hand.height);
             [e endEncoding];
             if (fuseCopy) colorInput = dstColor;
             if (d->txDiag) {
@@ -6647,7 +6971,7 @@ PM_EXPORT int pm_temporal_upscale(PMDevice *d, void *srcView, void *handDepthVie
         if (needCopy && colorInput == src) {
             id<MTLTexture> dstColor = PM_OBJ(id<MTLTexture>, d->txColor);
             if (canComputeCopy) {
-                id<MTLComputeCommandEncoder> e = temporal_encoder(d, cb, src, dstColor, nil, nil, nil, NULL);
+                id<MTLComputeCommandEncoder> e = temporal_encoder(d, cb, src, dstColor, nil, nil, nil, nil, false, NULL);
                 if (!e) { NSLog(@"Pure Metal: could not create the temporal color copy encoder; using bilinear this frame"); return -1; }
                 e.label = @"Pure Metal temporal color copy";
                 d->stats[0]++;
@@ -6675,6 +6999,7 @@ PM_EXPORT int pm_temporal_upscale(PMDevice *d, void *srcView, void *handDepthVie
         scaler.colorTexture = colorInput;
         scaler.depthTexture = PM_OBJ(id<MTLTexture>, d->txDepth);
         scaler.motionTexture = PM_OBJ(id<MTLTexture>, d->txMotion);
+        if (d->txReactive) set_scaler_reactive(scaler, PM_OBJ(id<MTLTexture>, d->txReactive));
         scaler.exposureTexture = PM_OBJ(id<MTLTexture>, d->txExposure);
         scaler.outputTexture = d->txDirect ? dst : PM_OBJ(id<MTLTexture>, d->txOut);
         scaler.inputContentWidth = src.width;
@@ -6693,6 +7018,7 @@ PM_EXPORT int pm_temporal_upscale(PMDevice *d, void *srcView, void *handDepthVie
         scaler.colorTexture = nil;
         scaler.depthTexture = nil;
         scaler.motionTexture = nil;
+        if (d->txReactive) set_scaler_reactive(scaler, nil);
         scaler.exposureTexture = nil;
         scaler.outputTexture = nil;
         if (d->txDiag) {

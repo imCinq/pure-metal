@@ -79,26 +79,36 @@ public final class MetalUpscaler {
         return temporalSupported;
     }
 
+    /** Marks opaque pixels in {@code colorView} by clearing alpha to 0 in-pass for MetalFX reactive mask capture. */
+    public static boolean temporalMarkOpaque(final GpuTextureView colorView) {
+        MetalDevice device = MetalDevice.current;
+        return device != null && colorView instanceof MetalTextureView view
+            && MetalNative.temporalMarkOpaque(device.handle(), view.handle()) == 1;
+    }
+
     /** Pre-builds the temporal pipelines and dynamic Auto scaler at 100% before the first downshift frame. */
-    public static boolean temporalPrewarm(final GpuTextureView source, final GpuTextureView destination, final float outScale) {
+    public static boolean temporalPrewarm(
+        final GpuTextureView source, final GpuTextureView destination, final float outScale, final boolean reactive
+    ) {
         MetalDevice device = MetalDevice.current;
         if (device == null) {
             return false;
         }
         int result = MetalNative.temporalPrewarm(
-            device.handle(), ((MetalTextureView)source).handle(), ((MetalTextureView)destination).handle(), outScale
+            device.handle(), ((MetalTextureView)source).handle(), ((MetalTextureView)destination).handle(), outScale, reactive ? 1 : 0
         );
         return temporalResult(result, "prewarm the temporal scaler");
     }
 
     /**
-     * Before the hand is drawn: derives motion vectors and a depth copy from {@code depth} (the world depth) for the
-     * temporal scaler. {@code params}: inverse of this frame's unjittered view-projection, the previous frame's
-     * view-projection (both column-major) and the camera movement since then (xyz + padding), 36 floats.
+     * Before the hand is drawn: derives motion vectors, depth copy and optional reactive mask from {@code depth} and
+     * {@code source} for the temporal scaler. {@code params}: inverse unjittered view-projection (16), previous frame's
+     * view-projection (16), camera delta xyz + reactive strength w (4), output scale (1), diagnostics flag (1).
+     * {@code flags}: bit 0 = dynamic scaler, bit 1 = allow reactive mask, bit 2 = opaque alpha cleared in-pass.
      * Returns false when temporal upscaling is unavailable.
      */
     public static boolean temporalPrepare(
-        final GpuTextureView depth, final GpuTextureView source, final GpuTextureView destination, final float[] params, final boolean dynamic
+        final GpuTextureView depth, final GpuTextureView source, final GpuTextureView destination, final float[] params, final int flags
     ) {
         MetalDevice device = MetalDevice.current;
         if (device == null) {
@@ -109,7 +119,7 @@ public final class MetalUpscaler {
             buffer.put(params).flip();
             int result = MetalNative.temporalPrepare(
                 device.handle(), ((MetalTextureView)depth).handle(), ((MetalTextureView)source).handle(),
-                ((MetalTextureView)destination).handle(), MemoryUtil.memAddress(buffer), dynamic ? 1 : 0
+                ((MetalTextureView)destination).handle(), MemoryUtil.memAddress(buffer), flags
             );
             return temporalResult(result, "prepare the temporal upscale");
         }

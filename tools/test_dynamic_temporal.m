@@ -208,15 +208,16 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     void *rbOut = pm_buffer_create(d, outW * outH * 4);
     void *rbGt = pm_buffer_create(d, outW * outH * 4);
 
-    // Prewarm at 100% full target (dstH) before any scaled frame arrives: builds pipelines + 85% dynamic scaler.
-    assert(pm_temporal_prewarm(d, dstH, dstH, 1.0f) == 1);
-    assert(d->txDynamic == 1 && d->txCapW == 109 && d->txCapH == 109);
+    // Prewarm at 100% full target (dstH) before any scaled frame arrives: builds pipelines + 85% dynamic scaler (non-reactive; reactive is in test_temporal_reactive.m).
+    assert(pm_temporal_prewarm(d, dstH, dstH, 1.0f, 0) == 1);
+    assert(d->txDynamic == 1 && d->txReactiveEnabled == 0 && d->txReactive == NULL && d->txCapW == 109 && d->txCapH == 109);
     assert(pm_take_stat(d, 12) == 1); // prewarm created the scaler before the first scaled frame
     void *pMotion = d->txMotionPipeline;
     void *pHand = d->txHandPipeline;
     void *pHandCopy = d->txHandCopyPipeline;
     void *pCopy = d->txCopyPipeline;
-    assert(pMotion && pHand && pHandCopy && pCopy);
+    assert(pMotion && pHand && pHandCopy && pCopy
+           && d->txMotionReactivePipeline && d->txHandReactivePipeline && d->txHandCopyReactivePipeline);
 
     // Clear diag stats.
     (void)pm_take_stat(d, 13);
@@ -291,7 +292,7 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     assert(pm_take_stat(d, 12) == 1); // 110 -> 122 built once at 128 cap
     // Reset like returning from >85% to 100%, then re-prewarm at 85% tight cap (109x109).
     pm_upscale_reset(d);
-    assert(pm_temporal_prewarm(d, dstH, dstH, 1.0f) == 1);
+    assert(pm_temporal_prewarm(d, dstH, dstH, 1.0f, 0) == 1);
     assert(d->txCapW == 109 && d->txCapH == 109);
     assert(pm_take_stat(d, 12) == 1);
 
@@ -388,7 +389,7 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     params[36] = 0.6f;
     pm_upscale_reset(d);
     (void)pm_take_stat(d, 12);
-    assert(pm_temporal_prewarm(d, oddDstH, oddDstH, 0.6f) == 1);
+    assert(pm_temporal_prewarm(d, oddDstH, oddDstH, 0.6f, 0) == 1);
     assert(d->txDynamic == 1 && d->txOutW == 644 && d->txOutH == 363 && d->txCapW == 548 && d->txCapH == 309);
     assert(pm_take_stat(d, 12) == 1);
     pm_clear_texture(d, odd70CH, 0.2f, 0.5f, 0.8f, 1.0f, -1.0);
@@ -448,7 +449,7 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     pm_upscale_reset(d);
     assert(d->upscalePipeline == NULL && d->upscaleDepthPipeline == NULL);
     (void)pm_take_stat(d, 12);
-    assert(pm_temporal_prewarm(d, bigDstH, bigDstH, 0.5f) == 1);
+    assert(pm_temporal_prewarm(d, bigDstH, bigDstH, 0.5f, 0) == 1);
     void *upPipe = d->upscalePipeline;
     void *upDepthPipe = d->upscaleDepthPipeline;
     assert(!d->txDirect && upPipe != NULL && upDepthPipe != NULL);
@@ -502,7 +503,7 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
 
     // Transient bilinear fallback (keepTemporal=1) preserves warm dynamic scaler and forces history reset on next temporal frame.
     pm_upscale_reset(d);
-    assert(pm_temporal_prewarm(d, dstH, dstH, 1.0f) == 1);
+    assert(pm_temporal_prewarm(d, dstH, dstH, 1.0f, 0) == 1);
     (void)pm_take_stat(d, 12);
     uint64_t genBefore = d->txScalerGen;
     void *scalerBefore = d->txScaler;
@@ -524,7 +525,7 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     pm_upscale_reset(d);
     (void)pm_take_stat(d, 12);
     pm_test_fail_temporal_alloc = 1;
-    assert(pm_temporal_prewarm(d, dstH, dstH, 1.0f) == 0);
+    assert(pm_temporal_prewarm(d, dstH, dstH, 1.0f, 0) == 0);
     assert(d->txAllocFailed == 0);
     pm_test_fail_temporal_alloc = 0;
     assert(pm_temporal_prepare(d, worldDepths[0], worldColors[0], dstH, params, 1) == 1);
@@ -533,7 +534,7 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     pm_upscale_reset(d);
     pm_test_fail_temporal_alloc = 1;
     assert(pm_temporal_prepare(d, worldDepths[0], worldColors[0], dstH, params, 1) == 0);
-    assert(d->txAllocFailed == 1 && d->txFailDynamic == 1 && d->txFailCapW == 109 && d->txFailCapH == 109);
+    assert(d->txAllocFailed == 1 && d->txFailDynamic == 1 && d->txFailReactive == 0 && d->txFailCapW == 109 && d->txFailCapH == 109);
     pm_test_fail_temporal_alloc = 0;
     (void)pm_take_stat(d, 12);
     assert(pm_temporal_prepare(d, worldDepths[1], worldColors[1], dstH, params, 1) == 0);
@@ -543,6 +544,26 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     assert(d->txAllocFailed == 0 && d->txDynamic == 0);
     assert(pm_temporal_upscale(d, worldColors[2], NULL, dstH, 0.0f, 0.0f, 1) == 1);
     submit_and_wait(d, seq);
+
+    // Mask-only allocation failure: plain Temporal for that spec (not bilinear, no cached OOM), kept while reactive is requested.
+    if (temporal_reactive_supported()) {
+        pm_upscale_reset(d);
+        (void)pm_take_stat(d, 12);
+        pm_test_fail_temporal_reactive_alloc = 1;
+        assert(pm_temporal_prepare(d, worldDepths[0], worldColors[0], dstH, params, 1 | 2) == 1);
+        pm_test_fail_temporal_reactive_alloc = 0;
+        assert(d->txScaler && d->txReactiveEnabled == 0 && d->txReactive == NULL && d->txReactiveAttempted == 1);
+        assert(d->txAllocFailed == 0 && d->txDynamic == 1);
+        assert(pm_temporal_upscale(d, worldColors[0], NULL, dstH, 0.0f, 0.0f, 1) == 1);
+        submit_and_wait(d, seq);
+        assert(pm_temporal_prepare(d, worldDepths[1], worldColors[1], dstH, params, 1 | 2) == 1);
+        assert(d->txReactiveEnabled == 0 && pm_take_stat(d, 12) == 1); // one plain scaler built, then reused
+        assert(pm_temporal_upscale(d, worldColors[1], NULL, dstH, 0.0f, 0.0f, 0) == 1);
+        submit_and_wait(d, seq);
+        assert(!pm_device_failed(d));
+    } else {
+        printf("SKIP mask-only allocation failure (reactive mask needs macOS 14.4)\n");
+    }
 
     // 3 overlapping in-flight submits immediately followed by pm_upscale_reset before GPU wait (Metal 3/4 retention + ASan).
     params[36] = 1.0f;

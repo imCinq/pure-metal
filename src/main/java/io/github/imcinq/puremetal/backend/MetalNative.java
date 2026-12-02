@@ -56,7 +56,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo;
 
     private MetalNative() {
     }
@@ -213,7 +213,8 @@ public final class MetalNative {
         H_upscaleReset = fn("pm_upscale_reset", false, null, L);
         H_clearAlpha = fn("pm_clear_alpha", false, null, L, L);
         H_temporalSupported = fn("pm_temporal_supported", false, I, L);
-        H_temporalPrewarm = fn("pm_temporal_prewarm", false, I, L, L, L, F);
+        H_temporalMarkOpaque = fn("pm_temporal_mark_opaque", false, I, L, L);
+        H_temporalPrewarm = fn("pm_temporal_prewarm", false, I, L, L, L, F, I);
         H_temporalPrepare = fn("pm_temporal_prepare", false, I, L, L, L, L, L, I);
         H_temporalUpscale = fn("pm_temporal_upscale", false, I, L, L, L, L, F, F, I);
         H_temporalInfo = fn("pm_temporal_info", false, I, L, L, I);
@@ -854,17 +855,25 @@ public final class MetalNative {
         }
     }
 
-    static int temporalPrewarm(final long a0, final long a1, final long a2, final float a3) {
+    static int temporalMarkOpaque(final long device, final long colorView) {
         try {
-            return (int) H_temporalPrewarm.invokeExact(a0, a1, a2, a3);
+            return (int) H_temporalMarkOpaque.invokeExact(device, colorView);
         } catch (Throwable t) {
             throw rethrow(t);
         }
     }
 
-    static int temporalPrepare(final long a0, final long a1, final long a2, final long a3, final long a4, final int dynamic) {
+    static int temporalPrewarm(final long a0, final long a1, final long a2, final float a3, final int reactive) {
         try {
-            return (int) H_temporalPrepare.invokeExact(a0, a1, a2, a3, a4, dynamic);
+            return (int) H_temporalPrewarm.invokeExact(a0, a1, a2, a3, reactive);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    static int temporalPrepare(final long a0, final long a1, final long a2, final long a3, final long a4, final int flags) {
+        try {
+            return (int) H_temporalPrepare.invokeExact(a0, a1, a2, a3, a4, flags);
         } catch (Throwable t) {
             throw rethrow(t);
         }

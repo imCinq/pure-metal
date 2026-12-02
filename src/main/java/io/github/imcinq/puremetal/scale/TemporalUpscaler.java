@@ -2,6 +2,7 @@ package io.github.imcinq.puremetal.scale;
 
 import io.github.imcinq.puremetal.Redact;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+import io.github.imcinq.puremetal.backend.DistantHorizonsExperiment;
 import io.github.imcinq.puremetal.backend.MetalUpscaler;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
@@ -29,6 +30,9 @@ public final class TemporalUpscaler {
     private static final int MAX_PHASES = 32;
     private static final float FLIP_X = Boolean.getBoolean("puremetal.jitterFlipX") ? -1.0F : 1.0F;
     private static final float FLIP_Y = Boolean.getBoolean("puremetal.jitterFlipY") ? -1.0F : 1.0F;
+    private static final boolean REACTIVE_PROP = !"false".equalsIgnoreCase(System.getProperty("puremetal.temporalReactive", "true").trim());
+    private static final float DEFAULT_REACTIVE_STRENGTH = 0.85F;
+    private static final float REACTIVE_STRENGTH = parseReactiveStrength();
 
     private static final Matrix4f currentVp = new Matrix4f();
     private static final Matrix4f previousVp = new Matrix4f();
@@ -59,6 +63,12 @@ public final class TemporalUpscaler {
     private static boolean hookPrepare;
     private static boolean hookHand;
     private static boolean hooksBroken;
+    private static boolean reactiveHookRan;
+    private static boolean opaqueMarked;
+    // Consecutive temporal frames whose solid-pass hook did not run; reactive pauses at the limit until the hook runs again.
+    private static int reactiveHookMisses;
+    private static final int REACTIVE_MISS_LIMIT = 120;
+    private static @Nullable Boolean dhActive;
 
     private static @Nullable Method irisInUse;
     private static @Nullable Object irisApi;
@@ -76,6 +86,50 @@ public final class TemporalUpscaler {
     private static int diagFrames;
 
     private TemporalUpscaler() {
+    }
+
+    private static float parseReactiveStrength() {
+        String raw = System.getProperty("puremetal.temporalReactiveStrength");
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_REACTIVE_STRENGTH;
+        }
+        try {
+            float parsed = Float.parseFloat(raw.trim());
+            if (!Float.isFinite(parsed)) {
+                throw new NumberFormatException(raw);
+            }
+            return Math.clamp(parsed, 0.0F, 1.0F);
+        } catch (NumberFormatException e) {
+            return DEFAULT_REACTIVE_STRENGTH;
+        }
+    }
+
+    /** True when the reactive mask for translucent objects should be built and bound to MetalFX Temporal. */
+    public static boolean reactiveEnabled() {
+        return REACTIVE_PROP && REACTIVE_STRENGTH > 0.0F && reactiveHookMisses < REACTIVE_MISS_LIMIT && !distantHorizons();
+    }
+
+    // DH composites opaque LOD terrain into the main target with alpha 1, which would read as reactive after the
+    // solid-pass alpha clear and drop temporal accumulation on distant terrain: reactive stays off while DH is active.
+    private static boolean distantHorizons() {
+        Boolean dh = dhActive;
+        if (dh == null) {
+            dhActive = dh = DistantHorizonsExperiment.enabled();
+        }
+        return dh;
+    }
+
+    /** After solid geometry in the world pass: clears world alpha so translucent draws record reactive coverage. */
+    public static void afterSolid(final @Nullable GpuTextureView color) {
+        if (!active) {
+            return;
+        }
+        reactiveHookRan = true;
+        reactiveHookMisses = 0;
+        if (!reactiveEnabled() || color == null) {
+            return;
+        }
+        opaqueMarked = MetalUpscaler.temporalMarkOpaque(color);
     }
 
     static void onPrewarm() {
@@ -188,6 +242,8 @@ public final class TemporalUpscaler {
         prepared = false;
         sawCurrent = false;
         hookLevel = hookPrepare = hookHand = false;
+        reactiveHookRan = false;
+        opaqueMarked = false;
     }
 
     /** The frame is not drawn temporally (scale 100%, another upscaler, menus): the next temporal frame starts fresh. */
@@ -196,6 +252,8 @@ public final class TemporalUpscaler {
         prepared = false;
         havePrevious = false;
         previousLevel = null;
+        reactiveHookRan = false;
+        opaqueMarked = false;
     }
 
     public static final int HOOK_LEVEL = 0;
@@ -310,18 +368,25 @@ public final class TemporalUpscaler {
             previousVp.set(currentVp);
             previousCamera = camera;
         }
+        if (!reactiveHookRan && reactiveEnabled() && ++reactiveHookMisses == REACTIVE_MISS_LIMIT) {
+            LOGGER.warn("Pure Metal: MetalFX Temporal reactive mask paused, the solid-pass hook did not run; another mod changed level rendering");
+        }
+        boolean wantReactive = reactiveEnabled();
+        // Without the hook this frame the alpha is not a coverage mask: the mask is zero (plain temporal) for this frame.
+        boolean marked = wantReactive && reactiveHookRan && opaqueMarked;
         inverseScratch.set(inverseDouble.set(currentVp).invert()).get(params, 0);
         previousVp.get(params, 16);
         params[32] = (float)(camera.x - previousCamera.x);
         params[33] = (float)(camera.y - previousCamera.y);
         params[34] = (float)(camera.z - previousCamera.z);
-        params[35] = 0.0F;
+        params[35] = marked ? REACTIVE_STRENGTH : 0.0F;
         params[36] = ScaleConfig.temporalOutputScale();
         params[37] = DIAG ? 1.0F : 0.0F;
         if (previousLevel == null || previousLevel.get() != level) {
             previousLevel = new WeakReference<>(level);
         }
-        prepared = MetalUpscaler.temporalPrepare(depth, source, destination, params, ScaleConfig.keepTemporalWarm());
+        int flags = (ScaleConfig.keepTemporalWarm() ? 1 : 0) | (wantReactive ? 2 : 0) | (marked ? 4 : 0);
+        prepared = MetalUpscaler.temporalPrepare(depth, source, destination, params, flags);
         return prepared;
     }
 

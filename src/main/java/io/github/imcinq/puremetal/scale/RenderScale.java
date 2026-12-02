@@ -190,7 +190,7 @@ public final class RenderScale {
             if (!enabled() && !temporalKeptWarm && !temporalPrewarmBlocked
                     && ScaleConfig.keepTemporalWarm() && canPrewarmTemporal(main)) {
                 GpuTextureView mainView = main.getColorTextureView();
-                if (mainView != null && MetalUpscaler.temporalPrewarm(mainView, mainView, ScaleConfig.temporalOutputScale())) {
+                if (mainView != null && MetalUpscaler.temporalPrewarm(mainView, mainView, ScaleConfig.temporalOutputScale(), TemporalUpscaler.reactiveEnabled())) {
                     temporalKeptWarm = true;
                     TemporalUpscaler.onPrewarm();
                 } else {
@@ -303,6 +303,13 @@ public final class RenderScale {
     /** The world is being drawn with temporal jitter. */
     public static boolean temporalFrame() {
         return swapped && temporal;
+    }
+
+    /** After solid geometry in the world pass: marks opaque pixels so later translucent draws feed the reactive mask. */
+    public static void afterSolid(final RenderTarget main) {
+        if (swapped && temporal) {
+            TemporalUpscaler.afterSolid(main.getColorTextureView());
+        }
     }
 
     /**
