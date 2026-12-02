@@ -97,7 +97,9 @@ public final class MetalUpscaler {
      * view-projection (both column-major) and the camera movement since then (xyz + padding), 36 floats.
      * Returns false when temporal upscaling is unavailable.
      */
-    public static boolean temporalPrepare(final GpuTextureView depth, final GpuTextureView source, final GpuTextureView destination, final float[] params) {
+    public static boolean temporalPrepare(
+        final GpuTextureView depth, final GpuTextureView source, final GpuTextureView destination, final float[] params, final boolean dynamic
+    ) {
         MetalDevice device = MetalDevice.current;
         if (device == null) {
             return false;
@@ -107,7 +109,7 @@ public final class MetalUpscaler {
             buffer.put(params).flip();
             int result = MetalNative.temporalPrepare(
                 device.handle(), ((MetalTextureView)depth).handle(), ((MetalTextureView)source).handle(),
-                ((MetalTextureView)destination).handle(), MemoryUtil.memAddress(buffer)
+                ((MetalTextureView)destination).handle(), MemoryUtil.memAddress(buffer), dynamic ? 1 : 0
             );
             return temporalResult(result, "prepare the temporal upscale");
         }
@@ -156,14 +158,17 @@ public final class MetalUpscaler {
      * and supported (bilinear otherwise); {@code sharpness} 0 disables sharpening, up to 1. Must be called outside a
      * render pass. Returns whether MetalFX was used.
      */
-    public static boolean upscale(final GpuTextureView source, final GpuTextureView destination, final boolean metalFx, final float sharpness) {
+    public static boolean upscale(
+        final GpuTextureView source, final GpuTextureView destination, final boolean metalFx, final float sharpness, final boolean keepTemporal
+    ) {
         MetalDevice device = MetalDevice.current;
         if (device == null) {
             return false;
         }
         ((MetalTextureView)destination).metalTexture().beforeWrite(true);
         int result = MetalNative.upscale(
-            device.handle(), ((MetalTextureView)source).handle(), ((MetalTextureView)destination).handle(), metalFx ? 1 : 0, sharpness
+            device.handle(), ((MetalTextureView)source).handle(), ((MetalTextureView)destination).handle(),
+            metalFx ? 1 : 0, sharpness, keepTemporal ? 1 : 0
         );
         if (result < 0) {
             try (MemoryStack stack = MemoryStack.stackPush()) {

@@ -339,9 +339,10 @@ public final class RenderScale {
             lastUsed = ScaleConfig.Upscaler.TEMPORAL;
         } else {
             TemporalUpscaler.cancel();
+            boolean keepTemporal = hooks && ScaleConfig.effectiveUpscaler() == ScaleConfig.Upscaler.TEMPORAL && ScaleConfig.keepTemporalWarm();
             boolean spatial = MetalUpscaler.upscale(
                 world.getColorTextureView(), main.getColorTextureView(), ScaleConfig.effectiveUpscaler() == ScaleConfig.Upscaler.METALFX,
-                ScaleConfig.sharpening().amount
+                ScaleConfig.sharpening().amount, keepTemporal
             );
             lastUsed = spatial ? ScaleConfig.Upscaler.METALFX : ScaleConfig.Upscaler.BILINEAR;
         }

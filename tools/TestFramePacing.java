@@ -136,6 +136,14 @@ public final class TestFramePacing {
         checkCase("240Hz-near", r240, 121, 1, 2);
         checkCase("240Hz-near", r240, 119, 1, 3);
 
+        // Fast-side near-divisors within scheduling tolerance keep ceil(ratio) as the hitch baseline so periodic cadence slips are not flagged.
+        final long r60_2 = Math.round(1.0e9 / 60.2);
+        final long r120_5 = Math.round(1.0e9 / 120.5);
+        final long r240_8 = Math.round(1.0e9 / 240.8);
+        checkCase("60.2Hz-fast-near", r60_2, 30, 2, 3);
+        checkCase("120.5Hz-fast-near", r120_5, 60, 2, 3);
+        checkCase("240.8Hz-fast-near", r240_8, 60, 4, 5);
+
         System.out.println("PASS FramePacing interval matrix across 60/59.94/120/119.88/144/240 Hz and caps");
     }
 }

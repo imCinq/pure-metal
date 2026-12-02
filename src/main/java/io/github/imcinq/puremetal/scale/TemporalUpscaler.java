@@ -321,7 +321,7 @@ public final class TemporalUpscaler {
         if (previousLevel == null || previousLevel.get() != level) {
             previousLevel = new WeakReference<>(level);
         }
-        prepared = MetalUpscaler.temporalPrepare(depth, source, destination, params);
+        prepared = MetalUpscaler.temporalPrepare(depth, source, destination, params, ScaleConfig.keepTemporalWarm());
         return prepared;
     }
 

@@ -1,6 +1,7 @@
 // Offscreen regression for dynamic-resolution MetalFX temporal upscaling across scale steps (Metal 3 & Metal 4).
 // clang -fobjc-arc -O2 -fsanitize=address -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface tools/test_dynamic_temporal.m -o /tmp/pm-dynamic-temporal
 // MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog /tmp/pm-dynamic-temporal
+#define PM_TEST_FAIL_INJECT 1
 #include "../src/main/native/puremetal.m"
 #include <assert.h>
 #include <math.h>
@@ -211,6 +212,11 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     assert(pm_temporal_prewarm(d, dstH, dstH, 1.0f) == 1);
     assert(d->txDynamic == 1 && d->txCapW == 109 && d->txCapH == 109);
     assert(pm_take_stat(d, 12) == 1); // prewarm created the scaler before the first scaled frame
+    void *pMotion = d->txMotionPipeline;
+    void *pHand = d->txHandPipeline;
+    void *pHandCopy = d->txHandCopyPipeline;
+    void *pCopy = d->txCopyPipeline;
+    assert(pMotion && pHand && pHandCopy && pCopy);
 
     // Clear diag stats.
     (void)pm_take_stat(d, 13);
@@ -244,7 +250,7 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
 
         draw_quad(d, rps, dss, PM_OBJ(id<MTLTexture>, worldColors[s]), PM_OBJ(id<MTLTexture>, worldDepths[s]),
                   w, h, proj, jx, jy, camX, MTLClearColorMake(0, 0, 0, 1));
-        assert(pm_temporal_prepare(d, worldDepths[s], worldColors[s], dstH, params) == 1);
+        assert(pm_temporal_prepare(d, worldDepths[s], worldColors[s], dstH, params, 1) == 1);
         assert(d->txDynamic == 1);
         assert(pm_temporal_upscale(d, worldColors[s], NULL, dstH, jx, jy, f == 0 ? 1 : 0) == 1);
         if (f == 14) { // exact 70% -> 60% transition frame
@@ -263,9 +269,9 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     uint64_t creations = pm_take_stat(d, 12);
     uint64_t resets = pm_take_stat(d, 13);
     assert(creations == 0); // zero creations across 100% -> 85% -> 70% -> 60% -> 85% thanks to prewarm
-    if (!d->m4) {
-        assert(resets == 1);
-    }
+    assert(resets == 1);    // both Metal 3 and Metal 4 reset history once on the first scaled frame
+    assert(d->txMotionPipeline == pMotion && d->txHandPipeline == pHand
+           && d->txHandCopyPipeline == pHandCopy && d->txCopyPipeline == pCopy);
 
     // Above-85% scale steps (85 -> 86 -> 95%): succeeds cleanly without failure and restores clean state afterwards.
     const NSUInteger aboveSizes[2] = { 110, 122 }; // ~86% and ~95% of 128
@@ -276,7 +282,7 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
                                             MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
         void *cH = pm_retain(c), *zH = pm_retain(z);
         draw_quad(d, rps, dss, c, z, aboveSizes[i], aboveSizes[i], proj, 0.0f, 0.0f, 0.0f, MTLClearColorMake(0, 0, 0, 1));
-        assert(pm_temporal_prepare(d, zH, cH, dstH, params) == 1);
+        assert(pm_temporal_prepare(d, zH, cH, dstH, params, 1) == 1);
         assert(pm_temporal_upscale(d, cH, NULL, dstH, 0.0f, 0.0f, 0) == 1);
         submit_and_wait(d, seq);
         pm_release(cH);
@@ -299,12 +305,12 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     pm_clear_texture(d, brightCH, 1.0f, 0.0f, 1.0f, 1.0f, -1.0);
     pm_clear_texture(d, brightZH, 0.0f, 0.0f, 0.0f, 0.0f, 0.0);
     params[32] = 0.0f;
-    assert(pm_temporal_prepare(d, brightZH, brightCH, dstH, params) == 1);
+    assert(pm_temporal_prepare(d, brightZH, brightCH, dstH, params, 1) == 1);
     assert(pm_temporal_upscale(d, brightCH, NULL, dstH, 0.0f, 0.0f, 1) == 1);
     submit_and_wait(d, seq);
     pm_clear_texture(d, darkCH, 0.0f, 0.0f, 0.0f, 1.0f, -1.0);
     pm_clear_texture(d, darkZH, 0.0f, 0.0f, 0.0f, 0.0f, 0.0);
-    assert(pm_temporal_prepare(d, darkZH, darkCH, dstH, params) == 1);
+    assert(pm_temporal_prepare(d, darkZH, darkCH, dstH, params, 1) == 1);
     assert(pm_temporal_upscale(d, darkCH, NULL, dstH, 0.0f, 0.0f, 0) == 1);
     pm_copy_texture_to_buffer(d, dstH, 0, 0, 0, 0, (int)outW, (int)outH, rbOut, 0, (int)(outW * 4));
     submit_and_wait(d, seq);
@@ -318,7 +324,7 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
             if (edgePx[idx + 2] > maxEdge) maxEdge = edgePx[idx + 2];
         }
     }
-    assert(maxEdge < 8);
+    assert(maxEdge <= 1);
     assert(pm_take_stat(d, 12) == 0); // reused without recreation
 
     // Reset=1 baseline at 77x77 with the same frame-14 jitter for apples-to-apples transition comparison.
@@ -326,14 +332,14 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     float jy14 = halton_seq((14 % 16) + 1, 3) - 0.5f;
     draw_quad(d, rps, dss, PM_OBJ(id<MTLTexture>, worldColors[2]), PM_OBJ(id<MTLTexture>, worldDepths[2]),
               sizes[2], sizes[2], proj, jx14, jy14, 14.0f * 0.015f, MTLClearColorMake(0, 0, 0, 1));
-    assert(pm_temporal_prepare(d, worldDepths[2], worldColors[2], dstH, params) == 1);
+    assert(pm_temporal_prepare(d, worldDepths[2], worldColors[2], dstH, params, 1) == 1);
     assert(pm_temporal_upscale(d, worldColors[2], NULL, dstH, jx14, jy14, 1) == 1);
     pm_copy_texture_to_buffer(d, dstH, 0, 0, 0, 0, (int)outW, (int)outH, rbOut, 0, (int)(outW * 4));
     submit_and_wait(d, seq);
     double reset60Rmse = compare_rgba_roi((const uint8_t *)pm_buffer_contents(rbOut),
                                           (const uint8_t *)pm_buffer_contents(rbGt),
                                           outW, 24, 24, 104, 104);
-    assert(step60Rmse <= reset60Rmse);
+    assert(step60Rmse < 0.12 && step60Rmse <= reset60Rmse);
 
     // Test hand depth patch (Depth32Float_Stencil8): half-screen 0.5 patch vs unpatched 0.1 control in both fused (77x77) and cap-size (109x109).
     id<MTLTexture> handD32S8 = make_private_tex(d, MTLPixelFormatDepth32Float_Stencil8, sizes[2], sizes[2],
@@ -342,7 +348,7 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     pm_clear_texture(d, worldColors[2], 0.1f, 0.85f, 0.2f, 1.0f, -1.0);
     pm_clear_texture(d, worldDepths[2], 0.0f, 0.0f, 0.0f, 0.0f, 0.1);
     fill_half_hand_depth(d, handDepthRps, handDepthDss, handD32S8);
-    assert(pm_temporal_prepare(d, worldDepths[2], worldColors[2], dstH, params) == 1);
+    assert(pm_temporal_prepare(d, worldDepths[2], worldColors[2], dstH, params, 1) == 1);
     assert(d->txCapW == 109 && d->txCapH == 109);
     assert(pm_temporal_upscale(d, worldColors[2], handH, dstH, 0.1f, -0.1f, 0) == 1);
     pm_copy_texture_to_buffer(d, dstH, 0, 0, 0, 0, (int)outW, (int)outH, rbOut, 0, (int)(outW * 4));
@@ -360,7 +366,7 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     void *handCapH = pm_retain(handCapD32S8);
     pm_clear_texture(d, worldDepths[0], 0.0f, 0.0f, 0.0f, 0.0f, 0.1);
     fill_half_hand_depth(d, handDepthRps, handDepthDss, handCapD32S8);
-    assert(pm_temporal_prepare(d, worldDepths[0], worldColors[0], dstH, params) == 1);
+    assert(pm_temporal_prepare(d, worldDepths[0], worldColors[0], dstH, params, 1) == 1);
     assert(pm_temporal_upscale(d, worldColors[0], handCapH, dstH, 0.1f, -0.1f, 0) == 1);
     pm_copy_texture_to_buffer(d, d->txDepth, 0, 0, 0, 0, (int)sizes[0], (int)sizes[0], rbGt, 0, (int)(sizes[0] * 4));
     submit_and_wait(d, seq);
@@ -369,7 +375,7 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     assert(fabsf(capDepthPx[(sizes[0] / 2) * sizes[0] + (3 * sizes[0] / 4)] - 0.1f) < 1e-4f);
     pm_release(handCapH);
 
-    // Odd target 1074x605 @ outScale=0.6 (Java 85% = 548x309 vs naive out*0.85 = 547x309): start at 70%, return warm to 85% with 0 rebuilds.
+    // Odd target 1074x605 @ outScale=0.6 (Java 85% = 548x309 vs naive out*0.85 = 547x309): prewarm then run 70% -> 85% with 0 rebuilds.
     id<MTLTexture> oddDst = make_private_tex(d, MTLPixelFormatRGBA8Unorm, 1074, 605,
                                              MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
     id<MTLTexture> odd70C = make_private_tex(d, MTLPixelFormatRGBA8Unorm, 451, 254, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
@@ -380,18 +386,21 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     void *odd70CH = pm_retain(odd70C), *odd70ZH = pm_retain(odd70Z);
     void *odd85CH = pm_retain(odd85C), *odd85ZH = pm_retain(odd85Z);
     params[36] = 0.6f;
+    pm_upscale_reset(d);
     (void)pm_take_stat(d, 12);
+    assert(pm_temporal_prewarm(d, oddDstH, oddDstH, 0.6f) == 1);
+    assert(d->txDynamic == 1 && d->txOutW == 644 && d->txOutH == 363 && d->txCapW == 548 && d->txCapH == 309);
+    assert(pm_take_stat(d, 12) == 1);
     pm_clear_texture(d, odd70CH, 0.2f, 0.5f, 0.8f, 1.0f, -1.0);
     pm_clear_texture(d, odd70ZH, 0.0f, 0.0f, 0.0f, 0.0f, 0.2);
-    assert(pm_temporal_prepare(d, odd70ZH, odd70CH, oddDstH, params) == 1);
-    assert(d->txDynamic == 1 && d->txOutW == 644 && d->txOutH == 363 && d->txCapW == 548 && d->txCapH == 309);
+    assert(pm_temporal_prepare(d, odd70ZH, odd70CH, oddDstH, params, 1) == 1);
     assert(pm_temporal_upscale(d, odd70CH, NULL, oddDstH, 0.0f, 0.0f, 1) == 1);
     submit_and_wait(d, seq);
     pm_clear_texture(d, odd85CH, 0.2f, 0.5f, 0.8f, 1.0f, -1.0);
     pm_clear_texture(d, odd85ZH, 0.0f, 0.0f, 0.0f, 0.0f, 0.2);
-    assert(pm_temporal_prepare(d, odd85ZH, odd85CH, oddDstH, params) == 1);
+    assert(pm_temporal_prepare(d, odd85ZH, odd85CH, oddDstH, params, 1) == 1);
     assert(pm_temporal_upscale(d, odd85CH, NULL, oddDstH, 0.0f, 0.0f, 0) == 1);
-    assert(pm_take_stat(d, 12) == 1); // single scaler built at 70% fits warm 85%
+    assert(pm_take_stat(d, 12) == 0); // prewarmed 85% odd target handles 70% -> 85% with zero rebuilds
     pm_clear_texture(d, oddDstH, 0.0f, 0.0f, 0.0f, 1.0f, -1.0);
     submit_and_wait(d, seq);
     pm_release(oddDstH); pm_release(odd70CH); pm_release(odd70ZH); pm_release(odd85CH); pm_release(odd85ZH);
@@ -408,17 +417,25 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
         void *fDstH = pm_retain(fDst), *fSrcCH = pm_retain(fSrcC), *fSrcZH = pm_retain(fSrcZ);
         pm_clear_texture(d, fSrcCH, 0.3f, 0.6f, 0.4f, 1.0f, -1.0);
         pm_clear_texture(d, fSrcZH, 0.0f, 0.0f, 0.0f, 0.0f, 0.3);
-        assert(pm_temporal_prepare(d, fSrcZH, fSrcCH, fDstH, params) == 1);
+        assert(pm_temporal_prepare(d, fSrcZH, fSrcCH, fDstH, params, 1) == 1);
         assert(d->txDynamic == 1);
         assert(d->txColorWrite == (fmt == MTLPixelFormatRGBA16Float ? 1 : 0));
         assert(pm_temporal_upscale(d, fSrcCH, NULL, fDstH, 0.0f, 0.0f, 1) == 1);
         submit_and_wait(d, seq);
         if (fmt == MTLPixelFormatRGBA8Unorm_sRGB) {
-            pm_clear_texture(d, fSrcCH, 0.3f, 0.6f, 0.4f, 1.0f, -1.0);
+            pm_clear_texture(d, fSrcCH, 0.2f, 0.85f, 0.2f, 1.0f, -1.0);
             pm_clear_texture(d, fSrcZH, 0.0f, 0.0f, 0.0f, 0.0f, 0.3);
-            assert(pm_temporal_prepare(d, fSrcZH, fSrcCH, fDstH, params) == 1);
+            fill_half_hand_depth(d, handDepthRps, handDepthDss, handD32S8);
+            assert(pm_temporal_prepare(d, fSrcZH, fSrcCH, fDstH, params, 1) == 1);
             assert(pm_temporal_upscale(d, fSrcCH, handH, fDstH, 0.0f, 0.0f, 0) == 1);
+            pm_copy_texture_to_buffer(d, fDstH, 0, 0, 0, 0, (int)outW, (int)outH, rbOut, 0, (int)(outW * 4));
+            pm_copy_texture_to_buffer(d, d->txDepth, 0, 0, 0, 0, (int)sizes[2], (int)sizes[2], rbGt, 0, (int)(sizes[2] * 4));
             submit_and_wait(d, seq);
+            const uint8_t *srgbPx = (const uint8_t *)pm_buffer_contents(rbOut);
+            assert(srgbPx[midIdx + 1] > 150);
+            const float *srgbDepthPx = (const float *)pm_buffer_contents(rbGt);
+            assert(fabsf(srgbDepthPx[(sizes[2] / 2) * sizes[2] + (sizes[2] / 4)] - 0.5f) < 1e-4f);
+            assert(fabsf(srgbDepthPx[(sizes[2] / 2) * sizes[2] + (3 * sizes[2] / 4)] - 0.3f) < 1e-4f);
         }
         pm_release(fDstH); pm_release(fSrcCH); pm_release(fSrcZH);
     }
@@ -432,18 +449,21 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     assert(d->upscalePipeline == NULL && d->upscaleDepthPipeline == NULL);
     (void)pm_take_stat(d, 12);
     assert(pm_temporal_prewarm(d, bigDstH, bigDstH, 0.5f) == 1);
-    assert(!d->txDirect && d->upscalePipeline != NULL && d->upscaleDepthPipeline != NULL);
+    void *upPipe = d->upscalePipeline;
+    void *upDepthPipe = d->upscaleDepthPipeline;
+    assert(!d->txDirect && upPipe != NULL && upDepthPipe != NULL);
     assert(pm_take_stat(d, 12) == 1);
     draw_quad(d, rps, dss, PM_OBJ(id<MTLTexture>, worldColors[0]), PM_OBJ(id<MTLTexture>, worldDepths[0]),
               sizes[0], sizes[0], proj, 0.0f, 0.0f, 0.0f, MTLClearColorMake(0, 0, 0, 1));
-    assert(pm_temporal_prepare(d, worldDepths[0], worldColors[0], bigDstH, params) == 1);
+    assert(pm_temporal_prepare(d, worldDepths[0], worldColors[0], bigDstH, params, 1) == 1);
     assert(d->txDynamic == 1 && !d->txDirect && d->txOutW == 128 && d->txOutH == 128 && d->txOut != NULL);
     assert(pm_temporal_upscale(d, worldColors[0], NULL, bigDstH, 0.0f, 0.0f, 1) == 1);
     draw_quad(d, rps, dss, PM_OBJ(id<MTLTexture>, worldColors[2]), PM_OBJ(id<MTLTexture>, worldDepths[2]),
               sizes[2], sizes[2], proj, 0.25f, 0.25f, 0.0f, MTLClearColorMake(0, 0, 0, 1));
-    assert(pm_temporal_prepare(d, worldDepths[2], worldColors[2], bigDstH, params) == 1);
+    assert(pm_temporal_prepare(d, worldDepths[2], worldColors[2], bigDstH, params, 1) == 1);
     assert(pm_temporal_upscale(d, worldColors[2], NULL, bigDstH, 0.25f, 0.25f, 0) == 1);
     assert(pm_take_stat(d, 12) == 0); // prewarmed 256x256 @ 0.5 configuration reused without rebuilds
+    assert(d->upscalePipeline == upPipe && d->upscaleDepthPipeline == upDepthPipe);
     pm_copy_texture_to_buffer(d, d->txOut, 0, 0, 0, 0, 128, 128, rbOut, 0, (int)(outW * 4));
     pm_clear_texture(d, bigDstH, 0.0f, 0.0f, 0.0f, 1.0f, -1.0); // consume/drop bgDst cleanly
     submit_and_wait(d, seq);
@@ -456,13 +476,81 @@ static void test_dynamic_steps(PMDevice *d, uint64_t *seq) {
     }
     assert(maxTxOut > 40);
 
+    // Manual static mode (dynamic=0): zero per-frame color copy allocation, cache hit on repeat, and clean 0 <-> 1 switching.
+    params[36] = 1.0f;
+    pm_upscale_reset(d);
+    (void)pm_take_stat(d, 12);
+    assert(pm_temporal_prepare(d, worldDepths[2], worldColors[2], dstH, params, 0) == 1);
+    assert(d->txDynamic == 0 && d->txDynamicAttempted == 0 && d->txColor == NULL
+           && d->txCapW == sizes[2] && d->txCapH == sizes[2]);
+    assert(pm_temporal_upscale(d, worldColors[2], NULL, dstH, 0.0f, 0.0f, 1) == 1);
+    submit_and_wait(d, seq);
+    assert(pm_temporal_prepare(d, worldDepths[2], worldColors[2], dstH, params, 0) == 1);
+    assert(pm_temporal_upscale(d, worldColors[2], NULL, dstH, 0.0f, 0.0f, 0) == 1);
+    submit_and_wait(d, seq);
+    assert(pm_take_stat(d, 12) == 1); // repeat static frame hit cache
+    assert(pm_temporal_prepare(d, worldDepths[2], worldColors[2], dstH, params, 1) == 1);
+    assert(d->txDynamic == 1 && d->txDynamicAttempted == 1 && d->txColor != NULL);
+    assert(pm_temporal_upscale(d, worldColors[2], NULL, dstH, 0.0f, 0.0f, 1) == 1);
+    submit_and_wait(d, seq);
+    assert(pm_take_stat(d, 12) == 1); // upgrading 0 -> 1 builds dynamic scaler
+    assert(pm_temporal_prepare(d, worldDepths[2], worldColors[2], dstH, params, 0) == 1);
+    assert(d->txDynamic == 0 && d->txDynamicAttempted == 0 && d->txColor == NULL);
+    assert(pm_temporal_upscale(d, worldColors[2], NULL, dstH, 0.0f, 0.0f, 1) == 1);
+    submit_and_wait(d, seq);
+    assert(pm_take_stat(d, 12) == 1); // downgrading 1 -> 0 drops copy texture
+
+    // Transient bilinear fallback (keepTemporal=1) preserves warm dynamic scaler and forces history reset on next temporal frame.
+    pm_upscale_reset(d);
+    assert(pm_temporal_prewarm(d, dstH, dstH, 1.0f) == 1);
+    (void)pm_take_stat(d, 12);
+    uint64_t genBefore = d->txScalerGen;
+    void *scalerBefore = d->txScaler;
+    assert(pm_upscale(d, worldColors[1], dstH, 0, 0.0f, 1) == 0);
+    assert(d->txScaler == scalerBefore && d->txScalerGen == genBefore && d->txDynamic == 1 && d->txFresh == 1);
+    pm_clear_texture(d, dstH, 0.0f, 0.0f, 0.0f, 1.0f, -1.0); // drop folded backdrop stretch
+    submit_and_wait(d, seq);
+    (void)pm_take_stat(d, 13);
+    assert(pm_temporal_prepare(d, worldDepths[1], worldColors[1], dstH, params, 1) == 1);
+    assert(pm_temporal_upscale(d, worldColors[1], NULL, dstH, 0.0f, 0.0f, 0) == 1);
+    submit_and_wait(d, seq);
+    assert(pm_take_stat(d, 12) == 0 && pm_take_stat(d, 13) == 1 && d->txFresh == 0);
+    assert(pm_upscale(d, worldColors[1], dstH, 0, 0.0f, 0) == 0);
+    assert(d->txScaler == NULL && d->txDynamic == 0);
+    pm_clear_texture(d, dstH, 0.0f, 0.0f, 0.0f, 1.0f, -1.0);
+    submit_and_wait(d, seq);
+
+    // OOM caching: speculative prewarm OOM does not block retry, while non-speculative dynamic OOM suppresses 85/70/60 retries without blocking manual static.
+    pm_upscale_reset(d);
+    (void)pm_take_stat(d, 12);
+    pm_test_fail_temporal_alloc = 1;
+    assert(pm_temporal_prewarm(d, dstH, dstH, 1.0f) == 0);
+    assert(d->txAllocFailed == 0);
+    pm_test_fail_temporal_alloc = 0;
+    assert(pm_temporal_prepare(d, worldDepths[0], worldColors[0], dstH, params, 1) == 1);
+    assert(pm_temporal_upscale(d, worldColors[0], NULL, dstH, 0.0f, 0.0f, 1) == 1);
+    submit_and_wait(d, seq);
+    pm_upscale_reset(d);
+    pm_test_fail_temporal_alloc = 1;
+    assert(pm_temporal_prepare(d, worldDepths[0], worldColors[0], dstH, params, 1) == 0);
+    assert(d->txAllocFailed == 1 && d->txFailDynamic == 1 && d->txFailCapW == 109 && d->txFailCapH == 109);
+    pm_test_fail_temporal_alloc = 0;
+    (void)pm_take_stat(d, 12);
+    assert(pm_temporal_prepare(d, worldDepths[1], worldColors[1], dstH, params, 1) == 0);
+    assert(pm_temporal_prepare(d, worldDepths[2], worldColors[2], dstH, params, 1) == 0);
+    assert(pm_take_stat(d, 12) == 0); // cached dynamic OOM suppressed 70% and 60% retries
+    assert(pm_temporal_prepare(d, worldDepths[2], worldColors[2], dstH, params, 0) == 1);
+    assert(d->txAllocFailed == 0 && d->txDynamic == 0);
+    assert(pm_temporal_upscale(d, worldColors[2], NULL, dstH, 0.0f, 0.0f, 1) == 1);
+    submit_and_wait(d, seq);
+
     // 3 overlapping in-flight submits immediately followed by pm_upscale_reset before GPU wait (Metal 3/4 retention + ASan).
     params[36] = 1.0f;
     for (int f = 0; f < 3; f++) {
         int sIdx = f % 3;
         draw_quad(d, rps, dss, PM_OBJ(id<MTLTexture>, worldColors[sIdx]), PM_OBJ(id<MTLTexture>, worldDepths[sIdx]),
                   sizes[sIdx], sizes[sIdx], proj, 0.0f, 0.0f, 0.02f * f, MTLClearColorMake(0, 0, 0, 1));
-        assert(pm_temporal_prepare(d, worldDepths[sIdx], worldColors[sIdx], dstH, params) == 1);
+        assert(pm_temporal_prepare(d, worldDepths[sIdx], worldColors[sIdx], dstH, params, 1) == 1);
         assert(pm_temporal_upscale(d, worldColors[sIdx], NULL, dstH, 0.0f, 0.0f, f == 0 ? 1 : 0) == 1);
         pm_submit(d, ++(*seq));
     }

@@ -209,12 +209,12 @@ public final class MetalNative {
         H_surfaceDestroy = fn("pm_surface_destroy", false, I, L);
         H_surfaceTakeStats = fn("pm_surface_take_stats", true, null, L, L);
         H_surfaceTakePresentGpu = fn("pm_surface_take_present_gpu", true, null, L, L);
-        H_upscale = fn("pm_upscale", false, I, L, L, L, I, F);
+        H_upscale = fn("pm_upscale", false, I, L, L, L, I, F, I);
         H_upscaleReset = fn("pm_upscale_reset", false, null, L);
         H_clearAlpha = fn("pm_clear_alpha", false, null, L, L);
         H_temporalSupported = fn("pm_temporal_supported", false, I, L);
         H_temporalPrewarm = fn("pm_temporal_prewarm", false, I, L, L, L, F);
-        H_temporalPrepare = fn("pm_temporal_prepare", false, I, L, L, L, L, L);
+        H_temporalPrepare = fn("pm_temporal_prepare", false, I, L, L, L, L, L, I);
         H_temporalUpscale = fn("pm_temporal_upscale", false, I, L, L, L, L, F, F, I);
         H_temporalInfo = fn("pm_temporal_info", false, I, L, L, I);
     }
@@ -862,9 +862,9 @@ public final class MetalNative {
         }
     }
 
-    static int temporalPrepare(final long a0, final long a1, final long a2, final long a3, final long a4) {
+    static int temporalPrepare(final long a0, final long a1, final long a2, final long a3, final long a4, final int dynamic) {
         try {
-            return (int) H_temporalPrepare.invokeExact(a0, a1, a2, a3, a4);
+            return (int) H_temporalPrepare.invokeExact(a0, a1, a2, a3, a4, dynamic);
         } catch (Throwable t) {
             throw rethrow(t);
         }
@@ -886,9 +886,9 @@ public final class MetalNative {
         }
     }
 
-    static int upscale(final long a0, final long a1, final long a2, final int a3, final float a4) {
+    static int upscale(final long a0, final long a1, final long a2, final int a3, final float a4, final int keepTemporal) {
         try {
-            return (int) H_upscale.invokeExact(a0, a1, a2, a3, a4);
+            return (int) H_upscale.invokeExact(a0, a1, a2, a3, a4, keepTemporal);
         } catch (Throwable t) {
             throw rethrow(t);
         }

@@ -92,6 +92,35 @@ int main(void) {
         // Queued non-vsync frames must ignore FIFO minimum duration even when pacing is enabled.
         assert(pacing_min_duration_for(pacing_snapshot(&s), 0) == 0.0);
 
+        // 9b. Pacing enable toggle, vsync toggle, displaySync toggle, and pacingIntervalNs change all bump gen & reset history.
+        pm_surface_configure(&s, 1280, 720, 1, 0);
+        pm_surface_set_pacing(&s, r120, pace60on120, pace60on120, 1, 0);
+        uint64_t gOn = pacing_snapshot(&s).gen;
+        assert(pacing_record_shown(&s, 400000000ULL, gOn, 10) == -1);
+        assert(s.lastShownNs == 400000000ULL && s.lastShownSeq == 10);
+        // Disable pacing at identical refreshNs/expectedIntervalNs/pacingIntervalNs: must bump gen and reject gOn callback.
+        pm_surface_set_pacing(&s, r120, pace60on120, pace60on120, 0, 0);
+        uint64_t gOff = pacing_snapshot(&s).gen;
+        assert(gOff != gOn && s.lastShownNs == 0 && s.lastShownSeq == 0 && s.skippedMask == 0);
+        assert(pacing_record_shown(&s, 400000000ULL + 3 * r120, gOn, 11) == -1);
+        assert(s.lastShownNs == 0 && s.lastShownSeq == 0);
+        // Re-enable pacing and test vsync toggle via pm_surface_configure.
+        pm_surface_set_pacing(&s, r120, pace60on120, pace60on120, 1, 0);
+        uint64_t gVsyncOn = pacing_snapshot(&s).gen;
+        assert(gVsyncOn != gOff);
+        assert(pacing_record_shown(&s, 500000000ULL, gVsyncOn, 20) == -1);
+        pm_surface_configure(&s, 1280, 720, 0, 1);
+        uint64_t gVsyncOff = pacing_snapshot(&s).gen;
+        assert(gVsyncOff != gVsyncOn && s.lastShownNs == 0 && s.lastShownSeq == 0);
+        assert(pacing_record_shown(&s, 500000000ULL + 3 * r120, gVsyncOn, 21) == -1);
+        // Changing pacingIntervalNs while expectedIntervalNs & refreshNs stay equal (120Hz: pace 2R->1R while expected stays 2R).
+        pm_surface_set_pacing(&s, r120, r120, pace60on120, 1, 0);
+        uint64_t gPaceDiff = pacing_snapshot(&s).gen;
+        assert(gPaceDiff != gVsyncOff);
+        assert(pacing_record_shown(&s, 600000000ULL, gPaceDiff, 30) == -1);
+        pm_surface_set_pacing(&s, r120, pace60on120, pace60on120, 1, 0);
+        assert(pacing_snapshot(&s).gen != gPaceDiff && s.lastShownNs == 0);
+
         // 10. Credit timeouts gate on pacing enabled and preserve slow committed frames across cap switches.
         PMPacingState offSlow = { .enabled = 0, .refreshNs = r60, .pacingIntervalNs = 100000000ULL, .expectedIntervalNs = 100000000ULL, .gen = 1 };
         assert(pacing_credit_timeout_ns(offSlow, 0) == 100000000L);
@@ -123,6 +152,31 @@ int main(void) {
         assert(pacing_record_shown(&s, t0 + 3 * r60, gen60, 4) == 0);
         assert(s.lastShownNs == t0 + 3 * r60 && s.lastShownSeq == 4);
         assert(pacing_record_shown(&s, t0 + 5 * r60, gen60, 5) == 1);
+
+        // 11c. Confirmed skipped drawables (presentedTime == 0) must keep valid hitch classification across skips while unresolved gaps stay excluded.
+        pm_surface_set_pacing(&s, r60, pace30on60, pace30on60, 1, 0);
+        pm_surface_set_pacing(&s, r60, r60, r60, 1, 0);
+        uint64_t gSkip = pacing_snapshot(&s).gen;
+        assert(gSkip != gen60 && s.lastShownNs == 0 && s.lastShownSeq == 0);
+        uint64_t ts = 2000000000ULL;
+        // Single confirmed skip -> 2R gap is flagged as a hitch (1).
+        assert(pacing_record_shown(&s, ts, gSkip, 1) == -1);
+        pacing_record_skipped(&s, gSkip, 2);
+        assert(pacing_record_shown(&s, ts + 2 * r60, gSkip, 3) == 1);
+        // Single confirmed skip -> 1R gap is classified as non-hitch (0).
+        pacing_record_skipped(&s, gSkip, 4);
+        assert(pacing_record_shown(&s, ts + 3 * r60, gSkip, 5) == 0);
+        // Multiple confirmed skips arriving out of order (seq 7 skipped before seq 6) -> 3R gap flagged as hitch (1).
+        pacing_record_skipped(&s, gSkip, 7);
+        pacing_record_skipped(&s, gSkip, 6);
+        assert(pacing_record_shown(&s, ts + 6 * r60, gSkip, 8) == 1);
+        // Unresolved non-skipped callback (seq 9 never skipped, seq 10 arrives first) still returns -1 and does not misclassify.
+        assert(pacing_record_shown(&s, ts + 8 * r60, gSkip, 10) == -1);
+        assert(pacing_record_shown(&s, ts + 7 * r60, gSkip, 9) == -1);
+        // Skip from a stale generation must not affect active generation's mask.
+        pacing_record_skipped(&s, gSkip - 1, 11);
+        assert(s.skippedMask == 0);
+        assert(pacing_record_shown(&s, ts + 9 * r60, gSkip, 12) == -1);
 
         // 11b. Credit turnover on one slot must not evict a slow credit's pace timeout on the other slot.
         PMPresentCredits c;

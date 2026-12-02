@@ -237,7 +237,7 @@ static void test_backend(int metal4) {
     float lava[] = { 1.0f, 0.65f, 0.0f, 1.0f };
     assert(pm_pass_begin(d, 1, wColors, &loadClear, lava, NULL, 0, 0.0, 4, 1, 0, 0, 4, 1, "Main scaled"));
     pm_pass_end(d);
-    assert(pm_upscale(d, wColors[0], colors[0], 0, 0.2f) >= 0);
+    assert(pm_upscale(d, wColors[0], colors[0], 0, 0.2f, 0) >= 0);
     assert(d->bgDst != NULL);
     pm_clear_alpha(d, colors[0]);
     assert(d->bgZeroAlpha == true); // folded into upscale!
@@ -299,7 +299,7 @@ static void test_backend(int metal4) {
     printf("PASS %s parked-deferred-clear: deferred clear ordered before pm_clear_alpha\n", metal4 ? "Metal4" : "Metal3");
 
     // 5. Color clear with depth < 0 drops a superseded pending backdrop upscale instead of flushing it.
-    assert(pm_upscale(d, (__bridge void *)worldTex, colors[0], 0, 0.0f) >= 0);
+    assert(pm_upscale(d, (__bridge void *)worldTex, colors[0], 0, 0.0f, 0) >= 0);
     assert(d->bgDst != NULL);
     pm_clear_texture(d, colors[0], zeroCol[0], zeroCol[1], zeroCol[2], zeroCol[3], -1.0);
     assert(d->bgDst == NULL);

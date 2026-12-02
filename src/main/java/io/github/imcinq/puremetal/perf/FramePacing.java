@@ -136,40 +136,48 @@ public final class FramePacing {
     }
 
     /**
-     * Returns either the interval at which smooth frame pacing should schedule presents ({@code paceMode == true}) or the
-     * maximum normal display gap before counting a hitch ({@code paceMode == false}), in nanoseconds.
+     * Returns the target frame-time ratio (cap / refresh), {@code 1.0} when unlimited or at/above refresh, or
+     * {@code 0.0} when {@code refreshNs} is unknown.
      */
-    private static long multipleForCap(final long refreshNs, final int fpsLimit, final boolean paceMode) {
+    private static double capToRefreshRatio(final long refreshNs, final int fpsLimit) {
         if (refreshNs <= 0L) {
-            return 0L;
+            return 0.0;
         }
         if (fpsLimit <= 0 || fpsLimit >= UNLIMITED_FPS) {
-            return refreshNs;
+            return 1.0;
         }
         long capNs = Math.round(1.0e9 / fpsLimit);
-        if (capNs <= refreshNs) {
-            return refreshNs;
-        }
-        double ratio = (double) capNs / refreshNs;
-        long k = Math.max(1L, Math.round(ratio));
-        boolean divisor = Math.abs(ratio - k) <= Math.min(0.025, 0.005 * k);
-        if (divisor) {
-            return paceMode && fpsLimit < MIN_PACED_CAP_FPS ? refreshNs : Math.multiplyExact(k, refreshNs);
-        }
-        if (paceMode) {
-            return refreshNs;
-        }
-        return Math.multiplyExact(Math.max(1L, (long) Math.ceil(ratio - 1.0e-6)), refreshNs);
+        return capNs <= refreshNs ? 1.0 : (double) capNs / refreshNs;
     }
 
     /** Target spacing for scheduled presents: an integer multiple of {@code refreshNs} for clean divisors {@code >= 20} FPS. */
     static long pacingIntervalNs(final long refreshNs, final int fpsLimit) {
-        return multipleForCap(refreshNs, fpsLimit, true);
+        double ratio = capToRefreshRatio(refreshNs, fpsLimit);
+        if (ratio <= 0.0) {
+            return 0L;
+        }
+        if (ratio <= 1.0 || fpsLimit < MIN_PACED_CAP_FPS) {
+            return refreshNs;
+        }
+        long k = Math.max(1L, Math.round(ratio));
+        boolean divisor = Math.abs(ratio - k) <= Math.min(0.025, 0.005 * k);
+        return divisor ? Math.multiplyExact(k, refreshNs) : refreshNs;
     }
 
-    /** Expected display spacing under {@code fpsLimit}, used as the baseline before counting a dropped refresh as a hitch. */
+    /**
+     * Expected display spacing under {@code fpsLimit}, used as the baseline before counting a dropped refresh as a hitch.
+     * Kept separate from {@link #pacingIntervalNs(long, int)} scheduling tolerance so fast-side near-divisors (such as
+     * 60 FPS on 120.5 Hz) do not flag normal periodic {@code ceil(ratio) * refreshNs} cap cadence gaps as hitches.
+     */
     static long expectedIntervalNs(final long refreshNs, final int fpsLimit) {
-        return multipleForCap(refreshNs, fpsLimit, false);
+        double ratio = capToRefreshRatio(refreshNs, fpsLimit);
+        if (ratio <= 0.0) {
+            return 0L;
+        }
+        if (ratio <= 1.0) {
+            return refreshNs;
+        }
+        return Math.multiplyExact(Math.max(1L, (long) Math.ceil(ratio - 1.0e-5)), refreshNs);
     }
 
     /**

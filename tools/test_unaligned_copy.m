@@ -148,7 +148,7 @@ static void test_temporal_motion_y(PMDevice *d, uint64_t *seq) {
     void *depthHandle = pm_retain(depth);
     void *srcHandle = pm_retain(src);
     void *dstHandle = pm_retain(dst);
-    int ok = pm_temporal_prepare(d, depthHandle, srcHandle, dstHandle, params);
+    int ok = pm_temporal_prepare(d, depthHandle, srcHandle, dstHandle, params, 0);
     assert(ok == 1);
     void *readback = pm_buffer_create(d, 8 * 8 * 4);
     pm_copy_texture_to_buffer(d, d->txMotion, 0, 0, 0, 0, 8, 8, readback, 0, 8 * 4);
@@ -167,7 +167,7 @@ static void test_temporal_motion_y(PMDevice *d, uint64_t *seq) {
     id<MTLTexture> depthStencil = [DEV_MTL(d) newTextureWithDescriptor:dsd];
     void *dsHandle = pm_retain(depthStencil);
     pm_clear_texture(d, dsHandle, 0.0f, 0.0f, 0.0f, 0.0f, 0.01);
-    ok = pm_temporal_prepare(d, dsHandle, srcHandle, dstHandle, params);
+    ok = pm_temporal_prepare(d, dsHandle, srcHandle, dstHandle, params, 0);
     assert(ok == 1);
     pm_copy_texture_to_buffer(d, d->txMotion, 0, 0, 0, 0, 8, 8, readback, 0, 8 * 4);
     submit_and_wait(d, seq);
@@ -275,7 +275,7 @@ static void measure_temporal_jitter_shimmer(PMDevice *d, uint64_t *seq, id<MTLRe
         PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)re);
         [re endEncoding];
 
-        assert(pm_temporal_prepare(d, depthH, colorH, dstH, params) == 1);
+        assert(pm_temporal_prepare(d, depthH, colorH, dstH, params, 0) == 1);
         assert(pm_temporal_upscale(d, colorH, NULL, dstH, signX * jx, signY * jy, f == 0 ? 1 : 0) == 1);
         pm_copy_texture_to_buffer(d, dstH, 0, 0, 0, 0, (int)outW, (int)outH, readback, 0, (int)(outW * 4));
         submit_and_wait(d, seq);
