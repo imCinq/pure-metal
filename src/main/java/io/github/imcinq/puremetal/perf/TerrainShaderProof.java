@@ -390,12 +390,64 @@ public final class TerrainShaderProof implements AutoCloseable {
         @Override public void close() {missing.close();malformed.close();}
     }
     /**
+     * Byte-identical SPIR-V except for the literal of {@code OpDecorate <id> Binding|DescriptorSet <n>}: the game renumbers resource bindings in the compiled
+     * module after shaderc. Every other word (header, opcodes, word counts, ids, the decorated id and the decoration kind) must match exactly.
+     */
+    static boolean sameExceptBindings(java.nio.ByteBuffer actual,java.nio.ByteBuffer exact) {
+        var a=actual.duplicate().rewind().order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        var b=exact.duplicate().rewind().order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int bytes=a.remaining();
+        if(bytes!=b.remaining() || bytes%4!=0 || bytes<20) return false;
+        int words=bytes/4,ap=a.position(),bp=b.position();
+        for(int i=0;i<5;i++) if(a.getInt(ap+i*4)!=b.getInt(bp+i*4)) return false;
+        int i=5;
+        while(i<words) {
+            int head=a.getInt(ap+i*4);
+            if(head!=b.getInt(bp+i*4)) return false;
+            int count=head>>>16,opcode=head&0xffff;
+            if(count==0 || i+count>words) return false;
+            int decoration=count==4 && opcode==71 ? a.getInt(ap+(i+2)*4) : -1;
+            boolean binding=(decoration==33 || decoration==34) && decoration==b.getInt(bp+(i+2)*4);
+            for(int w=1;w<count;w++) {
+                if(binding && w==3) continue;
+                if(a.getInt(ap+(i+w)*4)!=b.getInt(bp+(i+w)*4)) return false;
+            }
+            i+=count;
+        }
+        return true;
+    }
+    /** Diagnostic only: sizes and the first differing 32-bit word. */
+    private static String spirvDifference(java.nio.ByteBuffer actual,java.nio.ByteBuffer exact) {
+        if(actual==null) return "no SPIR-V in the compile input";
+        var a=actual.duplicate().rewind().order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        var b=exact.duplicate().rewind().order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int words=Math.min(a.remaining(),b.remaining())/4;
+        for(int i=0;i<words;i++) {
+            int x=a.getInt(a.position()+i*4),y=b.getInt(b.position()+i*4);
+            if(x!=y) return "bytes "+a.remaining()+" vs "+b.remaining()+", first difference at word "+i+": "+Integer.toHexString(x)+" vs "+Integer.toHexString(y);
+        }
+        return "bytes "+a.remaining()+" vs "+b.remaining()+", common prefix equal";
+    }
+    /** Development aid: -Dpuremetal.canonicalDump=<dir> writes both blobs for offline comparison. Off by default. */
+    private static void dumpSpirv(String name,java.nio.ByteBuffer actual,java.nio.ByteBuffer exact) {
+        String dir=System.getProperty("puremetal.canonicalDump");
+        if(dir==null || actual==null) return;
+        try {
+            String base=name.replaceAll("[^A-Za-z0-9_.-]","_");
+            java.nio.file.Path path=java.nio.file.Path.of(dir);
+            java.nio.file.Files.createDirectories(path);
+            try(var out=java.nio.channels.FileChannel.open(path.resolve(base+"-actual.spv"),java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.WRITE,java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {out.write(actual.duplicate().rewind());}
+            try(var out=java.nio.channels.FileChannel.open(path.resolve(base+"-exact.spv"),java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.WRITE,java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {out.write(exact.duplicate().rewind());}
+        } catch(Exception ignored) {}
+    }
+    /**
      * Second acceptance path, tried only when the text hashes do not match: the shader is stock when its compiled program is a pinned stock program, whatever its
      * comments, whitespace, names, dead code or unused locals. Both stages must be proven, with this pipeline's exact define set:
      * 1. The canonical program hash (game options at level 0 without debug info, then conservative dead code removal and canonical ids, see CanonicalSpirv) of the original (unpatched) text of each
      *    stage, compiled with the pipeline's defines, the device macros and the ShaderSource's includes, must be pinned for the family (CanonicalTerrainPins).
      *    Cached per generation and define set.
-     * 2. The SPIR-V this pipeline is about to translate (CreateInfo) must be byte-identical to compiling the ShaderSource's text with the game's exact options, and
+     * 2. The SPIR-V this pipeline is about to translate (CreateInfo) must be byte-identical to compiling the ShaderSource's text with the game's exact options (only resource binding numbers, which the game
+     *    renumbers after compile, may differ; see sameExceptBindings), and
      *    that text must be the original text (a text Pure Metal's own LOD or early-out patch changed is left to the text hashes).
      * Any difference, missing piece or exception is a refusal.
      */
@@ -414,7 +466,10 @@ public final class TerrainShaderProof implements AutoCloseable {
                         if(text==null) return false;
                         boolean fragment=type==ShaderType.FRAGMENT;
                         String hash=CanonicalProgram.canonicalHash(text,id.toString(),fragment,values,flags,macros,includes);
-                        if(!CanonicalTerrainPins.accepts(id.toString(),fragment,hash)) return false;
+                        if(!CanonicalTerrainPins.accepts(id.toString(),fragment,hash)) {
+                            LOGGER.info("Pure Metal: canonical program of {} {} is not pinned (defines {} {}, hash {})",id,type,values,flags,hash);
+                            return false;
+                        }
                     }
                 }
                 LOGGER.info("Pure Metal: terrain shader family {} accepted as stock by canonical program (defines {} {})",id,values,flags);
@@ -426,10 +481,17 @@ public final class TerrainShaderProof implements AutoCloseable {
                     ShaderType type=shader.module().type();
                     if(!"main".equals(shader.entryPoint()) || (type!=ShaderType.VERTEX && type!=ShaderType.FRAGMENT)) return false;
                     String text=borrowed.getShader(id,type);
-                    if(text==null || !text.equals(original.getShader(id,type))) return false;
+                    if(text==null || !text.equals(original.getShader(id,type))) {
+                        LOGGER.info("Pure Metal: canonical program proof refused {} {}: the source is patched or differs from the proven text",info.name(),type);
+                        return false;
+                    }
                     java.nio.ByteBuffer actual=shader.module().spv();
                     java.nio.ByteBuffer exact=CanonicalProgram.compile(text,id.toString(),type==ShaderType.FRAGMENT,values,flags,macros,includes,true);
-                    if(actual==null || !actual.duplicate().rewind().equals(exact)) return false;
+                    if(actual==null || !sameExceptBindings(actual,exact)) {
+                        LOGGER.info("Pure Metal: canonical program proof refused {} {}: compiled SPIR-V differs from the re-derived one ({})",info.name(),type,spirvDifference(actual,exact));
+                        dumpSpirv(info.name()+"-"+type,actual,exact);
+                        return false;
+                    }
                 }
             }
             return true;
@@ -473,6 +535,8 @@ public final class TerrainShaderProof implements AutoCloseable {
             throw failed;
         }
     }
+    /** Testing aid: -Dpuremetal.canonicalOnly=true skips the text hashes so the canonical program path decides alone (never accepts more). */
+    private static final boolean CANONICAL_ONLY=Boolean.getBoolean("puremetal.canonicalOnly");
     private static String reject(RenderPipeline pipeline,ShaderSource borrowed,ShaderSource source,CreateInfo info,Family family,Identifier vertex,Generation generation,Why[] why) {
         try {
             if(!vertex.equals(pipeline.getShaders().get(ShaderType.FRAGMENT))) return "vertex and fragment shaders differ";
@@ -496,7 +560,7 @@ public final class TerrainShaderProof implements AutoCloseable {
                     if(!known) return "unknown ALPHA_CUTOUT="+define.getValue();
                 } else if(!oitValue(key,define.getValue())) return "unknown define "+key+"="+define.getValue();
             }
-            if(!generation.stock(family,source) && !canonicalStock(pipeline,borrowed,source,info,family,generation)) {
+            if(!(!CANONICAL_ONLY && generation.stock(family,source)) && !canonicalStock(pipeline,borrowed,source,info,family,generation)) {
                 // Sodium shaders that differ on a Sodium version we pin were changed by a pack or mod; "unknown Sodium version" only when the version itself is not pinned.
                 why[0]=generation.state.sodium && !pinnedSodiumVersion() ? Why.SODIUM_VERSION : Why.PACK;
                 return "shader sources are not the stock ones (resource pack, mod, Iris or an unknown version)";

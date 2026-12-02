@@ -155,6 +155,7 @@ loom {
 			if (project.hasProperty("benchWarmup")) vmArgs "-Dpuremetal.benchWarmup=" + project.property("benchWarmup")
 			if (project.hasProperty("benchCommand")) vmArgs "-Dpuremetal.benchCommand=" + project.property("benchCommand")
 			if (project.hasProperty("benchWalk")) vmArgs "-Dpuremetal.benchWalk=true"
+			if (project.hasProperty("jvmExtra")) vmArgs(project.property("jvmExtra").toString().split(" "))
 			if (project.hasProperty("benchShot")) vmArgs "-Dpuremetal.benchShot=" + project.property("benchShot")
 			if (project.hasProperty("benchScales")) vmArgs "-Dpuremetal.benchScales=" + project.property("benchScales")
 			if (project.hasProperty("benchGraphics")) vmArgs "-Dpuremetal.benchGraphics=" + project.property("benchGraphics")
