@@ -174,67 +174,34 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
     }
 
     /**
-     * The options-screen note is cosmetic, so a Sodium whose option list changed shows no note instead of crashing.
-     * Both the list mixin and its invoker accessor are gated on the same result, and every member must be declared
-     * on the exact class Mixin targets (inherited members do not count).
+     * The options-screen note and GitHub card are cosmetic, so a Sodium whose settings UI changed shows neither instead of crashing.
+     * Both the list mixin and its invoker accessor are gated on the same result. SodiumUiShape checks exactly what that code touches
+     * (every referenced Sodium member, inherited abstract methods, and the locals captured by slot), so any Sodium version that keeps those works.
      */
     private static synchronized boolean isSodiumOptionListSupported() {
         if (sodiumOptionListSupported == null) {
-            sodiumOptionListSupported = hasVerifiedSodiumSettings() && checkSodiumOptionList();
-            if (!sodiumOptionListSupported) {
-                LOGGER.debug("Pure Metal: Sodium options note and card skipped, settings classes are not verified");
-            }
+            String refusal = ModPlatform.get().isModLoaded("sodium")
+                ? io.github.imcinq.puremetal.scale.SodiumUiShape.refusal(PureMetalMixinPlugin::readClassOrNull) : "Sodium is not loaded";
+            sodiumOptionListSupported = refusal == null;
+            if (refusal != null) LOGGER.info("Pure Metal: Sodium options note and card skipped: {}", refusal);
         }
         return sodiumOptionListSupported;
     }
 
-    /** Exact bytes protect the local-variable injection points across Sodium versions. */
-    private static boolean hasVerifiedSodiumSettings() {
-        return ModPlatform.get().isModLoaded("sodium")
-            && io.github.imcinq.puremetal.scale.SodiumSettingsFingerprint.matchesBytes(
-                path -> ModPlatform.get().readEntry("sodium", path, 2 * 1024 * 1024));
-    }
-
-    private static boolean checkSodiumOptionList() {
+    /** Full class bytes (code and local variable tables) without loading the class; JDK classes from the system loader; null when absent. */
+    private static ClassNode readClassOrNull(final String internalName) {
         try {
-            final ClassNode list = readClass("net/caffeinemc/mods/sodium/client/gui/widgets/OptionListWidget", org.objectweb.asm.ClassReader.SKIP_FRAMES);
-            final ClassNode parent = readClass("net/caffeinemc/mods/sodium/client/gui/widgets/AbstractParentWidget");
-            final ClassNode mod = readClass("net/caffeinemc/mods/sodium/client/config/structure/ModOptions");
-            return hasField(list, "entryHeight", "I")
-                && hasRenderAllPagesLocals(list)
-                && hasMethod(parent, "addRenderableChild", "(Lnet/minecraft/client/gui/components/events/GuiEventListener;)Lnet/minecraft/client/gui/components/events/GuiEventListener;")
-                && hasMethod(mod, "configId", "()Ljava/lang/String;");
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    /**
-     * The mixin captures renderAllPages locals by slot (5 = int offset, 7 = ModOptions) after the first
-     * addRenderableChild call; confirm the debug local table still says so, so a mismatch skips the note instead of failing the inject.
-     */
-    private static boolean hasRenderAllPagesLocals(final ClassNode list) {
-        final String listName = "net/caffeinemc/mods/sodium/client/gui/widgets/OptionListWidget";
-        final String modName = "Lnet/caffeinemc/mods/sodium/client/config/structure/ModOptions;";
-        for (final org.objectweb.asm.tree.MethodNode m : list.methods) {
-            if (!"renderAllPages".equals(m.name) || !"(Lnet/minecraft/client/gui/screens/Screen;III)I".equals(m.desc)) continue;
-            if (m.localVariables == null || m.instructions == null) return false;
-            final boolean offset = m.localVariables.stream().anyMatch(v -> v.index == 5 && "I".equals(v.desc));
-            final boolean mod = m.localVariables.stream().anyMatch(v -> v.index == 7 && modName.equals(v.desc));
-            final boolean page = m.localVariables.stream().anyMatch(v -> v.index == 12 && "Lnet/caffeinemc/mods/sodium/client/config/structure/Page;".equals(v.desc));
-            boolean add = false;
-            boolean section = false;
-            for (final org.objectweb.asm.tree.AbstractInsnNode insn : m.instructions) {
-                if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call
-                    && listName.equals(call.owner) && "addRenderableChild".equals(call.name)) {
-                    add = true;
-                }
-                if (insn instanceof org.objectweb.asm.tree.TypeInsnNode type && insn.getOpcode() == org.objectweb.asm.Opcodes.NEW
-                    && (listName + "$SectionInfo").equals(type.desc)) section = true;
+            return readClass(internalName, 0);
+        } catch (Throwable notHere) {
+            try (java.io.InputStream in = ClassLoader.getSystemClassLoader().getResourceAsStream(internalName + ".class")) {
+                if (in == null) return null;
+                final ClassNode node = new ClassNode();
+                new org.objectweb.asm.ClassReader(in).accept(node, 0);
+                return node;
+            } catch (Throwable missing) {
+                return null;
             }
-            return offset && mod && page && add && section;
         }
-        return false;
     }
 
     private static boolean hasField(final ClassNode node, final String name, final String desc) {
