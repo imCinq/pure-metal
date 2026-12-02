@@ -34,8 +34,10 @@ public final class TerrainMathStatus {
         return Lang.text("puremetal.terrainMath.standard", Lang.text(reasonKey));
     }
 
-    /** The settings note followed by the math status line. */
+    /** The settings note, followed by the math status line only while fast terrain is off (its reason is worth reading; "On" is the normal state and stays on F3). */
     public static Component noteWithStatus() {
-        return Component.empty().append(Lang.text("puremetal.options.note")).append(Component.literal("\n")).append(line());
+        Component status = line();
+        net.minecraft.network.chat.MutableComponent note = Component.empty().append(Lang.text("puremetal.options.note"));
+        return status.getString().equals(Lang.text("puremetal.terrainMath.fast").getString()) ? note : note.append(Component.literal("\n")).append(status);
     }
 }
