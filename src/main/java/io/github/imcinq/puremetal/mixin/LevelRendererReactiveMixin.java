@@ -10,7 +10,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** Clears world alpha after opaque geometry so subsequent translucent draws feed MetalFX's reactive mask. */
+/** Marks the solid pass, then clears world alpha after translucent terrain so particles, clouds and weather (not water) feed MetalFX's reactive mask. */
 @Mixin(LevelRenderer.class)
 public abstract class LevelRendererReactiveMixin {
     @Shadow
@@ -20,5 +20,11 @@ public abstract class LevelRendererReactiveMixin {
     @Inject(method = "executeSolid", at = @At("TAIL"), require = 0)
     private void puremetal$markOpaqueForTemporal(final CallbackInfo ci) {
         RenderScale.afterSolid(this.gameRenderer.mainRenderTarget());
+    }
+
+    @Inject(method = "executeClassicTransparency", at = @At(value = "INVOKE",
+        target = "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;executeTranslucentAfterTerrain(Lcom/mojang/renderpearl/api/commands/RenderPass;)V"), require = 0)
+    private void puremetal$markTranslucentTerrainForTemporal(final CallbackInfo ci) {
+        RenderScale.afterTranslucentTerrain(this.gameRenderer.mainRenderTarget());
     }
 }

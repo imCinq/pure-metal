@@ -354,7 +354,13 @@ public final class RenderScale {
     /** After solid geometry in the world pass: marks opaque pixels so later translucent draws feed the reactive mask. */
     public static void afterSolid(final RenderTarget main) {
         if (swapped && temporal) {
-            TemporalUpscaler.afterSolid(main.getColorTextureView());
+            TemporalUpscaler.afterSolid();
+        }
+    }
+
+    public static void afterTranslucentTerrain(final RenderTarget main) {
+        if (swapped && temporal) {
+            TemporalUpscaler.afterTranslucentTerrain(main.getColorTextureView());
         }
     }
 

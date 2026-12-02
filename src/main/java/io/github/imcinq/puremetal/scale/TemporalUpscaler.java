@@ -30,7 +30,7 @@ public final class TemporalUpscaler {
     private static final int MAX_PHASES = 32;
     private static final float FLIP_X = Boolean.getBoolean("puremetal.jitterFlipX") ? -1.0F : 1.0F;
     private static final float FLIP_Y = Boolean.getBoolean("puremetal.jitterFlipY") ? -1.0F : 1.0F;
-    private static final boolean REACTIVE_PROP = !"false".equalsIgnoreCase(System.getProperty("puremetal.temporalReactive", "false").trim());
+    private static final boolean REACTIVE_PROP = !"false".equalsIgnoreCase(System.getProperty("puremetal.temporalReactive", "true").trim());
     private static final float DEFAULT_REACTIVE_STRENGTH = 0.85F;
     private static final float REACTIVE_STRENGTH = parseReactiveStrength();
 
@@ -119,18 +119,31 @@ public final class TemporalUpscaler {
         return dh;
     }
 
-    /** After solid geometry in the world pass: clears world alpha so translucent draws record reactive coverage. */
-    public static void afterSolid(final @Nullable GpuTextureView color) {
+    /** After solid geometry in the world pass: the level hooks ran this frame. The alpha is cleared later, after translucent terrain. */
+    public static void afterSolid() {
         if (!active) {
             return;
         }
         reactiveHookRan = true;
         reactiveHookMisses = 0;
-        if (!reactiveEnabled() || color == null) {
+    }
+
+    /**
+     * After translucent terrain (water, glass, ice) and before particles, clouds, weather and the world border (classic transparency path):
+     * clears world alpha so only those later draws record reactive coverage. Large static translucent surfaces like water must keep
+     * temporal accumulation, or the jitter shows as shimmer at reduced Render Scale. Under OIT this hook does not run and the mask stays zero.
+     */
+    public static void afterTranslucentTerrain(final @Nullable GpuTextureView color) {
+        if (!active || !reactiveHookRan || !reactiveEnabled() || color == null) {
             return;
         }
         opaqueMarked = MetalUpscaler.temporalMarkOpaque(color);
+        if (opaqueMarked && !reactiveLogged) {
+            reactiveLogged = true;
+            LOGGER.info("Pure Metal: MetalFX Temporal reactive mask active (particles, clouds, weather; translucent terrain excluded)");
+        }
     }
+    private static boolean reactiveLogged;
 
     static void onPrewarm() {
         if (!DIAG) {
