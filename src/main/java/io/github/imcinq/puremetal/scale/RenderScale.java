@@ -404,6 +404,7 @@ public final class RenderScale {
             if (wasNativeAa) {
                 nativeAaFailedW = main.width;
                 nativeAaFailedH = main.height;
+                MetalUpscaler.recheckTemporalNativeAa();
                 dirty = true;
                 lastUsed = null;
             } else {

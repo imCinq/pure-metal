@@ -87,6 +87,14 @@ public final class MetalUpscaler {
         return temporalNativeAaSupported;
     }
 
+    /** Re-reads 1:1 support from native after a 1:1 attempt failed (MetalFX may refuse it only when the scaler is built). */
+    public static void recheckTemporalNativeAa() {
+        MetalDevice device = MetalDevice.current;
+        if (device != null && temporalDevice == device) {
+            temporalNativeAaSupported = MetalNative.temporalNativeAaSupported(device.handle());
+        }
+    }
+
     private static void refreshTemporalSupport(final MetalDevice device) {
         if (temporalDevice != device) {
             temporalDevice = device;
