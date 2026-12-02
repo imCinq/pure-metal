@@ -21,76 +21,120 @@ int main(void) {
 
         const uint64_t r60 = 16666667ULL;  // 60 Hz
         const uint64_t r120 = 8333333ULL;  // 120 Hz
-        pm_surface_set_pacing(&s, r60, 1, 0);
 
-        // 1. Before any anchor is recorded, present immediately (0).
-        assert(pacing_target_at(&s, 1, 100.0) == 0.0);
+        // 1. Unpaced (pacing=0) or unknown refresh (refreshNs=0) returns 0.0.
+        pm_surface_set_pacing(&s, 0, r60, r60, 1, 0);
+        assert(pacing_min_duration(&s) == 0.0);
+        pm_surface_set_pacing(&s, r60, r60, r60, 0, 0);
+        assert(pacing_min_duration(&s) == 0.0);
 
-        // 2. On-time 60 Hz cadence: frame 1 shown at t=100.000s, frame 2 submitted at t=100.002s -> target = 100 + 0.75 * interval.
-        uint64_t gen60 = pacing_current_gen(&s);
-        pacing_record_anchor(&s, gen60, 1, 100000000000ULL);
-        double t2 = pacing_target_at(&s, 2, 100.002);
-        require_near(t2, 100.0 + 0.75 * (r60 / 1e9), 1e-6, "frame 2 target");
-        // Queued frame 3 while frame 2 is still unshown -> target = 100 + 1.75 * interval.
-        double t3 = pacing_target_at(&s, 3, 100.004);
-        require_near(t3, 100.0 + 1.75 * (r60 / 1e9), 1e-6, "frame 3 target");
+        // 2. 60 Hz uncapped: (r60 - r60/2) (~8.333 ms).
+        pm_surface_set_pacing(&s, r60, r60, r60, 1, 0);
+        require_near(pacing_min_duration(&s), (double)(r60 - r60 / 2) / 1e9, 1e-6, "60 Hz uncapped min duration");
 
-        // 3. Late frame is never delayed (returns 0 -> present immediately).
-        assert(pacing_target_at(&s, 2, 100.015) == 0.0);
-        // Stale anchor (>0.25s old) never delays.
-        assert(pacing_target_at(&s, 2, 100.300) == 0.0);
-        // Sequence gap > 4 falls back to immediate present.
-        assert(pacing_target_at(&s, 6, 100.002) == 0.0);
+        // 3. 120 Hz uncapped: (r120 - r120/2) (~4.167 ms).
+        pm_surface_set_pacing(&s, r120, r120, r120, 1, 0);
+        require_near(pacing_min_duration(&s), (double)(r120 - r120 / 2) / 1e9, 1e-6, "120 Hz uncapped min duration");
 
-        // 4. Monotonic anchor: out-of-order older presented callback must NOT rewind anchorSeq/anchorNs.
-        pacing_record_anchor(&s, gen60, 5, 100066666668ULL);
-        pacing_record_anchor(&s, gen60, 4, 100050000000ULL); // delayed callback for frame 4
-        pthread_mutex_lock(&s.cfgLock);
-        assert(s.anchorSeq == 5 && s.anchorNs == 100066666668ULL);
-        pthread_mutex_unlock(&s.cfgLock);
+        // 4. 60 FPS on 120 Hz: ~12.500 ms, strictly inside (r120, 2 * r120).
+        const uint64_t pace60on120 = 2 * r120;
+        pm_surface_set_pacing(&s, r120, pace60on120, pace60on120, 1, 0);
+        double d60on120 = pacing_min_duration(&s);
+        require_near(d60on120, (double)(pace60on120 - r120 / 2) / 1e9, 1e-6, "60 FPS on 120 Hz");
+        assert(d60on120 > r120 / 1e9 && d60on120 < pace60on120 / 1e9);
 
-        // 5. Refresh rate change (60 Hz -> 120 Hz) resets stale anchor and rejects late callbacks from previous gen.
-        pm_surface_set_pacing(&s, r120, 1, 0);
-        uint64_t gen120 = pacing_current_gen(&s);
-        assert(gen120 != gen60);
-        pacing_record_anchor(&s, gen60, 6, 100070000000ULL); // late callback from 60 Hz display must be ignored
-        assert(pacing_target_at(&s, 7, 100.071) == 0.0);
-        pacing_record_anchor(&s, gen120, 6, 100075000000ULL);
-        double t7 = pacing_target_at(&s, 7, 100.076);
-        require_near(t7, 100.075 + 0.75 * (r120 / 1e9), 1e-6, "120Hz frame 7 target");
+        // 5. 30 FPS on 60 Hz: ~25.000 ms, strictly inside (r60, 2 * r60).
+        const uint64_t pace30on60 = 2 * r60;
+        pm_surface_set_pacing(&s, r60, pace30on60, pace30on60, 1, 0);
+        double d30on60 = pacing_min_duration(&s);
+        require_near(d30on60, (double)(pace30on60 - r60 / 2) / 1e9, 1e-6, "30 FPS on 60 Hz");
+        assert(d30on60 > r60 / 1e9 && d30on60 < pace30on60 / 1e9);
 
-        // 6. Toggling pacing off disables scheduled presents and resets anchor on re-enable.
-        pm_surface_set_pacing(&s, r120, 0, 0);
-        assert(pacing_target_at(&s, 7, 100.076) == 0.0);
-        pm_surface_set_pacing(&s, r120, 1, 0);
-        assert(pacing_target_at(&s, 7, 100.076) == 0.0);
+        // 6. 30 FPS on 120 Hz: ~29.167 ms, strictly inside (3 * r120, 4 * r120).
+        const uint64_t pace30on120 = 4 * r120;
+        pm_surface_set_pacing(&s, r120, pace30on120, pace30on120, 1, 0);
+        double d30on120 = pacing_min_duration(&s);
+        require_near(d30on120, (double)(pace30on120 - r120 / 2) / 1e9, 1e-6, "30 FPS on 120 Hz");
+        assert(d30on120 > 3.0 * (r120 / 1e9) && d30on120 < pace30on120 / 1e9);
 
-        // 7. Concurrent anchor writer + pacing_target reader: no torn (anchorSeq, anchorNs) pair ever observed.
-        uint64_t genConcurrent = pacing_current_gen(&s);
+        // 7. 40 FPS on 120 Hz: ~20.833 ms, strictly inside (2 * r120, 3 * r120).
+        const uint64_t pace40on120 = 3 * r120;
+        pm_surface_set_pacing(&s, r120, pace40on120, pace40on120, 1, 0);
+        double d40on120 = pacing_min_duration(&s);
+        require_near(d40on120, (double)(pace40on120 - r120 / 2) / 1e9, 1e-6, "40 FPS on 120 Hz");
+        assert(d40on120 > 2.0 * (r120 / 1e9) && d40on120 < pace40on120 / 1e9);
+
+        // 8. Clamping: pacingIntervalNs < refreshNs clamps up to refreshNs (~0.5 * refreshNs).
+        pm_surface_set_pacing(&s, r60, r120, r120, 1, 0);
+        require_near(pacing_min_duration(&s), (double)(r60 - r60 / 2) / 1e9, 1e-6, "clamped min duration");
+
+        // 9. Cap and refresh transitions update pacing_min_duration() immediately and reset lastShownNs on interval changes.
+        pm_surface_set_pacing(&s, r120, pace60on120, pace60on120, 1, 0);
+        atomic_store(&s.lastShownNs, 500000000000ULL);
+        pm_surface_set_pacing(&s, r120, pace30on120, pace30on120, 1, 0);
+        assert(atomic_load(&s.lastShownNs) == 0);
+        require_near(pacing_min_duration(&s), (double)(pace30on120 - r120 / 2) / 1e9, 1e-6, "120Hz 60->30");
+        pm_surface_set_pacing(&s, r120, pace60on120, pace60on120, 1, 0);
+        assert(atomic_load(&s.lastShownNs) == 0);
+        require_near(pacing_min_duration(&s), (double)(pace60on120 - r120 / 2) / 1e9, 1e-6, "120Hz 30->60");
+        atomic_store(&s.lastShownNs, 600000000000ULL);
+        pm_surface_set_pacing(&s, r60, pace30on60, pace30on60, 1, 0);
+        assert(atomic_load(&s.lastShownNs) == 0);
+        require_near(pacing_min_duration(&s), (double)(pace30on60 - r60 / 2) / 1e9, 1e-6, "120Hz->60Hz transition");
+        pm_surface_set_pacing(&s, r60, pace30on60, pace30on60, 0, 0);
+        assert(pacing_min_duration(&s) == 0.0);
+        pm_surface_set_pacing(&s, r60, pace30on60, pace30on60, 1, 0);
+        require_near(pacing_min_duration(&s), (double)(pace30on60 - r60 / 2) / 1e9, 1e-6, "re-enabled 30 on 60");
+
+        // 10. Hitch gap classification across caps, 1-refresh slips, and pause gaps (>= 250 ms).
+        assert(pacing_classify_gap(r60, r60, r60) == 0);
+        assert(pacing_classify_gap(2 * r60, r60, r60) == 1);
+        assert(pacing_classify_gap(2 * r120, r120, 2 * r120) == 0);
+        assert(pacing_classify_gap(3 * r120, r120, 2 * r120) == 1);
+        assert(pacing_classify_gap(2 * r60, r60, 2 * r60) == 0);
+        assert(pacing_classify_gap(3 * r60, r60, 2 * r60) == 1);
+        assert(pacing_classify_gap(4 * r120, r120, 4 * r120) == 0);
+        assert(pacing_classify_gap(5 * r120, r120, 4 * r120) == 1);
+        // 45 FPS on 60 Hz alternates 1R and 2R (expected = 2R); 3R is a hitch.
+        assert(pacing_classify_gap(r60, r60, 2 * r60) == 0);
+        assert(pacing_classify_gap(2 * r60, r60, 2 * r60) == 0);
+        assert(pacing_classify_gap(3 * r60, r60, 2 * r60) == 1);
+        // 10 FPS on 60 Hz (expected = 6R); 7R is a hitch.
+        assert(pacing_classify_gap(6 * r60, r60, 6 * r60) == 0);
+        assert(pacing_classify_gap(7 * r60, r60, 6 * r60) == 1);
+        // Pause gaps >= 250 ms are ignored (-1).
+        assert(pacing_classify_gap(250000000ULL, r60, r60) == -1);
+        assert(pacing_classify_gap(250000000ULL, r60, 2 * r60) == -1);
+        assert(pacing_classify_gap(250000000ULL, r120, 4 * r120) == -1);
+        assert(pacing_classify_gap(250000000ULL, r60, 6 * r60) == -1);
+
+        // 11. Concurrent pm_surface_set_pacing writer + pacing_min_duration reader under ASan.
         atomic_int stop = 0;
         PMSurface *sp = &s;
         atomic_int *stopPtr = &stop;
         dispatch_semaphore_t writerDone = dispatch_semaphore_create(0);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            for (uint64_t k = 10; k < 20000; k++) {
-                // Invariant: anchorNs == k * 10000000ULL (10ms per seq).
-                pacing_record_anchor(sp, genConcurrent, k, k * 10000000ULL);
+            const uint64_t rates[] = { r60, r120 };
+            const uint64_t paces60[] = { r60, 2 * r60, 3 * r60, 4 * r60 };
+            const uint64_t paces120[] = { r120, 2 * r120, 4 * r120 };
+            for (int i = 0; i < 20000; i++) {
+                uint64_t r = rates[i & 1];
+                uint64_t p = (i & 1) ? paces120[i % 3] : paces60[i % 4];
+                pm_surface_set_pacing(sp, r, p, p, (i % 7) != 0, 0);
             }
             atomic_store(stopPtr, 1);
             dispatch_semaphore_signal(writerDone);
         });
+        const double minValid = (double)(r120 - r120 / 2) / 1e9;
+        const double maxValid = (double)(4 * r60 - r60 / 2) / 1e9;
         while (!atomic_load(&stop)) {
-            pthread_mutex_lock(&s.cfgLock);
-            uint64_t aSeq = s.anchorSeq, aNs = s.anchorNs;
-            pthread_mutex_unlock(&s.cfgLock);
-            if (aSeq >= 10) {
-                assert(aNs == aSeq * 10000000ULL);
-            }
+            double d = pacing_min_duration(&s);
+            assert(d == 0.0 || (d >= minValid - 1e-9 && d <= maxValid + 1e-9));
         }
         dispatch_semaphore_wait(writerDone, DISPATCH_TIME_FOREVER);
 
         pthread_mutex_destroy(&s.cfgLock);
-        puts("PASS smooth frame pacing math, monotonicity, refresh switch reset, and atomic anchor");
+        puts("PASS smooth frame pacing minimum durations, cap/refresh transitions, hitch classifier, and concurrency");
     }
     return 0;
 }

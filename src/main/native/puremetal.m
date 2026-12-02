@@ -5432,19 +5432,18 @@ typedef struct PMSurface {
     // Dev stats, read and reset by pm_surface_take_stats: [0] skipped (a newer frame was ready), [1] dropped (no free
     // slot), [2] presented, [3] shown on screen, [4] submit-to-shown sum in us.
     // [5] GPU time of the present command buffers in us, [6] their count (pm_surface_take_present_gpu).
-    // [7] shown frames that followed the previous one by more than 1.5 refreshes (a refresh repeated a frame), [8] shown
-    // frames compared (both need the refresh rate from pm_surface_set_pacing).
+    // [7] shown frames that followed the previous one by more than expectedIntervalNs + refresh/2 (a refresh slipped),
+    // [8] shown frames compared (both need the refresh rate from pm_surface_set_pacing).
     atomic_uint_fast64_t stats[9];
     atomic_int statsEnabled;
-    // Smooth frame pacing (pm_surface_set_pacing): with vsync, each present is scheduled one refresh after the previous
-    // frame's, anchored to the last time macOS reported a frame on screen.
-    atomic_int pacing;                // option on and vsync on
-    _Atomic uint64_t refreshNs;       // display refresh interval, 0 if unknown
-    uint64_t anchorNs;                // presentedTime of the last frame shown, in ns of CACurrentMediaTime() (guarded by cfgLock)
-    uint64_t anchorSeq;               // that frame's present sequence number (guarded by cfgLock)
-    uint64_t pacingGen;               // incremented on refresh/pacing config changes so late callbacks are ignored (guarded by cfgLock)
-    _Atomic uint64_t lastShownNs;     // presentedTime of the previous shown frame, for stats[7..8]
-    uint64_t presentSeq;              // present dispatch queue only
+    // Smooth frame pacing (pm_surface_set_pacing): with vsync, each present specifies a minimum display duration of
+    // (pacingIntervalNs - refreshNs/2) for the preceding frame, so WindowServer holds it until the intended refresh multiple
+    // without extrapolating across queued frames or delaying late frames. expectedIntervalNs sets the hitch baseline.
+    atomic_int pacing;                  // option on and vsync on
+    _Atomic uint64_t refreshNs;         // display refresh interval, 0 if unknown
+    _Atomic uint64_t pacingIntervalNs;  // target interval for scheduled presents (multiple of refreshNs), >= refreshNs
+    _Atomic uint64_t expectedIntervalNs;// expected display interval under the active FPS limit, >= refreshNs
+    _Atomic uint64_t lastShownNs;       // presentedTime of the previous shown frame, for stats[7..8]
 } PMSurface;
 
 struct PMShownContext {
@@ -6926,7 +6925,10 @@ static void present_slot(PMSurface *s, int slot, uint64_t value) {
     if (s->slotVsync[slot]) {
         drop_waiting(s);
         // FIFO: wait for the screen (bounded, in case the window is hidden and nothing is ever shown).
-        draw_and_present(s, slot, pm_credits_acquire(&s->shown, 100000000L));
+        uint64_t pace = atomic_load(&s->pacingIntervalNs);
+        long creditTimeout = pace > 35000000ULL ? (long)(pace * 3) : 100000000L;
+        if (creditTimeout > 250000000L) creditTimeout = 250000000L;
+        draw_and_present(s, slot, pm_credits_acquire(&s->shown, creditTimeout));
         return;
     }
     if (PM_OBJ(id<MTLSharedEvent>, s->event).signaledValue > value) {
@@ -7014,45 +7016,31 @@ static void present_bind_hdr(PMSurface *s, int slot, id<MTLRenderCommandEncoder>
 
 // Presents `drawable` after `pcb`; finished(start, end, failure) runs when the GPU is done with it. Metal 4 orders the drawable with
 // queue waits and signals around the commit instead of a present call on the command buffer.
-// When the frame with this present sequence number should reach the screen (CACurrentMediaTime() seconds), or 0 for
-// as soon as possible: one refresh per frame after the last frame macOS reported on screen, a quarter refresh early so
-// the present lands on the intended refresh and not the one after. A frame that is already late goes out at once.
-static double pacing_target_at(PMSurface *s, uint64_t seq, double now) {
+// Minimum time (seconds) the previous frame stays on screen before the next frame is shown, or 0 when unpaced.
+// Uses (k - 0.5) * refresh (half a display refresh before the target multiple), maximizing margin from both refresh
+// (k - 1) and refresh k. WindowServer evaluates this against the previous drawable's actual presentedTime, so queued
+// frames cannot lock into a period-2 oscillation and late frames are never delayed.
+static double pacing_min_duration(PMSurface *s) {
     if (!atomic_load(&s->pacing)) return 0;
     uint64_t refresh = atomic_load(&s->refreshNs);
     if (!refresh) return 0;
-    pthread_mutex_lock(&s->cfgLock);
-    uint64_t anchorNs = s->anchorNs;
-    uint64_t anchorSeq = s->anchorSeq;
-    pthread_mutex_unlock(&s->cfgLock);
-    if (!anchorNs || seq <= anchorSeq || seq - anchorSeq > 4) return 0;
-    double anchor = anchorNs / 1e9, interval = refresh / 1e9;
-    if (now - anchor > 0.25) return 0;
-    double target = anchor + (double)(seq - anchorSeq) * interval - interval * 0.25;
-    return target > now + 0.0005 && target < now + 4 * interval ? target : 0;
+    uint64_t paceNs = atomic_load(&s->pacingIntervalNs);
+    if (paceNs < refresh) paceNs = refresh;
+    return (double)(paceNs - refresh / 2) / 1e9;
 }
 
-static double pacing_target(PMSurface *s, uint64_t seq) {
-    return pacing_target_at(s, seq, CACurrentMediaTime());
+// Classifies a gap between two displayed frames against expectedNs + half a display refresh.
+// Returns -1 when ignored (missing rate, zero delta, or pause/stalled gap), 1 for a hitch, 0 otherwise.
+static int pacing_classify_gap(uint64_t deltaNs, uint64_t refreshNs, uint64_t expectedNs) {
+    if (!refreshNs || !deltaNs) return -1;
+    uint64_t expected = expectedNs >= refreshNs ? expectedNs : refreshNs;
+    uint64_t maxGap = expected + 4 * refreshNs;
+    if (maxGap < 250000000ULL) maxGap = 250000000ULL;
+    if (deltaNs >= maxGap) return -1;
+    return deltaNs > expected + refreshNs / 2 ? 1 : 0;
 }
 
-static uint64_t pacing_current_gen(PMSurface *s) {
-    pthread_mutex_lock(&s->cfgLock);
-    uint64_t gen = s->pacingGen;
-    pthread_mutex_unlock(&s->cfgLock);
-    return gen;
-}
-
-static void pacing_record_anchor(PMSurface *s, uint64_t gen, uint64_t seq, uint64_t shownNs) {
-    pthread_mutex_lock(&s->cfgLock);
-    if (gen == s->pacingGen && seq > s->anchorSeq) {
-        s->anchorSeq = seq;
-        s->anchorNs = shownNs;
-    }
-    pthread_mutex_unlock(&s->cfgLock);
-}
-
-static void present_commit(PMSurface *s, id<MTLCommandBuffer> pcb, id<CAMetalDrawable> drawable, double presentAt,
+static void present_commit(PMSurface *s, id<MTLCommandBuffer> pcb, id<CAMetalDrawable> drawable, double minDuration,
                            void (^finished)(CFTimeInterval, CFTimeInterval, NSString *)) {
     PM_IF_M4(s->device) {
         id<MTL4CommandQueue> queue = PM_OBJ(id<MTL4CommandQueue>, s->device->m4PresentQueue);
@@ -7069,10 +7057,10 @@ static void present_commit(PMSurface *s, id<MTLCommandBuffer> pcb, id<CAMetalDra
         id<MTL4CommandBuffer> list[1] = { cb };
         [queue commit:list count:1 options:options];
         [queue signalDrawable:drawable];
-        if (presentAt > 0) [drawable presentAtTime:presentAt]; else [drawable present];
+        if (minDuration > 0) [drawable presentAfterMinimumDuration:minDuration]; else [drawable present];
         return;
     }
-    if (presentAt > 0) [pcb presentDrawable:drawable atTime:presentAt]; else [pcb presentDrawable:drawable];
+    if (minDuration > 0) [pcb presentDrawable:drawable afterMinimumDuration:minDuration]; else [pcb presentDrawable:drawable];
     [pcb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         @autoreleasepool {
             finished(done.GPUStartTime, done.GPUEndTime,
@@ -7139,9 +7127,7 @@ static void draw_and_present(PMSurface *s, int slot, PMPresentLease lease) {
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [e endEncoding];
         double submitted = s->slotTime[slot];
-        uint64_t seq = ++s->presentSeq;
-        uint64_t pGen = pacing_current_gen(s);
-        double presentAt = pacing_target(s, seq);
+        double minDuration = pacing_min_duration(s);
         PMShownContext *shownContext = s->shownContext;
         if (shownContext) atomic_fetch_add(&shownContext->refs, 1);
         atomic_fetch_add(&s->onScreenPending, 1);
@@ -7158,12 +7144,14 @@ static void draw_and_present(PMSurface *s, int slot, PMPresentLease lease) {
                 trace_ev(9, (int64_t)pm_sec_ns(done.presentedTime), 0, 0);
                 if (done.presentedTime > 0) {
                     uint64_t shownNs = (uint64_t)(done.presentedTime * 1e9);
-                    pacing_record_anchor(s, pGen, seq, shownNs);
                     uint64_t previous = atomic_exchange(&s->lastShownNs, shownNs);
-                    uint64_t refresh = atomic_load(&s->refreshNs);
-                    if (atomic_load(&s->statsEnabled) && refresh && previous && shownNs > previous && shownNs - previous < 250000000ULL) {
-                        atomic_fetch_add(&s->stats[8], 1);
-                        if (shownNs - previous > refresh + refresh / 2) atomic_fetch_add(&s->stats[7], 1);
+                    if (atomic_load(&s->statsEnabled) && previous && shownNs > previous) {
+                        int hitch = pacing_classify_gap(shownNs - previous, atomic_load(&s->refreshNs),
+                                                        atomic_load(&s->expectedIntervalNs));
+                        if (hitch >= 0) {
+                            atomic_fetch_add(&s->stats[8], 1);
+                            if (hitch > 0) atomic_fetch_add(&s->stats[7], 1);
+                        }
                     }
                 }
                 if (done.presentedTime > 0 && atomic_load(&s->statsEnabled)) {
@@ -7185,7 +7173,7 @@ static void draw_and_present(PMSurface *s, int slot, PMPresentLease lease) {
         s->lastPresent = CACurrentMediaTime();
         atomic_fetch_add(&s->presentsPending, 1);
         atomic_fetch_add(&s->device->handlers, 1);
-        present_commit(s, pcb, drawable, presentAt, ^(CFTimeInterval start, CFTimeInterval end, NSString *failure) {
+        present_commit(s, pcb, drawable, minDuration, ^(CFTimeInterval start, CFTimeInterval end, NSString *failure) {
             // Read before s can be freed: the surface's destroy waits on presentsPending, which drops below.
             PMDevice *dev = s->device;
             trace_ev(6, slot, (int64_t)pm_sec_ns(start), (int64_t)pm_sec_ns(end));
@@ -7343,29 +7331,36 @@ PM_EXPORT void pm_surface_take_stats(PMSurface *s, uint64_t *out) {
     out[6] = atomic_exchange(&s->stats[8], 0);
 }
 
-// Display refresh interval (0 if unknown), whether presents are paced (the option is on and vsync is on) and what vsync
-// off does (see PMSurface.allowTearing).
-PM_EXPORT void pm_surface_set_pacing(PMSurface *s, uint64_t refreshNs, int pacing, int allowTearing) {
+// Display refresh interval (0 if unknown), target pacing interval and expected display interval under the active FPS limit
+// (both >= refreshNs when refreshNs > 0), whether presents are paced (option on and vsync on), and what vsync off does
+// (see PMSurface.allowTearing).
+PM_EXPORT void pm_surface_set_pacing(PMSurface *s, uint64_t refreshNs, uint64_t pacingIntervalNs,
+                                     uint64_t expectedIntervalNs, int pacing, int allowTearing) {
+    if (!refreshNs) {
+        pacingIntervalNs = 0;
+        expectedIntervalNs = 0;
+    } else {
+        if (pacingIntervalNs < refreshNs) pacingIntervalNs = refreshNs;
+        if (expectedIntervalNs < refreshNs) expectedIntervalNs = refreshNs;
+    }
     int wantPacing = pacing && refreshNs ? 1 : 0;
     uint64_t prevRefresh = atomic_exchange(&s->refreshNs, refreshNs);
-    int prevPacing = atomic_exchange(&s->pacing, wantPacing);
+    atomic_store(&s->pacingIntervalNs, pacingIntervalNs);
+    uint64_t prevExpected = atomic_exchange(&s->expectedIntervalNs, expectedIntervalNs);
+    atomic_store(&s->pacing, wantPacing);
     s->allowTearing = allowTearing;
-    // The refresh rate arrives after the first configure and changes when the window moves to another display; High
-    // Refresh Boost can be toggled at any time.
+    // The refresh rate and FPS limit arrive after the first configure and change on display switches, Battery Saver
+    // transitions, or Max FPS changes; High Refresh Boost can be toggled at any time.
     int displaySync = surface_display_sync(s);
     pthread_mutex_lock(&s->cfgLock);
-    if (prevRefresh != refreshNs || prevPacing != wantPacing) {
-        // Drop any anchor captured under a different refresh rate or before pacing turned on,
-        // and advance pacingGen so in-flight callbacks from the previous configuration are ignored.
-        s->pacingGen++;
-        s->anchorNs = 0;
-        s->anchorSeq = 0;
-    }
     if (s->cfgWidth > 0 && s->cfgDisplaySync != displaySync) {
         s->cfgDisplaySync = displaySync;
         s->cfgPending = 1;
     }
     pthread_mutex_unlock(&s->cfgLock);
+    if (prevRefresh != refreshNs || prevExpected != expectedIntervalNs) {
+        atomic_store(&s->lastShownNs, 0);
+    }
 }
 
 // What the layer was last asked to do: 1 waits for the display refresh, 0 shows each frame as soon as it is ready.

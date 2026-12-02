@@ -196,7 +196,7 @@ public final class MetalNative {
 
         H_surfaceCreate = fn("pm_surface_create", false, L, L, L, I);
         H_surfaceConfigure = fn("pm_surface_configure", false, null, L, I, I, I, I);
-        H_surfaceSetPacing = fn("pm_surface_set_pacing", false, null, L, L, I, I);
+        H_surfaceSetPacing = fn("pm_surface_set_pacing", false, null, L, L, L, L, I, I);
         H_surfaceDisplaySync = fn("pm_surface_display_sync", false, I, L);
         H_surfaceSetHdr = fn("pm_surface_set_hdr", false, null, L, I);
         H_surfaceSetHdrBoost = fn("pm_surface_set_hdr_boost", false, null, L, F);
@@ -702,9 +702,10 @@ public final class MetalNative {
         }
     }
 
-    static void surfaceSetPacing(final long a0, final long a1, final int a2, final int a3) {
+    static void surfaceSetPacing(final long surface, final long refreshNs, final long pacingIntervalNs,
+                                 final long expectedIntervalNs, final int pacing, final int allowTearing) {
         try {
-            H_surfaceSetPacing.invokeExact(a0, a1, a2, a3);
+            H_surfaceSetPacing.invokeExact(surface, refreshNs, pacingIntervalNs, expectedIntervalNs, pacing, allowTearing);
         } catch (Throwable t) {
             throw rethrow(t);
         }

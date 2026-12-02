@@ -89,7 +89,7 @@ public final class Bench {
     public static long gpuFrames;
     /** GPU time and count of the present command buffers (separate queue, completes asynchronously). */
     public static long presentGpuNs, presentGpuCount;
-    /** Shown frames that followed the previous one by more than 1.5 refreshes, out of shown frames compared (MetalSurface). */
+    /** Shown frames that followed the previous one by more than the expected capped/refresh interval + half a refresh, out of shown frames compared (MetalSurface). */
     public static long hitches, shownCompared;
     public static long uploadGpuNs, uploadGpuCommands;
     public static long submits;

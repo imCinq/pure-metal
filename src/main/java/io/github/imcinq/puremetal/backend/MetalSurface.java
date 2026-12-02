@@ -90,6 +90,8 @@ final class MetalSurface implements GpuSurfaceBackend {
         }
         if (io.github.imcinq.puremetal.perf.FramePacing.update(this.configuredVsync)) {
             MetalNative.surfaceSetPacing(this.surface, io.github.imcinq.puremetal.perf.FramePacing.refreshNs(),
+                io.github.imcinq.puremetal.perf.FramePacing.pacingIntervalNs(),
+                io.github.imcinq.puremetal.perf.FramePacing.expectedIntervalNs(),
                 io.github.imcinq.puremetal.perf.FramePacing.pacing(), io.github.imcinq.puremetal.perf.FramePacing.allowTearing());
         }
         io.github.imcinq.puremetal.perf.HdrHighlights.beginFrame();
