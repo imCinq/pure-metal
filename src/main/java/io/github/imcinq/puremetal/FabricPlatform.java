@@ -57,6 +57,28 @@ public final class FabricPlatform implements ModPlatform {
     }
 
     @Override
+    public Optional<List<String>> classEntries(final String modId, final int maxEntries) {
+        Optional<ModContainer> container = FabricLoader.getInstance().getModContainer(modId);
+        if (container.isEmpty()) return Optional.empty();
+        java.util.ArrayList<String> out = new java.util.ArrayList<>();
+        try {
+            for (Path root : container.get().getRootPaths()) {
+                try (var walk = Files.walk(root)) {
+                    for (Path path : (Iterable<Path>) walk::iterator) {
+                        String name = root.relativize(path).toString().replace('\\', '/');
+                        if (!name.endsWith(".class") || !Files.isRegularFile(path)) continue;
+                        if (out.size() >= maxEntries) return Optional.empty();
+                        out.add(name);
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException unavailable) {
+            return Optional.empty();
+        }
+        return Optional.of(out);
+    }
+
+    @Override
     public Optional<ModMeta> findUniqueModForClass(final String classEntry, final Set<String> ignoreModIds) {
         ModMeta unique = null;
         for (ModContainer container : FabricLoader.getInstance().getAllMods()) {

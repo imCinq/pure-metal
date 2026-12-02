@@ -7,12 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.util.HexFormat;
 import java.util.Locale;
-import java.util.Map;
-import java.util.Optional;
-import java.util.function.Function;
 import io.github.imcinq.puremetal.ModPlatform;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -20,15 +15,6 @@ import org.slf4j.LoggerFactory;
 /** Compatibility with DH 3.3.x for Minecraft 26.3 (tested on 3.3.4). On by default; -Dpuremetal.experimentalDistantHorizons=false turns it off. */
 public final class DistantHorizonsExperiment {
     public static final String PROPERTY = "puremetal.experimentalDistantHorizons";
-    // Fingerprints of the official 26.3 release's classes that govern this adapter.
-    // Check the class contents, not the ZIP bytes or the mod's filesystem origin.
-    private static final Map<String, String> DH_CLASSES = Map.of(
-            "com/seibel/distanthorizons/api/enums/config/EDhApiRenderingApi.class", "282d54510acb37c249437b5fea65a8929e92d911c666691f99a0a7fd8209b303",
-            "com/seibel/distanthorizons/common/render/blaze/BlazeDhRenderApiDefinition.class", "5ab0f3a9a0de82e27c181676e93c85f4b998d7fe07d8acb39be4c44640260c06",
-            "com/seibel/distanthorizons/common/wrappers/DependencySetup.class", "66e5ee35784e7c802015a9f0949fb585387d4a4d046f0de2787ef9cc4da0199d",
-            "com/seibel/distanthorizons/common/wrappers/VersionConstants.class", "6131c47d6f17250e99c9d9e354312ab9f20257660279e516639c366d4fe5b0c6",
-            "com/seibel/distanthorizons/common/wrappers/minecraft/MinecraftRenderWrapper.class", "9c10b82bcf5d939e9b67692097ba5ef9813e62ed23a259cbf1d468a9b30b98c4",
-            "com/seibel/distanthorizons/fabric/mixins/client/MixinLightTexture.class", "5717a3c5cc3a5cbffa5ef76cedd36c3c532801f4852db3021dc78b1b1e6dc76e");
     private static final String TESTED_VERSION = "3.3.4";
     private static final Logger LOGGER = LoggerFactory.getLogger("Pure Metal");
     private static final int MAX_CLASS_BYTES = 2 * 1024 * 1024;
@@ -58,9 +44,8 @@ public final class DistantHorizonsExperiment {
         ACTIVE("DH: on"),
         ACTIVE_UNTESTED("DH: on (untested version)"),
         IRIS("DH: off (Iris)"),
-        VERSION("DH: off (version)"),
         LOADER("DH: off (Fabric only)"),
-        MODIFIED("DH: off (modified build)"),
+        MODIFIED("DH: off (unsupported build)"),
         ENGINE("DH: off (engine setting)"),
         CONFIG_UNREADABLE("DH: off (config unreadable)"),
         ERROR("DH: off (preflight error)");
@@ -112,12 +97,12 @@ public final class DistantHorizonsExperiment {
                 return Status.IRIS;
             }
             String version = mod.get().version();
-            if (!isSupportedLine(version)) {
-                LOGGER.warn("Pure Metal: Distant Horizons {} found, Pure Metal's DH support needs 3.3.x (tested on {}); the game uses its normal graphics backend instead of Metal.", version, TESTED_VERSION);
-                return Status.VERSION;
-            }
-            if (!hasVerifiedClassesBytes(path -> platform.readEntry("distanthorizons", path, MAX_CLASS_BYTES))) {
-                LOGGER.warn("Pure Metal: this Distant Horizons {} build is modified or unofficial or changed its key classes (they differ from the official 3.3.4 release); the game uses its normal graphics backend instead of Metal.", version);
+            // Any DH version: its classes must keep what Pure Metal relies on (see DistantHorizonsShape), not match a pinned release.
+            var classes = platform.classEntries("distanthorizons", 60_000);
+            String refusal = classes.isEmpty() ? "its classes could not be listed"
+                : DistantHorizonsShape.refusal(classes.get(), entry -> platform.readEntry("distanthorizons", entry, MAX_CLASS_BYTES).orElse(null));
+            if (refusal != null) {
+                LOGGER.warn("Pure Metal: Distant Horizons {} cannot run on Metal ({}); the game uses its normal graphics backend instead of Metal.", version, refusal);
                 return Status.MODIFIED;
             }
             EngineCheck engine = checkEngine(platform.configDir().resolve("DistantHorizons.toml"));
@@ -131,7 +116,7 @@ public final class DistantHorizonsExperiment {
                 return Status.CONFIG_UNREADABLE;
             }
             if (!TESTED_VERSION.equals(version)) {
-                LOGGER.warn("Pure Metal: Distant Horizons {} found; its key classes match the official {} release but the tested version is {}, so its behavior with Pure Metal is untested. The DH path is on.", version, TESTED_VERSION, TESTED_VERSION);
+                LOGGER.warn("Pure Metal: Distant Horizons {} found; it keeps everything Pure Metal's DH support relies on, but the tested version is {}. The DH path is on.", version, TESTED_VERSION);
                 return Status.ACTIVE_UNTESTED;
             }
             LOGGER.info("Pure Metal: Distant Horizons path is on (DH 3.3.4 is the tested version). If Metal is selected, DH sees the Vulkan API label while rendering through Metal.");
@@ -140,46 +125,6 @@ public final class DistantHorizonsExperiment {
             LOGGER.warn("Pure Metal: DH preflight failed; using the normal backend fallback ({})", error.getClass().getSimpleName());
             return Status.ERROR;
         }
-    }
-
-    /** True for 3.3.N with an optional -suffix or +suffix (3.3.4, 3.3.5-b); bare 3.3, 3.3.garbage, 3.4, 4.0 and odd text are false. */
-    static boolean isSupportedLine(String version) {
-        return version != null && version.matches("3\\.3\\.\\d+(?:[-+][0-9A-Za-z][0-9A-Za-z.+-]*)?");
-    }
-
-    static boolean hasVerifiedClasses(Function<String, Optional<Path>> findPath) throws Exception {
-        for (var entry : DH_CLASSES.entrySet()) {
-            Optional<Path> path = findPath.apply(entry.getKey());
-            if (path.isEmpty() || !Files.isRegularFile(path.get()) || !entry.getValue().equals(sha256(path.get()))) return false;
-        }
-        return true;
-    }
-
-    static boolean hasVerifiedClassesBytes(Function<String, Optional<byte[]>> readEntry) throws Exception {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        for (var entry : DH_CLASSES.entrySet()) {
-            Optional<byte[]> bytes = readEntry.apply(entry.getKey());
-            if (bytes.isEmpty() || bytes.get().length > MAX_CLASS_BYTES) return false;
-            digest.reset();
-            if (!entry.getValue().equals(HexFormat.of().formatHex(digest.digest(bytes.get())))) return false;
-        }
-        return true;
-    }
-
-    /** Null for a class file above 2 MiB; the limit is enforced while reading, not by an earlier size check. */
-    private static String sha256(Path path) throws Exception {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        long total = 0;
-        try (InputStream in = Files.newInputStream(path)) {
-            byte[] buffer = new byte[16384];
-            int count;
-            while ((count = in.read(buffer)) != -1) {
-                total += count;
-                if (total > MAX_CLASS_BYTES) return null;
-                digest.update(buffer, 0, count);
-            }
-        }
-        return HexFormat.of().formatHex(digest.digest());
     }
 
     /** DH 3.3.4 defaults AUTO to Blaze3D on 26.3. Reject unrecognized or conflicting values. */

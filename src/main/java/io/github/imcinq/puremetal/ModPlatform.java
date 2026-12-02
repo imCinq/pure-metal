@@ -31,6 +31,11 @@ public interface ModPlatform {
 
     Optional<ModMeta> mod(String modId);
 
+    /** Every class file entry ("a/b/C.class") in a mod's jar or roots, at most {@code maxEntries}; empty when unknown or over the limit. */
+    default Optional<List<String>> classEntries(String modId, int maxEntries) {
+        return Optional.empty();
+    }
+
     /** Reads up to {@code maxBytes} of an entry inside a mod's jar or root, or empty if missing or larger than {@code maxBytes}. */
     Optional<byte[]> readEntry(String modId, String entry, int maxBytes);
 

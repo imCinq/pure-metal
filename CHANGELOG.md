@@ -8,6 +8,8 @@
 **Improvements**
 - Auto Render Scale no longer hitches when it changes scale with MetalFX Temporal: the upscaler is kept and resized in place instead of being rebuilt, so the image stays steady and temporal history is not lost.
 - MetalFX Temporal now ghosts less behind rain, snow, particles and clouds (water and glass stay steady).
+- Works with future Sodium versions: Fast Terrain, the distant-terrain texture repeat, the RGSS speedup and the settings note now check only the parts of Sodium they use, instead of needing an exact known build. They turn off only if Sodium changes those parts.
+- Works with future Distant Horizons versions: any official DH build that keeps what Pure Metal relies on runs on Metal (F3 shows "untested version" for builds other than 3.3.4), instead of only builds matching 3.3.4.
 - Smooth Frame Pacing now works with FPS caps below the display's refresh rate, pacing frames evenly at the cap instead of only at full refresh.
 
 ## 0.6.1

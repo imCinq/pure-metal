@@ -32,19 +32,12 @@ public final class TestDistantHorizonsExperiment {
             }
             if (DistantHorizonsExperiment.Status.OFF.note() != null || DistantHorizonsExperiment.Status.NOT_INSTALLED.note() != null)
                 throw new AssertionError("F3 must stay silent when the flag is off or DH is absent");
-            if (args.length > 0) {
-                try (var archive = FileSystems.newFileSystem(Path.of(args[0]))) {
-                    if (!DistantHorizonsExperiment.hasVerifiedClasses(name -> {
-                        Path path = archive.getPath("/" + name);
-                        return Files.exists(path) ? java.util.Optional.of(path) : java.util.Optional.empty();
-                    })) throw new AssertionError("DH release classes do not match");
-                }
-            }
+            // DH class checks: tools/TestDistantHorizonsShape.java.
         } finally {
             Files.deleteIfExists(config);
             Files.deleteIfExists(dir);
         }
-        System.out.println("PASS: DH preflight engine states, F3 notes and release classes");
+        System.out.println("PASS: DH preflight engine states and F3 notes");
     }
 
     private static void check(DistantHorizonsExperiment.EngineState expected, String value, Path config, String text) throws Exception {
