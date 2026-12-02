@@ -323,6 +323,22 @@ public final class TestCanonicalTerrain {
         }, false));
         cases.add(new Case("cutout comparison < -> <=", false, (s, f) -> s.edit(f.fsh(), "color.a < ALPHA_CUTOUT", "color.a <= ALPHA_CUTOUT"), true));
         cases.add(new Case("cutout threshold used with another variable", false, (s, f) -> s.edit(f.fsh(), "color.a < ALPHA_CUTOUT", "color.r < ALPHA_CUTOUT"), true));
+        // Independent review cases: qualifiers, execution modes and control flow that do not change any arithmetic must still be refused.
+        cases.add(new Case("invariant gl_Position added (vertex)", false, (s, f) -> s.map(f.vsh(), t -> t.replace("void main() {", "invariant gl_Position;\n\nvoid main() {")), false));
+        cases.add(new Case("flat qualifier added to a vec4 output (vertex)", false, (s, f) -> s.map(f.vsh(), t -> {
+            String r = t.replaceFirst("(?m)^(layout\\(location = \\d+\\) )?out vec4 ", "$1flat out vec4 ");
+            if (r.equals(t)) throw new AssertionError("no vec4 output in " + f.vsh());
+            return r;
+        }), false));
+        cases.add(new Case("noperspective qualifier added to a vec2 output (vertex)", false, (s, f) -> s.map(f.vsh(), t -> {
+            String r = t.replaceFirst("(?m)^(layout\\(location = \\d+\\) )?out vec2 ", "$1noperspective out vec2 ");
+            if (r.equals(t)) throw new AssertionError("no vec2 output in " + f.vsh());
+            return r;
+        }), false));
+        cases.add(new Case("early_fragment_tests execution mode added", false, (s, f) -> s.map(f.fsh(), t -> t.replace("void main() {", "layout(early_fragment_tests) in;\n\nvoid main() {")), false));
+        cases.add(new Case("never-taken discard added (fragment)", false, (s, f) -> s.map(f.fsh(), t -> t.replace("void main() {", "void main() {\n    if (gl_FragCoord.x < -1.0) { discard; }")), false));
+        cases.add(new Case("empty loop added (vertex)", false, (s, f) -> s.map(f.vsh(), t -> t.replace("void main() {", "void main() {\n    for (int pmI = 0; pmI < 0; pmI++) { }")), false));
+        cases.add(new Case("dead local read from gl_Position, an output (kept, so refused)", false, (s, f) -> s.map(f.vsh(), t -> t.replace("void main() {", "void main() {\n    vec4 pmIn = gl_Position;")), false));
         return cases;
     }
 
