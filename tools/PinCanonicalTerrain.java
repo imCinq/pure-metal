@@ -103,18 +103,26 @@ public final class PinCanonicalTerrain {
         }
     }
 
+    private static final java.util.concurrent.ExecutorService POOL = java.util.concurrent.Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors(), r -> {
+        Thread t = new Thread(r);
+        t.setDaemon(true);
+        return t;
+    });
+
     @SuppressWarnings("unchecked")
     private static void collect(final Map<String, TreeSet<String>[]> table, final Family family, final ZipFile minecraft, final ZipFile sodium,
         final Map<String, String> oit, final String label) throws Exception {
+        // lookups are shared by the worker threads: cache the include texts
+        java.util.concurrent.ConcurrentHashMap<String, java.util.Optional<String>> cache = new java.util.concurrent.ConcurrentHashMap<>();
         ZipFile owner = family.sodium() ? sodium : minecraft;
-        java.util.function.Function<String, String> lookup = id -> {
+        java.util.function.Function<String, String> lookup = id -> cache.computeIfAbsent(id, key -> {
             try {
                 String[] parts = id.split(":", 2);
-                return read(parts[0].equals("sodium") ? sodium : minecraft, parts[0] + "/shaders/include/" + parts[1]);
+                return java.util.Optional.ofNullable(read(parts[0].equals("sodium") ? sodium : minecraft, parts[0] + "/shaders/include/" + parts[1]));
             } catch (IOException e) {
                 throw new IllegalStateException(e);
             }
-        };
+        }).orElse(null);
         TreeSet<String>[] sets = table.computeIfAbsent(family.id(), id -> new TreeSet[] {new TreeSet<String>(), new TreeSet<String>()});
         for (int stage = 0; stage < 2; stage++) {
             boolean fragment = stage == 1;
@@ -133,9 +141,8 @@ public final class PinCanonicalTerrain {
             if (mentions(all, "ALPHA_CUTOUT")) {
                 alphas.addAll(List.of(family.alphas()));
             }
-            // Text -> representative define set; one compile per distinct preprocessed text.
-            Map<String, Object[]> texts = new LinkedHashMap<>();
-            long combos = 0;
+            // Every combination in a fixed order; each shaderc call makes its own compiler and options, so the calls run in parallel on all cores.
+            List<Object[]> combinations = new ArrayList<>();
             for (int f = 0; f < 1 << flags.size(); f++) {
                 java.util.Set<String> flagSet = new TreeSet<>();
                 for (int b = 0; b < flags.size(); b++) {
@@ -154,29 +161,47 @@ public final class PinCanonicalTerrain {
                                 values.put(keys.get(b), oit.get(keys.get(b)));
                             }
                         }
-                        combos++;
-                        try {
-                            String text = CanonicalProgram.preprocess(main, family.id(), fragment, values, flagSet, CanonicalTerrainPins.TABLE_MACROS,
-                                CanonicalProgram.fromText(lookup));
-                            texts.putIfAbsent(text, new Object[] {values, flagSet});
-                        } catch (IllegalStateException doesNotPreprocess) {
-                            // an impossible combination (for example an include only the OIT variants have): nothing to accept
-                        }
+                        combinations.add(new Object[] {values, flagSet});
                     }
                 }
             }
-            int hashed = 0;
+            long combos = combinations.size();
+            List<java.util.concurrent.Future<String>> preprocessed = new ArrayList<>();
+            for (Object[] combination : combinations) {
+                preprocessed.add(POOL.submit(() -> {
+                    try {
+                        return CanonicalProgram.preprocess(main, family.id(), fragment, (Map<String, String>) combination[0], (java.util.Set<String>) combination[1],
+                            CanonicalTerrainPins.TABLE_MACROS, CanonicalProgram.fromText(lookup));
+                    } catch (IllegalStateException doesNotPreprocess) {
+                        return null; // an impossible combination (for example an include only the OIT variants have): nothing to accept
+                    }
+                }));
+            }
+            // Text -> representative define set (the first combination in order); one compile per distinct preprocessed text.
+            Map<String, Object[]> texts = new LinkedHashMap<>();
+            for (int i = 0; i < combinations.size(); i++) {
+                String text = preprocessed.get(i).get();
+                if (text != null) {
+                    texts.putIfAbsent(text, combinations.get(i));
+                }
+            }
+            List<java.util.concurrent.Future<String>> compiled = new ArrayList<>();
             for (Object[] representative : texts.values()) {
-                @SuppressWarnings("unchecked")
-                Map<String, String> values = (Map<String, String>) representative[0];
-                @SuppressWarnings("unchecked")
-                java.util.Set<String> flagSet = (java.util.Set<String>) representative[1];
-                try {
-                    sets[stage].add(CanonicalProgram.canonicalHash(main, family.id(), fragment, values, flagSet, CanonicalTerrainPins.TABLE_MACROS,
-                        CanonicalProgram.fromText(lookup)));
+                compiled.add(POOL.submit(() -> {
+                    try {
+                        return CanonicalProgram.canonicalHash(main, family.id(), fragment, (Map<String, String>) representative[0], (java.util.Set<String>) representative[1],
+                            CanonicalTerrainPins.TABLE_MACROS, CanonicalProgram.fromText(lookup));
+                    } catch (IllegalStateException doesNotCompile) {
+                        return null; // preprocesses but is not a valid program (for example a define combination the stock pipelines never set)
+                    }
+                }));
+            }
+            int hashed = 0;
+            for (var hash : compiled) {
+                String value = hash.get();
+                if (value != null) {
+                    sets[stage].add(value);
                     hashed++;
-                } catch (IllegalStateException doesNotCompile) {
-                    // preprocesses but is not a valid program (for example a variant that needs a define combination the stock pipelines never set)
                 }
             }
             System.err.println(label + " " + family.id() + (fragment ? " fragment" : " vertex") + ": " + combos + " define combinations (" + flags.size()
