@@ -34,25 +34,50 @@ public final class RenderScale {
     /** The frame began temporal (the world was jittered), whatever became of it since. */
     private static boolean temporalBegun;
     private static volatile ScaleConfig.@Nullable Upscaler lastUsed;
+    private static volatile boolean lastUsedNativeAa;
     /** Where the hand's depth went this frame (a post effect gives it its own target), or null. */
     private static @Nullable RenderTarget handTarget;
     private static boolean temporalKeptWarm;
     private static boolean temporalPrewarmBlocked;
+    /** Screen dimensions where 1:1 Native AA failed to run; suppresses retries until resize/upscaler/world change. */
+    private static int nativeAaFailedW;
+    private static int nativeAaFailedH;
 
     private RenderScale() {
     }
 
-    /** Render scale applies: below 100% and Minecraft is rendering through Pure Metal. */
+    /** Render scale applies: below 100%, or 100% with MetalFX Temporal 1:1 anti-aliasing, on Pure Metal. */
     public static boolean enabled() {
-        return ScaleConfig.scale() < ScaleConfig.MAX_SCALE && MetalUpscaler.active();
+        return MetalUpscaler.active() && (ScaleConfig.scale() < ScaleConfig.MAX_SCALE || ScaleConfig.nativeAaActive());
+    }
+
+    private static boolean enabled(final RenderTarget main) {
+        if (!MetalUpscaler.active()) {
+            return false;
+        }
+        if (ScaleConfig.scale() < ScaleConfig.MAX_SCALE) {
+            return true;
+        }
+        return ScaleConfig.nativeAaActive()
+            && temporalDepthSupported(main)
+            && !(nativeAaFailedW == main.width && nativeAaFailedH == main.height);
     }
 
     public static int scaled(final int size) {
-        return enabled() ? Math.max(1, Math.round(size * ScaleConfig.worldFraction(ScaleConfig.scale()))) : size;
+        if (!MetalUpscaler.active() || ScaleConfig.scale() >= ScaleConfig.MAX_SCALE) {
+            return size;
+        }
+        return Math.max(1, Math.round(size * ScaleConfig.worldFraction(ScaleConfig.scale())));
     }
 
     static void markDirty() {
         dirty = true;
+    }
+
+    static void resetNativeAaFallback() {
+        nativeAaFailedW = 0;
+        nativeAaFailedH = 0;
+        temporalPrewarmBlocked = false;
     }
 
     /** The scale changed since the last call: the world-sized targets need resizing. */
@@ -69,6 +94,8 @@ public final class RenderScale {
      */
     public static void beforeResize(final RenderTarget main) {
         temporalPrewarmBlocked = false;
+        nativeAaFailedW = 0;
+        nativeAaFailedH = 0;
         if (swapped && world != null) {
             ((TargetSwap)main).puremetal$swapWith(world);
             swapped = false;
@@ -90,7 +117,11 @@ public final class RenderScale {
             dirty = true;
             return;
         }
-        if (!enabled() || !hasLevel) {
+        if (!hasLevel) {
+            nativeAaFailedW = 0;
+            nativeAaFailedH = 0;
+        }
+        if (!hasLevel || !enabled(main)) {
             releaseWorld(main, false);
             return;
         }
@@ -115,7 +146,7 @@ public final class RenderScale {
         }
         int fullW = main.width;
         int fullH = main.height;
-        if (!enabled() || !hasLevel) {
+        if (!hasLevel || !enabled(main)) {
             resourcePool.clear();
             releaseWorld(main, hasLevel && ScaleConfig.keepTemporalWarm());
             if (hud3dTarget.width != fullW || hud3dTarget.height != fullH) {
@@ -165,12 +196,18 @@ public final class RenderScale {
         if (ScaleConfig.refreshEffective()) {
             dirty = true; // the upscaler that really runs (or the Temporal output size) changed under the same settings
             temporalPrewarmBlocked = false;
-            if (!enabled()) {
+            nativeAaFailedW = 0;
+            nativeAaFailedH = 0;
+            if (!enabled(main)) {
                 temporalKeptWarm = false;
+                lastUsedNativeAa = false;
             }
         }
         AutoScale.frame(hasLevel);
         if (!hasLevel) {
+            nativeAaFailedW = 0;
+            nativeAaFailedH = 0;
+            lastUsedNativeAa = false;
             if (world != null || hadLevel || temporalKeptWarm || temporalPrewarmBlocked) {
                 releaseWorld(main, false);
                 MetalUpscaler.trimPoolIfActive();
@@ -181,13 +218,14 @@ public final class RenderScale {
                 temporalKeptWarm = false;
                 temporalPrewarmBlocked = false;
             }
-            if (!hadLevel && enabled()) {
+            boolean wantWorld = enabled(main);
+            if (!hadLevel && wantWorld) {
                 // Recreate the targets through the scale-change path on entering a world.
                 dirty = true;
-            } else if (enabled() ? !ready(main) : world != null) {
+            } else if (wantWorld ? !ready(main) : world != null) {
                 dirty = true; // the targets no longer match the size this frame wants
             }
-            if (!enabled() && !temporalKeptWarm && !temporalPrewarmBlocked
+            if (!wantWorld && !temporalKeptWarm && !temporalPrewarmBlocked
                     && ScaleConfig.keepTemporalWarm() && canPrewarmTemporal(main)) {
                 GpuTextureView mainView = main.getColorTextureView();
                 if (mainView != null && MetalUpscaler.temporalPrewarm(mainView, mainView, ScaleConfig.temporalOutputScale(), TemporalUpscaler.reactiveEnabled())) {
@@ -216,6 +254,7 @@ public final class RenderScale {
     private static void releaseWorld(final RenderTarget main, final boolean keepTemporalWarm) {
         temporal = false;
         temporalBegun = false;
+        lastUsedNativeAa = false;
         handTarget = null;
         TemporalUpscaler.cancel();
         if (world != null) {
@@ -240,6 +279,11 @@ public final class RenderScale {
         return lastUsed;
     }
 
+    /** True when the last resolved world frame used 1:1 MetalFX Temporal anti-aliasing at Native scale. */
+    public static boolean lastUsedNativeAa() {
+        return lastUsedNativeAa;
+    }
+
     private static boolean formatsMatch(final RenderTarget target, final GpuFormat colorFormat, final GpuFormat depthFormat) {
         GpuTexture color = target.getColorTexture();
         GpuTexture depth = target.getDepthTexture();
@@ -249,7 +293,7 @@ public final class RenderScale {
 
     /** The world targets match the main target at the current scale, so this frame can be scaled. */
     public static boolean ready(final RenderTarget main) {
-        if (!enabled() || world == null || world.width != scaled(main.width) || world.height != scaled(main.height)) {
+        if (!enabled(main) || world == null || world.width != scaled(main.width) || world.height != scaled(main.height)) {
             return false;
         }
         GpuTexture mainColor = main.getColorTexture();
@@ -292,12 +336,14 @@ public final class RenderScale {
         return format == GpuFormat.D32_FLOAT || format == GpuFormat.D32_FLOAT_S8_UINT;
     }
 
-    /** Call before the swap (main full-size, world input-size). MetalFX Temporal needs an output larger than the world's image; at 1:1 (rounding at very small sizes) it is skipped. */
+    /** Call before the swap (main full-size, world input-size). MetalFX Temporal upscales below 100%, or runs 1:1 Native AA when enabled. */
     private static boolean temporalUpscales(final RenderTarget main) {
         float output = ScaleConfig.temporalOutputScale();
         int outW = output < 0.999F ? Math.round(main.width * output) : main.width;
         int outH = output < 0.999F ? Math.round(main.height * output) : main.height;
-        return outW > world.width && outH > world.height;
+        return ScaleConfig.nativeAaActive()
+            ? outW >= world.width && outH >= world.height
+            : outW > world.width && outH > world.height;
     }
 
     /** The world is being drawn with temporal jitter. */
@@ -333,6 +379,7 @@ public final class RenderScale {
         swapped = false;
         ((TargetSwap)main).puremetal$swapWith(world);
         boolean hooks = !temporalBegun || TemporalUpscaler.hooksIntact();
+        boolean wasNativeAa = world.width == main.width && world.height == main.height && ScaleConfig.scale() >= ScaleConfig.MAX_SCALE;
         RenderTarget handDepth = handTarget != null ? handTarget : world;
         boolean done = temporal && hooks && TemporalUpscaler.upscale(
             world.getColorTextureView(),
@@ -344,14 +391,24 @@ public final class RenderScale {
         handTarget = null;
         if (done) {
             lastUsed = ScaleConfig.Upscaler.TEMPORAL;
+            lastUsedNativeAa = wasNativeAa;
         } else {
+            lastUsedNativeAa = false;
             TemporalUpscaler.cancel();
             boolean keepTemporal = hooks && ScaleConfig.effectiveUpscaler() == ScaleConfig.Upscaler.TEMPORAL && ScaleConfig.keepTemporalWarm();
+            boolean useSpatial = !wasNativeAa && ScaleConfig.effectiveUpscaler() == ScaleConfig.Upscaler.METALFX;
             boolean spatial = MetalUpscaler.upscale(
-                world.getColorTextureView(), main.getColorTextureView(), ScaleConfig.effectiveUpscaler() == ScaleConfig.Upscaler.METALFX,
-                ScaleConfig.sharpening().amount, keepTemporal
+                world.getColorTextureView(), main.getColorTextureView(), useSpatial,
+                wasNativeAa ? 0.0F : ScaleConfig.sharpening().amount, keepTemporal
             );
-            lastUsed = spatial ? ScaleConfig.Upscaler.METALFX : ScaleConfig.Upscaler.BILINEAR;
+            if (wasNativeAa) {
+                nativeAaFailedW = main.width;
+                nativeAaFailedH = main.height;
+                dirty = true;
+                lastUsed = null;
+            } else {
+                lastUsed = spatial ? ScaleConfig.Upscaler.METALFX : ScaleConfig.Upscaler.BILINEAR;
+            }
         }
         return true;
     }

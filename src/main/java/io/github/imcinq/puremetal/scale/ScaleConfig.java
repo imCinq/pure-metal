@@ -132,13 +132,32 @@ public final class ScaleConfig {
         return outputScaleNow > 0.0F ? outputScaleNow : computeOutputScale();
     }
 
+    private static float backingDensity() {
+        Window window = Minecraft.getInstance().getWindow();
+        return window.getScreenWidth() > 0 ? (float)window.getWidth() / window.getScreenWidth() : 1.0F;
+    }
+
+    /** True when the current display is HiDPI / Retina (backing scale >= 1.5x). */
+    public static boolean isRetinaDisplay() {
+        return backingDensity() >= 1.5F;
+    }
+
     private static float computeOutputScale() {
         if (temporalOutputScale > 0.0F) {
             return temporalOutputScale;
         }
-        Window window = Minecraft.getInstance().getWindow();
-        float density = window.getScreenWidth() > 0 ? (float)window.getWidth() / window.getScreenWidth() : 1.0F;
+        float density = backingDensity();
         return density >= 1.5F ? Math.max(1.0F / density, 0.5F) : 1.0F;
+    }
+
+    /** True when 1:1 MetalFX Temporal at 100% outputs at full screen resolution (non-Retina or temporalOutputScale=1). */
+    public static boolean nativeAaEligible() {
+        return !benchLocked() && temporalOutputScale() >= 0.999F;
+    }
+
+    /** True when 100% Render Scale should run MetalFX Temporal at 1:1 for anti-aliasing. */
+    public static boolean nativeAaActive() {
+        return scale() >= MAX_SCALE && effectiveUpscaler() == Upscaler.TEMPORAL && nativeAaEligible() && TemporalUpscaler.nativeAaSupported();
     }
 
     /** The world's size as a fraction of the screen's at this render scale, given what actually runs. */
@@ -204,6 +223,7 @@ public final class ScaleConfig {
         if (value != upscaler) {
             upscaler = value;
             refreshEffective();
+            RenderScale.resetNativeAaFallback();
             RenderScale.markDirty();
             save();
         }

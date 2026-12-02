@@ -59,7 +59,12 @@ public final class ScaleOptions {
         int width = window.getWidth();
         int height = window.getHeight();
         if (percent >= ScaleConfig.MAX_SCALE) {
-            return Lang.text("puremetal.options.renderScale.readout.native", width, height);
+            boolean nativeAa = ScaleConfig.effectiveUpscaler() == ScaleConfig.Upscaler.TEMPORAL
+                && ScaleConfig.nativeAaEligible() && TemporalUpscaler.nativeAaSupported();
+            return Lang.text(
+                nativeAa ? "puremetal.options.renderScale.readout.nativeAa" : "puremetal.options.renderScale.readout.native",
+                width, height
+            );
         }
         return Lang.text("puremetal.options.renderScale.readout", scaledSize(width, percent), scaledSize(height, percent), width, height);
     }
@@ -104,7 +109,17 @@ public final class ScaleOptions {
             text = Component.empty().append(Lang.text(reason)).append("\n").append(text);
         }
         if (ScaleConfig.scale() >= ScaleConfig.MAX_SCALE) {
-            text = Component.empty().append(text).append("\n").append(Lang.text("puremetal.options.upscaler.note100"));
+            String noteKey;
+            if (!TemporalUpscaler.nativeAaSupported()) {
+                noteKey = "puremetal.options.upscaler.note100";
+            } else if (ScaleConfig.nativeAaEligible()) {
+                noteKey = ScaleConfig.isRetinaDisplay()
+                    ? "puremetal.options.upscaler.note100.nativeAa"
+                    : "puremetal.options.upscaler.note100.nativeAaDisplay";
+            } else {
+                noteKey = "puremetal.options.upscaler.note100.retina";
+            }
+            text = Component.empty().append(text).append("\n").append(Lang.text(noteKey));
         }
         return withInactiveNote(text);
     }

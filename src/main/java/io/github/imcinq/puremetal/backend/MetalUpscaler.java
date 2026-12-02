@@ -12,6 +12,7 @@ public final class MetalUpscaler {
     private static final Logger LOGGER = LoggerFactory.getLogger("Pure Metal");
     private static MetalDevice temporalDevice;
     private static boolean temporalSupported;
+    private static boolean temporalNativeAaSupported;
     private static boolean temporalFailureLogged;
 
     private MetalUpscaler() {
@@ -72,11 +73,26 @@ public final class MetalUpscaler {
         if (device == null) {
             return false;
         }
+        refreshTemporalSupport(device);
+        return temporalSupported;
+    }
+
+    /** True when the device supports 1:1 MetalFX Temporal anti-aliasing (input size == output size). */
+    public static boolean temporalNativeAaSupported() {
+        MetalDevice device = MetalDevice.current;
+        if (device == null) {
+            return false;
+        }
+        refreshTemporalSupport(device);
+        return temporalNativeAaSupported;
+    }
+
+    private static void refreshTemporalSupport(final MetalDevice device) {
         if (temporalDevice != device) {
             temporalDevice = device;
             temporalSupported = MetalNative.temporalSupported(device.handle());
+            temporalNativeAaSupported = MetalNative.temporalNativeAaSupported(device.handle());
         }
-        return temporalSupported;
     }
 
     /** Marks opaque pixels in {@code colorView} by clearing alpha to 0 in-pass for MetalFX reactive mask capture. */

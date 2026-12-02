@@ -188,6 +188,11 @@ public final class TemporalUpscaler {
         return MetalUpscaler.temporalSupported() ? null : "puremetal.options.upscaler.temporal.unsupported";
     }
 
+    /** True when 1:1 MetalFX Temporal anti-aliasing can run on this device and mod setup. */
+    public static boolean nativeAaSupported() {
+        return unavailableReason() == null && (!MetalUpscaler.active() || MetalUpscaler.temporalNativeAaSupported());
+    }
+
     /** An Iris shader pack renders the world with its own projection and buffers, so jittering it is not possible from here. */
     public static boolean shaderPackActive() {
         if (!irisLookedUp) {

@@ -25,6 +25,7 @@ public final class DebugLine implements DebugScreenEntry {
     private boolean auto;
     private int battery;
     private ScaleConfig.@Nullable Upscaler upscaler;
+    private boolean nativeAa;
     private String text = INACTIVE;
 
     private DebugLine() {
@@ -74,18 +75,23 @@ public final class DebugLine implements DebugScreenEntry {
         boolean autoScale = ScaleConfig.autoActive();
         int batteryState = BatterySaver.debugState();
         ScaleConfig.Upscaler kind = RenderScale.lastUsedUpscaler();
-        if (!now.equals(this.backend) || !name.equals(this.gpu) || percent != this.scale || autoScale != this.auto || batteryState != this.battery || kind != this.upscaler) {
+        boolean isNativeAa = RenderScale.lastUsedNativeAa();
+        if (!now.equals(this.backend) || !name.equals(this.gpu) || percent != this.scale || autoScale != this.auto
+                || batteryState != this.battery || kind != this.upscaler || isNativeAa != this.nativeAa) {
             this.backend = now;
             this.gpu = name;
             this.scale = percent;
             this.auto = autoScale;
             this.battery = batteryState;
             this.upscaler = kind;
-            String scaler = percent >= ScaleConfig.MAX_SCALE || kind == null ? "Native" : switch (kind) {
-                case METALFX -> "Spatial";
-                case TEMPORAL -> "Temporal";
-                case BILINEAR -> "Bilinear";
-            };
+            this.nativeAa = isNativeAa;
+            String scaler = percent >= ScaleConfig.MAX_SCALE
+                ? (isNativeAa && kind == ScaleConfig.Upscaler.TEMPORAL ? "Temporal (1:1)" : "Native")
+                : (kind == null ? "Native" : switch (kind) {
+                    case METALFX -> "Spatial";
+                    case TEMPORAL -> "Temporal";
+                    case BILINEAR -> "Bilinear";
+                });
             String dh = DistantHorizonsExperiment.debugNote();
             this.text = "Pure Metal: " + now + (name.isEmpty() ? "" : " | " + name) + " | " + scaler + (autoScale ? " Auto " : " ") + percent + "%" + (batteryState == 0 ? "" : batteryState == 1 ? " | Battery Saver: on" : " | Battery Saver: backing off") + (dh == null ? "" : " | " + dh);
         }

@@ -518,7 +518,7 @@ typedef struct PMDevice {
     NSUInteger txCapW, txCapH, txOutW, txOutH;
     float txMinScale, txMaxScale;
     MTLPixelFormat txColorFormat, txOutFormat;
-    int txUnsupported, txPrepared, txFresh, txDirect, txDynamic, txDynamicAttempted, txColorWrite, txDiag;
+    int txUnsupported, txNativeAaUnsupported, txPrepared, txFresh, txDirect, txDynamic, txDynamicAttempted, txColorWrite, txDiag;
     int txReactiveEnabled, txReactiveAttempted;
     int txReactiveUnsupported; // a reactive scaler descriptor was refused (or its helper kernels failed): not retried until pm_upscale_reset
     int txReactivePipelinesFailed, txAlphaClearFailed;
@@ -6250,6 +6250,13 @@ PM_EXPORT int pm_temporal_supported(PMDevice *d) {
     }
 }
 
+PM_EXPORT int pm_temporal_native_aa_supported(PMDevice *d) {
+    @autoreleasepool {
+        return d && !d->txUnsupported && !d->txNativeAaUnsupported
+            && [MTLFXTemporalScalerDescriptor supportsDevice:DEV_MTL(d)] ? 1 : 0;
+    }
+}
+
 static int ensure_temporal_pipelines(PMDevice *d) {
     bool base = d->txMotionPipeline && d->txHandPipeline && d->txHandCopyPipeline && d->txCopyPipeline;
     bool reactive = d->txMotionReactivePipeline && d->txHandReactivePipeline && d->txHandCopyReactivePipeline;
@@ -6389,7 +6396,7 @@ static int ensure_temporal_spec(
                 float sx = (float)d->txOutW / (float)inW;
                 float sy = (float)d->txOutH / (float)inH;
                 if (inW <= d->txCapW && inH <= d->txCapH
-                        && inW < d->txOutW && inH < d->txOutH
+                        && inW <= d->txOutW && inH <= d->txOutH
                         && sx >= d->txMinScale && sx <= d->txMaxScale
                         && sy >= d->txMinScale && sy <= d->txMaxScale) {
                     d->txInW = inW;
@@ -6410,8 +6417,6 @@ static int ensure_temporal_spec(
             return 0;
         }
     }
-    reset_temporal(d);
-    reset_metalfx(d);
     float clampedOut = outScale < 0.999f ? outScale : 1.0f;
     // Compute the scaler output size solely from dst + outScale so dynamic input steps keep the same output target.
     NSUInteger outW = dstW, outH = dstH;
@@ -6423,8 +6428,12 @@ static int ensure_temporal_spec(
         if (outW > dstW) outW = dstW;
         if (outH > dstH) outH = dstH;
     }
+    if (outW < inW || outH < inH) return 0; // downscale not supported: skipped, not unsupported
+    bool isUnitScale = (outW == inW || outH == inH);
+    if (isUnitScale && d->txNativeAaUnsupported) return 0;
+    reset_temporal(d);
+    reset_metalfx(d);
     if (![MTLFXTemporalScalerDescriptor supportsDevice:DEV_MTL(d)]) { d->txUnsupported = 1; return 0; }
-    if (outW <= inW || outH <= inH) return 0; // not an upscale at this size: skipped, not unsupported
 
     id<MTLFXTemporalScalerBase> scaler = nil;
     int dynamic = 0, reactive = 0;
@@ -6496,7 +6505,15 @@ static int ensure_temporal_spec(
         // The exposure is a constant 1 (the image is already display-referred), so there is nothing to meter.
         desc.autoExposureEnabled = NO;
         scaler = create_temporal_scaler_with_reactive(d, desc, wantReactive, &reactive);
-        if (!scaler) { d->txUnsupported = 1; return 0; }
+        if (!scaler) {
+            if (isUnitScale) {
+                NSLog(@"Pure Metal: MetalFX temporal 1:1 anti-aliasing is not supported on this Mac/macOS; keeping native rendering at 100%%");
+                d->txNativeAaUnsupported = 1;
+            } else {
+                d->txUnsupported = 1;
+            }
+            return 0;
+        }
         capW = inW;
         capH = inH;
     }
