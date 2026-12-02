@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.2
+
+**New**
+- MetalFX Temporal anti-aliasing at 100% Render Scale: with MetalFX Temporal selected, the world is drawn at full resolution and MetalFX smooths jagged edges and leaf and fence shimmer without lowering resolution. Active on non-Retina displays (or when the Temporal output is full size). Choose Bilinear to turn it off. Falls back to normal rendering if the Mac does not support it.
+
+**Improvements**
+- Auto Render Scale no longer hitches when it changes scale with MetalFX Temporal: the upscaler is kept and resized in place instead of being rebuilt, so the image stays steady and temporal history is not lost.
+- MetalFX Temporal now ghosts less behind rain, snow, particles, water and other see-through effects.
+- Smooth Frame Pacing now works with FPS caps below the display's refresh rate, pacing frames evenly at the cap instead of only at full refresh.
+
 ## 0.6.1
 
 **Fixes**
