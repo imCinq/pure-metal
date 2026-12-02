@@ -630,4 +630,32 @@ public final class CanonicalSpirv {
             throw new IllegalArgumentException("instruction ends before its operands");
         }
     }
+
+    /**
+     * Byte-identical SPIR-V except for the literal of {@code OpDecorate <id> Binding|DescriptorSet <n>}: the game renumbers resource bindings in the compiled
+     * module after shaderc. Every other word (header, opcodes, word counts, ids, the decorated id and the decoration kind) must match exactly.
+     */
+    public static boolean sameExceptBindings(java.nio.ByteBuffer actual,java.nio.ByteBuffer exact) {
+        var a=actual.duplicate().rewind().order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        var b=exact.duplicate().rewind().order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int bytes=a.remaining();
+        if(bytes!=b.remaining() || bytes%4!=0 || bytes<20) return false;
+        int words=bytes/4,ap=a.position(),bp=b.position();
+        for(int i=0;i<5;i++) if(a.getInt(ap+i*4)!=b.getInt(bp+i*4)) return false;
+        int i=5;
+        while(i<words) {
+            int head=a.getInt(ap+i*4);
+            if(head!=b.getInt(bp+i*4)) return false;
+            int count=head>>>16,opcode=head&0xffff;
+            if(count==0 || i+count>words) return false;
+            int decoration=count==4 && opcode==71 ? a.getInt(ap+(i+2)*4) : -1;
+            boolean binding=(decoration==33 || decoration==34) && decoration==b.getInt(bp+(i+2)*4);
+            for(int w=1;w<count;w++) {
+                if(binding && w==3) continue;
+                if(a.getInt(ap+(i+w)*4)!=b.getInt(bp+(i+w)*4)) return false;
+            }
+            i+=count;
+        }
+        return true;
+    }
 }

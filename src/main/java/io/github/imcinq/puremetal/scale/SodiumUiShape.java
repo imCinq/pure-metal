@@ -70,7 +70,7 @@ public final class SodiumUiShape {
                 if (link != null) return link;
             }
             return null;
-        } catch (RuntimeException failed) {
+        } catch (RuntimeException | LinkageError failed) {
             return "check failed: " + failed;
         }
     }
@@ -112,15 +112,14 @@ public final class SodiumUiShape {
     private static String links(Function<String, ClassNode> read, ClassNode node) {
         // Mixin code runs as its target class, which decides protected access.
         String as = node.name.equals(OURS.get(0)) ? LIST : node.name;
-        if (isSodium(node.superName) && read.apply(node.superName) == null) return "missing class " + node.superName;
-        if (node.interfaces != null) for (String i : node.interfaces) if (isSodium(i) && read.apply(i) == null) return "missing class " + i;
+        // Loading our class loads its whole hierarchy.
+        if (hierarchy(read, node.name).contains(null)) return "missing class in the hierarchy of " + node.name;
         if (isSodium(node.superName) || anySodium(node.interfaces)) {
             String abstracts = unimplemented(read, node);
             if (abstracts != null) return node.name + " does not implement " + abstracts;
         }
         for (FieldNode f : node.fields) {
-            String t = sodiumType(f.desc);
-            if (t != null && read.apply(t) == null) return "missing class " + t;
+            if (missing(read, Type.getType(f.desc))) return "missing class " + f.desc;
         }
         for (MethodNode m : node.methods) {
             for (Type t : Type.getArgumentTypes(m.desc)) if (missing(read, t)) return "missing class " + t;
@@ -153,11 +152,16 @@ public final class SodiumUiShape {
         String array = arrayOwner(read, owner);
         if (array != null) return array;
         if (owner.startsWith("[")) return null;
-        for (ClassNode c : hierarchy(read, owner)) {
-            if (c == null) return "missing class in the hierarchy of " + owner;
+        List<ClassNode> chain = hierarchy(read, owner);
+        // Loading the owner needs its whole hierarchy, even when the member is found early.
+        if (chain.contains(null)) return "missing class in the hierarchy of " + owner;
+        for (ClassNode c : chain) {
             for (MethodNode m : c.methods) {
                 if (!name.equals(m.name) || !desc.equals(m.desc)) continue;
                 if (((m.access & Opcodes.ACC_STATIC) != 0) != isStatic) return owner + "." + name + desc + " changed static-ness";
+                // An abstract match on a concrete owner must have a body somewhere in its hierarchy, or the call fails with AbstractMethodError.
+                if ((m.access & Opcodes.ACC_ABSTRACT) != 0 && (chain.get(0).access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_INTERFACE)) == 0
+                    && !concrete(chain, name, desc)) return owner + "." + name + desc + " has no implementation";
                 return access(read, as, c.name, m.access, owner + "." + name + desc);
             }
         }
@@ -165,8 +169,9 @@ public final class SodiumUiShape {
     }
 
     private static String field(Function<String, ClassNode> read, String as, String owner, String name, String desc, boolean isStatic) {
-        for (ClassNode c : hierarchy(read, owner)) {
-            if (c == null) return "missing class in the hierarchy of " + owner;
+        List<ClassNode> chain = hierarchy(read, owner);
+        if (chain.contains(null)) return "missing class in the hierarchy of " + owner;
+        for (ClassNode c : chain) {
             for (FieldNode f : c.fields) {
                 if (!name.equals(f.name) || !desc.equals(f.desc)) continue;
                 if (((f.access & Opcodes.ACC_STATIC) != 0) != isStatic) return owner + "." + name + " changed static-ness";
@@ -174,6 +179,13 @@ public final class SodiumUiShape {
             }
         }
         return "missing field " + owner + "." + name + ":" + desc;
+    }
+
+    private static boolean concrete(List<ClassNode> chain, String name, String desc) {
+        for (ClassNode c : chain) for (MethodNode m : c.methods) {
+            if (name.equals(m.name) && desc.equals(m.desc) && (m.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_STATIC)) == 0) return true;
+        }
+        return false;
     }
 
     /** Our code (in other packages) may use public members, and protected ones only from a subclass of the declaring class. */
@@ -237,7 +249,7 @@ public final class SodiumUiShape {
 
     private static boolean missing(Function<String, ClassNode> read, Type type) {
         String t = sodiumType(type.getDescriptor());
-        return t != null && read.apply(t) == null;
+        return t != null && hierarchy(read, t).contains(null);
     }
 
     private static String sodiumType(String desc) {

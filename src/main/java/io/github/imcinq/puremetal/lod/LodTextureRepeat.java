@@ -156,7 +156,7 @@ public final class LodTextureRepeat {
                 try {
                     refusal = SodiumLodShape.refusal(original.getShader(SODIUM, ShaderType.VERTEX), original.getShader(SODIUM, ShaderType.FRAGMENT),
                         includeText(original, "sodium:chunk_vertex.glsl"), includeText(original, "sodium:globals.glsl"));
-                } catch (RuntimeException failed) {
+                } catch (RuntimeException | LinkageError failed) {
                     refusal = "check failed: " + failed;
                 }
                 sodiumStock = refusal == null;
