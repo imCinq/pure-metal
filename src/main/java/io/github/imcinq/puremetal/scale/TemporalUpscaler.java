@@ -30,7 +30,7 @@ public final class TemporalUpscaler {
     private static final int MAX_PHASES = 32;
     private static final float FLIP_X = Boolean.getBoolean("puremetal.jitterFlipX") ? -1.0F : 1.0F;
     private static final float FLIP_Y = Boolean.getBoolean("puremetal.jitterFlipY") ? -1.0F : 1.0F;
-    private static final boolean REACTIVE_PROP = !"false".equalsIgnoreCase(System.getProperty("puremetal.temporalReactive", "true").trim());
+    private static final boolean REACTIVE_PROP = !"false".equalsIgnoreCase(System.getProperty("puremetal.temporalReactive", "false").trim());
     private static final float DEFAULT_REACTIVE_STRENGTH = 0.85F;
     private static final float REACTIVE_STRENGTH = parseReactiveStrength();
 
