@@ -79,6 +79,18 @@ public final class MetalUpscaler {
         return temporalSupported;
     }
 
+    /** Pre-builds the temporal pipelines and dynamic Auto scaler at 100% before the first downshift frame. */
+    public static boolean temporalPrewarm(final GpuTextureView source, final GpuTextureView destination, final float outScale) {
+        MetalDevice device = MetalDevice.current;
+        if (device == null) {
+            return false;
+        }
+        int result = MetalNative.temporalPrewarm(
+            device.handle(), ((MetalTextureView)source).handle(), ((MetalTextureView)destination).handle(), outScale
+        );
+        return temporalResult(result, "prewarm the temporal scaler");
+    }
+
     /**
      * Before the hand is drawn: derives motion vectors and a depth copy from {@code depth} (the world depth) for the
      * temporal scaler. {@code params}: inverse of this frame's unjittered view-projection, the previous frame's

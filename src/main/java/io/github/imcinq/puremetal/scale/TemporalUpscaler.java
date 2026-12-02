@@ -43,6 +43,9 @@ public final class TemporalUpscaler {
     private static float jitterY;
     private static int inputWidth;
     private static int inputHeight;
+    private static int outputWidth;
+    private static int outputHeight;
+    private static float outputScale;
     private static @Nullable Vec3 currentCamera;
     private static @Nullable Vec3 previousCamera;
     private static boolean havePrevious;
@@ -73,6 +76,17 @@ public final class TemporalUpscaler {
     private static int diagFrames;
 
     private TemporalUpscaler() {
+    }
+
+    static void onPrewarm() {
+        if (!DIAG) {
+            return;
+        }
+        long creations = MetalUpscaler.takeTemporalStat(0);
+        String info = MetalUpscaler.takeTemporalInfo();
+        if (info != null || creations > 0) {
+            LOGGER.info("Temporal prewarm: {} (creations={})", info != null ? Redact.home(info) : "cached", creations);
+        }
     }
 
     private static void diagFrame() {
@@ -155,13 +169,17 @@ public final class TemporalUpscaler {
         return shaderPackCached;
     }
 
-    /** Start of a scaled world frame that will be upscaled temporally; `width`x`height` is the size it is drawn at. */
-    public static void beginFrame(final int width, final int height) {
-        if (inputWidth != width || inputHeight != height) {
-            inputWidth = width;
-            inputHeight = height;
+    /** Start of a scaled world frame that will be upscaled temporally; {@code width}x{@code height} is the input size and {@code dstWidth}x{@code dstHeight} is the full target size. */
+    public static void beginFrame(final int width, final int height, final int dstWidth, final int dstHeight) {
+        float outScale = ScaleConfig.temporalOutputScale();
+        if (outputWidth != dstWidth || outputHeight != dstHeight || outputScale != outScale) {
+            outputWidth = dstWidth;
+            outputHeight = dstHeight;
+            outputScale = outScale;
             havePrevious = false;
         }
+        inputWidth = width;
+        inputHeight = height;
         int phases = Math.clamp((int)Math.ceil(8.0 / Math.pow(ScaleConfig.scale() / 100.0, 2.0)), 8, MAX_PHASES);
         frame = (frame + 1) % phases;
         jitterX = halton(frame + 1, 2) - 0.5F;

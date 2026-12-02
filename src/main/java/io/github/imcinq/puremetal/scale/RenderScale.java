@@ -2,10 +2,13 @@ package io.github.imcinq.puremetal.scale;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.pipeline.TextureTarget;
+import com.mojang.blaze3d.resource.CrossFrameResourcePool;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.textures.GpuTexture;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
 import io.github.imcinq.puremetal.backend.MetalUpscaler;
+import io.github.imcinq.puremetal.mixin.LevelRendererAccessor;
 import net.minecraft.client.renderer.LevelRenderer;
 import org.joml.Vector4fc;
 import org.jspecify.annotations.Nullable;
@@ -33,6 +36,8 @@ public final class RenderScale {
     private static volatile ScaleConfig.@Nullable Upscaler lastUsed;
     /** Where the hand's depth went this frame (a post effect gives it its own target), or null. */
     private static @Nullable RenderTarget handTarget;
+    private static boolean temporalKeptWarm;
+    private static boolean temporalPrewarmBlocked;
 
     private RenderScale() {
     }
@@ -63,6 +68,7 @@ public final class RenderScale {
      * scaling was active) rather than crashing on mismatched attachments; the next frame recovers via {@link #dirty}.
      */
     public static void beforeResize(final RenderTarget main) {
+        temporalPrewarmBlocked = false;
         if (swapped && world != null) {
             ((TargetSwap)main).puremetal$swapWith(world);
             swapped = false;
@@ -85,13 +91,57 @@ public final class RenderScale {
             return;
         }
         if (!enabled() || !hasLevel) {
-            releaseWorld(main);
+            releaseWorld(main, false);
             return;
         }
         int w = scaled(width);
         int h = scaled(height);
         hud3dTarget.resize(w, h);
-        levelRenderer.resize(w, h);
+        resizeOutlineTarget(levelRenderer, w, h);
+        ensureWorldTarget(main, w, h);
+    }
+
+    /** Applies a scale or world-entry change without reallocating the full-size main target. */
+    public static void applyScaleChange(final CrossFrameResourcePool resourcePool, final RenderTarget main,
+                                        final RenderTarget hud3dTarget, final LevelRenderer levelRenderer, final boolean hasLevel) {
+        if (deferredResize) {
+            deferredResize = false;
+            dirty = true;
+            return;
+        }
+        if (swapped && world != null) {
+            ((TargetSwap)main).puremetal$swapWith(world);
+            swapped = false;
+        }
+        int fullW = main.width;
+        int fullH = main.height;
+        if (!enabled() || !hasLevel) {
+            resourcePool.clear();
+            releaseWorld(main, hasLevel && ScaleConfig.keepTemporalWarm());
+            if (hud3dTarget.width != fullW || hud3dTarget.height != fullH) {
+                hud3dTarget.resize(fullW, fullH);
+            }
+            resizeOutlineTarget(levelRenderer, fullW, fullH);
+            return;
+        }
+        int w = scaled(fullW);
+        int h = scaled(fullH);
+        if (hud3dTarget.width != w || hud3dTarget.height != h) {
+            resourcePool.clear();
+            hud3dTarget.resize(w, h);
+        }
+        resizeOutlineTarget(levelRenderer, w, h);
+        ensureWorldTarget(main, w, h);
+    }
+
+    private static void resizeOutlineTarget(final LevelRenderer levelRenderer, final int width, final int height) {
+        RenderTarget outlineTarget = ((LevelRendererAccessor)levelRenderer).puremetal$entityOutlineTarget();
+        if (outlineTarget != null && (outlineTarget.width != width || outlineTarget.height != height)) {
+            outlineTarget.resize(width, height);
+        }
+    }
+
+    private static void ensureWorldTarget(final RenderTarget main, final int w, final int h) {
         if (swapped && world != null) {
             ((TargetSwap)main).puremetal$swapWith(world);
             swapped = false;
@@ -104,7 +154,7 @@ public final class RenderScale {
         }
         if (world == null) {
             world = new TextureTarget("Pure Metal world", w, h, colorFormat, depthFormat);
-        } else {
+        } else if (world.width != w || world.height != h) {
             world.resize(w, h);
         }
     }
@@ -114,23 +164,56 @@ public final class RenderScale {
         deferredResize = false;
         if (ScaleConfig.refreshEffective()) {
             dirty = true; // the upscaler that really runs (or the Temporal output size) changed under the same settings
+            temporalPrewarmBlocked = false;
+            if (!enabled()) {
+                temporalKeptWarm = false;
+            }
         }
         AutoScale.frame(hasLevel);
         if (!hasLevel) {
-            if (world != null || hadLevel) {
-                releaseWorld(main);
+            if (world != null || hadLevel || temporalKeptWarm || temporalPrewarmBlocked) {
+                releaseWorld(main, false);
                 MetalUpscaler.trimPoolIfActive();
             }
-        } else if (!hadLevel && enabled()) {
-            // Recreate the targets through the ordinary resize path on entering a world.
-            dirty = true;
-        } else if (enabled() ? !ready(main) : world != null) {
-            dirty = true; // the targets no longer match the size this frame wants
+        } else {
+            if (temporalKeptWarm && !ScaleConfig.keepTemporalWarm()) {
+                MetalUpscaler.releaseResources();
+                temporalKeptWarm = false;
+                temporalPrewarmBlocked = false;
+            }
+            if (!hadLevel && enabled()) {
+                // Recreate the targets through the scale-change path on entering a world.
+                dirty = true;
+            } else if (enabled() ? !ready(main) : world != null) {
+                dirty = true; // the targets no longer match the size this frame wants
+            }
+            if (!enabled() && !temporalKeptWarm && !temporalPrewarmBlocked
+                    && ScaleConfig.keepTemporalWarm() && canPrewarmTemporal(main)) {
+                GpuTextureView mainView = main.getColorTextureView();
+                if (mainView != null && MetalUpscaler.temporalPrewarm(mainView, mainView, ScaleConfig.temporalOutputScale())) {
+                    temporalKeptWarm = true;
+                    TemporalUpscaler.onPrewarm();
+                } else {
+                    temporalPrewarmBlocked = true;
+                }
+            }
         }
         hadLevel = hasLevel;
     }
 
-    private static void releaseWorld(final RenderTarget main) {
+    private static boolean canPrewarmTemporal(final RenderTarget main) {
+        if (!temporalDepthSupported(main)) {
+            return false;
+        }
+        float output = ScaleConfig.temporalOutputScale();
+        int outW = output < 0.999F ? Math.round(main.width * output) : main.width;
+        int outH = output < 0.999F ? Math.round(main.height * output) : main.height;
+        int autoW = Math.max(1, Math.round(main.width * ScaleConfig.worldFraction(85)));
+        int autoH = Math.max(1, Math.round(main.height * ScaleConfig.worldFraction(85)));
+        return outW > autoW && outH > autoH;
+    }
+
+    private static void releaseWorld(final RenderTarget main, final boolean keepTemporalWarm) {
         temporal = false;
         temporalBegun = false;
         handTarget = null;
@@ -143,7 +226,13 @@ public final class RenderScale {
             world.destroyBuffers();
             world = null;
         }
-        MetalUpscaler.releaseResources();
+        if (keepTemporalWarm) {
+            temporalKeptWarm = true;
+        } else {
+            temporalKeptWarm = false;
+            temporalPrewarmBlocked = false;
+            MetalUpscaler.releaseResources();
+        }
     }
 
     /** The scaler that produced the last upscaled frame (for the F3 line), or null before the first one. */
@@ -178,13 +267,16 @@ public final class RenderScale {
             return;
         }
         // Decide while main is still full-size and world is input-size; the swap exchanges their sizes.
+        int dstW = main.width;
+        int dstH = main.height;
         temporal = ScaleConfig.effectiveUpscaler() == ScaleConfig.Upscaler.TEMPORAL && temporalDepthSupported(main) && temporalUpscales(main);
         ((TargetSwap)main).puremetal$swapWith(world);
         swapped = true;
         temporalBegun = temporal;
         handTarget = null;
         if (temporal) {
-            TemporalUpscaler.beginFrame(main.width, main.height);
+            temporalKeptWarm = false;
+            TemporalUpscaler.beginFrame(main.width, main.height, dstW, dstH);
         } else {
             TemporalUpscaler.cancel();
         }

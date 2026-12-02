@@ -125,6 +125,17 @@ public final class TestFramePacing {
         checkCase("240Hz", r240, 10, 1, 24);
         checkCase("240Hz", r240, 0, 1, 1);
 
+        // Near-divisors must not be promoted to clean pacing divisors.
+        checkCase("60Hz-near", r60, 59, 1, 2);
+        checkCase("60Hz-near", r60, 31, 1, 2);
+        checkCase("60Hz-near", r60, 29, 1, 3);
+        checkCase("120Hz-near", r120, 61, 1, 2);
+        checkCase("120Hz-near", r120, 59, 1, 3);
+        checkCase("144Hz-near", r144, 73, 1, 2);
+        checkCase("144Hz-near", r144, 71, 1, 3);
+        checkCase("240Hz-near", r240, 121, 1, 2);
+        checkCase("240Hz-near", r240, 119, 1, 3);
+
         System.out.println("PASS FramePacing interval matrix across 60/59.94/120/119.88/144/240 Hz and caps");
     }
 }

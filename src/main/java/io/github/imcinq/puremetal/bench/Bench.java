@@ -436,6 +436,9 @@ public final class Bench {
         }
         if (inWorldSince == 0) {
             inWorldSince = now;
+            if (SCALES != null) {
+                io.github.imcinq.puremetal.scale.ScaleConfig.setScaleTransient(SCALES[0]);
+            }
             if (COMMAND != null && !commandSent && minecraft.player != null) {
                 commandSent = true;
                 if (UserBench.enabled()) {

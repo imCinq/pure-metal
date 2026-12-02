@@ -11,6 +11,7 @@ typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t available;
     uint64_t held[2], next;
+    uint64_t paceNs[2];
     uint64_t imageTicket[2];
     IOSurfaceRef image[2];
 } PMPresentCredits;
@@ -19,6 +20,7 @@ static inline void pm_credits_init(PMPresentCredits *c) {
     pthread_mutex_init(&c->lock, NULL);
     pthread_cond_init(&c->available, NULL);
     c->held[0] = c->held[1] = c->next = 0;
+    c->paceNs[0] = c->paceNs[1] = 0;
     c->imageTicket[0] = c->imageTicket[1] = 0;
     c->image[0] = c->image[1] = NULL;
 }
@@ -34,6 +36,7 @@ static inline int pm_credits_bind_image(PMPresentCredits *c, PMPresentLease leas
         if (c->image[i] && c->imageTicket[i] == c->held[i] && c->held[i] &&
             c->held[i] != lease.ticket && IOSurfaceGetID(c->image[i]) == id) {
             c->held[i] = 0;
+            c->paceNs[i] = 0;
             c->imageTicket[i] = 0;
             CFRelease(c->image[i]); c->image[i] = NULL;
             recovered++;
@@ -69,12 +72,33 @@ static inline PMPresentLease pm_credits_acquire(PMPresentCredits *c, long timeou
         if (!c->held[i]) {
             if (++c->next == 0) ++c->next;
             result.ticket = c->held[i] = c->next;
+            c->paceNs[i] = 0;
             break;
         }
     }
     if (!result.ticket) { result.stale[0] = c->held[0]; result.stale[1] = c->held[1]; }
     pthread_mutex_unlock(&c->lock);
     return result;
+}
+
+// Associates the active pacing interval with a still-held credit ticket so fast turnover on the other slot cannot evict it.
+static inline void pm_credits_set_pace(PMPresentCredits *c, PMPresentLease lease, uint64_t paceNs) {
+    if (!lease.ticket) return;
+    pthread_mutex_lock(&c->lock);
+    for (int i = 0; i < 2; i++) {
+        if (c->held[i] == lease.ticket) c->paceNs[i] = paceNs;
+    }
+    pthread_mutex_unlock(&c->lock);
+}
+
+static inline uint64_t pm_credits_max_pace(PMPresentCredits *c) {
+    pthread_mutex_lock(&c->lock);
+    uint64_t maxPace = 0;
+    for (int i = 0; i < 2; i++) {
+        if (c->held[i] && c->paceNs[i] > maxPace) maxPace = c->paceNs[i];
+    }
+    pthread_mutex_unlock(&c->lock);
+    return maxPace;
 }
 
 // A forced present can recover only the leases it observed, and only once it is actually shown. Late callbacks
@@ -86,6 +110,7 @@ static inline void pm_credits_finish(PMPresentCredits *c, PMPresentLease lease, 
         if (c->held[i] && (lease.ticket == c->held[i] ||
                 (!lease.ticket && shown && lease.stale[i] == c->held[i]))) {
             c->held[i] = 0;
+            c->paceNs[i] = 0;
             if (c->image[i]) { CFRelease(c->image[i]); c->image[i] = NULL; }
             c->imageTicket[i] = 0;
             released = 1;

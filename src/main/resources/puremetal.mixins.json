@@ -13,7 +13,8 @@
     "VideoSettingsScreenMixin",
     "OptionsSubScreenAccessor",
     "DebugScreenEntriesMixin",
-    "DebugScreenEntryListMixin"
+    "DebugScreenEntryListMixin",
+    "LevelRendererAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

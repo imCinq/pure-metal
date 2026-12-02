@@ -501,11 +501,13 @@ typedef struct PMDevice {
     int fxUnsupported;
     int fxAllocFailed;       // the output texture could not be allocated for the fx* sizes (retried when they change)
     // MetalFX temporal upscaling (pm_temporal_*): the scaler, its world-sized inputs and the compute pipelines that fill them.
-    void *txScaler, *txMotion, *txDepth, *txOut, *txExposure;
-    void *txLibrary, *txMotionPipeline, *txHandPipeline;
+    void *txScaler, *txColor, *txMotion, *txDepth, *txOut, *txExposure;
+    void *txLibrary, *txMotionPipeline, *txHandPipeline, *txHandCopyPipeline, *txCopyPipeline;
     NSUInteger txInW, txInH, txDstW, txDstH; // txDst* is the full-size target
+    NSUInteger txCapW, txCapH, txOutW, txOutH;
+    float txMinScale, txMaxScale;
     MTLPixelFormat txColorFormat, txOutFormat;
-    int txUnsupported, txPrepared, txFresh, txDirect, txDiag;
+    int txUnsupported, txPrepared, txFresh, txDirect, txDynamic, txColorWrite, txDiag;
     // A texture allocation failed for these sizes (not a missing capability): skipped until they change or the state is reset.
     int txAllocFailed;
     NSUInteger txFailInW, txFailInH, txFailDstW, txFailDstH;
@@ -3881,6 +3883,8 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->txLibrary);
         pm_release(d->txMotionPipeline);
         pm_release(d->txHandPipeline);
+        pm_release(d->txHandCopyPipeline);
+        pm_release(d->txCopyPipeline);
         pm_release(d->profileCounterSet);
         if (d->passSamples) {
             pm_release(d->passSamples->buffer);
@@ -5379,6 +5383,14 @@ PM_EXPORT void pm_pass_draw_indirect(PMDevice *d, int prim, void *args, uint64_t
 // (a serial dispatch queue) takes a drawable, draws the newest finished slot into it and presents it from its own
 // command queue. Holding a drawable across the frame's GPU work kept all three busy for ~50 ms each and capped the
 // frames shown far below the frames rendered; writing it on the frame's queue stalled every later frame.
+typedef struct {
+    int enabled;                  // option on and vsync on
+    uint64_t refreshNs;           // display refresh interval, 0 if unknown
+    uint64_t pacingIntervalNs;    // target interval for scheduled presents (multiple of refreshNs), >= refreshNs
+    uint64_t expectedIntervalNs;  // expected display interval under the active FPS limit, >= refreshNs
+    uint64_t gen;                 // incremented on refreshNs / expectedIntervalNs changes to drop stale shown callbacks
+} PMPacingState;
+
 typedef struct PMShownContext PMShownContext;
 typedef struct PMSurface {
     void *layer;           // CAMetalLayer, borrowed from SDL's view
@@ -5436,14 +5448,12 @@ typedef struct PMSurface {
     // [8] shown frames compared (both need the refresh rate from pm_surface_set_pacing).
     atomic_uint_fast64_t stats[9];
     atomic_int statsEnabled;
-    // Smooth frame pacing (pm_surface_set_pacing): with vsync, each present specifies a minimum display duration of
-    // (pacingIntervalNs - refreshNs/2) for the preceding frame, so WindowServer holds it until the intended refresh multiple
-    // without extrapolating across queued frames or delaying late frames. expectedIntervalNs sets the hitch baseline.
-    atomic_int pacing;                  // option on and vsync on
-    _Atomic uint64_t refreshNs;         // display refresh interval, 0 if unknown
-    _Atomic uint64_t pacingIntervalNs;  // target interval for scheduled presents (multiple of refreshNs), >= refreshNs
-    _Atomic uint64_t expectedIntervalNs;// expected display interval under the active FPS limit, >= refreshNs
-    _Atomic uint64_t lastShownNs;       // presentedTime of the previous shown frame, for stats[7..8]
+    // Protected by cfgLock so the present thread snapshots a coherent (enabled, refreshNs, pacingIntervalNs,
+    // expectedIntervalNs, gen) state and presented handlers only compare timestamps from the active generation.
+    PMPacingState pacingState;
+    uint64_t lastShownNs;         // presentedTime of the previous shown frame in pacingState.gen (guarded by cfgLock)
+    uint64_t lastShownSeq;        // present sequence of lastShownNs in pacingState.gen (guarded by cfgLock)
+    uint64_t nextPresentSeq;      // monotonically assigned to each committed present (present dispatch queue only)
 } PMSurface;
 
 struct PMShownContext {
@@ -5851,13 +5861,16 @@ static void reset_metalfx(PMDevice *d) {
 static void reset_temporal(PMDevice *d) {
     @autoreleasepool {
         pm_release(d->txScaler);
+        pm_release(d->txColor);
         pm_release(d->txMotion);
         pm_release(d->txDepth);
         pm_release(d->txOut);
         pm_release(d->txExposure);
-        d->txScaler = d->txMotion = d->txDepth = d->txOut = d->txExposure = NULL;
-        d->txPrepared = d->txDirect = 0;
+        d->txScaler = d->txColor = d->txMotion = d->txDepth = d->txOut = d->txExposure = NULL;
+        d->txPrepared = d->txDirect = d->txDynamic = d->txColorWrite = 0;
         d->txSpan = 0;
+        d->txCapW = d->txCapH = d->txOutW = d->txOutH = 0;
+        d->txMinScale = d->txMaxScale = 0.0f;
     }
 }
 
@@ -6021,6 +6034,26 @@ static NSString *const TEMPORAL_SHADER =
      "    motion.write(float4(0.0), gid);\n"
      "    depthOut.write(float4(d, 0.0, 0.0, 0.0), gid);\n"
      "  }\n"
+     "}\n"
+     "kernel void pm_tx_hand_copy(texture2d<float, access::read> depth [[texture(0)]],\n"
+     "                            texture2d<float, access::write> motion [[texture(1)]],\n"
+     "                            texture2d<float, access::write> depthOut [[texture(2)]],\n"
+     "                            texture2d<float, access::read> colorIn [[texture(3)]],\n"
+     "                            texture2d<float, access::write> colorOut [[texture(4)]],\n"
+     "                            uint2 gid [[thread_position_in_grid]]) {\n"
+     "  if (gid.x >= depth.get_width() || gid.y >= depth.get_height()) return;\n"
+     "  float d = depth.read(gid).r;\n"
+     "  if (d > 0.0) {\n"
+     "    motion.write(float4(0.0), gid);\n"
+     "    depthOut.write(float4(d, 0.0, 0.0, 0.0), gid);\n"
+     "  }\n"
+     "  colorOut.write(colorIn.read(gid), gid);\n"
+     "}\n"
+     "kernel void pm_tx_copy(texture2d<float, access::read> colorIn [[texture(0)]],\n"
+     "                       texture2d<float, access::write> colorOut [[texture(1)]],\n"
+     "                       uint2 gid [[thread_position_in_grid]]) {\n"
+     "  if (gid.x >= colorIn.get_width() || gid.y >= colorIn.get_height()) return;\n"
+     "  colorOut.write(colorIn.read(gid), gid);\n"
      "}\n";
 
 PM_EXPORT int pm_temporal_supported(PMDevice *d) {
@@ -6030,16 +6063,20 @@ PM_EXPORT int pm_temporal_supported(PMDevice *d) {
 }
 
 static int ensure_temporal_pipelines(PMDevice *d) {
-    if (d->txMotionPipeline && d->txHandPipeline) return 1;
+    if (d->txMotionPipeline && d->txHandPipeline && d->txHandCopyPipeline && d->txCopyPipeline) return 1;
     NSError *error = nil;
     id<MTLLibrary> lib = pm_new_library(d, TEMPORAL_SHADER, nil, &error);
     if (!lib) { NSLog(@"Pure Metal: MetalFX temporal helper shaders failed to compile (%@); using bilinear", error.localizedDescription); return 0; }
     id<MTLComputePipelineState> motion = pm_new_compute_pipeline(d, lib, @"pm_tx_motion", &error);
     id<MTLComputePipelineState> hand = motion ? pm_new_compute_pipeline(d, lib, @"pm_tx_hand", &error) : nil;
-    if (!motion || !hand) { NSLog(@"Pure Metal: MetalFX temporal helper pipelines failed to build (%@); using bilinear", error.localizedDescription); return 0; }
+    id<MTLComputePipelineState> handCopy = hand ? pm_new_compute_pipeline(d, lib, @"pm_tx_hand_copy", &error) : nil;
+    id<MTLComputePipelineState> copy = handCopy ? pm_new_compute_pipeline(d, lib, @"pm_tx_copy", &error) : nil;
+    if (!motion || !hand || !handCopy || !copy) { NSLog(@"Pure Metal: MetalFX temporal helper pipelines failed to build (%@); using bilinear", error.localizedDescription); return 0; }
     d->txLibrary = pm_retain(lib);
     d->txMotionPipeline = pm_retain(motion);
     d->txHandPipeline = pm_retain(hand);
+    d->txHandCopyPipeline = pm_retain(handCopy);
+    d->txCopyPipeline = pm_retain(copy);
     return 1;
 }
 
@@ -6067,93 +6104,281 @@ static id<MTLTexture> temporal_texture(PMDevice *d, MTLPixelFormat format, NSUIn
     return t;
 }
 
-// (Re)creates the scaler and its textures for these sizes. Returns 0 (and marks temporal unsupported) when they cannot be had.
-static int ensure_temporal(PMDevice *d, id<MTLTexture> src, id<MTLTexture> dst, float outScale) {
-    if (d->txScaler && d->txInW == src.width && d->txInH == src.height && d->txDstW == dst.width && d->txDstH == dst.height
-            && d->txColorFormat == src.pixelFormat && d->txOutFormat == dst.pixelFormat && d->txOutScale == outScale) return 1;
-    if (d->txAllocFailed && d->txFailInW == src.width && d->txFailInH == src.height && d->txFailDstW == dst.width
-            && d->txFailDstH == dst.height && d->txFailColorFormat == src.pixelFormat && d->txFailOutFormat == dst.pixelFormat
+// (Re)creates the scaler and its textures for these texture specs. Returns 0 (and marks temporal unsupported) when they cannot be had.
+static int ensure_temporal_spec(
+    PMDevice *d, NSUInteger inW, NSUInteger inH, NSUInteger dstW, NSUInteger dstH,
+    MTLPixelFormat colorFormat, MTLStorageMode colorStorage, MTLTextureUsage colorUsage,
+    MTLPixelFormat outFormat, MTLStorageMode dstStorage, MTLTextureUsage dstUsage,
+    float outScale, bool speculative
+) {
+    if (d->txScaler && d->txDstW == dstW && d->txDstH == dstH
+            && d->txColorFormat == colorFormat && d->txOutFormat == outFormat && d->txOutScale == outScale) {
+        if (d->txDynamic) {
+            float sx = (float)d->txOutW / (float)inW;
+            float sy = (float)d->txOutH / (float)inH;
+            if (inW <= d->txCapW && inH <= d->txCapH
+                    && inW < d->txOutW && inH < d->txOutH
+                    && sx >= d->txMinScale && sx <= d->txMaxScale
+                    && sy >= d->txMinScale && sy <= d->txMaxScale) {
+                d->txInW = inW;
+                d->txInH = inH;
+                return 1;
+            }
+        } else if (d->txInW == inW && d->txInH == inH) {
+            return 1;
+        }
+    }
+    if (d->txAllocFailed && d->txFailInW == inW && d->txFailInH == inH && d->txFailDstW == dstW
+            && d->txFailDstH == dstH && d->txFailColorFormat == colorFormat && d->txFailOutFormat == outFormat
             && d->txFailOutScale == outScale) return 0;
     reset_temporal(d);
-    // A reduced output (outScale < 1) is never smaller than the input; the final pass stretches it to the target.
-    NSUInteger outW = dst.width, outH = dst.height;
+    reset_metalfx(d);
+    float clampedOut = outScale < 0.999f ? outScale : 1.0f;
+    // Compute the scaler output size solely from dst + outScale so dynamic input steps keep the same output target.
+    NSUInteger outW = dstW, outH = dstH;
     if (outScale < 0.999f) {
-        outW = MAX((NSUInteger)lroundf((float)dst.width * outScale), src.width);
-        outH = MAX((NSUInteger)lroundf((float)dst.height * outScale), src.height);
-        if (outW > dst.width) outW = dst.width;
-        if (outH > dst.height) outH = dst.height;
+        outW = (NSUInteger)lroundf((float)dstW * outScale);
+        outH = (NSUInteger)lroundf((float)dstH * outScale);
+        if (outW < 1) outW = 1;
+        if (outH < 1) outH = 1;
+        if (outW > dstW) outW = dstW;
+        if (outH > dstH) outH = dstH;
     }
     if (![MTLFXTemporalScalerDescriptor supportsDevice:DEV_MTL(d)]) { d->txUnsupported = 1; return 0; }
-    if (outW <= src.width || outH <= src.height) return 0; // not an upscale at this size: skipped, not unsupported
-    MTLFXTemporalScalerDescriptor *desc = [MTLFXTemporalScalerDescriptor new];
-    desc.inputWidth = src.width;
-    desc.inputHeight = src.height;
-    desc.outputWidth = outW;
-    desc.outputHeight = outH;
-    desc.colorTextureFormat = src.pixelFormat;
-    desc.depthTextureFormat = MTLPixelFormatR32Float;
-    desc.motionTextureFormat = MTLPixelFormatRG16Float;
-    desc.outputTextureFormat = dst.pixelFormat;
-    // The exposure is a constant 1 (the image is already display-referred), so there is nothing to meter.
-    desc.autoExposureEnabled = NO;
-    id<MTLFXTemporalScalerBase> scaler = new_temporal_scaler(d, desc);
-    if (!scaler) { d->txUnsupported = 1; return 0; }
-    if ((src.usage & scaler.colorTextureUsage) != scaler.colorTextureUsage) {
+    if (outW <= inW || outH <= inH) return 0; // not an upscale at this size: skipped, not unsupported
+
+    id<MTLFXTemporalScalerBase> scaler = nil;
+    int dynamic = 0;
+    NSUInteger capW = inW, capH = inH;
+    float minScale = 1.0f, maxScale = 1.0f;
+    float devMin = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:DEV_MTL(d)];
+    float devMax = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:DEV_MTL(d)];
+    // Auto Render Scale caps scaled frames at 85%; compute capacity from the full target just like RenderScale.scaled()
+    // so odd sizes never diverge between Java and native rounding and warm returns never rebuild the scaler.
+    NSUInteger defaultCapW = MAX((NSUInteger)1, (NSUInteger)lroundf((float)dstW * (0.85f * clampedOut)));
+    NSUInteger defaultCapH = MAX((NSUInteger)1, (NSUInteger)lroundf((float)dstH * (0.85f * clampedOut)));
+    NSUInteger dynCapW = inW <= defaultCapW ? defaultCapW : outW;
+    NSUInteger dynCapH = inH <= defaultCapH ? defaultCapH : outH;
+    if (dynCapW > outW) dynCapW = outW;
+    if (dynCapH > outH) dynCapH = outH;
+    float capMinS = fminf((float)outW / (float)dynCapW, (float)outH / (float)dynCapH);
+    float minBound = fmaxf(devMin, 1.0f);
+    float reqMin = fminf(capMinS, fmaxf(minBound, capMinS - 0.002f));
+    if (reqMin < minBound) reqMin = minBound;
+    float reqMax = fminf(devMax, 2.25f);
+    NSUInteger maxAllowedW = (NSUInteger)floorf((float)outW / reqMin);
+    NSUInteger maxAllowedH = (NSUInteger)floorf((float)outH / reqMin);
+    if (dynCapW > maxAllowedW) dynCapW = maxAllowedW;
+    if (dynCapH > maxAllowedH) dynCapH = maxAllowedH;
+    float curSx = (float)outW / (float)inW;
+    float curSy = (float)outH / (float)inH;
+    if (devMax >= reqMin && reqMax >= reqMin && dynCapW >= inW && dynCapH >= inH
+            && curSx >= reqMin && curSx <= reqMax && curSy >= reqMin && curSy <= reqMax) {
+        MTLFXTemporalScalerDescriptor *desc = [MTLFXTemporalScalerDescriptor new];
+        desc.inputWidth = dynCapW;
+        desc.inputHeight = dynCapH;
+        desc.outputWidth = outW;
+        desc.outputHeight = outH;
+        desc.colorTextureFormat = colorFormat;
+        desc.depthTextureFormat = MTLPixelFormatR32Float;
+        desc.motionTextureFormat = MTLPixelFormatRG16Float;
+        desc.outputTextureFormat = outFormat;
+        // The exposure is a constant 1 (the image is already display-referred), so there is nothing to meter.
+        desc.autoExposureEnabled = NO;
+        desc.inputContentPropertiesEnabled = YES;
+        desc.inputContentMinScale = reqMin;
+        desc.inputContentMaxScale = reqMax;
+        scaler = new_temporal_scaler(d, desc);
+        if (scaler) {
+            minScale = scaler.inputContentMinScale;
+            maxScale = scaler.inputContentMaxScale;
+            if (curSx >= minScale && curSx <= maxScale && curSy >= minScale && curSy <= maxScale) {
+                dynamic = 1;
+                capW = dynCapW;
+                capH = dynCapH;
+            } else {
+                scaler = nil;
+            }
+        }
+    }
+    if (!scaler) {
+        MTLFXTemporalScalerDescriptor *desc = [MTLFXTemporalScalerDescriptor new];
+        desc.inputWidth = inW;
+        desc.inputHeight = inH;
+        desc.outputWidth = outW;
+        desc.outputHeight = outH;
+        desc.colorTextureFormat = colorFormat;
+        desc.depthTextureFormat = MTLPixelFormatR32Float;
+        desc.motionTextureFormat = MTLPixelFormatRG16Float;
+        desc.outputTextureFormat = outFormat;
+        // The exposure is a constant 1 (the image is already display-referred), so there is nothing to meter.
+        desc.autoExposureEnabled = NO;
+        scaler = new_temporal_scaler(d, desc);
+        if (!scaler) { d->txUnsupported = 1; return 0; }
+        capW = inW;
+        capH = inH;
+    }
+    if (!dynamic && (colorUsage & scaler.colorTextureUsage) != scaler.colorTextureUsage) {
         NSLog(@"Pure Metal: MetalFX temporal needs input usage %lu, the world target has %lu; using bilinear",
-              (unsigned long)scaler.colorTextureUsage, (unsigned long)src.usage);
+              (unsigned long)scaler.colorTextureUsage, (unsigned long)colorUsage);
         d->txUnsupported = 1;
         return 0;
     }
-    id<MTLTexture> depth = temporal_texture(d, MTLPixelFormatR32Float, src.width, src.height, scaler.depthTextureUsage, @"Pure Metal temporal depth");
-    id<MTLTexture> motion = temporal_texture(d, MTLPixelFormatRG16Float, src.width, src.height, scaler.motionTextureUsage, @"Pure Metal temporal motion");
+    NSUInteger texW = capW, texH = capH;
+    id<MTLTexture> color = nil;
+    int colorWrite = 0;
+    if (dynamic) {
+        colorWrite = colorFormat != MTLPixelFormatRGBA8Unorm_sRGB
+                  && colorFormat != MTLPixelFormatBGRA8Unorm_sRGB
+                  && (colorUsage & MTLTextureUsageShaderRead);
+        MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:colorFormat width:texW height:texH mipmapped:NO];
+        cd.storageMode = MTLStorageModePrivate;
+        cd.usage = scaler.colorTextureUsage | MTLTextureUsageShaderRead | (colorWrite ? MTLTextureUsageShaderWrite : 0);
+        color = [DEV_MTL(d) newTextureWithDescriptor:cd];
+        color.label = @"Pure Metal temporal color";
+    }
+    id<MTLTexture> depth = temporal_texture(d, MTLPixelFormatR32Float, texW, texH, scaler.depthTextureUsage, @"Pure Metal temporal depth");
+    id<MTLTexture> motion = temporal_texture(d, MTLPixelFormatRG16Float, texW, texH, scaler.motionTextureUsage, @"Pure Metal temporal motion");
     // When the full-size target can take the scaler's output itself, it is written directly (no extra texture, no copy pass).
-    int direct = outW == dst.width && outH == dst.height && dst.storageMode == MTLStorageModePrivate && (dst.usage & scaler.outputTextureUsage) == scaler.outputTextureUsage;
-    id<MTLTexture> out = direct ? nil : temporal_texture(d, dst.pixelFormat, outW, outH, scaler.outputTextureUsage, @"Pure Metal temporal output");
+    int direct = outW == dstW && outH == dstH && dstStorage == MTLStorageModePrivate && (dstUsage & scaler.outputTextureUsage) == scaler.outputTextureUsage;
+    id<MTLTexture> out = direct ? nil : temporal_texture(d, outFormat, outW, outH, scaler.outputTextureUsage, @"Pure Metal temporal output");
     MTLTextureDescriptor *ed = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float width:1 height:1 mipmapped:NO];
     ed.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> exposure = [DEV_MTL(d) newTextureWithDescriptor:ed];
-    if (!depth || !motion || (!direct && !out) || !exposure) {
+    if ((dynamic && !color) || !depth || !motion || (!direct && !out) || !exposure) {
         // Out of memory, not missing support: skipped for these sizes, tried again when they change.
         NSLog(@"Pure Metal: could not allocate the MetalFX temporal textures; skipping the temporal upscale");
-        d->txFailInW = src.width;
-        d->txFailInH = src.height;
-        d->txFailDstW = dst.width;
-        d->txFailDstH = dst.height;
-        d->txFailColorFormat = src.pixelFormat;
-        d->txFailOutFormat = dst.pixelFormat;
-        d->txFailOutScale = outScale;
-        d->txAllocFailed = 1;
+        if (!speculative) {
+            d->txFailInW = inW;
+            d->txFailInH = inH;
+            d->txFailDstW = dstW;
+            d->txFailDstH = dstH;
+            d->txFailColorFormat = colorFormat;
+            d->txFailOutFormat = outFormat;
+            d->txFailOutScale = outScale;
+            d->txAllocFailed = 1;
+        }
         return 0;
     }
     exposure.label = @"Pure Metal temporal exposure";
     uint16_t one = 0x3C00; // half-precision 1.0
     [exposure replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&one bytesPerRow:sizeof(one)];
     d->txScaler = pm_retain(scaler);
+    d->txColor = color ? pm_retain(color) : NULL;
     d->txDepth = pm_retain(depth);
     d->txMotion = pm_retain(motion);
     d->txOut = out ? pm_retain(out) : NULL;
     d->txDirect = direct;
+    d->txDynamic = dynamic;
+    d->txColorWrite = colorWrite;
     d->txExposure = pm_retain(exposure);
-    d->txInW = src.width;
-    d->txInH = src.height;
-    d->txDstW = dst.width;
-    d->txDstH = dst.height;
+    d->txInW = inW;
+    d->txInH = inH;
+    d->txCapW = texW;
+    d->txCapH = texH;
+    d->txOutW = outW;
+    d->txOutH = outH;
+    d->txMinScale = minScale;
+    d->txMaxScale = maxScale;
+    d->txDstW = dstW;
+    d->txDstH = dstH;
     d->txOutScale = outScale;
-    d->txColorFormat = src.pixelFormat;
-    d->txOutFormat = dst.pixelFormat;
+    d->txColorFormat = colorFormat;
+    d->txOutFormat = outFormat;
     d->txAllocFailed = 0;
     d->txFresh = 1;
     atomic_fetch_add(&d->txDiagStats[0], 1);
-    snprintf(d->txInfo, sizeof(d->txInfo),
-             "scaler in %lux%lu color=%s depth=%s motion=%s -> out %lux%lu %s (%s, outScale=%.2f); world target %s %lux%lu storage=%lu; "
-             "main target %s %lux%lu storage=%lu usage=%lu",
-             (unsigned long)src.width, (unsigned long)src.height, pf_name(src.pixelFormat), pf_name(MTLPixelFormatR32Float),
-             pf_name(MTLPixelFormatRG16Float), (unsigned long)outW, (unsigned long)outH, pf_name(dst.pixelFormat),
-             direct ? "written straight into the main target" : "own texture + copy pass", outScale, pf_name(src.pixelFormat),
-             (unsigned long)src.width, (unsigned long)src.height, (unsigned long)src.storageMode, pf_name(dst.pixelFormat),
-             (unsigned long)dst.width, (unsigned long)dst.height, (unsigned long)dst.storageMode, (unsigned long)dst.usage);
+    if (dynamic) {
+        snprintf(d->txInfo, sizeof(d->txInfo),
+                 "scaler in %lux%lu (dynamic cap %lux%lu scale %.2f..%.2f) color=%s depth=%s motion=%s -> out %lux%lu %s (%s, outScale=%.2f); "
+                 "world target %s %lux%lu storage=%lu; main target %s %lux%lu storage=%lu usage=%lu",
+                 (unsigned long)inW, (unsigned long)inH, (unsigned long)texW, (unsigned long)texH, minScale, maxScale,
+                 pf_name(colorFormat), pf_name(MTLPixelFormatR32Float), pf_name(MTLPixelFormatRG16Float),
+                 (unsigned long)outW, (unsigned long)outH, pf_name(outFormat),
+                 direct ? "written straight into the main target" : "own texture + copy pass", outScale, pf_name(colorFormat),
+                 (unsigned long)inW, (unsigned long)inH, (unsigned long)colorStorage, pf_name(outFormat),
+                 (unsigned long)dstW, (unsigned long)dstH, (unsigned long)dstStorage, (unsigned long)dstUsage);
+    } else {
+        snprintf(d->txInfo, sizeof(d->txInfo),
+                 "scaler in %lux%lu (static) color=%s depth=%s motion=%s -> out %lux%lu %s (%s, outScale=%.2f); world target %s %lux%lu storage=%lu; "
+                 "main target %s %lux%lu storage=%lu usage=%lu",
+                 (unsigned long)inW, (unsigned long)inH, pf_name(colorFormat), pf_name(MTLPixelFormatR32Float),
+                 pf_name(MTLPixelFormatRG16Float), (unsigned long)outW, (unsigned long)outH, pf_name(outFormat),
+                 direct ? "written straight into the main target" : "own texture + copy pass", outScale, pf_name(colorFormat),
+                 (unsigned long)inW, (unsigned long)inH, (unsigned long)colorStorage, pf_name(outFormat),
+                 (unsigned long)dstW, (unsigned long)dstH, (unsigned long)dstStorage, (unsigned long)dstUsage);
+    }
     d->txInfoPending = 1;
     return 1;
+}
+
+static int ensure_temporal(PMDevice *d, id<MTLTexture> src, id<MTLTexture> dst, float outScale) {
+    return ensure_temporal_spec(
+        d, src.width, src.height, dst.width, dst.height,
+        src.pixelFormat, src.storageMode, src.usage,
+        dst.pixelFormat, dst.storageMode, dst.usage, outScale, false
+    );
+}
+
+// Pre-builds the temporal helper pipelines, dynamic 85% Auto scaler, and (when indirect) stretch pipelines at 100%.
+PM_EXPORT int pm_temporal_prewarm(PMDevice *d, void *srcView, void *dstView, float outScale) {
+    @autoreleasepool {
+        if (!d || !srcView || !dstView || d->txUnsupported) return 0;
+        if (!ensure_temporal_pipelines(d)) {
+            d->txUnsupported = 1;
+            return 0;
+        }
+        id<MTLTexture> src = PM_OBJ(id<MTLTexture>, srcView);
+        id<MTLTexture> dst = PM_OBJ(id<MTLTexture>, dstView);
+        float scale = outScale > 0.0f ? outScale : 1.0f;
+        float clampedOut = scale < 0.999f ? scale : 1.0f;
+        NSUInteger autoW = MAX((NSUInteger)1, (NSUInteger)lroundf((float)dst.width * (0.85f * clampedOut)));
+        NSUInteger autoH = MAX((NSUInteger)1, (NSUInteger)lroundf((float)dst.height * (0.85f * clampedOut)));
+        void *prevScaler = d->txScaler;
+        if (!ensure_temporal_spec(
+                d, autoW, autoH, dst.width, dst.height,
+                src.pixelFormat, src.storageMode, src.usage,
+                dst.pixelFormat, dst.storageMode, dst.usage, scale, true)) return 0;
+        if (!d->txDirect && !ensure_upscale_depth_pipeline(d, dst.pixelFormat)) {
+            reset_temporal(d);
+            return 0;
+        }
+        if (d->txScaler && d->txScaler != prevScaler && d->txColor && d->txDepth && d->txMotion
+                && d->txExposure && (d->txDirect || d->txOut)) {
+            PM_IF_M4(d) {
+                // Metal 4's MTL4FXTemporalScaler lazily builds its internal execution graph on its first encode;
+                // encoding once into an uncommitted throwaway command buffer moves that cost into prewarm.
+                id<MTL4CommandAllocator> alloc = [DEV_MTL(d) newCommandAllocator];
+                id<MTL4CommandBuffer> cb4 = [DEV_MTL(d) newCommandBuffer];
+                if (alloc && cb4) {
+                    [cb4 beginCommandBufferWithAllocator:alloc];
+                    id<MTLFXTemporalScalerBase> s = PM_OBJ(id<MTLFXTemporalScalerBase>, d->txScaler);
+                    s.colorTexture = PM_OBJ(id<MTLTexture>, d->txColor);
+                    s.depthTexture = PM_OBJ(id<MTLTexture>, d->txDepth);
+                    s.motionTexture = PM_OBJ(id<MTLTexture>, d->txMotion);
+                    s.exposureTexture = PM_OBJ(id<MTLTexture>, d->txExposure);
+                    s.outputTexture = d->txDirect ? dst : PM_OBJ(id<MTLTexture>, d->txOut);
+                    s.inputContentWidth = d->txCapW;
+                    s.inputContentHeight = d->txCapH;
+                    s.jitterOffsetX = 0.0f;
+                    s.jitterOffsetY = 0.0f;
+                    s.motionVectorScaleX = 1.0f;
+                    s.motionVectorScaleY = 1.0f;
+                    s.preExposure = 1.0f;
+                    s.depthReversed = YES;
+                    s.reset = YES;
+                    [(id<MTL4FXTemporalScaler>)s encodeToCommandBuffer:cb4];
+                    s.colorTexture = nil;
+                    s.depthTexture = nil;
+                    s.motionTexture = nil;
+                    s.exposureTexture = nil;
+                    s.outputTexture = nil;
+                    [cb4 endCommandBuffer];
+                }
+            }
+        }
+        return 1;
+    }
 }
 
 // Copies the description of the last scaler creation into `out` once; returns 1 when there was a new one.
@@ -6165,22 +6390,26 @@ PM_EXPORT int pm_temporal_info(PMDevice *d, char *out, int cap) {
     return 1;
 }
 
-// A compute encoder for the temporal helper passes with their three texture bindings (and the 36 float parameters, if given).
+// A compute encoder for the temporal helper passes: binds 2..5 textures (t3 read, t4 write when provided) and optional 36-float params.
 static id<MTLComputeCommandEncoder> temporal_encoder(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> t0, id<MTLTexture> t1,
-                                                     id<MTLTexture> t2, const float *params) {
+                                                     id<MTLTexture> t2, id<MTLTexture> t3, id<MTLTexture> t4, const float *params) {
     PM_IF_M4(d) {
         id<MTL4ComputeCommandEncoder> e = m4_compute_encoder(d, (id<MTL4CommandBuffer>)cb, true, true, "compute temporal");
         if (!e) return nil;
         if (!d->m4FullBarriers) {
-            // t0 is read; t1 and t2 (the scaler's motion and depth) are written by the motion pass and patched by the hand pass.
+            // t0 (and t3 if given) are read; t1 (and t2 when present) are motion/depth (or t1 alone is color write); t4 is color write.
             m4_use(d, e, tex_key(t0), MTLStageDispatch, true, false, "temporal read");
-            m4_use(d, e, tex_key(t1), MTLStageDispatch, true, true, "temporal motion/depth");
-            m4_use(d, e, tex_key(t2), MTLStageDispatch, true, true, "temporal motion/depth");
+            if (t1) m4_use(d, e, tex_key(t1), MTLStageDispatch, t2 != nil, true, "temporal write");
+            if (t2) m4_use(d, e, tex_key(t2), MTLStageDispatch, true, true, "temporal motion/depth");
+            if (t3) m4_use(d, e, tex_key(t3), MTLStageDispatch, true, false, "temporal color read");
+            if (t4) m4_use(d, e, tex_key(t4), MTLStageDispatch, false, true, "temporal color write");
         }
         [e setArgumentTable:PM_OBJ(id<MTL4ArgumentTable>, d->m4Table)];
         m4_table_texture(d, 0, t0);
-        m4_table_texture(d, 1, t1);
-        m4_table_texture(d, 2, t2);
+        if (t1) m4_table_texture(d, 1, t1);
+        if (t2) m4_table_texture(d, 2, t2);
+        if (t3) m4_table_texture(d, 3, t3);
+        if (t4) m4_table_texture(d, 4, t4);
         if (params) m4_set_bytes(d, 0, params, 36 * sizeof(float));
         atomic_fetch_add(&d->encCounts[4], 1);
         return (id)e;
@@ -6189,8 +6418,10 @@ static id<MTLComputeCommandEncoder> temporal_encoder(PMDevice *d, id<MTLCommandB
     if (!e) return nil;
     atomic_fetch_add(&d->encCounts[4], 1);
     [e setTexture:t0 atIndex:0];
-    [e setTexture:t1 atIndex:1];
-    [e setTexture:t2 atIndex:2];
+    if (t1) [e setTexture:t1 atIndex:1];
+    if (t2) [e setTexture:t2 atIndex:2];
+    if (t3) [e setTexture:t3 atIndex:3];
+    if (t4) [e setTexture:t4 atIndex:4];
     if (params) [e setBytes:params length:36 * sizeof(float) atIndex:0];
     return e;
 }
@@ -6314,7 +6545,7 @@ PM_EXPORT int pm_temporal_prepare(PMDevice *d, void *depthView, void *srcView, v
             cb = current_cb(d);
             if (!cb) return -1;
         }
-        id<MTLComputeCommandEncoder> e = temporal_encoder(d, cb, depth, PM_OBJ(id<MTLTexture>, d->txMotion), PM_OBJ(id<MTLTexture>, d->txDepth), params);
+        id<MTLComputeCommandEncoder> e = temporal_encoder(d, cb, depth, PM_OBJ(id<MTLTexture>, d->txMotion), PM_OBJ(id<MTLTexture>, d->txDepth), nil, nil, params);
         if (!e) { NSLog(@"Pure Metal: could not create the temporal motion encoder; using bilinear this frame"); return -1; }
         e.label = @"Pure Metal temporal motion";
         d->stats[0]++;
@@ -6345,27 +6576,64 @@ PM_EXPORT int pm_temporal_upscale(PMDevice *d, void *srcView, void *handDepthVie
         if (d->txDiag) { diag_stage(d, 2, false, d->txPiece); d->txPiece = -1; }
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return -1;
+        id<MTLFXTemporalScalerBase> scaler = PM_OBJ(id<MTLFXTemporalScalerBase>, d->txScaler);
+        id<MTLTexture> colorInput = src;
+        BOOL needCopy = d->txDynamic && (src.width != d->txCapW || src.height != d->txCapH
+                || (src.usage & scaler.colorTextureUsage) != scaler.colorTextureUsage);
         id<MTLTexture> handTex = handDepthView ? PM_OBJ(id<MTLTexture>, handDepthView) : nil;
         if (handTex && (!temporal_depth_ok(handTex.pixelFormat) || !(handTex.usage & MTLTextureUsageShaderRead)
                 || handTex.width != src.width || handTex.height != src.height)) handTex = nil; // unreadable: the hand is left unpatched
         if (handTex) {
             id<MTLTexture> hand = handTex;
-            id<MTLComputeCommandEncoder> e = temporal_encoder(d, cb, hand, PM_OBJ(id<MTLTexture>, d->txMotion), PM_OBJ(id<MTLTexture>, d->txDepth), NULL);
+            BOOL fuseCopy = needCopy && d->txColorWrite;
+            id<MTLTexture> dstColor = fuseCopy ? PM_OBJ(id<MTLTexture>, d->txColor) : nil;
+            id<MTLComputeCommandEncoder> e = temporal_encoder(
+                d, cb, hand, PM_OBJ(id<MTLTexture>, d->txMotion), PM_OBJ(id<MTLTexture>, d->txDepth),
+                fuseCopy ? src : nil, dstColor, NULL
+            );
             if (!e) { NSLog(@"Pure Metal: could not create the temporal hand encoder; using bilinear this frame"); return -1; }
-            e.label = @"Pure Metal temporal hand";
+            e.label = fuseCopy ? @"Pure Metal temporal hand+copy" : @"Pure Metal temporal hand";
             d->stats[0]++;
             PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
             if (d->txDiag) atomic_fetch_add(&d->txDiagStats[2], 1);
-            dispatch_temporal(e, PM_OBJ(id<MTLComputePipelineState>, d->txHandPipeline), hand.width, hand.height);
+            dispatch_temporal(e, PM_OBJ(id<MTLComputePipelineState>, fuseCopy ? d->txHandCopyPipeline : d->txHandPipeline), hand.width, hand.height);
             [e endEncoding];
+            if (fuseCopy) colorInput = dstColor;
             if (d->txDiag) {
                 diag_stage(d, 3, false, -1);
                 cb = current_cb(d);
                 if (!cb) return -1;
             }
         }
-        id<MTLFXTemporalScalerBase> scaler = PM_OBJ(id<MTLFXTemporalScalerBase>, d->txScaler);
-        scaler.colorTexture = src;
+        if (needCopy && colorInput == src) {
+            id<MTLTexture> dstColor = PM_OBJ(id<MTLTexture>, d->txColor);
+            if (d->txColorWrite) {
+                id<MTLComputeCommandEncoder> e = temporal_encoder(d, cb, src, dstColor, nil, nil, nil, NULL);
+                if (!e) { NSLog(@"Pure Metal: could not create the temporal color copy encoder; using bilinear this frame"); return -1; }
+                e.label = @"Pure Metal temporal color copy";
+                d->stats[0]++;
+                PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+                if (d->txDiag) atomic_fetch_add(&d->txDiagStats[2], 1);
+                dispatch_temporal(e, PM_OBJ(id<MTLComputePipelineState>, d->txCopyPipeline), src.width, src.height);
+                [e endEncoding];
+            } else {
+                id<MTLBlitCommandEncoder> blit = blit_encoder(d, 3);
+                if (!blit) { NSLog(@"Pure Metal: could not create the temporal color copy encoder; using bilinear this frame"); return -1; }
+                PM_IF_M4(d) m4_blit_deps(d, &d->blitHaz, (id<MTL4ComputeCommandEncoder>)blit, tex_key_ptr(srcView), tex_key_ptr(d->txColor), true);
+                [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(src.width, src.height, 1)
+                            toTexture:dstColor destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                end_blit(d);
+                if (d->txDiag) atomic_fetch_add(&d->txDiagStats[2], 1);
+            }
+            colorInput = dstColor;
+            if (d->txDiag) {
+                diag_stage(d, 3, false, -1);
+                cb = current_cb(d);
+                if (!cb) return -1;
+            }
+        }
+        scaler.colorTexture = colorInput;
         scaler.depthTexture = PM_OBJ(id<MTLTexture>, d->txDepth);
         scaler.motionTexture = PM_OBJ(id<MTLTexture>, d->txMotion);
         scaler.exposureTexture = PM_OBJ(id<MTLTexture>, d->txExposure);
@@ -6839,25 +7107,84 @@ static void apply_layer_config(PMSurface *s, float slotBoost) {
 // FramePacing.BOOST_REFRESH_NS is the same limit.
 #define PM_BOOST_REFRESH_NS 5000000ULL
 
-// Render thread.
-static int surface_display_sync(PMSurface *s) {
+static PMPacingState pacing_snapshot(PMSurface *s) {
+    pthread_mutex_lock(&s->cfgLock);
+    PMPacingState snap = s->pacingState;
+    pthread_mutex_unlock(&s->cfgLock);
+    return snap;
+}
+
+static uint64_t pacing_effective_interval(PMPacingState snap) {
+    if (!snap.enabled || !snap.refreshNs) return 0;
+    return snap.pacingIntervalNs >= snap.refreshNs ? snap.pacingIntervalNs : snap.refreshNs;
+}
+
+// Minimum time (seconds) the previous frame stays on screen before the next frame is shown, or 0 when unpaced.
+// Uses (k - 0.5) * refresh (half a display refresh before the target multiple), maximizing margin from both refresh
+// (k - 1) and refresh k. WindowServer evaluates this against the previous drawable's actual presentedTime, so queued
+// frames cannot lock into a period-2 oscillation and late frames are never delayed.
+static double pacing_min_duration_for(PMPacingState snap, int vsync) {
+    if (!vsync) return 0;
+    uint64_t paceNs = pacing_effective_interval(snap);
+    if (!paceNs) return 0;
+    return (double)(paceNs - snap.refreshNs / 2) / 1e9;
+}
+
+static long pacing_credit_timeout_ns(PMPacingState snap, uint64_t lastCommittedPaceNs) {
+    uint64_t active = pacing_effective_interval(snap);
+    uint64_t pace = active > lastCommittedPaceNs ? active : lastCommittedPaceNs;
+    long creditTimeout = pace > 35000000ULL ? (long)(pace * 3) : 100000000L;
+    if (creditTimeout > 250000000L) creditTimeout = 250000000L;
+    return creditTimeout;
+}
+
+// Classifies a gap between two displayed frames against expectedNs + half a display refresh.
+// Returns -1 when ignored (missing rate, zero delta, or pause/stalled gap), 1 for a hitch, 0 otherwise.
+static int pacing_classify_gap(uint64_t deltaNs, uint64_t refreshNs, uint64_t expectedNs) {
+    if (!refreshNs || !deltaNs) return -1;
+    uint64_t expected = expectedNs >= refreshNs ? expectedNs : refreshNs;
+    uint64_t maxGap = expected + 4 * refreshNs;
+    if (maxGap < 250000000ULL) maxGap = 250000000ULL;
+    if (deltaNs >= maxGap) return -1;
+    return deltaNs > expected + refreshNs / 2 ? 1 : 0;
+}
+
+static int pacing_record_shown(PMSurface *s, uint64_t shownNs, uint64_t drawableGen, uint64_t presentSeq) {
+    if (!shownNs || !presentSeq) return -1;
+    pthread_mutex_lock(&s->cfgLock);
+    if (drawableGen != s->pacingState.gen || presentSeq <= s->lastShownSeq || shownNs <= s->lastShownNs) {
+        pthread_mutex_unlock(&s->cfgLock);
+        return -1;
+    }
+    uint64_t previous = s->lastShownNs;
+    uint64_t prevSeq = s->lastShownSeq;
+    s->lastShownNs = shownNs;
+    s->lastShownSeq = presentSeq;
+    uint64_t refresh = s->pacingState.refreshNs;
+    uint64_t expected = s->pacingState.expectedIntervalNs;
+    pthread_mutex_unlock(&s->cfgLock);
+    if (!previous || presentSeq != prevSeq + 1) return -1;
+    return pacing_classify_gap(shownNs - previous, refresh, expected);
+}
+
+// Must be called with cfgLock held.
+static int surface_display_sync_locked(PMSurface *s, uint64_t refreshNs) {
     if (s->vsync || s->allowTearing == 0) return 1;
     if (s->allowTearing > 0) return 0;
-    uint64_t refresh = atomic_load(&s->refreshNs);
-    return !(refresh && refresh <= PM_BOOST_REFRESH_NS);
+    return !(refreshNs && refreshNs <= PM_BOOST_REFRESH_NS);
 }
 
 PM_EXPORT void pm_surface_configure(PMSurface *s, int width, int height, int vsync, int allowTearing) {
     // Only records the layer settings: the present queue can be blocked in a semaphore wait or nextDrawable, and the
     // render thread (the caller) must not wait for it. The present queue applies them before it next takes a drawable.
-    s->vsync = vsync;
-    s->allowTearing = allowTearing;
     atomic_store(&s->targetSize, ((uint64_t)(uint32_t)width << 32) | (uint32_t)height);
     pthread_mutex_lock(&s->cfgLock);
+    s->vsync = vsync;
+    s->allowTearing = allowTearing;
     s->cfgWidth = width;
     s->cfgHeight = height;
-    // Vsync only decides whether the render thread waits for a free slot; see surface_display_sync for the layer.
-    s->cfgDisplaySync = surface_display_sync(s);
+    // Vsync only decides whether the render thread waits for a free slot; see surface_display_sync_locked for the layer.
+    s->cfgDisplaySync = surface_display_sync_locked(s, s->pacingState.refreshNs);
     s->cfgPending = 1;
     pthread_mutex_unlock(&s->cfgLock);
     // A free slot's stale staging texture is dropped now; busy ones are dropped when they are released.
@@ -6925,9 +7252,7 @@ static void present_slot(PMSurface *s, int slot, uint64_t value) {
     if (s->slotVsync[slot]) {
         drop_waiting(s);
         // FIFO: wait for the screen (bounded, in case the window is hidden and nothing is ever shown).
-        uint64_t pace = atomic_load(&s->pacingIntervalNs);
-        long creditTimeout = pace > 35000000ULL ? (long)(pace * 3) : 100000000L;
-        if (creditTimeout > 250000000L) creditTimeout = 250000000L;
+        long creditTimeout = pacing_credit_timeout_ns(pacing_snapshot(s), pm_credits_max_pace(&s->shown));
         draw_and_present(s, slot, pm_credits_acquire(&s->shown, creditTimeout));
         return;
     }
@@ -7020,26 +7345,6 @@ static void present_bind_hdr(PMSurface *s, int slot, id<MTLRenderCommandEncoder>
 // Uses (k - 0.5) * refresh (half a display refresh before the target multiple), maximizing margin from both refresh
 // (k - 1) and refresh k. WindowServer evaluates this against the previous drawable's actual presentedTime, so queued
 // frames cannot lock into a period-2 oscillation and late frames are never delayed.
-static double pacing_min_duration(PMSurface *s) {
-    if (!atomic_load(&s->pacing)) return 0;
-    uint64_t refresh = atomic_load(&s->refreshNs);
-    if (!refresh) return 0;
-    uint64_t paceNs = atomic_load(&s->pacingIntervalNs);
-    if (paceNs < refresh) paceNs = refresh;
-    return (double)(paceNs - refresh / 2) / 1e9;
-}
-
-// Classifies a gap between two displayed frames against expectedNs + half a display refresh.
-// Returns -1 when ignored (missing rate, zero delta, or pause/stalled gap), 1 for a hitch, 0 otherwise.
-static int pacing_classify_gap(uint64_t deltaNs, uint64_t refreshNs, uint64_t expectedNs) {
-    if (!refreshNs || !deltaNs) return -1;
-    uint64_t expected = expectedNs >= refreshNs ? expectedNs : refreshNs;
-    uint64_t maxGap = expected + 4 * refreshNs;
-    if (maxGap < 250000000ULL) maxGap = 250000000ULL;
-    if (deltaNs >= maxGap) return -1;
-    return deltaNs > expected + refreshNs / 2 ? 1 : 0;
-}
-
 static void present_commit(PMSurface *s, id<MTLCommandBuffer> pcb, id<CAMetalDrawable> drawable, double minDuration,
                            void (^finished)(CFTimeInterval, CFTimeInterval, NSString *)) {
     PM_IF_M4(s->device) {
@@ -7126,8 +7431,14 @@ static void draw_and_present(PMSurface *s, int slot, PMPresentLease lease) {
         if (useHdr) present_bind_hdr(s, slot, e, src, height); else present_bind(s, slot, e, src, height);
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [e endEncoding];
+        int vsync = s->slotVsync[slot];
         double submitted = s->slotTime[slot];
-        double minDuration = pacing_min_duration(s);
+        PMPacingState pacingSnap = pacing_snapshot(s);
+        double minDuration = pacing_min_duration_for(pacingSnap, vsync);
+        uint64_t committedPaceNs = minDuration > 0 ? pacing_effective_interval(pacingSnap) : 0;
+        uint64_t pacingGen = pacingSnap.gen;
+        uint64_t presentSeq = ++s->nextPresentSeq;
+        pm_credits_set_pace(&s->shown, lease, committedPaceNs);
         PMShownContext *shownContext = s->shownContext;
         if (shownContext) atomic_fetch_add(&shownContext->refs, 1);
         atomic_fetch_add(&s->onScreenPending, 1);
@@ -7144,14 +7455,10 @@ static void draw_and_present(PMSurface *s, int slot, PMPresentLease lease) {
                 trace_ev(9, (int64_t)pm_sec_ns(done.presentedTime), 0, 0);
                 if (done.presentedTime > 0) {
                     uint64_t shownNs = (uint64_t)(done.presentedTime * 1e9);
-                    uint64_t previous = atomic_exchange(&s->lastShownNs, shownNs);
-                    if (atomic_load(&s->statsEnabled) && previous && shownNs > previous) {
-                        int hitch = pacing_classify_gap(shownNs - previous, atomic_load(&s->refreshNs),
-                                                        atomic_load(&s->expectedIntervalNs));
-                        if (hitch >= 0) {
-                            atomic_fetch_add(&s->stats[8], 1);
-                            if (hitch > 0) atomic_fetch_add(&s->stats[7], 1);
-                        }
+                    int hitch = pacing_record_shown(s, shownNs, pacingGen, presentSeq);
+                    if (hitch >= 0 && atomic_load(&s->statsEnabled)) {
+                        atomic_fetch_add(&s->stats[8], 1);
+                        if (hitch > 0) atomic_fetch_add(&s->stats[7], 1);
                     }
                 }
                 if (done.presentedTime > 0 && atomic_load(&s->statsEnabled)) {
@@ -7344,23 +7651,27 @@ PM_EXPORT void pm_surface_set_pacing(PMSurface *s, uint64_t refreshNs, uint64_t 
         if (expectedIntervalNs < refreshNs) expectedIntervalNs = refreshNs;
     }
     int wantPacing = pacing && refreshNs ? 1 : 0;
-    uint64_t prevRefresh = atomic_exchange(&s->refreshNs, refreshNs);
-    atomic_store(&s->pacingIntervalNs, pacingIntervalNs);
-    uint64_t prevExpected = atomic_exchange(&s->expectedIntervalNs, expectedIntervalNs);
-    atomic_store(&s->pacing, wantPacing);
-    s->allowTearing = allowTearing;
+    pthread_mutex_lock(&s->cfgLock);
+    uint64_t prevRefresh = s->pacingState.refreshNs;
+    uint64_t prevExpected = s->pacingState.expectedIntervalNs;
+    s->pacingState.enabled = wantPacing;
+    s->pacingState.refreshNs = refreshNs;
+    s->pacingState.pacingIntervalNs = pacingIntervalNs;
+    s->pacingState.expectedIntervalNs = expectedIntervalNs;
+    if (prevRefresh != refreshNs || prevExpected != expectedIntervalNs) {
+        s->pacingState.gen++;
+        s->lastShownNs = 0;
+        s->lastShownSeq = 0;
+    }
     // The refresh rate and FPS limit arrive after the first configure and change on display switches, Battery Saver
     // transitions, or Max FPS changes; High Refresh Boost can be toggled at any time.
-    int displaySync = surface_display_sync(s);
-    pthread_mutex_lock(&s->cfgLock);
+    s->allowTearing = allowTearing;
+    int displaySync = surface_display_sync_locked(s, refreshNs);
     if (s->cfgWidth > 0 && s->cfgDisplaySync != displaySync) {
         s->cfgDisplaySync = displaySync;
         s->cfgPending = 1;
     }
     pthread_mutex_unlock(&s->cfgLock);
-    if (prevRefresh != refreshNs || prevExpected != expectedIntervalNs) {
-        atomic_store(&s->lastShownNs, 0);
-    }
 }
 
 // What the layer was last asked to do: 1 waits for the display refresh, 0 shows each frame as soon as it is ready.

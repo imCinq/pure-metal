@@ -152,7 +152,7 @@ public final class FramePacing {
         }
         double ratio = (double) capNs / refreshNs;
         long k = Math.max(1L, Math.round(ratio));
-        boolean divisor = Math.abs(ratio - k) <= Math.min(0.05, 0.02 * k);
+        boolean divisor = Math.abs(ratio - k) <= Math.min(0.025, 0.005 * k);
         if (divisor) {
             return paceMode && fpsLimit < MIN_PACED_CAP_FPS ? refreshNs : Math.multiplyExact(k, refreshNs);
         }

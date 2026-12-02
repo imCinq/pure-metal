@@ -91,6 +91,11 @@ public final class ScaleConfig {
         return autoScale && !AutoScale.BLOCKED;
     }
 
+    /** Keeps the temporal scaler warm across 100% steps while Auto Render Scale (or a multi-scale bench) drives the scale. */
+    static boolean keepTemporalWarm() {
+        return effectiveUpscaler() == Upscaler.TEMPORAL && (autoActive() || transientScale != 0);
+    }
+
     /** True in the player benchmark jar: the settings it forces cannot be changed or saved during the run, so options.txt-style persistence of forced values is impossible. */
     public static boolean benchLocked() {
         return Boolean.getBoolean("puremetal.userBench");
@@ -184,9 +189,10 @@ public final class ScaleConfig {
 
     /** Changes the scale for this session only (benchmarks), without saving it. */
     public static void setScaleTransient(final int value) {
+        int before = scale();
         int clamped = Math.clamp(value, MIN_SCALE, MAX_SCALE);
-        if (clamped != scale()) {
-            transientScale = clamped;
+        transientScale = clamped;
+        if (clamped != before) {
             RenderScale.markDirty();
         }
     }

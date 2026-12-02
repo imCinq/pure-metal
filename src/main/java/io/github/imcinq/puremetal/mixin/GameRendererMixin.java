@@ -3,6 +3,7 @@ package io.github.imcinq.puremetal.mixin;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.resource.CrossFrameResourcePool;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.textures.GpuTexture;
@@ -52,10 +53,10 @@ public abstract class GameRendererMixin {
 
     @Shadow
     @Final
-    private List<?> appliedPostEffects;
-
+    private CrossFrameResourcePool resourcePool;
     @Shadow
-    public abstract void resize(int width, int height);
+    @Final
+    private List<?> appliedPostEffects;
 
     @Inject(method = "resize", at = @At("HEAD"))
     private void puremetal$restoreBeforeResize(final int width, final int height, final CallbackInfo ci) {
@@ -71,9 +72,10 @@ public abstract class GameRendererMixin {
     @Inject(method = "render", at = @At("HEAD"))
     private void puremetal$applyScaleChange(final CallbackInfo ci) {
         // Preserve resources for a final extracted world frame even if the live level has already been cleared.
-        RenderScale.prepareFrame(this.mainRenderTarget, this.minecraft.level != null || this.gameRenderState.shouldRenderLevel);
+        boolean hasLevel = this.minecraft.level != null || this.gameRenderState.shouldRenderLevel;
+        RenderScale.prepareFrame(this.mainRenderTarget, hasLevel);
         if (RenderScale.takeDirty()) {
-            this.resize(this.mainRenderTarget.width, this.mainRenderTarget.height);
+            RenderScale.applyScaleChange(this.resourcePool, this.mainRenderTarget, this.hud3DTarget, this.minecraft.levelRenderer, hasLevel);
         }
     }
 
