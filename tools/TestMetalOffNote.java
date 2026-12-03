@@ -87,8 +87,10 @@ public final class TestMetalOffNote {
         require(!Files.exists(store), "nothing written for rejected culprits");
 
         // 4. Preflight record stays while the mod is loaded, is not consumed, and is cleared when the conflict is gone.
-        MetalOffNote.write(store, "preflight", "journeymap", null, MetalOffNote.Reason.OPENGL, lookup);
-        require(MetalOffNote.load(store, lookup, true) != null && Files.exists(store), "preflight record is kept");
+        MetalOffNote.write(store, "preflight", "journeymap", null, MetalOffNote.Reason.INCOMPATIBLE, lookup);
+        var pre = MetalOffNote.load(store, lookup, true);
+        require(pre != null && pre.reason() == MetalOffNote.Reason.INCOMPATIBLE && Files.exists(store), "preflight record is kept");
+        require(Files.readString(store).contains("reason=incompatible"), "preflight stores reason incompatible");
         require(MetalOffNote.load(store, lookup, true) != null, "preflight record shows again");
         MetalOffNote.clearPreflight(store);
         require(!Files.exists(store), "preflight cleared");

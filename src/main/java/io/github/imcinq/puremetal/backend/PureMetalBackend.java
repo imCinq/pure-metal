@@ -90,7 +90,7 @@ public final class PureMetalBackend implements GpuBackend {
         }
         String conflict = incompatibleMod();
         if (conflict != null) {
-            MetalOffNote.recordPreflight(conflictModId, conflict.endsWith("(distanthorizons)") ? MetalOffNote.Reason.INCOMPATIBLE : MetalOffNote.Reason.OPENGL);
+            MetalOffNote.recordPreflight(conflictModId, MetalOffNote.Reason.INCOMPATIBLE);
             if (conflict.endsWith("(distanthorizons)")) {
                 return "Distant Horizons is installed but Pure Metal's support for it is off or can't be used (see the log). "
                     + "To use Metal, remove DH, or use a DH build that keeps what Pure Metal relies on (tested on 3.3.4), without Iris, with its rendering engine on AUTO or BLAZE_3D and without -D" + DistantHorizonsExperiment.PROPERTY + "=false";

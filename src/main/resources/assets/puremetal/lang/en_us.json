@@ -40,7 +40,7 @@
   "puremetal.options.metal4.unsupported": "Has no effect on this Mac: needs macOS 26 or newer on Apple silicon.",
   "puremetal.metalOff.note": "Metal turned off last launch: %s %s. %s",
   "puremetal.metalOff.reason.opengl": "draws with OpenGL directly",
-  "puremetal.metalOff.reason.incompatible": "is not compatible",
+  "puremetal.metalOff.noteNow": "Metal is off: %s is not compatible. %s",
   "puremetal.metalOff.action.opengl": "Remove it or update it to use Metal.",
   "puremetal.metalOff.action.incompatible": "Remove it or update it to a supported version.",
   "puremetal.options.note": "Pure Metal already boosts FPS on its own. These settings are optional extras.",

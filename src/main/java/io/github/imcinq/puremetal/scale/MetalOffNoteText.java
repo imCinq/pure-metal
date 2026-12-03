@@ -18,9 +18,11 @@ public final class MetalOffNoteText {
                 return note;
             }
             boolean opengl = culprit.reason() == MetalOffNote.Reason.OPENGL;
-            Component line = Lang.text("puremetal.metalOff.note", culprit.modName(),
-                Lang.text(opengl ? "puremetal.metalOff.reason.opengl" : "puremetal.metalOff.reason.incompatible"),
-                Lang.text(opengl ? "puremetal.metalOff.action.opengl" : "puremetal.metalOff.action.incompatible"))
+            // A crash record is about the last launch; an incompatible mod blocks Metal on this launch.
+            Component line = (opengl
+                ? Lang.text("puremetal.metalOff.note", culprit.modName(), Lang.text("puremetal.metalOff.reason.opengl"),
+                    Lang.text("puremetal.metalOff.action.opengl"))
+                : Lang.text("puremetal.metalOff.noteNow", culprit.modName(), Lang.text("puremetal.metalOff.action.incompatible")))
                 .copy().withStyle(ChatFormatting.YELLOW);
             return Component.empty().append(line).append(Component.literal("\n")).append(note);
         } catch (Throwable t) {
