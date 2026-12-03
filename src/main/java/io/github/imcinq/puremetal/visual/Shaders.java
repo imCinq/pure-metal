@@ -1,0 +1,108 @@
+package io.github.imcinq.puremetal.visual;
+
+import io.github.imcinq.puremetal.scale.ScaleConfig;
+import java.util.Locale;
+import java.util.Properties;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * The Shaders preset: how much extra depth the world gets on top of the vanilla look (Off costs nothing). Settings only here;
+ * renderers read {@link #preset()} or the convenience flags and watch {@link #generation()} to reset any history on a change.
+ * Persisted as {@code shaders=off|low|medium|high} in config/puremetal.properties, forced with
+ * -Dpuremetal.shaders=off|low|medium|high (then the option is shown but greyed out). Changes apply live.
+ */
+public final class Shaders {
+    public enum Preset {
+        OFF, LOW, MEDIUM, HIGH
+    }
+
+    private static final Logger LOGGER = LoggerFactory.getLogger("Pure Metal");
+    private static final String PROPERTY = "puremetal.shaders";
+    private static final boolean FORCED = System.getProperty(PROPERTY) != null;
+
+    private static volatile Preset preset = readPreset();
+    private static volatile long generation;
+
+    private Shaders() {
+    }
+
+    private static Preset readPreset() {
+        String property = System.getProperty(PROPERTY);
+        if (property != null) {
+            return parse(property, PROPERTY);
+        }
+        Properties p = ScaleConfig.readProperties();
+        return p == null ? Preset.OFF : parse(p.getProperty("shaders", "off"), "shaders");
+    }
+
+    private static Preset parse(final String value, final String source) {
+        String v = value.trim().toLowerCase(Locale.ROOT);
+        for (Preset candidate : Preset.values()) {
+            if (candidate.name().toLowerCase(Locale.ROOT).equals(v)) {
+                return candidate;
+            }
+        }
+        LOGGER.warn("Pure Metal: invalid {} '{}', using off", source, value);
+        return Preset.OFF;
+    }
+
+    public static Preset preset() {
+        return preset;
+    }
+
+    public static void setPreset(final Preset value) {
+        if (value == null || FORCED || ScaleConfig.benchLocked()) {
+            return;
+        }
+        synchronized (Shaders.class) {
+            if (value == preset) {
+                return;
+            }
+            preset = value;
+            generation++;
+        }
+        ScaleConfig.writeProperties(p -> p.setProperty("shaders", value.name().toLowerCase(Locale.ROOT)));
+    }
+
+    public static boolean forced() {
+        return FORCED;
+    }
+
+    /** Increments on every change so renderers can reset their history. */
+    public static long generation() {
+        return generation;
+    }
+
+    /** Corner shadows (ambient occlusion). */
+    public static boolean ao() {
+        return preset != Preset.OFF;
+    }
+
+    public static boolean bloom() {
+        return preset != Preset.OFF;
+    }
+
+    public static boolean haze() {
+        Preset p = preset;
+        return p == Preset.MEDIUM || p == Preset.HIGH;
+    }
+
+    public static boolean shafts() {
+        return preset == Preset.HIGH;
+    }
+
+    public static String label(final Preset value) {
+        return switch (value) {
+            case OFF -> "Off";
+            case LOW -> "Low";
+            case MEDIUM -> "Medium";
+            case HIGH -> "High";
+        };
+    }
+
+    /** The F3 line. */
+    public static String debugLine() {
+        return "Shaders: " + label(preset);
+    }
+}
