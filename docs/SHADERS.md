@@ -180,5 +180,8 @@ approves each feature visually. Performance with pass timing and whole-frame GPU
 3. Voxel volume (3D textures, feed, uploads, coarse grid, heightmap).
 4. Sun shadows (trace, contact, filter) and full relight; moon; foliage.
 5. GTAO. 6. Analytic sky and grading. 7. Volumetric clouds and cloud shadows. 8. Water (sideband, P1.5, SSR).
-9. Haze, shafts, bloom, dimension looks. 10. Presets, tooltip, tuning, performance, full review, owner sign-off.
+9. Haze, shafts, bloom, dimension looks. 10. Presets, tooltip (rewritten from what ships and short enough to fit Sodium's
+tooltip box; the phase 0 text is cut off there and still says colors stay vanilla), tuning, performance, full review, owner sign-off.
+Phase 1 also adds a one-time Java log line when the segment first runs (the phase 0 stats line needs device labels and NSLog,
+so the 2026-12-03 launch could not prove the probe ran; the image was unchanged).
 Each phase: implement, offline test, in-game owner check, review, local commit.
