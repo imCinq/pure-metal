@@ -178,6 +178,7 @@ public final class DirectGlCrashAttribution {
             if (found != null) {
                 lastAttribution = found;
                 LOGGER.warn("{}", found.summary());
+                MetalOffNote.recordCrash(found);
             }
         } catch (Throwable t) {
             LOGGER.debug("Pure Metal post-crash GL attribution check failed: {}", Redact.error(t));

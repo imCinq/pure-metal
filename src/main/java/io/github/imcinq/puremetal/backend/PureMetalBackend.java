@@ -51,6 +51,8 @@ public final class PureMetalBackend implements GpuBackend {
      */
     private static final List<String> INCOMPATIBLE_MODS = List.of("iris", "distanthorizons", "voxy", "nvidium");
 
+    private static @Nullable String conflictModId;
+
     private static @Nullable String incompatibleMod() {
         if (Boolean.getBoolean("puremetal.ignoreIncompatibleMods")) {
             return null;
@@ -66,6 +68,7 @@ public final class PureMetalBackend implements GpuBackend {
             var mod = platform.mod(id);
             if (mod.isPresent()) {
                 if ("distanthorizons".equals(id) && DistantHorizonsExperiment.enabled()) continue;
+                conflictModId = id;
                 return mod.get().name() + " (" + id + ")";
             }
         }
@@ -87,12 +90,14 @@ public final class PureMetalBackend implements GpuBackend {
         }
         String conflict = incompatibleMod();
         if (conflict != null) {
+            MetalOffNote.recordPreflight(conflictModId, conflict.endsWith("(distanthorizons)") ? MetalOffNote.Reason.INCOMPATIBLE : MetalOffNote.Reason.OPENGL);
             if (conflict.endsWith("(distanthorizons)")) {
                 return "Distant Horizons is installed but Pure Metal's support for it is off or can't be used (see the log). "
                     + "To use Metal, remove DH, or use a DH build that keeps what Pure Metal relies on (tested on 3.3.4), without Iris, with its rendering engine on AUTO or BLAZE_3D and without -D" + DistantHorizonsExperiment.PROPERTY + "=false";
             }
             return conflict + " is installed and draws with OpenGL directly (add -Dpuremetal.ignoreIncompatibleMods=true to try anyway)";
         }
+        MetalOffNote.clearPreflight();
         try {
             MetalNative.load();
             MetalConst.verifyNativeTables();
