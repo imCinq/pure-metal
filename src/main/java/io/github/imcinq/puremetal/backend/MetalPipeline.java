@@ -440,6 +440,14 @@ final class MetalPipeline implements BackendRenderPipeline {
             if (!this.buildStrictStateNow(noDepth ? NO_DEPTH : d32) || noDepth && !this.buildStrictStateNow(d32)) {
                 throw new IllegalStateException("strict pipeline state could not be built");
             }
+            if (io.github.imcinq.puremetal.visual.ShaderPasses.enabled()) {
+                // The Shaders HDR world target draws through RGBA16F states: build them before the family switch publishes, or its first
+                // HDR draws would be skipped while a worker builds them. Best effort: a pipeline that cannot draw there stays skipped (logged).
+                this.buildStrictStateNow((noDepth ? NO_DEPTH : d32) + HDR_KEY);
+                if (noDepth) {
+                    this.buildStrictStateNow(d32 + HDR_KEY);
+                }
+            }
             this.strictReady = true;
             LOGGER.info("Pure Metal: strict math variant ready for {} (waiting for the family switch)", this.name);
         } catch (RuntimeException e) {
@@ -538,11 +546,17 @@ final class MetalPipeline implements BackendRenderPipeline {
             if (hdrColor) {
                 // The first color attachment: after the five header ints, the vertex buffers (3 ints each) and the attributes (4 each).
                 int color0 = 5 + this.descriptor[2] * 3 + this.descriptor[3] * 4;
-                if (this.descriptor[4] < 1 || this.descriptor[color0] != MetalConst.format(com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM)) {
+                int rgba16 = MetalConst.format(com.mojang.renderpearl.api.GpuFormat.RGBA16_FLOAT);
+                if (this.descriptor[4] >= 1 && this.descriptor[color0] == rgba16) {
+                    // Already an RGBA16F pipeline (for example the OIT targets): the variant is the plain state.
+                    hdrColor = false;
+                } else if (this.descriptor[4] < 1 || this.descriptor[color0] != MetalConst.format(com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM)) {
                     LOGGER.error("Pure Metal: pipeline {} cannot draw into the RGBA16F world target (its first color format is not RGBA8); its draws are skipped", this.name);
                     return 0L;
                 }
-                desc.put(color0, MetalConst.format(com.mojang.renderpearl.api.GpuFormat.RGBA16_FLOAT));
+                if (hdrColor) {
+                    desc.put(color0, rgba16);
+                }
             }
             ByteBuffer label = stack.UTF8(this.name);
             ByteBuffer err = stack.calloc(1024);

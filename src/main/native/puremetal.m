@@ -7027,6 +7027,7 @@ static int ensure_shaders_resolve_pipeline(PMDevice *d, MTLPixelFormat format) {
 // target off before anything is drawn into it. Returns 1 when ready.
 PM_EXPORT int pm_shaders_resolve_prepare(PMDevice *d) {
     @autoreleasepool {
+        if (d) d->shResolveFailedFormat = MTLPixelFormatInvalid; // a re-enable retries a failed build
         return d && ensure_shaders_resolve_pipeline(d, MTLPixelFormatRGBA8Unorm) ? 1 : 0;
     }
 }
@@ -7069,7 +7070,7 @@ PM_EXPORT int pm_shaders_resolve(PMDevice *d, void *srcView, void *dstView, cons
         int m4Key = d->m4 && d->passTiming ? pass_time_key(d, "Pure Metal shaders resolve", (int)dst.width, (int)dst.height, false) : -1;
         id<MTLRenderCommandEncoder> e = new_render_encoder(d, cb, rp, "Pure Metal shaders resolve", m4Key);
         if (!e && timed) pass_time_undo(d);
-        if (!e) { set_error(d, @"could not create the shaders resolve encoder"); return 0; }
+        if (!e) { NSLog(@"Pure Metal: could not create the shaders resolve encoder; the HDR world target turns off"); return 0; } // soft: the device stays healthy
         e.label = @"Pure Metal shaders resolve";
         d->stats[0]++;
         PM_ENC_COUNT(PM_ENC_ENCODERS, 1);

@@ -31,6 +31,8 @@ public final class WorldHdr {
     /** Holds the 16F color texture; while swapped in, its color slot holds the 8-bit texture the resolve writes. Color only, no depth. */
     private static @Nullable TextureTarget target;
     private static boolean swapped;
+    /** The RGBA16F texture while it is swapped in as the main target's color (identity check for the pipeline variant). */
+    private static @Nullable GpuTexture hdrTexture;
     /** HDR is off for the rest of this switch session (reset when the switch turns off): the reason was logged once. */
     private static boolean disabled;
     private static boolean resolveChecked;
@@ -43,9 +45,15 @@ public final class WorldHdr {
     public static boolean wanted() {
         if (!ShaderPasses.enabled()) {
             disabled = false;
+            resolveChecked = false; // a later re-enable goes through the resolve preflight again
             return false;
         }
         return !disabled && MetalUpscaler.active();
+    }
+
+    /** True when {@code texture} is the RGBA16F world texture currently swapped in. */
+    public static boolean isHdrTexture(final GpuTexture texture) {
+        return swapped && texture == hdrTexture;
     }
 
     /** True from {@link #swapIn} until the resolve (or an abort): the main target's color texture is the RGBA16F one. */
@@ -103,6 +111,7 @@ public final class WorldHdr {
             disable(main, "the RGBA16F texture could not be allocated (" + e.getMessage() + ")");
             return false;
         }
+        hdrTexture = target.getColorTexture();
         ((TargetSwap)main).puremetal$swapColorWith(target);
         swapped = true;
         return true;
@@ -123,6 +132,7 @@ public final class WorldHdr {
         boolean ok = source != null && destination != null && ShaderPasses.resolveWorld(source, destination, main.width, main.height, camera);
         ((TargetSwap)main).puremetal$swapColorWith(t);
         swapped = false;
+        hdrTexture = null;
         if (!ok) {
             disable(main, "the resolve pass could not be encoded");
             return false;
@@ -141,6 +151,7 @@ public final class WorldHdr {
             ((TargetSwap)main).puremetal$swapColorWith(t);
         }
         swapped = false;
+        hdrTexture = null;
     }
 
     /** Frame start: nothing may be swapped in here; the target is freed when the switch is off or there is no level (menus). */
