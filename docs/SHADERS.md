@@ -85,7 +85,7 @@ Phase 2 as built:
 - Packing is gated by a specialization constant (id 78, default false), so the stock pipeline state is unchanged. The packing variant is built
   lazily on a worker when Shaders is on and chosen per draw only for passes that render into the world color (window from executeSolid HEAD to P1).
 - block3 = block >= 14 ? 7 : (block * 6 + 6) / 13, so 7 means exactly 14..15 (emissive); decoded block = 15 for 7, else (block3 * 13 + 3) / 6 (error 1).
-- Packing only happens where the fragment alpha is >= 0.999 (normal opaque); any other alpha is raised to at least 128/255 so it never looks packed.
+- Every fragment after the cutout discard is packed whatever its alpha (see limitation 2 below).
 - P1 is a render pass with framebuffer fetch (the world color has no shader write usage): color 0 world (alpha write only), color 1 private RG8Uint
   light texture (R sky, G block, 255/255 = no data). Packed = depth > 0 and alpha < 0.5 (vanilla clears the world color alpha to 0, so sky has alpha 0).
   The pass restores alpha to 1.0. -Dpuremetal.shadersDebug=light paints the decoded light (sky blue, block orange, no data magenta).
@@ -93,8 +93,9 @@ Phase 2 as built:
   1. P1 treats every pixel with depth > 0 and alpha < 0.5 as packed. An entity (or other non-terrain) texel with alpha in [0.1, 0.5) drawn in the
      solid pass (possible with resource packs) is decoded as light data (wrong light value for that pixel) and its alpha is set to 1.0. The terrain
      light patch never produces such alpha itself.
-  2. Terrain fragments with partial alpha in the solid layer are normalized: alpha below 0.999 is raised to at least 128/255 (0.25 becomes 128/255),
-     and 0.999 <= alpha < 1 packs, so it ends as 1.0 after P1. These pixels get no light data (partial) or exact light data (>= 0.999).
+  2. Every terrain fragment that survives the cutout test is packed whatever its own alpha is (mipmapped cutout textures have averaged alpha in
+     [cutoff, 1) at a distance, and those pixels need light data too). A solid-layer fragment whose alpha was below 1 therefore ends with alpha
+     1.0 after P1 instead of its own value; only the alpha channel differs from stock.
   An exact fix would need a marker outside the color alpha, for example a stencil bit written by the pack variant (needs a depth-stencil format on the
   world passes, a bandwidth and memory cost on every frame with Shaders on) or a second color attachment (a full extra target write per opaque draw);
   not implemented. Revisit if a relight artifact shows up on such pixels.

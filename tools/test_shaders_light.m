@@ -7,8 +7,8 @@
 //      block 15) exactly when block light is 14 or 15; interpolated (fractional) light rounds as the helper says;
 //   2. the RGB channels of every pixel are bit for bit what they were, and the alpha of a packed pixel is exactly 1.0 afterwards;
 //   3. pixels that hold no packed data keep all four channels bit for bit: alpha 1.0 (unpatched terrain, entities), alpha >= 128/255 (including
-//      exactly 128/255), sky pixels (no geometry, alpha 0 and alpha 64/255: rejected by the depth mask), and fragments the packing refused to pack
-//      (alpha below 0.999, raised to at least 128/255); the light texture says "no data" (255, 255) for all of them;
+//      exactly 128/255) and sky pixels (no geometry, alpha 0 and alpha 64/255: rejected by the depth mask); partial fragment alpha (0.25, 0.8,
+//      the averaged alpha of mipmapped cutout) is packed like any other, the helper does not look at it; the light texture says "no data" (255, 255) for all of them;
 //   4. the debug view colors packed pixels from the decoded light (sky blue, block orange) and all other pixels magenta, with the same light
 //      texture and the same alpha result, and the pass is exactly one render encoder;
 //   5. the test can fail: with the pass not run, packed pixels keep their packed alpha.
@@ -44,7 +44,7 @@ static NSString *read_helper(void) {
 // The scene stands in for the opaque terrain draw: every pixel gets a color pattern, an alpha and a depth. Regions (W x H = 96 x 80):
 //   G: x < 64, y < 64: one 4 x 4 cell per (sky = y / 4, block = x / 4) pair, alpha 1 packed through the helper, geometry;
 //   H: x >= 64, y < 64: eight rows of 8 pixels with the special cases listed in expected();
-//   I: y >= 64: alpha = x / 95 through the helper (only the last column is a packed pixel), geometry.
+//   I: y >= 64: alpha x / 95 through the helper (every pixel packs), geometry.
 static NSString *scene_source(void) {
     return [NSString stringWithFormat:
         @"#include <metal_stdlib>\n"
@@ -99,9 +99,10 @@ static Expect decode_code(int code) {
 
 static Expect expected(int x, int y) {
     Expect none = { 0, 255, 255 };
-    if (y >= 64) return x == 95 ? decode_code(pack_code((float)(x & 15), (float)((x >> 2) & 15))) : none;
+    if (y >= 64) return decode_code(pack_code((float)(x & 15), (float)((x >> 2) & 15)));
     if (x < 64) return decode_code(pack_code((float)(x / 4), (float)(y / 4)));
     switch (y / 8) {
+        case 0: case 2: return decode_code(pack_code(5.0f, 9.0f)); // partial alpha (0.25, 0.8) packs too: mipmapped cutout alpha
         case 4: return decode_code(127);
         case 5: return decode_code(0);
         case 7: return decode_code(pack_code(13.6f, 2.4f));
@@ -177,8 +178,7 @@ static void run_one(PMDevice *d, uint64_t *seq, MTLPixelFormat format, int debug
             // The scene wrote what the model says before the pass ran: packed pixels hold alpha < 128/255, the rest alpha >= 128/255, or sky.
             float alphaBefore = sixteen ? half_to_float(*(const uint16_t *)(before + i + 6)) : before[i + 3] / 255.0f;
             if (e.packed) assert(alphaBefore < 0.5f);
-            // Partial alpha (rows 0 and 2 of region H, drawn through the helper) must leave the fragment looking unpacked: a missing clamp fails here.
-            if (x >= 64 && y < 64 && (y / 8 == 0 || y / 8 == 2)) assert(alphaBefore >= 128.0f / 255.0f - (sixteen ? 1e-3f : 0.0f));
+
             if (!runPass) {
                 // Control: nothing ran, so the packed alpha is still there (the test can fail).
                 assert(memcmp(before + i, after + i, pixel) == 0);
@@ -224,7 +224,7 @@ static void run_one(PMDevice *d, uint64_t *seq, MTLPixelFormat format, int debug
             }
         }
     }
-    assert(packedCount == 64 * 64 + 3 * 8 * 32 + 16); // G cells, three packed rows of H, and the last column of I
+    assert(packedCount == 64 * 64 + 5 * 8 * 32 + 16 * W); // G cells, three packed rows of H, and all of I
     if (runPass) {
         assert(seenEmissive);
         for (int b = 0; b < 16; b++) assert(seenBlock[b] || b == 15 ? 1 : (b <= 14)); // every decoded level exists (block 15 is emissive only)

@@ -6881,10 +6881,10 @@ static void dispatch_temporal(id<MTLComputeCommandEncoder> e, id<MTLComputePipel
 // Shaders phase 2, P1 light pass. P0 (the patched opaque terrain programs, see LightPackShaderPatch) packs the light of every opaque terrain
 // pixel into the world color's alpha: alpha = ((sky4 << 3) | block3) / 255, always below 128/255, where block3 = 7 means block light 14..15
 // (emissive) and 0..6 stand for round(block * 6 / 13). A terrain pixel with any other alpha holds "no light data": entities, sky (cleared to alpha 0,
-// which is why the geometry mask below is needed), unpatched programs, resource pack textures with partial alpha (raised to 128/255 by the packing).
+// which is why the geometry mask below is needed), unpatched programs, a terrain fragment of any alpha is packed (mipmapped cutout has averaged alpha below 1).
 // This pass decodes a pixel as packed when it has geometry (depth > 0, reverse Z, cleared to 0) and alpha < 0.5, writes
-// the light texture for every pixel, and restores alpha to exactly 1.0 for every packed pixel, because the packing only ever replaces an alpha of
-// 1.0 (a fragment alpha below 0.999 is not packed) and the opaque stage has no blending: 1.0 is what the target held before. Every other pixel keeps
+// the light texture for every pixel, and restores alpha to exactly 1.0 for every packed pixel, because the opaque stage has no blending and the
+// fragment alpha is 1.0 for nearly every opaque pixel (partial alpha in the solid layer is a documented limitation, docs/SHADERS.md): 1.0 is what the target held before. Every other pixel keeps
 // its bits.
 //
 // It is a render pass of its own (not compute): the world color textures have no shader write usage (that would cost them lossless
