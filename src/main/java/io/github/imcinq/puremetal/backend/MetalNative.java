@@ -56,7 +56,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug;
 
     private MetalNative() {
     }
@@ -224,6 +224,9 @@ public final class MetalNative {
         H_temporalPrepareSpec = fn("pm_temporal_prepare_spec", false, I, L, L, L, L, L, L, I);
         H_shadersResolvePrepare = fn("pm_shaders_resolve_prepare", false, I, L);
         H_shadersResolve = fn("pm_shaders_resolve", false, I, L, L, L, L, I, F, I);
+        H_texture3dCreate = fn("pm_texture3d_create", false, L, L, I, I, I, I);
+        H_copy3dBatch = fn("pm_copy_buffer_to_texture3d_batch", false, I, L, L, L, I, L);
+        H_shadersVoxelDebug = fn("pm_shaders_voxel_debug", false, I, L, L, L, L, L, L, I);
     }
 
     /**
@@ -931,6 +934,33 @@ public final class MetalNative {
     static int shadersLightPass(final long device, final long colorView, final long depthView, final int flags) {
         try {
             return (int) H_shadersLightPass.invokeExact(device, colorView, depthView, flags);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Shaders phase 3: a private 3D texture ({@code kind} 0 = R8Uint, 1 = R16Uint) of the given size; 0 when it could not be created. */
+    static long texture3dCreate(final long device, final int kind, final int width, final int height, final int depth) {
+        try {
+            return (long) H_texture3dCreate.invokeExact(device, kind, width, height, depth);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Copies {@code count} 48 byte PMCopy3D records (see puremetal.m) from the shared buffer {@code src} into the 3D texture {@code dst}; returns the number encoded (0 = refused, nothing encoded). */
+    static int copyBufferToTexture3dBatch(final long device, final long src, final long copies, final int count, final long dst) {
+        try {
+            return (int) H_copy3dBatch.invokeExact(device, src, copies, count, dst);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** The Shaders phase 3 voxel debug view over the world color (a PMVoxDebugParams of {@code paramBytes} bytes at {@code params}); 1 = encoded, 0 = skipped. */
+    static int shadersVoxelDebug(final long device, final long colorView, final long depthView, final long volume, final long coarse, final long params, final int paramBytes) {
+        try {
+            return (int) H_shadersVoxelDebug.invokeExact(device, colorView, depthView, volume, coarse, params, paramBytes);
         } catch (Throwable t) {
             throw rethrow(t);
         }

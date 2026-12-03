@@ -20,7 +20,18 @@ public final class MetalShaders {
      * {@code flags}: bit 0 = show the decoded light as color (debug view).
      */
     public static boolean segmentLight(final RenderPassBackend backend, final int flags) {
-        return backend instanceof MetalRenderPass pass && pass.segment((device, color, depth) -> MetalNative.shadersLightPass(device, color, depth, flags) != 0);
+        return segmentLight(backend, flags, false);
+    }
+
+    /** As above; {@code voxelDebug}: after the light pass the voxel debug view runs in the same gap (it only paints the world color, so a failure of it changes nothing else). */
+    public static boolean segmentLight(final RenderPassBackend backend, final int flags, final boolean voxelDebug) {
+        return backend instanceof MetalRenderPass pass && pass.segment((device, color, depth) -> {
+            boolean light = MetalNative.shadersLightPass(device, color, depth, flags) != 0;
+            if (voxelDebug) {
+                MetalVoxels.debugPass(device, color, depth);
+            }
+            return light;
+        });
     }
 
     /**
@@ -29,6 +40,11 @@ public final class MetalShaders {
      * when it was not encoded.
      */
     public static long standaloneLight(final GpuTextureView color, final GpuTextureView depth, final int flags) {
+        return standaloneLight(color, depth, flags, false);
+    }
+
+    /** As above with the voxel debug view run after the light pass. */
+    public static long standaloneLight(final GpuTextureView color, final GpuTextureView depth, final int flags, final boolean voxelDebug) {
         if (!(color instanceof MetalTextureView c) || !(depth instanceof MetalTextureView d) || c.isClosed() || d.isClosed()) {
             return 0L;
         }
@@ -40,6 +56,9 @@ public final class MetalShaders {
         c.metalTexture().beforeWrite(false);
         if (MetalNative.shadersLightPass(device.handle(), c.handle(), d.handle(), flags) == 0) {
             return 0L;
+        }
+        if (voxelDebug) {
+            MetalVoxels.debugPass(device.handle(), c.handle(), d.handle());
         }
         return ((long)d.getWidth(0) << 32) | (d.getHeight(0) & 0xFFFFFFFFL);
     }

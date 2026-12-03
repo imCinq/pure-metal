@@ -76,6 +76,8 @@ public abstract class GameRendererMixin {
         // Preserve resources for a final extracted world frame even if the live level has already been cleared.
         boolean hasLevel = this.minecraft.level != null || this.gameRenderState.shouldRenderLevel;
         RenderScale.prepareFrame(this.mainRenderTarget, hasLevel);
+        // Shaders phase 3: the voxel volume's per frame feed (uploads recorded here, before any world pass). Off and Low: one volatile read.
+        io.github.imcinq.puremetal.visual.voxel.VoxelFeed.frame(this.minecraft);
         if (RenderScale.takeDirty()) {
             RenderScale.applyScaleChange(this.resourcePool, this.mainRenderTarget, this.hud3DTarget, this.minecraft.levelRenderer, hasLevel);
         }
@@ -148,6 +150,9 @@ public abstract class GameRendererMixin {
             return original.call(buffer, projection);
         }
         TemporalUpscaler.hookRan(TemporalUpscaler.HOOK_LEVEL);
+        if (ShaderPasses.enabled()) {
+            ShaderPasses.captureCamera(this.gameRenderState.levelRenderState.cameraRenderState);
+        }
         if (!RenderScale.temporalFrame()) {
             if (ShaderPasses.enabled()) {
                 ShaderPasses.captureLevelProjection(projection);

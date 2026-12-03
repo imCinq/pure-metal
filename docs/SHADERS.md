@@ -141,6 +141,37 @@ the reference repo do with their own renderer); voxels give block-exact, camera-
   are not covered (documented limitation).
 - Cloud shadows: separate 256 x 256 map over 1024 blocks from the cloud density, strength 0.8, faded below 10 degrees sun.
 
+### Phase 3 as built (differences from the design above)
+
+Code: visual/voxel/ (VoxelMath, VoxelShapes, VoxelWindow, HeightWindow, VoxelFeed, VoxelDebug), backend/MetalVoxels.java, native pm_texture3d_create /
+pm_copy_buffer_to_texture3d_batch / pm_shaders_voxel_debug. Active only at Medium and High (-Dpuremetal.shadersVoxels=false forces it off); Off and Low allocate
+nothing and run one volatile read per frame. Tests: tools/test_shaders_voxel.m (Metal 3 and 4, debug layer), tools/TestVoxelVolume.java.
+- Texture layout is (x, z, y) = 256 x 256 x 384, so a PalettedContainer section (index y * 256 + z * 16 + x) and a whole column (16 x 16 x 384, 98304 bytes)
+  are each one contiguous upload box. Toroidal slot = (cx & 15) | ((cz & 15) << 4), window = chunks [center - 8, center + 7].
+- Height: the volume's first layer is the level's min Y for worlds up to 384 tall; taller worlds follow the camera on whole sections (VoxelMath.volumeMinY).
+- Uploads: a ring of 4 staging slots x 2 MB (each tagged with the submit that uses it, reused once MetalNative.completed passes it), one blit encoder
+  pass per frame, copies flushed in order on any region conflict. Budget 300 us per frame, 1.5 ms during a 150 frame burst (teleport, dimension change),
+  at most 24 jobs in flight. Unknown columns are zeroed from a 128 KB zero buffer.
+- Coarse grid is built on the worker from each section (VoxelMath.coarseOfSection, an OR over the 512 voxels of a cell); heightmap is the vanilla
+  MOTION_BLOCKING_NO_LEAVES height minus the volume's first layer, read on the client thread (R16Uint, 32 x 32 chunk window).
+- Shape table as built (id: meaning). 0 empty: air, invisible, liquids, no collision, glass, ice, slime, honey, panes (tinted glass is 1).
+  1 full opaque cube. 2 leaves. 3..10 bottom box of (id - 2) eighths of a block (carpet 3, snow layers, half slab 6, path and farmland 9 or 10).
+  11 top slab. 12..25 bottom stairs: bottom half plus an upper quadrant mask q in 1..14 (id = 11 + q). 28..41 inverted stairs (id = 27 + q).
+  42..57 pillar (post 6..10 wide, full height) plus arms (id = 42 + mask, bit 0 +x, 1 -x, 2 +z, 3 -z): fences, walls, panes of other kinds, bars.
+  58..61 side panel 4/16 thick on -x, +x, -z, +z (doors, trapdoors on the side, ladders and similar). 62 small 8 x 8 x 8 object (chests and other
+  small solids). 26, 27 and 63 are unused. Up to 3 boxes per id in 1/16 units (VoxelShapes.boxTable()). Classification uses the collision shape.
+- Threading: hooks on the client thread take a PalettedContainer.copy() snapshot; ONE daemon worker "Pure Metal voxels" (utility QoS) classifies with a
+  worker-confined cache and immutable block state data only; results return through queues in order; all window state and GL-side objects live on
+  the render thread; stale results are rejected by epoch, slot owner and revision (section revisions for edits).
+- Hooks (optional mixins, require 0, gated on VoxelFeed.running()): ClientChunkCache.replaceWithPacketData RETURN (load), ClientChunkCache.drop HEAD
+  (unload), LevelChunk.setBlockState RETURN when the old state is non-null (every block change path, including server updates and local prediction).
+- Debug views: -Dpuremetal.shadersDebug=voxels (shaded by class and a fixed sun) and =voxeldiff (green agrees within one block, red volume nearer,
+  blue volume farther, yellow volume empty where depth has geometry, magenta unknown column), a DDA over the coarse grid then the volume up to 256 blocks.
+- F3: "voxels: N/256 cols, X up/s, backlog B, T ms" in the Shaders line at Medium and High.
+- Memory: about 25.2 MB volume + 0.05 MB coarse + 0.5 MB heightmap + 8 MB staging + 0.1 MB zero buffer = 33.9 MB native, plus pooled snapshots on the Java heap.
+- Not verified without the game: debug view alignment (projection and view rotation sign conventions are derived from the backend's y flip), live
+  toggle, worker behavior under real load, mixin application with Sodium and NeoForge.
+
 ## Ambient occlusion
 
 GTAO at half resolution on Medium and High, coverage-aware (nearest depth per 2x2, depth + normal rejection, full-res fallback
@@ -223,7 +254,7 @@ approves each feature visually. Performance with pass timing and whole-frame GPU
 0. Settings (c1d13d5). Pass segment, probe, projection capture (e1e78d5, 166cfbf). Pending: review, in-game check.
 1. RGBA16F world target with Shaders on; P2b tone map and dither; frame data; debug views.
 2. P0 light packing patch (vanilla + Sodium, Fast Terrain proof) and the neutral relight.
-3. Voxel volume (3D textures, feed, uploads, coarse grid, heightmap).
+3. Voxel volume (3D textures, feed, uploads, coarse grid, heightmap). Built, offline tests pass; in-game check of the debug views pending.
 4. Sun shadows (trace, contact, filter) and full relight; moon; foliage.
 5. GTAO. 6. Analytic sky and grading. 7. Volumetric clouds and cloud shadows. 8. Water (sideband, P1.5, SSR).
 9. Haze, shafts, bloom, dimension looks. 10. Presets, tooltip (rewritten from what ships and short enough to fit Sodium's

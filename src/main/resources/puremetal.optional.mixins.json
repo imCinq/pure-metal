@@ -39,7 +39,9 @@
     "lod.sodium.DefaultFluidRendererSideVisibleMixin",
     "lod.sodium.ChunkBuildOutputMixin",
     "lod.sodium.RenderSectionMixin",
-    "lod.sodium.RenderSectionManagerMixin"
+    "lod.sodium.RenderSectionManagerMixin",
+    "voxel.ClientChunkCacheVoxelMixin",
+    "voxel.LevelChunkVoxelMixin"
   ],
   "injectors": {
     "defaultRequire": 0

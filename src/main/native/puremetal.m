@@ -536,6 +536,9 @@ typedef struct PMDevice {
     void *shLightLibrary, *shLightPipeline[2][2], *shLight;
     NSUInteger shLightW, shLightH;
     NSUInteger shFailW, shFailH;   // sizes whose light texture allocation failed (retried when the size changes)
+    // Shaders phase 3 voxel debug view (pm_shaders_voxel_debug): pipelines per world color format [RGBA8Unorm, RGBA16Float]. Render thread only.
+    void *shVoxLibrary, *shVoxPipeline[2];
+    int shVoxFailed[2], shVoxSkipLogged;
     int shPipelineFailed[2][2], shSkipLogged;
     uint64_t shProbes, shEncodeNs, shLoggedMs;
     // Shaders P2b (pm_shaders_resolve): the fullscreen resolve of the RGBA16F world into the 8-bit target, and the frame data.
@@ -3946,6 +3949,9 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         for (int f = 0; f < 2; f++) for (int g = 0; g < 2; g++) { pm_release(d->shLightPipeline[f][g]); d->shLightPipeline[f][g] = NULL; }
         pm_release(d->shLightLibrary);
         d->shLight = d->shLightLibrary = NULL;
+        for (int f = 0; f < 2; f++) { pm_release(d->shVoxPipeline[f]); d->shVoxPipeline[f] = NULL; }
+        pm_release(d->shVoxLibrary);
+        d->shVoxLibrary = NULL;
         pm_release(d->shResolvePipeline);
         pm_release(d->shResolveDepthPipeline);
         pm_release(d->shResolveLibrary);
@@ -7077,6 +7083,356 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
                 d->shEncodeNs = 0;
             }
         }
+        return 1;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shaders phase 3: the voxel volume. Generic native pieces only (the Java side owns what the textures hold): private single-channel 3D
+// textures, a batched buffer-to-3D-texture copy on the frame's blit encoder (Metal 3 blit encoder, Metal 4 tracked compute encoder), and
+// the debug view that ray marches the volume (replaces the world color in P1; -Dpuremetal.shadersDebug=voxels / voxeldiff).
+
+// kind: 0 R8Uint, 1 R16Uint. depth 0 makes a 2D texture of that format (the heightmap), anything else a 3D one. Private storage, shader read only;
+// the contents are undefined until written (the Java side zeroes them first).
+PM_EXPORT void *pm_texture3d_create(PMDevice *d, int kind, int width, int height, int depth) {
+    @autoreleasepool {
+        if (!d || width <= 0 || height <= 0 || depth < 0 || width > 2048 || height > 2048 || depth > 2048) return NULL;
+        MTLPixelFormat pf = kind == 0 ? MTLPixelFormatR8Uint : kind == 1 ? MTLPixelFormatR16Uint : MTLPixelFormatInvalid;
+        if (pf == MTLPixelFormatInvalid) return NULL;
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor new];
+        desc.textureType = depth ? MTLTextureType3D : MTLTextureType2D;
+        desc.pixelFormat = pf;
+        desc.width = (NSUInteger)width;
+        desc.height = (NSUInteger)height;
+        desc.depth = depth ? (NSUInteger)depth : 1;
+        desc.mipmapLevelCount = 1;
+        desc.storageMode = MTLStorageModePrivate;
+        desc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> t = [DEV_MTL(d) newTextureWithDescriptor:desc];
+        if (!t) return NULL;
+        t.label = @"Pure Metal voxels";
+        return pm_retain(t);
+    }
+}
+
+typedef struct {
+    uint64_t srcOffset;
+    uint32_t bytesPerRow, bytesPerImage;
+    uint32_t x, y, z, w, h, d;
+    uint32_t pad;
+} PMCopy3D;
+_Static_assert(sizeof(PMCopy3D) == 48, "PMCopy3D layout is shared with the Java side");
+
+// Copies `count` boxes of `src` (a shared buffer) into the 3D (or 2D: z 0, depth 1) texture `dst` with one blit encoder use. The boxes must not overlap each other
+// (one barrier-free batch: overlapping copies of one batch have no defined order); a second call for the same texture is ordered after this one.
+// Validated before anything is encoded: returns the number of copies encoded, 0 when the batch was refused (nothing encoded).
+PM_EXPORT int pm_copy_buffer_to_texture3d_batch(PMDevice *d, void *src, const PMCopy3D *copies, int count, void *dst) {
+    PM_ENC_SCOPE(PM_ENC_COPY);
+    @autoreleasepool {
+        if (!d || !src || !dst || !copies || count <= 0) return 0;
+        id<MTLBuffer> buffer = PM_OBJ(id<MTLBuffer>, src);
+        id<MTLTexture> t = PM_OBJ(id<MTLTexture>, dst);
+        if ((t.textureType != MTLTextureType3D && t.textureType != MTLTextureType2D) || t.mipmapLevelCount != 1) return 0;
+        uint64_t bpp = t.pixelFormat == MTLPixelFormatR16Uint ? 2 : t.pixelFormat == MTLPixelFormatR8Uint ? 1 : 0;
+        if (!bpp) return 0;
+        for (int i = 0; i < count; i++) {
+            const PMCopy3D *c = &copies[i];
+            if (c->w == 0 || c->h == 0 || c->d == 0) return 0;
+            if ((uint64_t)c->x + c->w > t.width || (uint64_t)c->y + c->h > t.height || (uint64_t)c->z + c->d > t.depth) return 0;
+            if (c->srcOffset % bpp || c->bytesPerRow < c->w * bpp || c->bytesPerImage < (uint64_t)c->bytesPerRow * c->h) return 0;
+            uint64_t end = c->srcOffset + (uint64_t)(c->d - 1) * c->bytesPerImage + (uint64_t)(c->h - 1) * c->bytesPerRow + c->w * bpp;
+            if (end > (uint64_t)buffer.length) return 0;
+        }
+        id<MTLBlitCommandEncoder> blit = blit_encoder(d, 1);
+        if (!blit) return 0;
+        PM_IF_M4(d) m4_blit_deps(d, &d->blitHaz, (id<MTL4ComputeCommandEncoder>)blit, src, tex_key_ptr(dst), true);
+        for (int i = 0; i < count; i++) {
+            const PMCopy3D *c = &copies[i];
+            [blit copyFromBuffer:buffer sourceOffset:(NSUInteger)c->srcOffset sourceBytesPerRow:c->bytesPerRow sourceBytesPerImage:c->bytesPerImage
+                      sourceSize:MTLSizeMake(c->w, c->h, c->d) toTexture:t destinationSlice:0 destinationLevel:0
+               destinationOrigin:MTLOriginMake(c->x, c->y, c->z)];
+        }
+        return count;
+    }
+}
+
+// Parameters of the debug view; the layout is shared with VoxP in the shader below and with the Java side (VoxelDebug).
+#define PM_VOX_BOX_BYTES (64 * 3 * 6)
+typedef struct {
+    float invProj[16];     // inverse of the captured level projection (column-major)
+    float rot[12];         // three float4 columns: world direction = rot0 * v.x + rot1 * v.y + rot2 * v.z for a view direction v
+    float camFrac[4];      // camera position minus its floor, xyz
+    int32_t camBlock[4];   // floor of the camera position, xyz
+    int32_t winMin[4];     // x: window min block x, y: volume min block y, z: window min block z
+    uint32_t dims[4];      // x: width, y: height, z: mode (1 voxels, 2 voxeldiff), w: max march distance in blocks
+    uint32_t filled[8];    // bit (cz & 15) * 16 + (cx & 15): the column of chunk (cx, cz) holds a filled snapshot
+    uint8_t boxes[PM_VOX_BOX_BYTES]; // shape id * 3 + box: min xyz, max xyz in 1/16 block
+} PMVoxDebugParams;
+_Static_assert(sizeof(PMVoxDebugParams) == 64 + 48 + 16 + 16 + 16 + 16 + 32 + PM_VOX_BOX_BYTES, "PMVoxDebugParams layout is shared with the shader");
+
+// Stringifies MSL source written inline (no // comments, no # directives, no string or character literals inside).
+#define PM_MSL(...) @#__VA_ARGS__
+static NSString *const SHADERS_VOXEL_SHADER = @"#include <metal_stdlib>\nusing namespace metal;\n" PM_MSL(
+struct VoxV { float4 pos [[position]]; };
+struct VoxP {
+    float4x4 invProj;
+    float4 rot0; float4 rot1; float4 rot2;
+    float4 camFrac;
+    int4 camBlock;
+    int4 winMin;
+    uint4 dims;
+    uint filled[8];
+    uchar boxes[1152];
+};
+struct VoxHit { bool hit; bool unknown; float t; float tEnd; float3 n; uint id; };
+vertex VoxV pm_sh_vox_vs(uint vid [[vertex_id]]) {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    VoxV o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;
+}
+uint vox_read(texture3d<uint, access::read> vol, constant VoxP &p, int3 w) {
+    uint tx = as_type<uint>(p.winMin.x + w.x) & 255u;
+    uint tz = as_type<uint>(p.winMin.z + w.z) & 255u;
+    return vol.read(uint3(tx, tz, uint(w.y))).x;
+}
+bool vox_filled(constant VoxP &p, int lx, int lz) {
+    uint ix = (as_type<uint>(p.winMin.x >> 4) + uint(lx >> 4)) & 15u;
+    uint iz = (as_type<uint>(p.winMin.z >> 4) + uint(lz >> 4)) & 15u;
+    uint bit = iz * 16u + ix;
+    return ((p.filled[bit >> 5] >> (bit & 31u)) & 1u) != 0u;
+}
+bool vox_box_hit(constant VoxP &p, uint id, float3 ro, float3 inv, float3 dd, float tLo, float3 nIn, thread float &tHit, thread float3 &nHit) {
+    bool found = false;
+    float best = 1.0e30;
+    for (uint i = 0u; i < 3u; i++) {
+        uint base = (id * 3u + i) * 6u;
+        float3 mn = float3(float(p.boxes[base]), float(p.boxes[base + 1u]), float(p.boxes[base + 2u])) * 0.0625;
+        float3 mx = float3(float(p.boxes[base + 3u]), float(p.boxes[base + 4u]), float(p.boxes[base + 5u])) * 0.0625;
+        if (any(mx <= mn)) continue;
+        float3 t0 = (mn - ro) * inv;
+        float3 t1 = (mx - ro) * inv;
+        float3 lo = min(t0, t1);
+        float3 hi = max(t0, t1);
+        float tn = max(max(lo.x, lo.y), lo.z);
+        float tf = min(min(hi.x, hi.y), hi.z);
+        if (tn <= tf && tf >= tLo) {
+            float th = max(tn, tLo);
+            if (th < best) {
+                best = th;
+                float3 n = nIn;
+                if (tn > tLo) {
+                    if (lo.x >= lo.y && lo.x >= lo.z) n = float3(-sign(dd.x), 0.0, 0.0);
+                    else if (lo.y >= lo.z) n = float3(0.0, -sign(dd.y), 0.0);
+                    else n = float3(0.0, 0.0, -sign(dd.z));
+                }
+                nHit = n;
+                found = true;
+            }
+        }
+    }
+    tHit = best;
+    return found;
+}
+VoxHit vox_trace(constant VoxP &p, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse, float3 o, float3 d, float tMax) {
+    VoxHit r; r.hit = false; r.unknown = false; r.t = tMax; r.tEnd = 0.0; r.n = float3(0.0, 1.0, 0.0); r.id = 0u;
+    float3 dd = select(d, float3(1.0e-8), abs(d) < 1.0e-8);
+    float3 inv = 1.0 / dd;
+    float3 ta = (float3(0.0) - o) * inv;
+    float3 tb = (float3(256.0, 384.0, 256.0) - o) * inv;
+    float tIn = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), max(min(ta.z, tb.z), 0.0));
+    float tOut = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), min(max(ta.z, tb.z), tMax));
+    r.tEnd = tOut;
+    if (tIn >= tOut) return r;
+    float t = tIn;
+    float3 pe = o + dd * t;
+    int3 cc = clamp(int3(floor(pe * 0.125)), int3(0), int3(31, 47, 31));
+    bool3 pos = dd > 0.0;
+    int3 stp = select(int3(-1), int3(1), pos);
+    float3 tNext = (float3(cc + select(int3(0), int3(1), pos)) * 8.0 - o) * inv;
+    float3 tDelta = abs(8.0 * inv);
+    float3 nrm = float3(0.0, 1.0, 0.0);
+    for (int i = 0; i < 200; i++) {
+        if (cc.x < 0 || cc.x > 31 || cc.z < 0 || cc.z > 31 || cc.y < 0 || cc.y > 47) break;
+        float tExit = min(min(tNext.x, tNext.y), tNext.z);
+        if (!vox_filled(p, cc.x * 8, cc.z * 8)) {
+            r.hit = true; r.unknown = true; r.t = t; r.n = nrm; return r;
+        }
+        uint cx = as_type<uint>((p.winMin.x >> 3) + cc.x) & 31u;
+        uint cz = as_type<uint>((p.winMin.z >> 3) + cc.z) & 31u;
+        if (coarse.read(uint3(cx, cz, uint(cc.y))).x != 0u) {
+            float tLim = min(tExit, tOut);
+            float3 pf = o + dd * t;
+            int3 lo = cc * 8;
+            int3 v = clamp(int3(floor(pf)), lo, lo + 7);
+            float3 tn2 = (float3(v + select(int3(0), int3(1), pos)) - o) * inv;
+            float3 td2 = abs(inv);
+            float tv = t;
+            float3 nv = nrm;
+            for (int j = 0; j < 40; j++) {
+                uint id = vox_read(vol, p, v);
+                if (id != 0u) {
+                    if (id <= 2u) {
+                        r.hit = true; r.t = tv; r.n = nv; r.id = id; return r;
+                    }
+                    float th; float3 nh;
+                    if (vox_box_hit(p, id, o - float3(v), inv, dd, tv, nv, th, nh)) {
+                        r.hit = true; r.t = th; r.n = nh; r.id = id; return r;
+                    }
+                }
+                float tex = min(min(tn2.x, tn2.y), tn2.z);
+                if (tex >= tLim) break;
+                if (tn2.x <= tn2.y && tn2.x <= tn2.z) { v.x += stp.x; tv = tn2.x; tn2.x += td2.x; nv = float3(-float(stp.x), 0.0, 0.0); }
+                else if (tn2.y <= tn2.z) { v.y += stp.y; tv = tn2.y; tn2.y += td2.y; nv = float3(0.0, -float(stp.y), 0.0); }
+                else { v.z += stp.z; tv = tn2.z; tn2.z += td2.z; nv = float3(0.0, 0.0, -float(stp.z)); }
+                if (any(v < lo) || any(v > lo + 7)) break;
+            }
+        }
+        if (tExit >= tOut) break;
+        if (tNext.x <= tNext.y && tNext.x <= tNext.z) { cc.x += stp.x; t = tNext.x; tNext.x += tDelta.x; nrm = float3(-float(stp.x), 0.0, 0.0); }
+        else if (tNext.y <= tNext.z) { cc.y += stp.y; t = tNext.y; tNext.y += tDelta.y; nrm = float3(0.0, -float(stp.y), 0.0); }
+        else { cc.z += stp.z; t = tNext.z; tNext.z += tDelta.z; nrm = float3(0.0, 0.0, -float(stp.z)); }
+    }
+    return r;
+}
+float3 vox_class_color(uint id) {
+    if (id == 1u) return float3(0.72, 0.72, 0.72);
+    if (id == 2u) return float3(0.25, 0.65, 0.2);
+    if (id <= 10u) return float3(0.95, 0.55 + 0.04 * float(id - 3u), 0.15);
+    if (id == 11u) return float3(0.2, 0.8, 0.85);
+    if (id <= 27u) return float3(0.75, 0.3, 0.8);
+    if (id <= 41u) return float3(0.5, 0.25, 0.95);
+    if (id <= 57u) return float3(0.6, 0.4, 0.2);
+    if (id <= 61u) return float3(0.5, 0.7, 1.0);
+    return float3(1.0, 0.5, 0.65);
+}
+fragment float4 pm_sh_vox_fs(VoxV in [[stage_in]], float4 dst [[color(0)]],
+                             texture2d<float, access::read> depth [[texture(0)]],
+                             texture3d<uint, access::read> vol [[texture(1)]],
+                             texture3d<uint, access::read> coarse [[texture(2)]],
+                             constant VoxP &p [[buffer(0)]]) {
+    float2 pix = in.pos.xy;
+    float2 ndc = float2(pix.x / float(p.dims.x) * 2.0 - 1.0, pix.y / float(p.dims.y) * 2.0 - 1.0);
+    float4 h = p.invProj * float4(ndc, 0.5, 1.0);
+    float3 dv = normalize(h.xyz / h.w);
+    if (dv.z > 0.0) dv = -dv;
+    float3 dw = normalize(dv.x * p.rot0.xyz + dv.y * p.rot1.xyz + dv.z * p.rot2.xyz);
+    float3 o = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz;
+    float tMax = float(p.dims.w);
+    VoxHit r = vox_trace(p, vol, coarse, o, dw, tMax);
+    float3 sun = normalize(float3(0.4, 0.8, 0.45));
+    if (p.dims.z == 1u) {
+        float3 sky = mix(float3(0.62, 0.74, 0.92), float3(0.28, 0.5, 0.9), saturate(dw.y));
+        if (!r.hit) return float4(sky, dst.a);
+        float ndl = 0.35 + 0.65 * max(dot(r.n, sun), 0.0);
+        float3 base = r.unknown ? float3(0.35, 0.0, 0.35) : vox_class_color(r.id);
+        return float4(base * ndl, dst.a);
+    }
+    float z = depth.read(uint2(pix)).x;
+    bool geo = z > 0.0;
+    float dist = 1.0e9;
+    if (geo) {
+        float4 hd = p.invProj * float4(ndc, z, 1.0);
+        dist = length(hd.xyz / hd.w);
+    }
+    float3 orig = dst.rgb;
+    if (!geo) {
+        if (r.hit && !r.unknown) return float4(mix(orig, float3(1.0, 0.0, 0.0), 0.6), dst.a);
+        return dst;
+    }
+    if (r.unknown && r.t <= dist) return float4(mix(orig, float3(0.35, 0.0, 0.35), 0.6), dst.a);
+    if (r.hit) {
+        float diff = r.t - dist;
+        if (abs(diff) <= 1.0) return float4(mix(orig, float3(0.0, 1.0, 0.0), 0.35), dst.a);
+        if (diff < 0.0) return float4(mix(orig, float3(1.0, 0.0, 0.0), 0.7), dst.a);
+        return float4(mix(orig, float3(0.0, 0.2, 1.0), 0.7), dst.a);
+    }
+    if (dist <= r.tEnd) return float4(mix(orig, float3(1.0, 1.0, 0.0), 0.7), dst.a);
+    return dst;
+}
+);
+
+static id<MTLRenderPipelineState> ensure_shaders_vox_pipeline(PMDevice *d, MTLPixelFormat format) {
+    int f = format == MTLPixelFormatRGBA16Float ? 1 : 0;
+    if (d->shVoxPipeline[f]) return PM_OBJ(id<MTLRenderPipelineState>, d->shVoxPipeline[f]);
+    if (d->shVoxFailed[f]) return nil;
+    NSError *error = nil;
+    if (!d->shVoxLibrary) {
+        id<MTLLibrary> lib = pm_new_library(d, SHADERS_VOXEL_SHADER, shaders_safe_options(), &error);
+        if (!lib) {
+            d->shVoxFailed[f] = 1;
+            NSLog(@"Pure Metal: the voxel debug shader failed to compile (%@); the voxel debug view is off", error.localizedDescription);
+            return nil;
+        }
+        d->shVoxLibrary = pm_retain(lib);
+    }
+    id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shVoxLibrary);
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.label = @"Pure Metal voxel debug";
+    p.vertexFunction = [lib newFunctionWithName:@"pm_sh_vox_vs"];
+    p.fragmentFunction = [lib newFunctionWithName:@"pm_sh_vox_fs"];
+    p.colorAttachments[0].pixelFormat = format;
+    id<MTLRenderPipelineState> state = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error];
+    if (!state) {
+        d->shVoxFailed[f] = 1;
+        NSLog(@"Pure Metal: the voxel debug pipeline failed to build (%@); the voxel debug view is off", error.localizedDescription);
+        return nil;
+    }
+    d->shVoxPipeline[f] = pm_retain(state);
+    return state;
+}
+
+// The voxel debug view: one fullscreen pass over the world color (loaded, all channels replaced or tinted) that marches the volume and
+// coarse grid per pixel. Same contract as pm_shaders_light_pass (between pm_pass_end and the pass's reopening, or standalone); `params` is a
+// PMVoxDebugParams. Returns 1 when encoded, 0 when skipped (nothing encoded).
+PM_EXPORT int pm_shaders_voxel_debug(PMDevice *d, void *colorView, void *depthView, void *volume, void *coarse, const void *params, int paramBytes) {
+    PM_ENC_SCOPE(PM_ENC_UPSCALE);
+    @autoreleasepool {
+        if (!d || !colorView || !depthView || !volume || !coarse || !params || paramBytes != (int)sizeof(PMVoxDebugParams)) return 0;
+        id<MTLTexture> color = PM_OBJ(id<MTLTexture>, colorView);
+        id<MTLTexture> depth = PM_OBJ(id<MTLTexture>, depthView);
+        id<MTLTexture> vol = PM_OBJ(id<MTLTexture>, volume);
+        id<MTLTexture> crs = PM_OBJ(id<MTLTexture>, coarse);
+        if (!temporal_depth_ok(depth.pixelFormat) || !(depth.usage & MTLTextureUsageShaderRead) || depth.storageMode == MTLStorageModeMemoryless
+                || depth.sampleCount != 1 || depth.textureType != MTLTextureType2D) {
+            return 0;
+        }
+        if (color.sampleCount != 1 || color.textureType != MTLTextureType2D || color.width != depth.width || color.height != depth.height
+                || (color.pixelFormat != MTLPixelFormatRGBA8Unorm && color.pixelFormat != MTLPixelFormatRGBA16Float)
+                || !(color.usage & MTLTextureUsageRenderTarget) || color.storageMode == MTLStorageModeMemoryless) {
+            return 0;
+        }
+        if (vol.textureType != MTLTextureType3D || vol.pixelFormat != MTLPixelFormatR8Uint || vol.width != 256 || vol.height != 256 || vol.depth != 384
+                || crs.textureType != MTLTextureType3D || crs.pixelFormat != MTLPixelFormatR8Uint || crs.width != 32 || crs.height != 32 || crs.depth != 48) {
+            return 0;
+        }
+        id<MTLRenderPipelineState> pipe = ensure_shaders_vox_pipeline(d, color.pixelFormat);
+        if (!pipe) return 0;
+        end_blit(d);
+        id<MTLCommandBuffer> cb = current_cb(d);
+        if (!cb) return 0;
+        MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
+        rp.colorAttachments[0].texture = color;
+        rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        bool timed = !d->m4 && d->passTiming && pass_time_begin(d, cb, rp, "Pure Metal voxel debug", (int)color.width, (int)color.height, false);
+        int m4Key = d->m4 && d->passTiming ? pass_time_key(d, "Pure Metal voxel debug", (int)color.width, (int)color.height, false) : -1;
+        id<MTLRenderCommandEncoder> e = new_render_encoder(d, cb, rp, "Pure Metal voxel debug", m4Key);
+        if (!e && timed) pass_time_undo(d);
+        if (!e) return 0;
+        e.label = @"Pure Metal voxel debug";
+        d->stats[0]++;
+        PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+        d->stats[5] += color.allocatedSize;
+        [e setRenderPipelineState:pipe];
+        [e setViewport:(MTLViewport){ 0.0, 0.0, (double)color.width, (double)color.height, 0.0, 1.0 }];
+        [e setScissorRect:(MTLScissorRect){ 0, 0, color.width, color.height }];
+        [e setCullMode:MTLCullModeNone];
+        bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, vol, 1);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, crs, 2);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, params, sizeof(PMVoxDebugParams), 0);
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
+        [e endEncoding];
         return 1;
     }
 }

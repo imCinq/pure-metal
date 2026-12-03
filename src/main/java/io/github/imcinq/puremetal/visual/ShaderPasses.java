@@ -4,6 +4,11 @@ import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import io.github.imcinq.puremetal.backend.MetalShaders;
 import io.github.imcinq.puremetal.mixin.FrontendRenderPassAccessor;
+import io.github.imcinq.puremetal.backend.MetalVoxels;
+import io.github.imcinq.puremetal.visual.voxel.VoxelDebug;
+import io.github.imcinq.puremetal.visual.voxel.VoxelFeed;
+import io.github.imcinq.puremetal.visual.voxel.VoxelShapes;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.jspecify.annotations.Nullable;
@@ -41,6 +46,21 @@ public final class ShaderPasses {
     /** -Dpuremetal.shadersDebug=light shows the decoded light after P1 (sky blue, block orange, no data magenta); anything else, or unset, is off. */
     private static final boolean DEBUG_LIGHT = "light".equals(System.getProperty("puremetal.shadersDebug"));
     private static final int LIGHT_DEBUG = 1;
+    /**
+     * -Dpuremetal.shadersDebug=voxels replaces the world color after P1 with a camera ray march through the voxel volume (shape class colors, a fake N.L,
+     * unknown columns dark magenta); =voxeldiff tints the real image where the march and the depth buffer agree (green), disagree by more than a block
+     * (red: the volume is nearer, blue: farther) or the volume has nothing where the depth buffer has geometry (yellow). Medium and High only.
+     */
+    private static final int VOXEL_DEBUG_MODE = "voxels".equals(System.getProperty("puremetal.shadersDebug")) ? VoxelDebug.MODE_VOXELS
+        : "voxeldiff".equals(System.getProperty("puremetal.shadersDebug")) ? VoxelDebug.MODE_DIFF : 0;
+    // The camera of the level draw (captureCamera): position and view rotation, for the voxel debug view.
+    private static final float[] VIEW_ROTATION = new float[16];
+    private static double cameraX;
+    private static double cameraY;
+    private static double cameraZ;
+    private static boolean haveCamera;
+    private static final byte[] BOX_TABLE = VoxelShapes.boxTable();
+    private static final int[] DEBUG_WINDOW = new int[11];
     /** The packing window (render thread only): open between the head of executeSolid and the P1 hook, for passes that draw into {@link #packWorldColor}. */
     private static boolean packOpen;
     /** A light pass ran since the last release (its private light texture may exist). */
@@ -85,7 +105,9 @@ public final class ShaderPasses {
             return;
         }
         lightAllocated = true;
-        boolean done = pass instanceof FrontendRenderPassAccessor accessor && MetalShaders.segmentLight(accessor.puremetal$backend(), lightFlags());
+        long passSize = pass instanceof FrontendRenderPassAccessor sized ? MetalShaders.passSize(sized.puremetal$backend()) : 0L;
+        boolean voxelDebug = passSize != 0L && prepareVoxelDebug((int)(passSize >>> 32), (int)(passSize & 0xFFFFFFFFL));
+        boolean done = pass instanceof FrontendRenderPassAccessor accessor && MetalShaders.segmentLight(accessor.puremetal$backend(), lightFlags(), voxelDebug);
         if (done && !loggedSegment) {
             loggedSegment = true;
             long size = MetalShaders.passSize(((FrontendRenderPassAccessor)pass).puremetal$backend());
@@ -114,7 +136,8 @@ public final class ShaderPasses {
             return;
         }
         lightAllocated = true;
-        long size = MetalShaders.standaloneLight(color, depth, lightFlags());
+        boolean voxelDebug = prepareVoxelDebug(depth.getWidth(0), depth.getHeight(0));
+        long size = MetalShaders.standaloneLight(color, depth, lightFlags(), voxelDebug);
         if (size != 0 && !loggedSegmentOit) {
             loggedSegmentOit = true;
             LOGGER.info("Pure Metal: shaders segment active ({}x{}) (OIT)", size >>> 32, size & 0xFFFFFFFFL);
@@ -179,7 +202,32 @@ public final class ShaderPasses {
     }
 
     private static boolean forceLightPass() {
-        return SEGMENT_TEST || DEBUG_LIGHT;
+        return SEGMENT_TEST || DEBUG_LIGHT || VOXEL_DEBUG_MODE != 0;
+    }
+
+    /**
+     * The camera of this frame's level draw: position and view rotation (vanilla's own matrices from the extracted camera state). Called where the
+     * level projection is captured. Read-only; Shaders Off never gets here.
+     */
+    public static void captureCamera(final CameraRenderState camera) {
+        if (VOXEL_DEBUG_MODE == 0) {
+            return;
+        }
+        camera.viewRotationMatrix.get(VIEW_ROTATION);
+        cameraX = camera.pos.x;
+        cameraY = camera.pos.y;
+        cameraZ = camera.pos.z;
+        haveCamera = true;
+    }
+
+    /** Fills the voxel debug block for a pass of the given size; true when the debug march should run after the light pass. */
+    private static boolean prepareVoxelDebug(final int width, final int height) {
+        if (VOXEL_DEBUG_MODE == 0 || !haveCamera || levelProjectionFrame == 0 || !VoxelFeed.debugReady() || !VoxelFeed.debugWindow(DEBUG_WINDOW)) {
+            return false;
+        }
+        java.nio.ByteBuffer params = MetalVoxels.debugParams();
+        return params != null
+            && VoxelDebug.fill(params, LEVEL_PROJECTION, VIEW_ROTATION, cameraX, cameraY, cameraZ, width, height, VOXEL_DEBUG_MODE, DEBUG_WINDOW, BOX_TABLE);
     }
 
     private static int lightFlags() {
