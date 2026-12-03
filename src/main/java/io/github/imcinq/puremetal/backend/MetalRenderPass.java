@@ -150,7 +150,7 @@ final class MetalRenderPass implements RenderPassBackend {
      * actions, deferred clears, traces, timestamps, Metal 4 publish), {@code work} records its own encoders, and the pass reopens
      * with Load on the color and the depth (no clear, so what the first half drew is the second half's starting point) and every
      * piece of state the frontend set is replayed. The frontend does not know about the split and will not send that state again.
-     * Returns false, with nothing changed, if the pass does not qualify. If {@code work} throws, the pass is still reopened first.
+     * Returns false, with nothing changed, if the pass does not qualify. Otherwise returns what {@code work} returned. If {@code work} throws, the pass is still reopened first.
      *
      * <p>Why each item is replayed (a new native encoder has none of it; {@code pm_pass_begin} resets the native binding cache
      * ({@code bindings}, {@code stateSet}, inline bytes, index buffer) on its normal and its merged path alike, so replaying sets
