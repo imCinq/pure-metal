@@ -320,7 +320,8 @@ final class MetalRenderPass implements RenderPassBackend {
         long state = 0L;
         // Shaders P0: in the opaque window of the world pass, terrain pipelines draw through their light packing variant once it is built
         // (until then, and always with Shaders off, the plain state: nothing is skipped or stalled). Off: one boolean read per pipeline change.
-        if (metalPipeline.packable() && this.colorTexture != null && io.github.imcinq.puremetal.visual.ShaderPasses.packTarget(this.colorTexture)) {
+        if (io.github.imcinq.puremetal.visual.ShaderPasses.packWindowOpen() && this.colorTexture != null && metalPipeline.packable()
+            && io.github.imcinq.puremetal.visual.ShaderPasses.packTarget(this.colorTexture)) {
             state = metalPipeline.packState(this.depthFormat, this.colorHdr);
             if (state != 0L) {
                 io.github.imcinq.puremetal.visual.ShaderPasses.notePackedPipeline();

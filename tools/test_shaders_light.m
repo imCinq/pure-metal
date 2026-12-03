@@ -68,8 +68,9 @@ static NSString *scene_source(void) {
          "    a = pmPackLightAlpha(1.0, float2(float(x / 4u), float(y / 4u)));\n"
          "  } else {\n"
          "    uint row = y / 8u;\n"
-         "    if (row == 1u) { a = 0.0; z = 0.0; }\n"
-         "    else if (row == 2u) { a = 0.8; }\n"
+         "    if (row == 0u) { a = pmPackLightAlpha(0.25, float2(5.0, 9.0)); }\n"
+         "    else if (row == 1u) { a = 0.0; z = 0.0; }\n"
+         "    else if (row == 2u) { a = pmPackLightAlpha(0.8, float2(5.0, 9.0)); }\n"
          "    else if (row == 3u) { a = 128.0 / 255.0; }\n"
          "    else if (row == 4u) { a = 127.0 / 255.0; }\n"
          "    else if (row == 5u) { a = 0.0; }\n"
@@ -176,6 +177,8 @@ static void run_one(PMDevice *d, uint64_t *seq, MTLPixelFormat format, int debug
             // The scene wrote what the model says before the pass ran: packed pixels hold alpha < 128/255, the rest alpha >= 128/255, or sky.
             float alphaBefore = sixteen ? half_to_float(*(const uint16_t *)(before + i + 6)) : before[i + 3] / 255.0f;
             if (e.packed) assert(alphaBefore < 0.5f);
+            // Partial alpha (rows 0 and 2 of region H, drawn through the helper) must leave the fragment looking unpacked: a missing clamp fails here.
+            if (x >= 64 && y < 64 && (y / 8 == 0 || y / 8 == 2)) assert(alphaBefore >= 128.0f / 255.0f - (sixteen ? 1e-3f : 0.0f));
             if (!runPass) {
                 // Control: nothing ran, so the packed alpha is still there (the test can fail).
                 assert(memcmp(before + i, after + i, pixel) == 0);

@@ -161,6 +161,10 @@ public final class WorldHdr {
         }
         if (target != null && (!hasLevel || !wanted())) {
             release(main);
+        }
+        // The light texture does not depend on the HDR target (it also exists on the 8-bit fallback when the HDR setup failed): freed when Shaders is
+        // off or there is no level. A resize reallocates it in the native pass.
+        if (!hasLevel || !ShaderPasses.enabled()) {
             ShaderPasses.releaseLight();
         }
     }

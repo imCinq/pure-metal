@@ -49,6 +49,41 @@ public final class LightPackShaderPatch {
             && chunkVertex.contains("_vert_tex_light_coord = vec2(a_LightAndData.xy) / vec2(256.0);");
     }
 
+    private static final java.util.regex.Pattern CONFLICT = java.util.regex.Pattern.compile(
+        "location\\s*=\\s*" + LOCATION + "\\b|pmLightCoord|pmPackLightAlpha|\\bPM_LIGHT_PACK\\b");
+    private static final java.util.regex.Pattern INCLUDE = java.util.regex.Pattern.compile(
+        "^\\s*#\\s*include\\s*[<\"]([^>\"]+)[>\"]", java.util.regex.Pattern.MULTILINE);
+
+    /** True when the text uses the varying location or a name this patch adds. */
+    static boolean conflicts(final String text) {
+        return CONFLICT.matcher(text).find();
+    }
+
+    /**
+     * True when the stage, with every (transitive) include expanded through {@code includes} (id as written in the #include, null = unreadable),
+     * is free of {@link #conflicts}. An include that cannot be read counts as a conflict: the program then simply never packs.
+     */
+    public static boolean expandedFree(final String source, final java.util.function.Function<String, String> includes) {
+        return expandedFree(source, includes, new java.util.HashSet<>());
+    }
+
+    private static boolean expandedFree(final String text, final java.util.function.Function<String, String> includes, final java.util.Set<String> seen) {
+        if (conflicts(text)) {
+            return false;
+        }
+        var matcher = INCLUDE.matcher(text);
+        while (matcher.find()) {
+            String id = matcher.group(1);
+            if (seen.add(id)) {
+                String included = includes.apply(id);
+                if (included == null || !expandedFree(included, includes, seen)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     /**
      * Patches one stage. {@code sodium}: Sodium's block_layer_opaque (the light comes from {@code _vert_tex_light_coord}), otherwise a vanilla program
      * whose vertex stage has the {@code ivec2 UV2} light input. The source must be a proven stock text (optionally already LOD patched). Idempotent:
@@ -58,8 +93,7 @@ public final class LightPackShaderPatch {
         if (source.contains(MARKER)) {
             return source;
         }
-        if (!source.contains(MAIN) || source.indexOf(MAIN) != source.lastIndexOf(MAIN) || source.contains("location = " + LOCATION + ")")
-            || source.contains("pmLightCoord") || source.contains("pmPackLightAlpha")) {
+        if (!source.contains(MAIN) || source.indexOf(MAIN) != source.lastIndexOf(MAIN) || conflicts(source)) {
             throw new IllegalArgumentException("Unsupported light packing shader shape");
         }
         String constant = "layout(constant_id = " + CONSTANT_ID + ") const bool " + MARKER + " = false;\n";

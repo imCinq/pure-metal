@@ -43,6 +43,8 @@ public final class ShaderPasses {
     private static final int LIGHT_DEBUG = 1;
     /** The packing window (render thread only): open between the head of executeSolid and the P1 hook, for passes that draw into {@link #packWorldColor}. */
     private static boolean packOpen;
+    /** A light pass ran since the last release (its private light texture may exist). */
+    private static boolean lightAllocated;
     private static @Nullable Object packWorldColor;
     private static int packedPipelines;
     private static boolean packBroken;
@@ -82,6 +84,7 @@ public final class ShaderPasses {
             noteFrameWithoutPacked();
             return;
         }
+        lightAllocated = true;
         boolean done = pass instanceof FrontendRenderPassAccessor accessor && MetalShaders.segmentLight(accessor.puremetal$backend(), lightFlags());
         if (done && !loggedSegment) {
             loggedSegment = true;
@@ -110,6 +113,7 @@ public final class ShaderPasses {
             noteFrameWithoutPacked();
             return;
         }
+        lightAllocated = true;
         long size = MetalShaders.standaloneLight(color, depth, lightFlags());
         if (size != 0 && !loggedSegmentOit) {
             loggedSegmentOit = true;
@@ -142,6 +146,11 @@ public final class ShaderPasses {
     }
 
     /** True while the window is open and {@code colorTexture} is the world color texture: pass setups of terrain pipelines may use their pack variant. */
+    /** One static boolean read: false whenever Shaders is off (the window is only opened by beginOpaque with Shaders on). */
+    public static boolean packWindowOpen() {
+        return packOpen;
+    }
+
     public static boolean packTarget(final Object colorTexture) {
         return packOpen && colorTexture == packWorldColor;
     }
@@ -192,6 +201,10 @@ public final class ShaderPasses {
 
     /** Frees the light texture on the native side (the HDR world target went away: Shaders off, no level). */
     public static void releaseLight() {
+        if (!lightAllocated) {
+            return; // Off: nothing was ever allocated, no native call per frame
+        }
+        lightAllocated = false;
         MetalShaders.releaseLight();
     }
 

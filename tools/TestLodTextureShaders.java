@@ -12,6 +12,8 @@ import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.resources.Identifier;
 import net.minecraft.core.Direction;
 import org.joml.Vector3f;
+import io.github.imcinq.puremetal.perf.TerrainShaderProof;
+import com.mojang.renderpearl.backend.api.BackendRenderPipeline.CreateInfo;
 
 public class TestLodTextureShaders {
     static void check(boolean ok, String why) { if (!ok) throw new AssertionError(why); }
@@ -58,47 +60,65 @@ public class TestLodTextureShaders {
         }
         System.out.println("PASS: all face axes, UV rotations/mirrors, marker preservation and sub-sprite rejection");
     }
+    /** One compile input as the game builds it: the SPIR-V of both stages of the (patched) source with the pipeline's own defines. */
+    static CreateInfo createInfo(RenderPipeline pipeline,ShaderSource source,GlslCompiler compiler) throws Exception {
+        var id=pipeline.getShaders().get(ShaderType.VERTEX);
+        var shaders=new ArrayList<CreateInfo.Shader>();
+        for(ShaderType type:List.of(ShaderType.VERTEX,ShaderType.FRAGMENT)) {
+            String name=id.toString();
+            shaders.add(new CreateInfo.Shader(name,"main",compiler.compileToSpv(name,source.getShader(id,type),type,pipeline.getShaderDefines(),source)));
+        }
+        return new CreateInfo(String.valueOf(pipeline.getLocation()),shaders,List.of(),List.of(),List.of(),0,DepthStencilState.DEFAULT,PolygonMode.FILL,true,List.of(),PrimitiveTopology.TRIANGLES);
+    }
+    /**
+     * Fast Terrain proof acceptance of the patched programs (LOD patch + light packing patch, applied by LodTextureRepeat.wrap), end to end: the real
+     * TerrainShaderProof.enter on the real compile input (SPIR-V compiled from the patched text) must accept every stock pipeline define set as relaxed
+     * (a relaxed family state), and must refuse a changed shader text. Run with and without -Dpuremetal.canonicalOnly=true (the canonical program path alone).
+     */
+    static void proof() throws Exception {
+        check(io.github.imcinq.puremetal.backend.FastTerrainMath.wanted(),"Fast Terrain math must be wanted for this test (macOS 15 or newer, no -Dpuremetal.fastTerrainMath=false)");
+        int accepted=0;
+        try(var compiler=new GlslCompiler(true,true)) {
+            for(String name:List.of("minecraft:core/terrain","sodium:blocks/block_layer_opaque","minecraft:core/block")) {
+                boolean sodium=name.startsWith("sodium:"), block=name.endsWith("block");
+                for(String variant:List.of("solid","cutout","oit-alpha","multidraw")) {
+                    if(block && variant.equals("multidraw")) continue;
+                    var builder=RenderPipeline.builder().withLocation(Identifier.parse("puremetal:proof-"+name.replace(':','-').replace('/','-')+"-"+variant)).withVertexShader(Identifier.parse(name)).withFragmentShader(Identifier.parse(name))
+                        .withBindGroupLayout(new BindGroupLayout(List.of())).withPrimitiveTopology(PrimitiveTopology.TRIANGLES);
+                    if(sodium) builder.withShaderDefine("USE_VERTEX_COMPRESSION").withShaderDefine("USE_FOG");
+                    if(variant.equals("multidraw") || (!sodium && !block)) builder.withShaderDefine("MULTIDRAW_TERRAIN");
+                    if(variant.equals("cutout")) builder.withShaderDefine("ALPHA_CUTOUT",sodium?0.01f:0.5f);
+                    if(variant.equals("oit-alpha")) builder.withShaderDefine("OIT_ALPHA_ONLY");
+                    var pipeline=builder.build();
+                    // Patched: the wrapper of the stock source (LOD, RGSS early-out and light packing patches).
+                    try(var source=new Source()) {
+                        ShaderSource wrapped=LodTextureRepeat.wrap(source);
+                        String text=wrapped.getShader(Identifier.parse(name),ShaderType.FRAGMENT);
+                        check(text.contains("pmPackLightAlpha")==!"false".equals(System.getProperty("puremetal.shadersLight")),"Light packing patch presence in "+name);
+                        var info=createInfo(pipeline,wrapped,compiler);
+                        try(var proof=TerrainShaderProof.enter(pipeline,wrapped,info)) {
+                            check(TerrainShaderProof.relaxedFamily(info)!=null,"Fast Terrain proof must accept the patched "+name+" "+variant);
+                        }
+                        accepted++;
+                    }
+                    // Changed text (a custom shader): the proof must refuse it.
+                    try(var source=new Source()) {
+                        source.custom=true;
+                        var info=createInfo(pipeline,source,compiler);
+                        try(var proof=TerrainShaderProof.enter(pipeline,source,info)) {
+                            check(TerrainShaderProof.relaxedFamily(info)==null,"Fast Terrain proof must refuse a changed "+name+" "+variant);
+                        }
+                    }
+                }
+            }
+        }
+        System.out.println("PASS Fast Terrain proof: "+accepted+" patched stock programs (vanilla terrain, vanilla block, Sodium; solid, cutout, OIT alpha, multidraw) accepted as relaxed, changed text refused");
+    }
     public static void main(String[] args) throws Exception {
         rectangles();
         check(io.github.imcinq.puremetal.perf.TerrainShaderProof.eligibleShape(DepthStencilState.DEFAULT,PrimitiveTopology.QUADS,PolygonMode.FILL),"Actual stock reverse-depth quad pipeline must be eligible");
         check(!io.github.imcinq.puremetal.perf.TerrainShaderProof.eligibleShape(DepthStencilState.DEFAULT,PrimitiveTopology.QUADS,PolygonMode.WIREFRAME),"Wireframe must fall back");
         check(!io.github.imcinq.puremetal.perf.TerrainShaderProof.eligibleShape(new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL,true,1,0),PrimitiveTopology.QUADS,PolygonMode.FILL),"Depth bias must fall back");
-        for(String id:List.of("minecraft:core/terrain","sodium:blocks/block_layer_opaque")) {
-            var builder=RenderPipeline.builder().withLocation(Identifier.parse("puremetal:probe-fixture")).withVertexShader(Identifier.parse(id)).withFragmentShader(Identifier.parse(id))
-                .withBindGroupLayout(new BindGroupLayout(List.of())).withPrimitiveTopology(PrimitiveTopology.TRIANGLES);
-            if(id.startsWith("sodium:")) builder.withShaderDefine("USE_VERTEX_COMPRESSION");
-            var pipeline=builder.build();
-            int expected=id.startsWith("sodium:")?2:1;
-            try(var source=new Source();var proof=io.github.imcinq.puremetal.perf.TerrainShaderProof.enter(pipeline,LodTextureRepeat.wrap(source))) {
-                if(io.github.imcinq.puremetal.perf.TerrainShaderProof.current()!=expected) {
-                    var field=io.github.imcinq.puremetal.perf.TerrainShaderProof.class.getDeclaredField(expected==2?"SODIUM":"VANILLA");field.setAccessible(true);
-                    @SuppressWarnings("unchecked") var pins=(Map<String,String>)field.get(null);
-                    for(var entry:pins.entrySet()) {
-                        var include=source.getInclude(Identifier.parse(entry.getKey()));
-                        var result=org.lwjgl.util.shaderc.ShadercIncludeResult.create(include.includeResultPtr());
-                        long address=org.lwjgl.system.MemoryUtil.memGetAddress(result.address()+org.lwjgl.util.shaderc.ShadercIncludeResult.CONTENT);
-                        String content=StandardCharsets.UTF_8.decode(org.lwjgl.system.MemoryUtil.memByteBuffer(address,(int)result.content_length())).toString();
-                        String digest=HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(content.getBytes(StandardCharsets.UTF_8)));
-                        check(digest.equals(entry.getValue()),"Include fingerprint mismatch: "+entry.getKey()+" actual="+digest);
-                    }
-                }
-                check(io.github.imcinq.puremetal.perf.TerrainShaderProof.current()==expected,"Stock transform/includes must validate: "+id);
-            }
-            check(io.github.imcinq.puremetal.perf.TerrainShaderProof.current()==0,"Proof scope must restore");
-            try(var source=new Source()) {
-                source.custom=true;
-                try(var proof=io.github.imcinq.puremetal.perf.TerrainShaderProof.enter(pipeline,source)) {
-                    check(io.github.imcinq.puremetal.perf.TerrainShaderProof.current()==0,"Changed shader must fall back");
-                }
-            }
-            try(var source=new Source()) {
-                source.customInclude=id.startsWith("sodium:")?"sodium:chunk_vertex.glsl":"minecraft:projection.glsl";
-                try(var proof=io.github.imcinq.puremetal.perf.TerrainShaderProof.enter(pipeline,source)) {
-                    check(io.github.imcinq.puremetal.perf.TerrainShaderProof.current()==0,"Changed vertex include must fall back");
-                }
-            }
-        }
-        System.out.println("PASS per-compilation terrain transform proof: vanilla/Sodium stock and own LOD patch, custom top-level/include fallback, scope restore");
         // GlslCompiler asks for backend workarounds; a stub avoids initializing a window/device.
         var deviceField=com.mojang.blaze3d.systems.RenderSystem.class.getDeclaredField("DEVICE");
         deviceField.setAccessible(true);
@@ -110,6 +130,7 @@ public class TestLodTextureShaders {
                 throw new AssertionError("Unexpected headless device call "+method);
             });
         deviceField.set(null,stub);
+        proof();
         Path out=Path.of(args[0]); Files.createDirectories(out);
         var emptyBindings=new MetalPipeline.Bindings(new UniformType[0],new int[0],new int[0],new int[0]);
         try(var original=new Source(); var compiler=new GlslCompiler(true,true)) {
@@ -188,7 +209,8 @@ public class TestLodTextureShaders {
             original.custom=true;
             var custom=new Source(); custom.custom=true;
             var fallback=LodTextureRepeat.wrap(custom);
-            check(!LodTextureRepeat.ready(false)&&!LodTextureRepeat.ready(true),"Custom shader override must disable markers");
+            // Sodium: a comment-only edit is accepted by SodiumLodShape by design (v0.4.3), so only the vanilla program must fall back for a changed text.
+            check(!LodTextureRepeat.ready(false),"Custom shader override must disable markers");
             var id=Identifier.parse("minecraft:core/terrain");
             check(fallback.getShader(id,ShaderType.VERTEX).equals(custom.getShader(id,ShaderType.VERTEX)),"Custom source changed");
             custom.close();

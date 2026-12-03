@@ -116,9 +116,9 @@ final class MetalPipeline implements BackendRenderPipeline {
     private long fragmentFunctionPack;
     private boolean packFunctionsFailed;
     /** Pack states per state key slot: 0 = not built, {@link #STATE_FAILED} = failed. */
-    private final java.util.concurrent.atomic.AtomicLongArray packStates = new java.util.concurrent.atomic.AtomicLongArray(2 * (MetalConst.FORMAT_NAMES.size() + 1));
+    private volatile java.util.concurrent.atomic.AtomicLongArray packStates; // allocated by the first packState request (never for pipelines that never pack)
     /** Render thread only: pack states already queued for a background build. */
-    private final boolean[] packStateQueued = new boolean[2 * (MetalConst.FORMAT_NAMES.size() + 1)];
+    private boolean[] packStateQueued;
     /** Strict worker jobs running on this pipeline; guarded by strictLock. The last one releases a pipeline closed meanwhile. */
     private int strictJobs;
     final int primitive;
@@ -365,7 +365,12 @@ final class MetalPipeline implements BackendRenderPipeline {
         }
         int key = hdrColor ? depthFormat + HDR_KEY : depthFormat;
         int slot = key + 1;
-        long state = this.packStates.get(slot);
+        java.util.concurrent.atomic.AtomicLongArray states = this.packStates;
+        if (states == null) {
+            this.packStateQueued = new boolean[2 * (MetalConst.FORMAT_NAMES.size() + 1)];
+            this.packStates = states = new java.util.concurrent.atomic.AtomicLongArray(2 * (MetalConst.FORMAT_NAMES.size() + 1));
+        }
+        long state = states.get(slot);
         if (state > 0L) {
             return state;
         }
@@ -747,8 +752,9 @@ final class MetalPipeline implements BackendRenderPipeline {
         this.device.releaseFunction(this.vertexFunctionFast);
         this.device.releaseFunction(this.vertexFunctionStrict);
         this.device.releaseFunction(this.fragmentFunctionStrict);
-        for (int i = 0; i < this.packStates.length(); i++) {
-            long state = this.packStates.get(i);
+        java.util.concurrent.atomic.AtomicLongArray states = this.packStates;
+        for (int i = 0; states != null && i < states.length(); i++) {
+            long state = states.get(i);
             if (state != 0L && state != STATE_FAILED) {
                 MetalNative.release(state);
             }

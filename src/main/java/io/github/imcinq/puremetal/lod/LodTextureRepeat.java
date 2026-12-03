@@ -171,13 +171,21 @@ public final class LodTextureRepeat {
                         String vertex = original.getShader(id, ShaderType.VERTEX), fragment = original.getShader(id, ShaderType.FRAGMENT);
                         ok = vertex != null && fragment != null;
                         if (ok) {
+                            // The varying location and the names must be free in the program as the compiler sees it (includes expanded): a mod's include
+                            // that declares location 7 would otherwise fail the terrain compile even with Shaders off.
+                            java.util.function.Function<String, String> lookup = name -> {
+                                try { return includeText(original, name); } catch (RuntimeException e) { return null; }
+                            };
+                            ok = LightPackShaderPatch.expandedFree(vertex, lookup) && LightPackShaderPatch.expandedFree(fragment, lookup);
+                        }
+                        if (ok) {
                             LightPackShaderPatch.patch(vertex, isSodium, true);
                             LightPackShaderPatch.patch(fragment, isSodium, false);
                         }
                     } catch (RuntimeException unsupported) {
                         ok = false;
                     }
-                    if (!ok) LOGGER.info("Pure Metal: light packing patch not applied to {} (the shader text is not the shape it expects); Shaders light data stays off for it", id);
+                    if (!ok) LOGGER.info("Pure Metal: light packing patch not applied to {} (the shader text or an include is not the shape it expects, or uses varying location 7); Shaders light data stays off for it", id);
                 }
                 lightPatchable.put(id, known = ok);
             }

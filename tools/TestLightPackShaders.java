@@ -92,6 +92,14 @@ public final class TestLightPackShaders {
                     check("vanilla " + id + " " + f + " vertex compiles with SpecId 78", compiles(pv, "minecraft:" + id, false, f, includes, true));
                     check("vanilla " + id + " " + f + " fragment compiles with SpecId 78", compiles(pf, "minecraft:" + id, true, f, includes, true));
                 }
+                java.util.function.Function<String, String> lookup = name -> {
+                    try { String[] p = name.split(":", 2); return read(mc, "assets/" + p[0] + "/shaders/include/" + p[1]); } catch (Exception e) { return null; }
+                };
+                check("vanilla " + id + " stock expanded source is free of location 7", LightPackShaderPatch.expandedFree(vsh, lookup) && LightPackShaderPatch.expandedFree(fsh, lookup));
+                check("vanilla " + id + " include declaring location 7 is detected", !LightPackShaderPatch.expandedFree(vsh, n -> n.endsWith("projection.glsl") ? "layout(location = 7) out vec4 modVarying;\n" : lookup.apply(n))
+                    || !vsh.contains("projection.glsl"));
+                check("vanilla " + id + " include declaring location 7 (no spaces) is detected", !LightPackShaderPatch.expandedFree("#include <minecraft:x.glsl>\nvoid main() {}", n -> "layout(location=7) in vec2 m;"));
+                check("vanilla " + id + " unreadable include counts as a conflict", !LightPackShaderPatch.expandedFree("#include <minecraft:nothing.glsl>\nvoid main() {}", n -> null));
                 check("vanilla " + id + " missing anchor refused", refused(() -> LightPackShaderPatch.patch(fsh.replace("fragColor = calculateFinalColor(color);", ""), false, false)));
                 check("vanilla " + id + " second main refused", refused(() -> LightPackShaderPatch.patch(fsh + "\nvoid main() {}\n", false, false)));
                 check("vanilla " + id + " location 7 taken refused", refused(() -> LightPackShaderPatch.patch(vsh.replace("void main() {", "layout(location = 7) out vec4 x;\nvoid main() {"), false, true)));
@@ -122,6 +130,11 @@ public final class TestLightPackShaders {
                         check(tag + " " + f + " LOD + light: vertex compiles", compiles(bothV, "sodium:blocks/block_layer_opaque", false, f, includes, true));
                         check(tag + " " + f + " LOD + light: fragment compiles", compiles(bothF, "sodium:blocks/block_layer_opaque", true, f, includes, true));
                     }
+                    java.util.function.Function<String, String> sodiumLookup = name -> {
+                        try { String[] p = name.split(":", 2); return read(p[0].equals("sodium") ? sodium : mc, "assets/" + p[0] + "/shaders/include/" + p[1]); } catch (Exception e) { return null; }
+                    };
+                    check(tag + " stock expanded source is free of location 7", LightPackShaderPatch.expandedFree(vsh, sodiumLookup) && LightPackShaderPatch.expandedFree(fsh, sodiumLookup));
+                    check(tag + " a mod include declaring location 7 is detected", !LightPackShaderPatch.expandedFree(fsh, n -> n.equals("sodium:fog.glsl") ? "layout(location = 7) in float modVarying;\n" : sodiumLookup.apply(n)));
                     check(tag + " missing _vert_init refused", refused(() -> LightPackShaderPatch.patch(vsh.replace("_vert_init();", ""), true, true)));
                     check(tag + " changed include refused by the shape check", !LightPackShaderPatch.sodiumIncludeOk(cv.replace("/ vec2(256.0)", "/ vec2(128.0)")));
                 }
