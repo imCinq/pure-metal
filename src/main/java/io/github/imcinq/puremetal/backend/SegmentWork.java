@@ -7,5 +7,6 @@ package io.github.imcinq.puremetal.backend;
  */
 @FunctionalInterface
 public interface SegmentWork {
-    void run(long device, long colorView, long depthView);
+    /** Returns true when the work ran, false when it skipped (the pass still reopens either way). */
+    boolean run(long device, long colorView, long depthView);
 }

@@ -6847,7 +6847,10 @@ PM_EXPORT int pm_shaders_segment_probe(PMDevice *d, void *colorView, void *depth
         }
         // Scratch: allocated on first use, reallocated when the size changes. pm_release defers the old one past any frame still
         // using it (Metal 4) and Metal 3 command buffers retain what their encoders were given.
-        if (!d->shScratch || d->shScratchW != depth.width || d->shScratchH != depth.height) {
+        if (d->shScratch && d->shScratchW == depth.width && d->shScratchH == depth.height) {
+            // Back at a size that works: forget an earlier failure so that size is retried once if it comes back.
+            d->shFailW = d->shFailH = 0;
+        } else {
             if (d->shFailW == depth.width && d->shFailH == depth.height) return 0;
             MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
                                                                                           width:depth.width height:depth.height mipmapped:NO];

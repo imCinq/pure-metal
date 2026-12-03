@@ -180,8 +180,9 @@ final class MetalRenderPass implements RenderPassBackend {
             }
             MetalNative.passEnd(this.device);
             Throwable failure = null;
+            boolean ran = false;
             try {
-                work.run(this.device, targets.color().handle(), targets.depth().handle());
+                ran = work.run(this.device, targets.color().handle(), targets.depth().handle());
             } catch (RuntimeException | Error error) {
                 failure = error;
             }
@@ -200,7 +201,7 @@ final class MetalRenderPass implements RenderPassBackend {
             if (failure instanceof Error error) {
                 throw error;
             }
-            return true;
+            return ran;
         } finally {
             this.inSegment = false;
         }
