@@ -1,3 +1,4 @@
+import io.github.imcinq.puremetal.visual.EffectiveCamera;
 import io.github.imcinq.puremetal.visual.voxel.VoxelDebug;
 import io.github.imcinq.puremetal.visual.voxel.VoxelFeed;
 import io.github.imcinq.puremetal.visual.voxel.VoxelMath;
@@ -245,13 +246,22 @@ public final class TestVoxelVolume {
         float f = 1.0F, a = 48.0F / 64.0F, n = 0.1F;
         float[] proj = new float[16];
         proj[0] = f * a; proj[5] = -f; proj[11] = -1.0F; proj[14] = n; // Vulkan style reverse-Z, infinite far (column-major)
+        // The effective stack of renderLevel: jitter * projection * (bobHurt * bobView: a rotation and a translation) * nausea (rotate, scale, rotate),
+        // then the view rotation of the camera (yaw 30, pitch -20 degrees).
+        org.joml.Matrix4f jitter = new org.joml.Matrix4f().translate(0.004F, -0.003F, 0.0F);
+        org.joml.Matrix4f bob = new org.joml.Matrix4f().translate(0.21F, -0.17F, 0.0F).rotateZ((float)Math.toRadians(1.3)).rotateX((float)Math.toRadians(0.9));
+        org.joml.Matrix4f nausea = new org.joml.Matrix4f().rotate(0.05F, 0.0F, 1.0F, 1.0F).scale(1.03F, 1.0F, 1.03F);
+        float[] uploaded = new float[16];
+        jitter.mul(new org.joml.Matrix4f().set(proj)).mul(bob).mul(nausea).get(uploaded);
         float[] rot = new float[16];
-        rot[0] = rot[5] = rot[10] = rot[15] = 1.0F;
+        new org.joml.Matrix4f().rotateX((float)Math.toRadians(-20)).rotateY((float)Math.toRadians(30)).get(rot);
+        float[] vp = new float[16];
+        EffectiveCamera.viewProjection(uploaded, rot, vp);
         ByteBuffer buf = ByteBuffer.allocate(VoxelDebug.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
         int[] window = new int[11];
         window[0] = -128; window[1] = -64; window[2] = 64;
         window[3] = 0x1234;
-        boolean ok = VoxelDebug.fill(buf, proj, rot, 0.5, 64.25, -3.75, 64, 48, VoxelDebug.MODE_VOXELS, window, VoxelShapes.boxTable());
+        boolean ok = VoxelDebug.fill(buf, vp, 0.5, 64.25, -3.75, 64, 48, VoxelDebug.MODE_VOXELS, window, VoxelShapes.boxTable());
         check("fill succeeds and sizes agree", ok && VoxelDebug.PARAM_BYTES == 1360);
         check("camera fraction and block", buf.getFloat(112) == 0.5F && buf.getFloat(116) == 0.25F && buf.getFloat(120) == 0.25F && buf.getInt(128) == 0 && buf.getInt(132) == 64 && buf.getInt(136) == -4);
         check("window min, dims and mode", buf.getInt(144) == -128 && buf.getInt(148) == -64 && buf.getInt(152) == 64 && buf.getInt(160) == 64 && buf.getInt(164) == 48 && buf.getInt(168) == VoxelDebug.MODE_VOXELS && buf.getInt(172) == VoxelDebug.MAX_DISTANCE);
@@ -260,15 +270,53 @@ public final class TestVoxelVolume {
         boolean boxes = true;
         for (int i = 0; i < table.length; i++) boxes &= buf.get(208 + i) == table[i];
         check("box table copied at offset 208", boxes);
-        // inverse projection: (invProj * proj * v) / w == v
         float[] inv = new float[16];
         for (int i = 0; i < 16; i++) inv[i] = buf.getFloat(i * 4);
-        float[] v = { 1.5F, -2.0F, -7.0F, 1.0F };
-        float[] c = mul(proj, v);
-        float[] back = mul(inv, c);
-        check("invProj undoes the projection", Math.abs(back[0] / back[3] - v[0]) < 1e-4 && Math.abs(back[1] / back[3] - v[1]) < 1e-4 && Math.abs(back[2] / back[3] - v[2]) < 1e-4);
+        // Reconstruction: world points through the real stack (clip = uploaded * rot * (world - cam)) and back from (pixel, depth) with the
+        // captured effective matrices. A bob translation in the stack breaks any reconstruction that uses the projection and the rotation alone (control).
+        double[] cam = { 1000.5, 64.25, -2000.75 };
+        double[][] points = { { 1003.2, 66.0, -2006.4 }, { 998.0, 60.5, -2003.0 }, { 1010.0, 90.0, -2030.0 }, { 1001.0, 64.0, -2001.0 } };
+        boolean roundTrip = true, controlBreaks = true;
+        float[] upInv = new float[16];
+        new org.joml.Matrix4f().set(uploaded).invert().get(upInv);
+        float[] rotInv = new float[16];
+        new org.joml.Matrix4f().set(rot).transpose().get(rotInv);
+        for (double[] w : points) {
+            double[] rel = { w[0] - cam[0], w[1] - cam[1], w[2] - cam[2] };
+            org.joml.Vector4f clip = new org.joml.Matrix4f().set(vp).transform(new org.joml.Vector4f((float)rel[0], (float)rel[1], (float)rel[2], 1.0F));
+            double ndcX = clip.x / clip.w, ndcY = clip.y / clip.w, ndcZ = clip.z / clip.w;
+            double[] back = new double[3];
+            EffectiveCamera.unproject(inv, ndcX, ndcY, ndcZ, back);
+            double err = Math.max(Math.abs(back[0] - rel[0]), Math.max(Math.abs(back[1] - rel[1]), Math.abs(back[2] - rel[2])));
+            roundTrip &= err < 2e-3 * Math.max(1.0, Math.sqrt(rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]));
+            // The old debug camera: eye at the origin, direction = the inverse uploaded projection at depth 0.5, rotated back. With the bob translation inside the
+            // uploaded matrix the true point is off that ray.
+            double[] mid = new double[3];
+            EffectiveCamera.unproject(upInv, ndcX, ndcY, 0.5, mid);
+            org.joml.Vector4f dirOld = new org.joml.Matrix4f().set(rotInv).transform(new org.joml.Vector4f((float)mid[0], (float)mid[1], (float)mid[2], 1.0F));
+            double dl = Math.sqrt(dirOld.x * dirOld.x + dirOld.y * dirOld.y + dirOld.z * dirOld.z);
+            double ox = dirOld.x / dl, oy = dirOld.y / dl, oz = dirOld.z / dl;
+            double proj1 = rel[0] * ox + rel[1] * oy + rel[2] * oz;
+            double offOld = Math.sqrt(Math.max(0.0, rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2] - proj1 * proj1));
+            controlBreaks &= offOld > 0.05;
+        }
+        check("world points reconstruct from (pixel, depth) through the effective view-projection with bob, nausea and jitter (error < 0.2%)", roundTrip);
+        check("control: the old eye-at-origin ray misses the world point with the same stack", controlBreaks);
+        // The eye ray of a pixel (two points on it) really passes through the world point.
+        double[] w = points[0];
+        double[] rel = { w[0] - cam[0], w[1] - cam[1], w[2] - cam[2] };
+        org.joml.Vector4f clip = new org.joml.Matrix4f().set(vp).transform(new org.joml.Vector4f((float)rel[0], (float)rel[1], (float)rel[2], 1.0F));
+        double[] pa = new double[3], pb = new double[3];
+        EffectiveCamera.unproject(inv, clip.x / clip.w, clip.y / clip.w, 1.0, pa);
+        EffectiveCamera.unproject(inv, clip.x / clip.w, clip.y / clip.w, 0.5, pb);
+        double[] d = { pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2] };
+        double len = Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        double[] r = { rel[0] - pa[0], rel[1] - pa[1], rel[2] - pa[2] };
+        double along = (r[0] * d[0] + r[1] * d[1] + r[2] * d[2]) / len;
+        double off = Math.sqrt(Math.max(0.0, r[0] * r[0] + r[1] * r[1] + r[2] * r[2] - along * along));
+        check("the pixel ray (near plane point and a second point) passes through the world point (off-ray distance " + off + ")", off < 0.02 && along > 0.0);
         float[] singular = new float[16];
-        check("a singular projection is refused", !VoxelDebug.fill(buf, singular, rot, 0, 0, 0, 64, 48, 1, window, table));
+        check("a singular view-projection is refused", !VoxelDebug.fill(buf, singular, 0, 0, 0, 64, 48, 1, window, table));
     }
 
     static float[] mul(float[] m, float[] v) {

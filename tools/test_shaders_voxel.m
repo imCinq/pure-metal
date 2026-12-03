@@ -483,8 +483,7 @@ static void make_params(PMVoxDebugParams *p, int mode, int unknownWall) {
     inv[14] = -1.0f;                      // column 3 row 2: 1 -> out.z = -1
     // out = (ndcx / ax, ndcy / ay, -1, ndcz / n): divided by out.w gives view = (ndcx n / (ax ndcz), ndcy n / (ay ndcz), -n / ndcz).
     memcpy(p->invProj, inv, sizeof(inv));
-    // Identity view rotation: rot columns are the world axes.
-    p->rot[0] = 1; p->rot[5] = 1; p->rot[10] = 1;
+    // Identity view rotation and no bob: the effective view-projection is the projection (rot is reserved and stays zero).
     // Camera at world (0.5, 64.5, 0.5); window min (-128, 0, -128) so the camera is at window-local (128.5, 64.5, 128.5).
     p->camFrac[0] = 0.5f; p->camFrac[1] = 0.5f; p->camFrac[2] = 0.5f;
     p->camBlock[0] = 0; p->camBlock[1] = 64; p->camBlock[2] = 0;

@@ -167,6 +167,7 @@ nothing and run one volatile read per frame. Tests: tools/test_shaders_voxel.m (
   (unload), LevelChunk.setBlockState RETURN when the old state is non-null (every block change path, including server updates and local prediction).
 - Debug views: -Dpuremetal.shadersDebug=voxels (shaded by class and a fixed sun) and =voxeldiff (green agrees within one block, red volume nearer,
   blue volume farther, yellow volume empty where depth has geometry, magenta unknown column), a DDA over the coarse grid then the volume up to 256 blocks.
+- Camera for position reconstruction: renderLevel uploads projection * bobHurt * bobView * nausea (plus Temporal jitter) and draws with clip = uploaded * viewRotation * (world - camera). Bobbing has a translation, so the eye of the image is not the origin of the view frame. ShaderPasses.effectiveViewProjection() (uploaded * viewRotation) with cameraPosition() is the only camera data passes may use (two unprojected points per pixel give the ray; the depth gives the position). Tested offline with a bob, nausea and jitter stack (EffectiveCamera).
 - F3: "voxels: N/256 cols, X up/s, backlog B, T ms" in the Shaders line at Medium and High.
 - Memory: about 25.2 MB volume + 0.05 MB coarse + 0.5 MB heightmap + 8 MB staging + 0.1 MB zero buffer = 33.9 MB native, plus pooled snapshots on the Java heap.
 - Not verified without the game: debug view alignment (projection and view rotation sign conventions are derived from the backend's y flip), live

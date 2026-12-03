@@ -7164,8 +7164,8 @@ PM_EXPORT int pm_copy_buffer_to_texture3d_batch(PMDevice *d, void *src, const PM
 // Parameters of the debug view; the layout is shared with VoxP in the shader below and with the Java side (VoxelDebug).
 #define PM_VOX_BOX_BYTES (64 * 3 * 6)
 typedef struct {
-    float invProj[16];     // inverse of the captured level projection (column-major)
-    float rot[12];         // three float4 columns: world direction = rot0 * v.x + rot1 * v.y + rot2 * v.z for a view direction v
+    float invProj[16];     // inverse of the effective camera-relative view-projection (column-major)
+    float rot[12];         // reserved, zero
     float camFrac[4];      // camera position minus its floor, xyz
     int32_t camBlock[4];   // floor of the camera position, xyz
     int32_t winMin[4];     // x: window min block x, y: volume min block y, z: window min block z
@@ -7177,6 +7177,8 @@ _Static_assert(sizeof(PMVoxDebugParams) == 64 + 48 + 16 + 16 + 16 + 16 + 32 + PM
 
 // Stringifies MSL source written inline (no // comments, no # directives, no string or character literals inside).
 #define PM_MSL(...) @#__VA_ARGS__
+// The debug shader unprojects with invProj = inverse of the EFFECTIVE camera-relative view-projection (level projection with bobbing, hurt tilt, nausea and
+// jitter, times the view rotation), so an unprojected point is a camera-relative world position; the ray runs through the near plane point and a second point.
 static NSString *const SHADERS_VOXEL_SHADER = @"#include <metal_stdlib>\nusing namespace metal;\n" PM_MSL(
 struct VoxV { float4 pos [[position]]; };
 struct VoxP {
@@ -7316,11 +7318,11 @@ fragment float4 pm_sh_vox_fs(VoxV in [[stage_in]], float4 dst [[color(0)]],
                              constant VoxP &p [[buffer(0)]]) {
     float2 pix = in.pos.xy;
     float2 ndc = float2(pix.x / float(p.dims.x) * 2.0 - 1.0, pix.y / float(p.dims.y) * 2.0 - 1.0);
-    float4 h = p.invProj * float4(ndc, 0.5, 1.0);
-    float3 dv = normalize(h.xyz / h.w);
-    if (dv.z > 0.0) dv = -dv;
-    float3 dw = normalize(dv.x * p.rot0.xyz + dv.y * p.rot1.xyz + dv.z * p.rot2.xyz);
-    float3 o = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz;
+    float4 ha = p.invProj * float4(ndc, 1.0, 1.0);
+    float4 hb = p.invProj * float4(ndc, 0.5, 1.0);
+    float3 pa = ha.xyz / ha.w;
+    float3 dw = normalize(hb.xyz / hb.w - pa);
+    float3 o = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + pa;
     float tMax = float(p.dims.w);
     VoxHit r = vox_trace(p, vol, coarse, o, dw, tMax);
     float3 sun = normalize(float3(0.4, 0.8, 0.45));
@@ -7336,7 +7338,7 @@ fragment float4 pm_sh_vox_fs(VoxV in [[stage_in]], float4 dst [[color(0)]],
     float dist = 1.0e9;
     if (geo) {
         float4 hd = p.invProj * float4(ndc, z, 1.0);
-        dist = length(hd.xyz / hd.w);
+        dist = length(hd.xyz / hd.w - pa);
     }
     float3 orig = dst.rgb;
     if (!geo) {

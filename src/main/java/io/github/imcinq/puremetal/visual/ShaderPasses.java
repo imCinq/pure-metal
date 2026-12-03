@@ -55,14 +55,16 @@ public final class ShaderPasses {
         : "voxeldiff".equals(System.getProperty("puremetal.shadersDebug")) ? VoxelDebug.MODE_DIFF : 0;
     /** The voxel debug data (camera, window, box table): a holder class, so nothing is allocated unless the debug view is asked for at Medium or High. */
     private static final class VoxelDebugData {
-        static final float[] VIEW_ROTATION = new float[16];
+        static final float[] VIEW_PROJECTION = new float[16];
         static final byte[] BOX_TABLE = VoxelShapes.boxTable();
         static final int[] WINDOW = new int[11];
-        static double cameraX;
-        static double cameraY;
-        static double cameraZ;
-        static boolean haveCamera;
     }
+    /** The camera of the level draw (captureCamera): the view rotation (vanilla's own matrix) and the position, which no bob moves. */
+    private static final float[] VIEW_ROTATION = new float[16];
+    private static double cameraX;
+    private static double cameraY;
+    private static double cameraZ;
+    private static boolean haveCamera;
     /** The packing window (render thread only): open between the head of executeSolid and the P1 hook, for passes that draw into {@link #packWorldColor}. */
     private static boolean packOpen;
     /** A light pass ran since the last release (its private light texture may exist). */
@@ -220,24 +222,52 @@ public final class ShaderPasses {
      * level projection is captured. Read-only; Shaders Off never gets here.
      */
     public static void captureCamera(final CameraRenderState camera) {
-        if (!voxelDebugWanted()) {
+        if (!enabled()) {
             return;
         }
-        camera.viewRotationMatrix.get(VoxelDebugData.VIEW_ROTATION);
-        VoxelDebugData.cameraX = camera.pos.x;
-        VoxelDebugData.cameraY = camera.pos.y;
-        VoxelDebugData.cameraZ = camera.pos.z;
-        VoxelDebugData.haveCamera = true;
+        camera.viewRotationMatrix.get(VIEW_ROTATION);
+        cameraX = camera.pos.x;
+        cameraY = camera.pos.y;
+        cameraZ = camera.pos.z;
+        haveCamera = true;
+    }
+
+    /**
+     * The effective camera-relative view-projection of the level draw (the uploaded projection with bobbing, hurt tilt, nausea and jitter, times the view
+     * rotation), the one matrix every pass must use to reconstruct world positions together with {@link #cameraPosition}. False before the first capture.
+     */
+    public static boolean effectiveViewProjection(final float[] out) {
+        if (!haveCamera || levelProjectionFrame == 0) {
+            return false;
+        }
+        EffectiveCamera.viewProjection(LEVEL_PROJECTION, VIEW_ROTATION, out);
+        return true;
+    }
+
+    /** The camera position of the level draw (world, double precision) into out[0..2]; false before the first capture. */
+    public static boolean cameraPosition(final double[] out) {
+        if (!haveCamera) {
+            return false;
+        }
+        out[0] = cameraX;
+        out[1] = cameraY;
+        out[2] = cameraZ;
+        return true;
     }
 
     /** Fills the voxel debug block for a pass of the given size; true when the debug march should run after the light pass. */
     private static boolean prepareVoxelDebug(final int width, final int height) {
-        if (!voxelDebugWanted() || !VoxelDebugData.haveCamera || levelProjectionFrame == 0 || !VoxelFeed.debugReady() || !VoxelFeed.debugWindow(VoxelDebugData.WINDOW)) {
+        if (!voxelDebugWanted()) {
+            return false;
+        }
+        double[] camera = new double[3];
+        if (!VoxelFeed.debugReady() || !VoxelFeed.debugWindow(VoxelDebugData.WINDOW) || !cameraPosition(camera)
+            || !effectiveViewProjection(VoxelDebugData.VIEW_PROJECTION)) {
             return false;
         }
         java.nio.ByteBuffer params = MetalVoxels.debugParams();
         return params != null
-            && VoxelDebug.fill(params, LEVEL_PROJECTION, VoxelDebugData.VIEW_ROTATION, VoxelDebugData.cameraX, VoxelDebugData.cameraY, VoxelDebugData.cameraZ, width, height, VOXEL_DEBUG_MODE, VoxelDebugData.WINDOW, VoxelDebugData.BOX_TABLE);
+            && VoxelDebug.fill(params, VoxelDebugData.VIEW_PROJECTION, camera[0], camera[1], camera[2], width, height, VOXEL_DEBUG_MODE, VoxelDebugData.WINDOW, VoxelDebugData.BOX_TABLE);
     }
 
     private static int lightFlags() {
