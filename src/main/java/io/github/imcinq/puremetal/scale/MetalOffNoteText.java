@@ -2,6 +2,7 @@ package io.github.imcinq.puremetal.scale;
 
 import io.github.imcinq.puremetal.Lang;
 import io.github.imcinq.puremetal.backend.MetalOffNote;
+import io.github.imcinq.puremetal.backend.PureMetalBackend;
 import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 
@@ -13,7 +14,7 @@ public final class MetalOffNoteText {
     /** The settings note, with the Metal-off line above it when a mod made Metal turn off. Never throws. */
     public static Component withMetalOff(final Component note) {
         try {
-            MetalOffNote.Culprit culprit = MetalOffNote.current();
+            MetalOffNote.Culprit culprit = MetalOffNote.current(PureMetalBackend::currentConflictId, PureMetalBackend::metalRunning);
             if (culprit == null) {
                 return note;
             }

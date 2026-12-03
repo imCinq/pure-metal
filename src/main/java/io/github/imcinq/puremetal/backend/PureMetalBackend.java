@@ -53,6 +53,17 @@ public final class PureMetalBackend implements GpuBackend {
 
     private static @Nullable String conflictModId;
 
+    /** The id of the installed mod that blocks Metal right now (the same check the start-up preflight runs), or null. */
+    public static @Nullable String currentConflictId() {
+        conflictModId = null;
+        return incompatibleMod() != null ? conflictModId : null;
+    }
+
+    /** True while this launch renders with Metal. */
+    public static boolean metalRunning() {
+        return MetalDevice.current != null;
+    }
+
     private static @Nullable String incompatibleMod() {
         if (Boolean.getBoolean("puremetal.ignoreIncompatibleMods")) {
             return null;

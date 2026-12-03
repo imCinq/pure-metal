@@ -15,7 +15,9 @@ import java.nio.file.StandardCopyOption;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -42,6 +44,7 @@ public final class MetalOffNote {
     );
 
     private static boolean loaded;
+    private static boolean consumed;
     private static @Nullable Culprit cached;
     private static boolean warned;
 
@@ -73,7 +76,7 @@ public final class MetalOffNote {
         }
     }
 
-    public record Culprit(String modId, String modName, String modVersion, Reason reason) {
+    public record Culprit(String modId, String modName, String modVersion, Reason reason, String source, byte[] raw) {
     }
 
     /** Records the mod named by a post-crash attribution, only when Metal is confirmed to have been the active backend. */
@@ -111,18 +114,36 @@ public final class MetalOffNote {
         }
     }
 
-    /** The mod to name in the note, or null. Loaded once per launch; a crash record is removed after this first read. */
-    public static synchronized @Nullable Culprit current() {
+    /**
+     * The mod to name in the note, or null. Loaded once per launch. A start-up record counts only while the same
+     * start-up check still fails right now ({@code conflictNow} is that check's mod id, or null); a crash record
+     * counts only while Metal is not running. Anything else is dropped. Reading does not consume a crash record:
+     * {@link #markShown} does that when the note is actually drawn.
+     */
+    public static synchronized @Nullable Culprit current(final Supplier<@Nullable String> conflictNow, final BooleanSupplier metalRunning) {
         if (!loaded) {
             loaded = true;
             try {
                 ModPlatform platform = ModPlatform.get();
-                cached = load(file(platform), platform::mod, true);
+                cached = load(file(platform), platform::mod, conflictNow.get(), metalRunning.getAsBoolean());
             } catch (Throwable t) {
                 warnOnce(t);
             }
         }
         return cached;
+    }
+
+    /** Called when the note is drawn on screen: a crash record is then removed (once per launch), so it is shown until seen. */
+    public static synchronized void markShown() {
+        try {
+            Culprit c = cached;
+            if (c != null && CRASH.equals(c.source()) && !consumed) {
+                consumed = true;
+                deleteIfUnchanged(file(ModPlatform.get()), c.raw());
+            }
+        } catch (Throwable t) {
+            warnOnce(t);
+        }
     }
 
     private static Path file(final ModPlatform platform) {
@@ -174,19 +195,34 @@ public final class MetalOffNote {
 
     static void clearPreflight(final Path file) {
         try {
-            Properties p = read(file);
+            byte[] raw = readRaw(file);
+            Properties p = raw == null ? null : parse(raw);
             if (p != null && PREFLIGHT.equals(p.getProperty("source"))) {
-                Files.deleteIfExists(file);
+                deleteIfUnchanged(file, raw);
             }
         } catch (IOException | RuntimeException e) {
             LOGGER.debug("Pure Metal could not clear the Metal-off record: {}", Redact.error(e));
         }
     }
 
-    /** Reads and validates the record; drops it when invalid, when its mod is gone or updated, or (crash source) once taken. */
-    static @Nullable Culprit load(final Path file, final Function<String, Optional<ModPlatform.ModMeta>> lookup, final boolean consumeCrash) {
+    /** Deletes the record only if it still has the content that was read, so another launch's fresh record survives. */
+    static void deleteIfUnchanged(final Path file, final byte[] expected) throws IOException {
+        byte[] now = readRaw(file);
+        if (now != null && java.util.Arrays.equals(now, expected)) {
+            Files.deleteIfExists(file);
+        }
+    }
+
+    /**
+     * Reads and validates the record; drops it when invalid, when its mod is gone or updated, when a start-up record's
+     * check no longer fails ({@code conflictNow} differs), or when a crash record meets a running Metal.
+     */
+    static @Nullable Culprit load(
+        final Path file, final Function<String, Optional<ModPlatform.ModMeta>> lookup, final @Nullable String conflictNow, final boolean metalRunning
+    ) {
         try {
-            Properties p = read(file);
+            byte[] raw = readRaw(file);
+            Properties p = raw == null ? null : parse(raw);
             if (p == null) {
                 return null;
             }
@@ -197,22 +233,21 @@ public final class MetalOffNote {
             Optional<ModPlatform.ModMeta> mod = id.isEmpty() || NEVER.contains(id) ? Optional.empty() : lookup.apply(id);
             boolean valid = VERSION.equals(p.getProperty("version")) && reason != null
                 && (PREFLIGHT.equals(source) || CRASH.equals(source))
-                && mod.isPresent() && cleanName(mod.get().version(), "unknown").equals(version);
+                && mod.isPresent() && cleanName(mod.get().version(), "unknown").equals(version)
+                && (!PREFLIGHT.equals(source) || id.equals(conflictNow))
+                && (!CRASH.equals(source) || !metalRunning);
             if (!valid) {
-                Files.deleteIfExists(file);
+                deleteIfUnchanged(file, raw);
                 return null;
             }
-            if (consumeCrash && CRASH.equals(source)) {
-                Files.deleteIfExists(file);
-            }
-            return new Culprit(id, cleanName(p.getProperty("modName", id), id), version, reason);
+            return new Culprit(id, cleanName(p.getProperty("modName", id), id), version, reason, source, raw);
         } catch (IOException | RuntimeException e) {
             LOGGER.debug("Pure Metal could not read the Metal-off record: {}", Redact.error(e));
             return null;
         }
     }
 
-    private static @Nullable Properties read(final Path file) throws IOException {
+    private static byte @Nullable [] readRaw(final Path file) throws IOException {
         if (!Files.isRegularFile(file)) {
             return null;
         }
@@ -220,9 +255,10 @@ public final class MetalOffNote {
         try (InputStream in = Files.newInputStream(file)) {
             bytes = in.readNBytes(MAX_BYTES + 1);
         }
-        if (bytes.length > MAX_BYTES) {
-            return null;
-        }
+        return bytes.length > MAX_BYTES ? null : bytes;
+    }
+
+    private static @Nullable Properties parse(final byte[] bytes) throws IOException {
         Properties p = new Properties();
         try (Reader in = new StringReader(new String(bytes, StandardCharsets.UTF_8))) {
             p.load(in);

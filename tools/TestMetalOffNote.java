@@ -53,20 +53,38 @@ public final class TestMetalOffNote {
         String text = Files.readString(store);
         require(text.contains("modId=journeymap") && text.contains("modName=JourneyMap") && text.contains("reason=opengl"), "stored format: " + text);
         require(!text.contains(System.getProperty("user.home")) && !text.contains("/Users/"), "no home path in the stored file");
-        var c1 = MetalOffNote.load(store, lookup, false);
+        var c1 = MetalOffNote.load(store, lookup, null, false);
         require(c1 != null && "JourneyMap".equals(c1.modName()) && c1.reason() == MetalOffNote.Reason.OPENGL, "case 1 loads: " + c1);
         require(Files.exists(store), "peek keeps a crash record");
-        require(MetalOffNote.load(store, lookup, true) != null && !Files.exists(store), "crash record is removed once shown");
-        require(MetalOffNote.load(store, lookup, true) == null, "nothing left after being shown");
+        require(MetalOffNote.load(store, lookup, null, false) != null && Files.exists(store), "building the note again does not consume it");
+        MetalOffNote.deleteIfUnchanged(store, c1.raw());
+        require(!Files.exists(store), "crash record is removed once shown");
+        require(MetalOffNote.load(store, lookup, null, false) == null, "nothing left after being shown");
+
+        // Metal running: a crash record is hidden and dropped.
+        MetalOffNote.write(store, "crash", "journeymap", "JourneyMap", MetalOffNote.Reason.OPENGL, lookup);
+        require(MetalOffNote.load(store, lookup, null, true) == null && !Files.exists(store), "crash record hidden while Metal runs");
+
+        // Another launch's fresh record is not deleted by a stale cleanup.
+        MetalOffNote.write(store, "crash", "journeymap", "JourneyMap", MetalOffNote.Reason.OPENGL, lookup);
+        byte[] stale = MetalOffNote.load(store, lookup, null, false).raw();
+        MetalOffNote.write(store, "preflight", "journeymap", null, MetalOffNote.Reason.INCOMPATIBLE, lookup);
+        MetalOffNote.deleteIfUnchanged(store, stale);
+        require(Files.exists(store), "changed record survives a stale delete");
+        Files.deleteIfExists(store);
+
+        // Stale preflight: the same check no longer fails (conflict gone or different), so the record is dropped.
+        MetalOffNote.write(store, "preflight", "journeymap", null, MetalOffNote.Reason.INCOMPATIBLE, lookup);
+        require(MetalOffNote.load(store, lookup, null, false) == null && !Files.exists(store), "fixed setup drops the preflight record");
 
         // 2. Same record, but the mod was updated or removed: dropped.
         MetalOffNote.write(store, "crash", "journeymap", "JourneyMap", MetalOffNote.Reason.OPENGL, lookup);
         version = "2.0";
-        require(MetalOffNote.load(store, lookup, false) == null && !Files.exists(store), "updated mod drops the record");
+        require(MetalOffNote.load(store, lookup, null, false) == null && !Files.exists(store), "updated mod drops the record");
         version = "1.0";
         MetalOffNote.write(store, "crash", "journeymap", "JourneyMap", MetalOffNote.Reason.OPENGL, lookup);
         present = false;
-        require(MetalOffNote.load(store, lookup, false) == null && !Files.exists(store), "removed mod drops the record");
+        require(MetalOffNote.load(store, lookup, null, false) == null && !Files.exists(store), "removed mod drops the record");
         present = true;
 
         // 3. Frames only from Minecraft and Pure Metal: no mod, so nothing is recorded.
@@ -88,10 +106,10 @@ public final class TestMetalOffNote {
 
         // 4. Preflight record stays while the mod is loaded, is not consumed, and is cleared when the conflict is gone.
         MetalOffNote.write(store, "preflight", "journeymap", null, MetalOffNote.Reason.INCOMPATIBLE, lookup);
-        var pre = MetalOffNote.load(store, lookup, true);
+        var pre = MetalOffNote.load(store, lookup, "journeymap", false);
         require(pre != null && pre.reason() == MetalOffNote.Reason.INCOMPATIBLE && Files.exists(store), "preflight record is kept");
         require(Files.readString(store).contains("reason=incompatible"), "preflight stores reason incompatible");
-        require(MetalOffNote.load(store, lookup, true) != null, "preflight record shows again");
+        require(MetalOffNote.load(store, lookup, "journeymap", false) != null, "preflight record shows again");
         MetalOffNote.clearPreflight(store);
         require(!Files.exists(store), "preflight cleared");
         MetalOffNote.write(store, "crash", "journeymap", "JourneyMap", MetalOffNote.Reason.OPENGL, lookup);
@@ -100,7 +118,7 @@ public final class TestMetalOffNote {
 
         // 5. Garbage, path-like and multi-line names.
         Files.writeString(store, "version=1\nsource=crash\nmodId=journeymap\nmodVersion=1.0\nreason=bogus\n");
-        require(MetalOffNote.load(store, lookup, false) == null, "bad reason is rejected");
+        require(MetalOffNote.load(store, lookup, null, false) == null, "bad reason is rejected");
         require("id".equals(MetalOffNote.cleanName("/opt/secret/x", "id")), "path-like name falls back to id");
         require("A B".equals(MetalOffNote.cleanName("A\nB", "id")), "newline is flattened");
         require(MetalOffNote.cleanName("x".repeat(200), "id").length() == 64, "name is capped");
