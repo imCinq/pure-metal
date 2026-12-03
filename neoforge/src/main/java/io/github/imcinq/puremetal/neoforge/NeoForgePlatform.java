@@ -6,6 +6,7 @@ import io.github.imcinq.puremetal.ModPlatform;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -93,6 +94,36 @@ public final class NeoForgePlatform implements ModPlatform {
         } catch (IOException | RuntimeException unavailable) {
             return Optional.empty();
         }
+    }
+
+    @Override
+    public Optional<List<String>> classEntries(final String modId, final int maxEntries) {
+        LoadingModList list = modList();
+        if (list == null) {
+            return Optional.empty();
+        }
+        ModFileInfo file = list.getModFileById(modId);
+        if (file == null) {
+            return Optional.empty();
+        }
+        List<String> out = new ArrayList<>();
+        boolean[] over = {false};
+        try {
+            file.getFile().getContents().visitContent((path, resource) -> {
+                String name = path.startsWith("/") ? path.substring(1) : path;
+                if (!name.endsWith(".class")) {
+                    return;
+                }
+                if (out.size() >= maxEntries) {
+                    over[0] = true;
+                    return;
+                }
+                out.add(name);
+            });
+        } catch (RuntimeException unavailable) {
+            return Optional.empty();
+        }
+        return over[0] ? Optional.empty() : Optional.of(out);
     }
 
     @Override

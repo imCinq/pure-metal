@@ -44,7 +44,6 @@ public final class DistantHorizonsExperiment {
         ACTIVE("DH: on"),
         ACTIVE_UNTESTED("DH: on (untested version)"),
         IRIS("DH: off (Iris)"),
-        LOADER("DH: off (Fabric only)"),
         MODIFIED("DH: off (unsupported build)"),
         ENGINE("DH: off (engine setting)"),
         CONFIG_UNREADABLE("DH: off (config unreadable)"),
@@ -88,10 +87,6 @@ public final class DistantHorizonsExperiment {
             ModPlatform platform = ModPlatform.get();
             var mod = platform.mod("distanthorizons");
             if (mod.isEmpty()) return Status.NOT_INSTALLED;
-            if (!"Fabric".equals(platform.loaderName())) {
-                LOGGER.warn("Pure Metal: Distant Horizons support is currently Fabric-only (running on {}); the game uses its normal graphics backend instead of Metal.", platform.loaderName());
-                return Status.LOADER;
-            }
             if (platform.isModLoaded("iris")) {
                 LOGGER.warn("Pure Metal: Distant Horizons is installed together with Iris, which Pure Metal's DH support does not cover; the game uses its normal graphics backend instead of Metal.");
                 return Status.IRIS;
