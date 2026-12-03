@@ -1,5 +1,6 @@
 package io.github.imcinq.puremetal.mixin;
 
+import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import io.github.imcinq.puremetal.scale.RenderScale;
 import io.github.imcinq.puremetal.visual.ShaderPasses;
@@ -28,7 +29,7 @@ public abstract class LevelRendererReactiveMixin {
 
     /**
      * Shaders: the end of the opaque geometry on the classic path. {@code executeSolid} cannot be used: it also ends the solid pass
-     * under OIT, whose pass closes for real right after (the OIT stage is a TODO of ShaderPasses). {@code executeClassicTransparency}
+     * under OIT, whose pass closes for real right after (handled by the executeOit hook below). {@code executeClassicTransparency}
      * only runs on the classic path, in the same render pass, and its first draw is the translucent features, so its head is the
      * boundary between the opaque and the transparent world. Off: one static check, nothing else.
      */
@@ -50,5 +51,18 @@ public abstract class LevelRendererReactiveMixin {
     @Inject(method = "executeOit", at = @At("HEAD"), require = 0)
     private void puremetal$oitForTemporal(final CallbackInfo ci) {
         RenderScale.oitPass();
+    }
+
+    /**
+     * Shaders, OIT path: in {@code renderLevel} the solid pass (the only pass that ran {@code executeSolid}) is closed before
+     * {@code executeOit} is called, and {@code executeOit} runs first thing (before its water mask pass and every OIT translucent
+     * pass). So at its head all opaque draws are done and no translucent draw has happened: a real pass boundary, no segment needed.
+     */
+    @Inject(method = "executeOit", at = @At("HEAD"), require = 0)
+    private void puremetal$shadersAfterOpaqueOit(final CallbackInfo ci) {
+        if (ShaderPasses.enabled()) {
+            RenderTarget main = this.gameRenderer.mainRenderTarget();
+            ShaderPasses.afterOpaqueOit(main.getColorTextureView(), main.getDepthTextureView());
+        }
     }
 }

@@ -119,17 +119,17 @@ public final class WorldHdr {
 
     /**
      * After the hand: resolves the 16F world into the 8-bit texture and puts the 8-bit texture back as the main target's color.
-     * {@code camera} (may be null) only feeds the frame data. Returns false when there was nothing to resolve (HDR not swapped in) or
+     * {@code camera} (may be null) only feeds the frame data. {@code keepDepth}: the world depth is still read afterwards (MetalFX Temporal's hand patch, vanilla post effects), so the world pass must store it; false lets it drop the depth. Returns false when there was nothing to resolve (HDR not swapped in) or
      * the resolve could not run (HDR is then off for the rest of the session; this one frame's world is lost).
      */
-    public static boolean resolve(final RenderTarget main, final @Nullable Vec3 camera) {
+    public static boolean resolve(final RenderTarget main, final @Nullable Vec3 camera, final boolean keepDepth) {
         TextureTarget t = target;
         if (!swapped || t == null) {
             return false;
         }
         GpuTextureView source = main.getColorTextureView();
         GpuTextureView destination = t.getColorTextureView();
-        boolean ok = source != null && destination != null && ShaderPasses.resolveWorld(source, destination, main.width, main.height, camera);
+        boolean ok = source != null && destination != null && ShaderPasses.resolveWorld(source, destination, main.width, main.height, camera, keepDepth);
         ((TargetSwap)main).puremetal$swapColorWith(t);
         swapped = false;
         hdrTexture = null;

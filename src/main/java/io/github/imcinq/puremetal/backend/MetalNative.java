@@ -222,7 +222,7 @@ public final class MetalNative {
         H_shadersSegmentProbe = fn("pm_shaders_segment_probe", false, I, L, L, L);
         H_temporalPrepareSpec = fn("pm_temporal_prepare_spec", false, I, L, L, L, L, L, L, I);
         H_shadersResolvePrepare = fn("pm_shaders_resolve_prepare", false, I, L);
-        H_shadersResolve = fn("pm_shaders_resolve", false, I, L, L, L, L, I, F);
+        H_shadersResolve = fn("pm_shaders_resolve", false, I, L, L, L, L, I, F, I);
     }
 
     /**
@@ -912,11 +912,12 @@ public final class MetalNative {
 
     /**
      * The Shaders P2b resolve: the RGBA16F {@code source} into the 8-bit {@code destination} as one render pass. {@code frame} is the
-     * address of 40 floats of frame data (or 0), {@code frameIndex} seeds the dither, {@code dither} is its amplitude. 1 = encoded.
+     * address of 40 floats of frame data (or 0), {@code frameIndex} seeds the dither, {@code dither} is its amplitude,
+     * {@code keepDepth} 0 lets the ended world pass drop its depth. 1 = encoded or pending.
      */
-    static int shadersResolve(final long device, final long source, final long destination, final long frame, final int frameIndex, final float dither) {
+    static int shadersResolve(final long device, final long source, final long destination, final long frame, final int frameIndex, final float dither, final int keepDepth) {
         try {
-            return (int) H_shadersResolve.invokeExact(device, source, destination, frame, frameIndex, dither);
+            return (int) H_shadersResolve.invokeExact(device, source, destination, frame, frameIndex, dither, keepDepth);
         } catch (Throwable t) {
             throw rethrow(t);
         }

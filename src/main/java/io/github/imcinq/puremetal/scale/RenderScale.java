@@ -399,7 +399,7 @@ public final class RenderScale {
     public static boolean end(final RenderTarget main) {
         if (WorldHdr.active()) {
             // The resolve hook did not run (another mod changed the frame): resolve now so what follows sees the 8-bit world.
-            WorldHdr.resolve(main, null);
+            WorldHdr.resolve(main, null, true);
         }
         if (!swapped) {
             return false;

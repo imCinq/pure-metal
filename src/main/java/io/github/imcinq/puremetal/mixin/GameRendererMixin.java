@@ -118,7 +118,10 @@ public abstract class GameRendererMixin {
     @Inject(method = "render", require = 0, at = @At(value = "INVOKE", shift = At.Shift.AFTER, target = "Lnet/minecraft/client/renderer/GameRenderer;renderLevel()V"))
     private void puremetal$resolveWorld(final CallbackInfo ci) {
         if (WorldHdr.active()) {
-            WorldHdr.resolve(this.mainRenderTarget, this.gameRenderState.levelRenderState.cameraRenderState.pos);
+            // The world depth is read after the resolve only by MetalFX Temporal's hand patch (RenderScale.end) and by vanilla post effects;
+            // otherwise the HUD clears it next and the world pass does not need to store it.
+            boolean keepDepth = RenderScale.temporalFrame() || !this.appliedPostEffects.isEmpty();
+            WorldHdr.resolve(this.mainRenderTarget, this.gameRenderState.levelRenderState.cameraRenderState.pos, keepDepth);
         }
     }
 

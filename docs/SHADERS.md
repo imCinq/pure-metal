@@ -45,12 +45,26 @@ the HUD) sees the same textures as with Shaders Off. MetalFX Temporal is built a
 its reactive mask is still read from the 16F alpha. Where something cannot take 16F the target turns itself off with one log line.
 Known difference: blending is unclamped in 16F, so overbright pixels blend from their true value instead of from 1.0.
 
-## Pass segment (P1, classic transparency)
+## Pass segment (P1, classic transparency) and the OIT boundary
 
 Built in phase 0 (commits e1e78d5 + 166cfbf): MetalRenderPass ends the native encoder through the normal close path, runs
 native work, reopens with Load and replays its own recorded state (debug groups, pipeline incl. depth-stencil, cull, fill,
 depth bias, stencil ref; viewport; scissor; vertex/index buffers; push constants; all uniforms rebound). The hook is at the
-head of executeClassicTransparency (classic only; OIT has a real boundary, TODO). Native test proves byte-identical output.
+head of executeClassicTransparency. Native test proves byte-identical output.
+
+OIT (Improved Transparency): the hook is the HEAD of `LevelRenderer.executeOit` (mixin, `require = 0`), which runs the probe as a
+standalone native step against the main target's depth, no segment. Verified in the 26.3 bytecode of `LevelRenderer.renderLevel`:
+the solid pass is created, `executeSolid` runs in it, and (with OIT) `executeClassicTransparency` is skipped; the pass is then closed
+(`RenderPass.close`) and only afterwards is `executeOit` called. Inside `executeOit` the first statements only read state, and the
+first encoded work (`executeOitWaterMask`, then the OIT stage passes) comes after the head. So at the head every opaque draw is
+done and no translucent draw has happened. Success log (once): "shaders segment active (WxH) (OIT)".
+
+## Cost notes (phase 1)
+
+- The resolve is folded into the first draw of the next pass that loads the target (the upscale/final draw) through the existing
+  backdrop mechanism, so no extra encoder or 16F load/store round trip is paid; it falls back to its own pass (DontCare load on the
+  8-bit destination) when folding is not possible. A folded resolve equals the own-pass result (native test, bit-identical).
+- `keepDepth` false (no temporal upscaling and no vanilla post effects after the world): the parked world pass stores depth as DontCare.
 
 ## Light data (P0)
 

@@ -28,6 +28,8 @@ public final class ShaderPasses {
     private static long levelProjectionFrame;
     private static boolean warnedNoSegment;
     private static boolean loggedSegment;
+    private static boolean warnedNoSegmentOit;
+    private static boolean loggedSegmentOit;
 
     /** Triangular dither amplitude of the P2b resolve: one step of the 8-bit target. */
     private static final float DITHER = 1.0F / 255.0F;
@@ -49,8 +51,8 @@ public final class ShaderPasses {
 
     /**
      * After the opaque geometry, on the classic transparency path (the solid and the transparency stages share one render
-     * pass there): splits the pass and runs the identity probe in the gap. The OIT path has a real pass boundary instead.
-     * TODO phase 1: run AO here on the classic path and at the end of the solid pass on the OIT path (nothing runs on OIT yet).
+     * pass there): splits the pass and runs the identity probe in the gap. The OIT path has a real pass boundary instead (afterOpaqueOit).
+     * TODO later phases: run AO here on the classic path and at the OIT boundary.
      */
     public static void afterOpaqueClassic(final RenderPass pass) {
         if (!enabled()) {
@@ -65,6 +67,25 @@ public final class ShaderPasses {
         if (!done && !warnedNoSegment) {
             warnedNoSegment = true;
             LOGGER.warn("Pure Metal: the shaders pass segment was not available for this frame's world pass; the effects that need it stay off (logged once)");
+        }
+    }
+
+    /**
+     * OIT path: the opaque world pass has just closed (all opaque draws are in the main target and its depth) and no translucent draw has
+     * happened, so the probe runs as a standalone compute step against the main target's depth, no pass segment needed.
+     */
+    public static void afterOpaqueOit(final GpuTextureView color, final GpuTextureView depth) {
+        if (!enabled()) {
+            return;
+        }
+        long size = MetalShaders.standaloneProbe(color, depth);
+        if (size != 0 && !loggedSegmentOit) {
+            loggedSegmentOit = true;
+            LOGGER.info("Pure Metal: shaders segment active ({}x{}) (OIT)", size >>> 32, size & 0xFFFFFFFFL);
+        }
+        if (size == 0 && !warnedNoSegmentOit) {
+            warnedNoSegmentOit = true;
+            LOGGER.warn("Pure Metal: the shaders probe was not available on the OIT path; the effects that need it stay off (logged once)");
         }
     }
 
@@ -92,9 +113,9 @@ public final class ShaderPasses {
      * of one 8-bit step, alpha carried through; the place bloom, the filmic curve, white balance and grading take over later) and
      * hands the frame data to the native side. Called by {@link WorldHdr} after the hand, outside any render pass. False: nothing was encoded.
      */
-    static boolean resolveWorld(final GpuTextureView source, final GpuTextureView destination, final int width, final int height, final @Nullable Vec3 camera) {
+    static boolean resolveWorld(final GpuTextureView source, final GpuTextureView destination, final int width, final int height, final @Nullable Vec3 camera, final boolean keepDepth) {
         fillFrame(width, height, camera);
-        return MetalShaders.resolve(source, destination, FRAME, ++frameIndex, DITHER);
+        return MetalShaders.resolve(source, destination, FRAME, ++frameIndex, DITHER, keepDepth);
     }
 
     private static void fillFrame(final int width, final int height, final @Nullable Vec3 camera) {

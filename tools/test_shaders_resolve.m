@@ -132,7 +132,7 @@ static void make_frame(float *f) {
 static void resolve(PMDevice *d, uint64_t *seq, void *src, void *dst, uint32_t frame, float amp, uint8_t *out, int w, int h) {
     float f[40];
     make_frame(f);
-    assert(pm_shaders_resolve(d, src, dst, f, frame, amp) == 1);
+    assert(pm_shaders_resolve(d, src, dst, f, frame, amp, 1) == 1);
     readback(d, seq, dst, w, h, out);
 }
 
@@ -279,8 +279,11 @@ static void run_suite(PMDevice *d, uint64_t *seq) {
     float f[40];
     make_frame(f);
     (void)pm_take_stat(d, 0);
-    assert(pm_shaders_resolve(d, t16, dst, f, 4242u, 1.0f / 255.0f) == 1);
-    assert(pm_take_stat(d, 0) == 1);
+    assert(pm_shaders_resolve(d, t16, dst, f, 4242u, 1.0f / 255.0f, 1) == 1);
+    // Folded: nothing is encoded until a pass loads the target or something reads it; then it is exactly one encoder.
+    assert(pm_take_stat(d, 0) == 0 && d->bgResolve && d->bgDst != NULL);
+    (void)current_cb(d);
+    assert(pm_take_stat(d, 0) == 1 && !d->bgDst && !d->bgResolve);
     submit_and_wait(d, seq);
     assert(d->shFrame.frameIndex == 4242u && d->shFrame.time == 123.5f && d->shFrame.renderSize[0] == W && d->shFrame.renderSize[1] == H);
     assert(d->shFrame.cameraFrac[0] == 0.25f && d->shFrame.cameraFrac[1] == 0.5f && d->shFrame.cameraFrac[2] == 0.75f);
@@ -290,11 +293,58 @@ static void run_suite(PMDevice *d, uint64_t *seq) {
 
     // Bad inputs are refused with nothing encoded: wrong size, a source that is not RGBA16Float, null views.
     (void)pm_take_stat(d, 0);
-    assert(pm_shaders_resolve(d, t16, dstBig, f, 1, 0.0f) == 0);
-    assert(pm_shaders_resolve(d, t8, dst, f, 1, 0.0f) == 0);
-    assert(pm_shaders_resolve(d, NULL, dst, f, 1, 0.0f) == 0);
+    assert(pm_shaders_resolve(d, t16, dstBig, f, 1, 0.0f, 1) == 0);
+    assert(pm_shaders_resolve(d, t8, dst, f, 1, 0.0f, 1) == 0);
+    assert(pm_shaders_resolve(d, NULL, dst, f, 1, 0.0f, 1) == 0);
     assert(pm_take_stat(d, 0) == 0);
     assert(d->shResolvePipeline == pipelineBefore); // the pipeline was built once and kept
+
+    // 5b. The folded resolve (first draw of the pass that loads the 8-bit target, like the HUD) equals the resolve as a pass of its own,
+    // the world pass that ends at the resolve may drop its depth, and HDR Highlights' alpha replacement folds in too.
+    {
+        void *depthTex = pm_retain(make_private_tex(d, MTLPixelFormatDepth32Float, W, H, usage));
+        id<MTLRenderPipelineState> depthPipe = nil;
+        {
+            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+            pd.vertexFunction = [lib newFunctionWithName:@"tri_vs"];
+            pd.fragmentFunction = [lib newFunctionWithName:@"scene_fs"];
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            depthPipe = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:pd error:&err];
+            assert(depthPipe && !err);
+        }
+        static uint8_t folded[2][W * H * 4], own[2][W * H * 4];
+        for (int variant = 0; variant < 2; variant++) {
+            for (int fold = 1; fold >= 0; fold--) {
+                d->foldUpscale = fold != 0;
+                void *wc[1] = { t16 };
+                int wl[1] = { 1 };
+                float wclear[4] = { 0, 0, 0, 1 };
+                assert(pm_pass_begin(d, 1, wc, wl, wclear, depthTex, 1, 0.0, W, H, 0, 0, W, H, "world") == 1);
+                pm_pass_set_viewport(d, 0, 0, W, H);
+                Params gradient = { { W, H, 0, 0 }, { 0, 0, 0, 0 } };
+                draw(d, depthPipe, pp.depthState, &gradient);
+                pm_pass_end(d);
+                float ff[40];
+                make_frame(ff);
+                assert(pm_shaders_resolve(d, t16, dst, ff, 77u, 1.0f / 255.0f, 0) == 1);
+                assert(d->bgResolve == (fold != 0));
+                if (variant) pm_clear_alpha(d, dst);
+                void *hc[1] = { dst };
+                int hl[1] = { 0 };
+                float hclear[4] = { 0, 0, 0, 0 };
+                assert(pm_pass_begin(d, 1, hc, hl, hclear, depthTex, 1, 0.0, W, H, 0, 0, W, H, "hud") == 1);
+                pm_pass_end(d);
+                assert(!d->bgDst);
+                readback(d, seq, dst, W, H, fold ? folded[variant] : own[variant]);
+            }
+            int worst = max_diff(folded[variant], own[variant], sizeof(folded[variant]), 0, 0);
+            if (!(variant ? worst <= 2 : worst == 0)) printf("fold mismatch variant %d worst %d\n", variant, worst);
+            assert(variant ? worst <= 2 : worst == 0);
+        }
+        d->foldUpscale = true;
+        pm_release(depthTex);
+    }
 
     // 6. MetalFX Temporal built for the 8-bit texture while the world is drawn into RGBA16F.
     if (pm_temporal_supported(d)) {
@@ -320,7 +370,7 @@ static void run_suite(PMDevice *d, uint64_t *seq) {
         float g[40];
         make_frame(g);
         g[2] = (float)in; g[3] = (float)in;
-        assert(pm_shaders_resolve(d, c16, c8, g, 9, 1.0f / 255.0f) == 1);
+        assert(pm_shaders_resolve(d, c16, c8, g, 9, 1.0f / 255.0f, 1) == 1);
         assert(pm_temporal_upscale(d, c8, NULL, full, 0.0f, 0.0f, 1) == 1);
         submit_and_wait(d, seq);
         uint8_t px[4 * 128 * 128];
@@ -336,7 +386,7 @@ static void run_suite(PMDevice *d, uint64_t *seq) {
             params[35] = 0.85f;
             assert(pm_temporal_prepare_spec(d, z, c16, c8, full, params, 2 | 4) == 1);
             assert(d->txReactive != NULL && d->txColorFormat == MTLPixelFormatRGBA8Unorm);
-            assert(pm_shaders_resolve(d, c16, c8, g, 10, 1.0f / 255.0f) == 1);
+            assert(pm_shaders_resolve(d, c16, c8, g, 10, 1.0f / 255.0f, 1) == 1);
             assert(pm_temporal_upscale(d, c8, NULL, full, 0.0f, 0.0f, 1) == 1);
             submit_and_wait(d, seq);
             params[35] = 0.0f;

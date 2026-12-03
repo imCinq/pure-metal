@@ -515,6 +515,9 @@ typedef struct PMDevice {
     void *bgDst, *bgSrc;     // id<MTLTexture> (root texture of the target / the image to stretch), retained while pending
     float bgSharp;           // sharpening amount of the pending stretch (0 = none)
     bool bgZeroAlpha;        // HDR Highlights: clear alpha to 0 in the folded upscale draw so HUD coverage accumulates cleanly
+    bool bgResolve;          // the pending draw is the Shaders P2b resolve (bgSrc is the RGBA16F world) instead of a stretch
+    uint32_t bgFrame;        // resolve only: the frame index that seeds its dither
+    float bgAmp;             // resolve only: the dither amplitude
     bool foldUpscale;
     void *fxScaler;          // id<MTLFXSpatialScaler> keyed to the fx* sizes and format below
     void *fxOut;             // id<MTLTexture>, the scaler's full-size output
@@ -535,7 +538,8 @@ typedef struct PMDevice {
     uint64_t shProbes, shEncodeNs, shLoggedMs;
     // Shaders P2b (pm_shaders_resolve): the fullscreen resolve of the RGBA16F world into the 8-bit target, and the frame data.
     // Render thread only. The pipeline is keyed to the 8-bit target's format; a failed build is not retried for that format.
-    void *shResolveLibrary, *shResolvePipeline;
+    void *shResolveLibrary, *shResolvePipeline, *shResolveDepthPipeline;
+    MTLPixelFormat shResolveDepthFormat;
     MTLPixelFormat shResolveFormat, shResolveFailedFormat;
     int shResolveSkipLogged;
     PMShFrame shFrame;
@@ -737,7 +741,10 @@ typedef struct PMDevice {
 static void reset_temporal(PMDevice *d);
 static int ensure_upscale_pipeline(PMDevice *d, MTLPixelFormat format);
 static int ensure_upscale_depth_pipeline(PMDevice *d, MTLPixelFormat format);
-static void draw_stretch(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> src, int width, int height, bool withDepth, float sharpness, bool zeroAlpha);
+static void draw_stretch(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> src, int width, int height, bool withDepth, float sharpness, bool zeroAlpha,
+                         bool resolve, uint32_t resolveFrame, float resolveAmp);
+static int ensure_shaders_resolve_pipeline(PMDevice *d, MTLPixelFormat format);
+static int ensure_shaders_resolve_depth_pipeline(PMDevice *d, MTLPixelFormat format);
 
 static void encode_probe(PMDevice *d, void *depth);
 #define DEV_MTL(d) PM_OBJ(id<MTLDevice>, (d)->device)
@@ -3102,6 +3109,7 @@ static void drop_backdrop(PMDevice *d) {
     pm_release(d->bgSrc);
     d->bgDst = d->bgSrc = NULL;
     d->bgZeroAlpha = false;
+    d->bgResolve = false;
 }
 
 static void drop_clear(PMDevice *d, int i) {
@@ -3936,8 +3944,9 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->shLibrary);
         d->shScratch = d->shProbePipeline = d->shLibrary = NULL;
         pm_release(d->shResolvePipeline);
+        pm_release(d->shResolveDepthPipeline);
         pm_release(d->shResolveLibrary);
-        d->shResolvePipeline = d->shResolveLibrary = NULL;
+        d->shResolvePipeline = d->shResolveDepthPipeline = d->shResolveLibrary = NULL;
         pm_release(d->profileCounterSet);
         if (d->passSamples) {
             pm_release(d->passSamples->buffer);
@@ -4808,6 +4817,9 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
         void *backdropSrc = NULL;
         float backdropSharp = 0.0f;
         bool backdropZeroAlpha = false;
+        bool backdropResolve = false;
+        uint32_t backdropFrame = 0;
+        float backdropAmp = 0.0f;
         int backdropColor = -1;
         if (d->bgDst && !d->parked) {
             int only = -1, used = 0;
@@ -4822,8 +4834,14 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
             if (bt && only == 0 && colorLoad[only] == 0 && !foldColor[only] && root_texture(usedColors[only]) == d->bgDst
                     && bt.textureType == MTLTextureType2D && bt.sampleCount == 1
                     && width == (int)bt.width && height == (int)bt.height && depthOk
-                    && (depth ? ensure_upscale_depth_pipeline(d, bt.pixelFormat) : ensure_upscale_pipeline(d, bt.pixelFormat))) {
+                    && (d->bgResolve
+                        ? (depth ? ensure_shaders_resolve_depth_pipeline(d, bt.pixelFormat) : ensure_shaders_resolve_pipeline(d, bt.pixelFormat))
+                        : (depth ? ensure_upscale_depth_pipeline(d, bt.pixelFormat) : ensure_upscale_pipeline(d, bt.pixelFormat)))) {
                 backdropSrc = d->bgSrc;
+                backdropResolve = d->bgResolve;
+                backdropFrame = d->bgFrame;
+                backdropAmp = d->bgAmp;
+                d->bgResolve = false;
                 backdropSharp = d->bgSharp;
                 backdropZeroAlpha = d->bgZeroAlpha;
                 d->bgSharp = 0.0f;
@@ -4936,6 +4954,9 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
                 d->bgSrc = backdropSrc;
                 d->bgSharp = backdropSharp;
                 d->bgZeroAlpha = backdropZeroAlpha;
+                d->bgResolve = backdropResolve;
+                d->bgFrame = backdropFrame;
+                d->bgAmp = backdropAmp;
                 d->bgDst = pm_retain(PM_OBJ(id<MTLTexture>, root_texture(colors[backdropColor])));
             }
             return 0;
@@ -4967,7 +4988,7 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
         }
         if (label && d->debugLabels) enc.label = [NSString stringWithUTF8String:label];
         if (backdropSrc) {
-            draw_stretch(d, enc, PM_OBJ(id<MTLTexture>, backdropSrc), width, height, depth != NULL, backdropSharp, backdropZeroAlpha);
+            draw_stretch(d, enc, PM_OBJ(id<MTLTexture>, backdropSrc), width, height, depth != NULL, backdropSharp, backdropZeroAlpha, backdropResolve, backdropFrame, backdropAmp);
             pm_release(backdropSrc);
         }
         MTLViewport vp = { 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 };
@@ -5907,7 +5928,24 @@ static int ensure_upscale_depth_pipeline(PMDevice *d, MTLPixelFormat format) {
 }
 
 // Bilinear stretch of `src` over the whole of a `width`x`height` target; the pipeline must already exist.
-static void draw_stretch(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> src, int width, int height, bool withDepth, float sharpness, bool zeroAlpha) {
+static void draw_stretch(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> src, int width, int height, bool withDepth, float sharpness, bool zeroAlpha,
+                         bool resolve, uint32_t resolveFrame, float resolveAmp) {
+    if (resolve) {
+        // The Shaders P2b resolve of the RGBA16F world, folded into the pass that loads its 8-bit target (see pm_shaders_resolve).
+        [e setRenderPipelineState:PM_OBJ(id<MTLRenderPipelineState>, withDepth ? d->shResolveDepthPipeline : d->shResolvePipeline)];
+        [e setViewport:(MTLViewport){ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 }];
+        [e setScissorRect:(MTLScissorRect){ 0, 0, (NSUInteger)width, (NSUInteger)height }];
+        [e setCullMode:MTLCullModeNone];
+        bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
+        uint32_t rp[4];
+        memcpy(&rp[0], &resolveAmp, sizeof(float));
+        rp[1] = resolveFrame;
+        rp[2] = zeroAlpha ? 1u : 0u;
+        rp[3] = 0;
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, rp, sizeof(rp), 0);
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        return;
+    }
     [e setRenderPipelineState:PM_OBJ(id<MTLRenderPipelineState>, withDepth ? d->upscaleDepthPipeline : d->upscalePipeline)];
     [e setViewport:(MTLViewport){ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 }];
     [e setScissorRect:(MTLScissorRect){ 0, 0, (NSUInteger)width, (NSUInteger)height }];
@@ -5925,11 +5963,15 @@ static void flush_backdrop(PMDevice *d) {
     void *dstHandle = d->bgDst, *srcHandle = d->bgSrc;
     float sharp = d->bgSharp;
     bool zeroAlpha = d->bgZeroAlpha;
+    bool resolve = d->bgResolve;
+    uint32_t resolveFrame = d->bgFrame;
+    float resolveAmp = d->bgAmp;
     d->bgDst = d->bgSrc = NULL;
     d->bgSharp = 0.0f;
     d->bgZeroAlpha = false;
+    d->bgResolve = false;
     id<MTLTexture> dst = PM_OBJ(id<MTLTexture>, dstHandle);
-    if (ensure_upscale_pipeline(d, dst.pixelFormat)) {
+    if (resolve ? ensure_shaders_resolve_pipeline(d, dst.pixelFormat) : ensure_upscale_pipeline(d, dst.pixelFormat)) {
         MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
         rp.colorAttachments[0].texture = dst;
         rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -5944,7 +5986,7 @@ static void flush_backdrop(PMDevice *d) {
             d->stats[0]++;
             PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
             d->stats[5] += dst.allocatedSize;
-            draw_stretch(d, e, PM_OBJ(id<MTLTexture>, srcHandle), (int)dst.width, (int)dst.height, false, sharp, zeroAlpha);
+            draw_stretch(d, e, PM_OBJ(id<MTLTexture>, srcHandle), (int)dst.width, (int)dst.height, false, sharp, zeroAlpha, resolve, resolveFrame, resolveAmp);
             PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
             [e endEncoding];
         } else {
@@ -6942,8 +6984,10 @@ PM_EXPORT int pm_shaders_segment_probe(PMDevice *d, void *colorView, void *depth
 static NSString *const SHADERS_RESOLVE_SHADER =
     @"#include <metal_stdlib>\n"
      "using namespace metal;\n"
+     PM_HDR_WORLD_WEIGHT_FN
      "struct V { float4 pos [[position]]; };\n"
-     "struct R { float amp; uint frame; uint pad0; uint pad1; };\n"
+     // zeroAlpha: HDR Highlights asked for its weight in alpha (the same replacement the folded upscale draw makes).
+     "struct R { float amp; uint frame; uint zeroAlpha; uint pad1; };\n"
      "vertex V pm_sh_resolve_vs(uint vid [[vertex_id]]) {\n"
      "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
      "  V o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;\n"
@@ -6975,6 +7019,8 @@ static NSString *const SHADERS_RESOLVE_SHADER =
      "  float n = (u1 + u2 - 1.0) * r.amp;\n"
      "  float3 inner = float3(rgb.r > 0.0 && rgb.r < 1.0, rgb.g > 0.0 && rgb.g < 1.0, rgb.b > 0.0 && rgb.b < 1.0);\n"
      "  rgb = clamp(rgb + n * inner, 0.0, 1.0);\n"
+     // The weight is taken from the value the 8-bit store will hold, so it equals what a separate alpha pass over the stored target gives.
+     "  if (r.zeroAlpha != 0u) a = 1.0 - pm_hdr_world_weight(round(rgb * 255.0) / 255.0);\n"
      "  return float4(rgb, a);\n"
      "}\n";
 
@@ -7023,6 +7069,26 @@ static int ensure_shaders_resolve_pipeline(PMDevice *d, MTLPixelFormat format) {
     return 1;
 }
 
+// The resolve pipeline for a pass that also has a Depth32Float attachment (the pass keeps its depth; this draw ignores it).
+static int ensure_shaders_resolve_depth_pipeline(PMDevice *d, MTLPixelFormat format) {
+    if (!ensure_shaders_resolve_pipeline(d, format)) return 0;
+    if (d->shResolveDepthPipeline && d->shResolveDepthFormat == format) return 1;
+    NSError *error = nil;
+    id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shResolveLibrary);
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.label = @"Pure Metal shaders resolve (depth pass)";
+    p.vertexFunction = [lib newFunctionWithName:@"pm_sh_resolve_vs"];
+    p.fragmentFunction = [lib newFunctionWithName:@"pm_sh_resolve_fs"];
+    p.colorAttachments[0].pixelFormat = format;
+    p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    id<MTLRenderPipelineState> state = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error];
+    if (!state) return 0; // the resolve then encodes as a pass of its own
+    pm_release(d->shResolveDepthPipeline);
+    d->shResolveDepthPipeline = pm_retain(state);
+    d->shResolveDepthFormat = format;
+    return 1;
+}
+
 // Builds the resolve pipeline for the 8-bit main target format (RGBA8Unorm) ahead of the first HDR frame, so a failure turns the HDR
 // target off before anything is drawn into it. Returns 1 when ready.
 PM_EXPORT int pm_shaders_resolve_prepare(PMDevice *d) {
@@ -7035,8 +7101,12 @@ PM_EXPORT int pm_shaders_resolve_prepare(PMDevice *d) {
 // Resolves `srcView` (RGBA16Float world, not written) into `dstView` (same size, render target, a format the pipeline exists for) as
 // its own render pass, after the world pass is ended with its normal store actions. `frame` (40 floats, see PMShFrame) is copied to
 // the device for later phases; `frameIndex` seeds the dither; `ditherAmp` is its amplitude in color units (1/255 normally, 0 for
-// tests). Returns 1 when encoded, 0 when refused (nothing was encoded: the caller must not use the 8-bit target's contents).
-PM_EXPORT int pm_shaders_resolve(PMDevice *d, void *srcView, void *dstView, const float *frame, uint32_t frameIndex, float ditherAmp) {
+// tests). `keepDepth` 0 says nothing reads the world depth after this point (the HUD clears it), so the world pass that is ended
+// here stores its color (this resolve reads it) but not its depth. The resolve itself is not encoded here when it can be folded: like the
+// upscale stretch it stays pending and becomes the first draw of the next pass that loads the 8-bit target (the post effects or the HUD),
+// so that target is never stored and reloaded in between; anything else lands it as a pass of its own. Returns 1 when encoded or pending,
+// 0 when refused (nothing was encoded: the caller must not use the 8-bit target's contents).
+PM_EXPORT int pm_shaders_resolve(PMDevice *d, void *srcView, void *dstView, const float *frame, uint32_t frameIndex, float ditherAmp, int keepDepth) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
         if (!d || !srcView || !dstView) return 0;
@@ -7059,9 +7129,28 @@ PM_EXPORT int pm_shaders_resolve(PMDevice *d, void *srcView, void *dstView, cons
             memcpy(&d->shFrame, frame, sizeof(PMShFrame));
         }
         d->shFrame.frameIndex = frameIndex;
+        float amp = isfinite(ditherAmp) && ditherAmp > 0.0f ? fminf(ditherAmp, 4.0f / 255.0f) : 0.0f;
         end_blit(d);
+        // The world pass that drew `src` is parked: it ends here with its normal store actions (the color is read below). Its depth
+        // is not stored when the caller says nothing needs it (same rule and kill switch as the upscale fold).
+        if (!keepDepth && d->foldUpscale && d->parked && d->parkedColors[0] && root_texture(d->parkedColors[0]) == root_texture(srcView)) {
+            end_parked_store(d, MTLStoreActionDontCare);
+        }
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
+        if (d->foldUpscale && !d->bgDst && dst.textureType == MTLTextureType2D && dst.mipmapLevelCount == 1
+                && (!dst.parentTexture || (dst.parentTexture.width == dst.width && dst.parentTexture.height == dst.height
+                    && dst.parentTexture.pixelFormat == dst.pixelFormat && dst.parentTexture.mipmapLevelCount == 1))
+                && ensure_shaders_resolve_depth_pipeline(d, dst.pixelFormat)) {
+            d->bgDst = pm_retain(PM_OBJ(id<MTLTexture>, root_texture(dstView)));
+            d->bgSrc = pm_retain(src);
+            d->bgSharp = 0.0f;
+            d->bgZeroAlpha = false;
+            d->bgResolve = true;
+            d->bgFrame = frameIndex;
+            d->bgAmp = amp;
+            return 1;
+        }
         MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
         rp.colorAttachments[0].texture = dst;
         rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -7075,16 +7164,7 @@ PM_EXPORT int pm_shaders_resolve(PMDevice *d, void *srcView, void *dstView, cons
         d->stats[0]++;
         PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
         d->stats[5] += dst.allocatedSize;
-        [e setViewport:(MTLViewport){ 0.0, 0.0, (double)dst.width, (double)dst.height, 0.0, 1.0 }];
-        [e setRenderPipelineState:PM_OBJ(id<MTLRenderPipelineState>, d->shResolvePipeline)];
-        bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
-        uint32_t params[4];
-        float amp = isfinite(ditherAmp) && ditherAmp > 0.0f ? fminf(ditherAmp, 4.0f / 255.0f) : 0.0f;
-        memcpy(&params[0], &amp, sizeof(float));
-        params[1] = frameIndex;
-        params[2] = params[3] = 0;
-        bind_bytes(d, e, PM_STAGE_FRAGMENT, params, sizeof(params), 0);
-        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        draw_stretch(d, e, src, (int)dst.width, (int)dst.height, false, 0.0f, false, true, frameIndex, amp);
         PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
         [e endEncoding];
         return 1;
@@ -7374,6 +7454,7 @@ PM_EXPORT int pm_temporal_upscale(PMDevice *d, void *srcView, void *handDepthVie
         d->bgSrc = pm_retain(PM_OBJ(id<MTLTexture>, d->txOut));
         d->bgSharp = 0.0f;
         d->bgZeroAlpha = false;
+        d->bgResolve = false;
         return 1;
     }
 }
@@ -7415,6 +7496,7 @@ PM_EXPORT int pm_upscale(PMDevice *d, void *srcView, void *dstView, int metalfx,
             d->bgSrc = pm_retain(fx ? fx : src);
             d->bgSharp = sharpness;
             d->bgZeroAlpha = false;
+            d->bgResolve = false;
             return fx ? 1 : 0;
         }
         MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
