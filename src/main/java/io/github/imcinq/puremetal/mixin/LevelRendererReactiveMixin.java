@@ -22,6 +22,14 @@ public abstract class LevelRendererReactiveMixin {
     @Final
     private GameRenderer gameRenderer;
 
+    /** Shaders P0: the opaque window opens at the head of the solid stage (see ShaderPasses.beginOpaque); it closes at the P1 hook below. Off: one static check. */
+    @Inject(method = "executeSolid", at = @At("HEAD"), require = 0)
+    private void puremetal$shadersOpenOpaqueWindow(final CallbackInfo ci) {
+        if (ShaderPasses.enabled()) {
+            ShaderPasses.beginOpaque(this.gameRenderer.mainRenderTarget().getColorTexture());
+        }
+    }
+
     @Inject(method = "executeSolid", at = @At("TAIL"), require = 0)
     private void puremetal$markOpaqueForTemporal(final CallbackInfo ci) {
         RenderScale.afterSolid(this.gameRenderer.mainRenderTarget());

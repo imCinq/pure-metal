@@ -19,16 +19,19 @@ public final class LodTextureRepeat {
     public static final boolean EARLY_OUT = Boolean.parseBoolean(System.getProperty("puremetal.rgssEarlyOut", "true"));
     /** Specialization constant id of PM_RGSS_EARLY_OUT in the injected shader text. */
     public static final int EARLY_OUT_CONSTANT_ID = 77;
+    /** Shaders phase 2: the P0 light packing patch of the opaque terrain programs (LightPackShaderPatch); -Dpuremetal.shadersLight=false removes it. It does nothing until a pipeline state sets PM_LIGHT_PACK. */
+    public static final boolean LIGHT_PACK = Boolean.parseBoolean(System.getProperty("puremetal.shadersLight", "true"));
     private static final String VANILLA_SAMPLING_INCLUDE = "ffd52a2ed71dc43f83295c71ba7648e20b5b81d3ae43b8d64b027b1881c55c7b";
     public static final int SODIUM_FLAG = 128; // Sodium's shaders never read the material byte (checked by SodiumLodShape); its Java side uses bits 0..2.
     private static final Identifier VANILLA = Identifier.fromNamespaceAndPath("minecraft", "core/terrain");
     private static final Identifier SODIUM = Identifier.fromNamespaceAndPath("sodium", "blocks/block_layer_opaque");
+    private static final Identifier BLOCK = Identifier.fromNamespaceAndPath("minecraft", "core/block");
     private static volatile Source current;
 
     private LodTextureRepeat() {}
 
     public static synchronized ShaderSource wrap(ShaderSource original) {
-        if (!ENABLED && !EARLY_OUT) return original;
+        if (!ENABLED && !EARLY_OUT && !LIGHT_PACK) return original;
         Source old = current;
         if (old != null && old.original == original) return old;
         Source next = new Source(original);
@@ -141,13 +144,44 @@ public final class LodTextureRepeat {
 
     private static final class Source implements ShaderSource {
         final ShaderSource original;
-        final boolean vanilla, vanillaEarlyOut;
-        private Boolean sodiumStock;
+        final boolean vanilla, vanillaEarlyOut, blockStock;
+        private Boolean sodiumStock, sodiumLightInclude;
+        /** Per shader id: whether both stages take the light packing patch (decided once so the stages are never patched one without the other). */
+        private final java.util.Map<Identifier, Boolean> lightPatchable = new java.util.HashMap<>();
         Source(ShaderSource original) {
             this.original = original;
             vanilla = stock(original.getShader(VANILLA, ShaderType.VERTEX), "001120e03dd7b9d690d3c98a1563334497c465f79ce14dc557d3d4caa02299a0")
                 && stock(original.getShader(VANILLA, ShaderType.FRAGMENT), "e440d13f0c3c3aa0ae584a7e006410e4318922c5bc3c94a7a1be28b89b221bf9");
             vanillaEarlyOut = EARLY_OUT && vanilla && stockSamplingInclude(original);
+            // minecraft:core/block (moving blocks and other block models drawn in the opaque stage): only the light packing patch applies to it.
+            blockStock = stock(original.getShader(BLOCK, ShaderType.VERTEX), "3c2508a469916fa10c37d1e368b7de8e7505e289bb87c2134aaaf5fed992a9ea")
+                && stock(original.getShader(BLOCK, ShaderType.FRAGMENT), "bb8c8bbbae9227219e68ea3f0dab4ef6586c1dd4f745cab16c635c1553ed2ca9");
+        }
+        /** True when the light packing patch applies to both stages of this proven stock program (the patch itself is applied by getShader). */
+        private synchronized boolean lightPackable(Identifier id, boolean isSodium) {
+            Boolean known = lightPatchable.get(id);
+            if (known == null) {
+                boolean ok = LIGHT_PACK;
+                if (ok && isSodium) {
+                    if (sodiumLightInclude == null) sodiumLightInclude = LightPackShaderPatch.sodiumIncludeOk(includeText(original, "sodium:chunk_vertex.glsl"));
+                    ok = sodiumLightInclude;
+                }
+                if (ok) {
+                    try {
+                        String vertex = original.getShader(id, ShaderType.VERTEX), fragment = original.getShader(id, ShaderType.FRAGMENT);
+                        ok = vertex != null && fragment != null;
+                        if (ok) {
+                            LightPackShaderPatch.patch(vertex, isSodium, true);
+                            LightPackShaderPatch.patch(fragment, isSodium, false);
+                        }
+                    } catch (RuntimeException unsupported) {
+                        ok = false;
+                    }
+                    if (!ok) LOGGER.info("Pure Metal: light packing patch not applied to {} (the shader text is not the shape it expects); Shaders light data stays off for it", id);
+                }
+                lightPatchable.put(id, known = ok);
+            }
+            return known;
         }
         /** Lazy: vanilla's early preload source cannot see Sodium's shader resources yet. */
         synchronized boolean sodium() {
@@ -167,11 +201,17 @@ public final class LodTextureRepeat {
         }
         @Override public String getShader(Identifier id, ShaderType type) {
             String source = original.getShader(id, type);
-            boolean isSodium = id.equals(SODIUM);
-            boolean stock = (vanilla && id.equals(VANILLA)) || (isSodium && sodium());
+            boolean isSodium = id.equals(SODIUM), isBlock = id.equals(BLOCK);
+            boolean stock = (vanilla && id.equals(VANILLA)) || (isSodium && sodium()) || (isBlock && blockStock);
             if (!stock) return source;
-            boolean lod = ENABLED, earlyOut = EARLY_OUT && (isSodium || vanillaEarlyOut);
-            return lod || earlyOut ? patch(source, isSodium, type, lod, earlyOut) : source;
+            String patched = source;
+            if (!isBlock) {
+                boolean lod = ENABLED, earlyOut = EARLY_OUT && (isSodium || vanillaEarlyOut);
+                if (lod || earlyOut) patched = patch(source, isSodium, type, lod, earlyOut);
+            }
+            // After the LOD patch: its anchors are not touched by this one and the other way round.
+            if (LIGHT_PACK && lightPackable(id, isSodium)) patched = LightPackShaderPatch.patch(patched, isSodium, type == ShaderType.VERTEX);
+            return patched;
         }
         @Override public CachedIncludeSource getInclude(Identifier id) { return original.getInclude(id); }
         @Override public void close() {} // Borrowed source is owned and closed by ShaderManager.

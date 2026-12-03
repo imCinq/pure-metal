@@ -79,6 +79,18 @@ AO and fog into the color. Relighting needs the two light values per pixel:
 - Alpha is free during opaque draws (no blending; reactive clear happens at translucent start; P1 restores 1.0). Phase 2
   verifies nothing reads opaque alpha before P1.
 
+Phase 2 as built:
+- The varying is smooth (perspective correct), not flat: smooth lighting gives each corner its own light and the baked vertex color is
+  interpolated, so the pixel's light must be the interpolated one. Light = sky, block as floats 0..15 from UV2 / 16 (Sodium: tex light coord * 16).
+- Packing is gated by a specialization constant (id 78, default false), so the stock pipeline state is unchanged. The packing variant is built
+  lazily on a worker when Shaders is on and chosen per draw only for passes that render into the world color (window from executeSolid HEAD to P1).
+- block3 = block >= 14 ? 7 : (block * 6 + 6) / 13, so 7 means exactly 14..15 (emissive); decoded block = 15 for 7, else (block3 * 13 + 3) / 6 (error 1).
+- Packing only happens where the fragment alpha is >= 0.999 (normal opaque); any other alpha is raised to at least 128/255 so it never looks packed.
+- P1 is a render pass with framebuffer fetch (the world color has no shader write usage): color 0 world (alpha write only), color 1 private RG8Uint
+  light texture (R sky, G block, 255/255 = no data). Packed = depth > 0 and alpha < 0.5 (vanilla clears the world color alpha to 0, so sky has alpha 0).
+  The pass restores alpha to 1.0. -Dpuremetal.shadersDebug=light paints the decoded light (sky blue, block orange, no data magenta).
+- Reader audit: nothing reads opaque alpha before P1. The temporal alpha clear (pm_temporal_mark_opaque) runs after translucent terrain and is skipped under OIT.
+
 ## Relight model (P1 apply, linear)
 
 - Gate every sun/sky change by sky exposure (sky light) and by (1 - vanilla fog factor); sky light 0 gives no direct sun at

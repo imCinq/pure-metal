@@ -161,6 +161,7 @@ public final class WorldHdr {
         }
         if (target != null && (!hasLevel || !wanted())) {
             release(main);
+            ShaderPasses.releaseLight();
         }
     }
 

@@ -11,8 +11,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Where the Shaders passes plug into the frame (phase 0: the pass segment with an identity compute, and the level projection
- * capture; no effect is drawn yet). With the switch off nothing here runs beyond {@link #enabled()}.
+ * Where the Shaders passes plug into the frame (phase 0: the pass segment and the level projection capture; phase 2: the P0 light
+ * packing window and the P1 light pass; no effect is drawn yet). With the switch off nothing here runs beyond {@link #enabled()}.
+ *
+ * <p>Light packing contract (phase 2). Opaque terrain draws of the world pass write alpha = packed light / 255 (alpha below 128/255) through
+ * their pack pipeline variant, but only inside the opaque window: it opens at the head of {@code executeSolid}
+ * ({@link #beginOpaque}), applies to the pass that draws into the world color texture only, and closes before anything else can read
+ * alpha, at the P1 hook ({@link #afterOpaqueClassic} on the classic path, {@link #afterOpaqueOit} on the OIT path), which decodes the
+ * light and restores alpha to 1.0 for every packed pixel. A frame whose window closes without that restore (hook missing or the native pass
+ * refused) turns packing off until the preset is changed, with one log line: one frame can then carry packed alpha in the world color.
  */
 public final class ShaderPasses {
     private static final Logger LOGGER = LoggerFactory.getLogger("Pure Metal");
@@ -30,6 +37,18 @@ public final class ShaderPasses {
     private static boolean loggedSegment;
     private static boolean warnedNoSegmentOit;
     private static boolean loggedSegmentOit;
+
+    /** -Dpuremetal.shadersDebug=light shows the decoded light after P1 (sky blue, block orange, no data magenta); anything else, or unset, is off. */
+    private static final boolean DEBUG_LIGHT = "light".equals(System.getProperty("puremetal.shadersDebug"));
+    private static final int LIGHT_DEBUG = 1;
+    /** The packing window (render thread only): open between the head of executeSolid and the P1 hook, for passes that draw into {@link #packWorldColor}. */
+    private static boolean packOpen;
+    private static @Nullable Object packWorldColor;
+    private static int packedPipelines;
+    private static boolean packBroken;
+    private static long packBrokenGeneration;
+    private static int framesWithoutPacked;
+    private static boolean warnedNoPacked;
 
     /** Triangular dither amplitude of the P2b resolve: one step of the 8-bit target. */
     private static final float DITHER = 1.0F / 255.0F;
@@ -51,14 +70,19 @@ public final class ShaderPasses {
 
     /**
      * After the opaque geometry, on the classic transparency path (the solid and the transparency stages share one render
-     * pass there): splits the pass and runs the identity probe in the gap. The OIT path has a real pass boundary instead (afterOpaqueOit).
+     * pass there): splits the pass and runs the P1 light pass (decode and restore) in the gap. The OIT path has a real pass boundary instead (afterOpaqueOit).
      * TODO later phases: run AO here on the classic path and at the OIT boundary.
      */
     public static void afterOpaqueClassic(final RenderPass pass) {
         if (!enabled()) {
             return;
         }
-        boolean done = pass instanceof FrontendRenderPassAccessor accessor && MetalShaders.segmentProbe(accessor.puremetal$backend());
+        boolean packed = closeWindow();
+        if (!packed && !forceLightPass()) {
+            noteFrameWithoutPacked();
+            return;
+        }
+        boolean done = pass instanceof FrontendRenderPassAccessor accessor && MetalShaders.segmentLight(accessor.puremetal$backend(), lightFlags());
         if (done && !loggedSegment) {
             loggedSegment = true;
             long size = MetalShaders.passSize(((FrontendRenderPassAccessor)pass).puremetal$backend());
@@ -67,6 +91,9 @@ public final class ShaderPasses {
         if (!done && !warnedNoSegment) {
             warnedNoSegment = true;
             LOGGER.warn("Pure Metal: the shaders pass segment was not available for this frame's world pass; the effects that need it stay off (logged once)");
+        }
+        if (packed && !done) {
+            breakPacking("the world pass could not be split for the P1 light pass");
         }
     }
 
@@ -78,7 +105,12 @@ public final class ShaderPasses {
         if (!enabled()) {
             return;
         }
-        long size = MetalShaders.standaloneProbe(color, depth);
+        boolean packed = closeWindow();
+        if (!packed && !forceLightPass()) {
+            noteFrameWithoutPacked();
+            return;
+        }
+        long size = MetalShaders.standaloneLight(color, depth, lightFlags());
         if (size != 0 && !loggedSegmentOit) {
             loggedSegmentOit = true;
             LOGGER.info("Pure Metal: shaders segment active ({}x{}) (OIT)", size >>> 32, size & 0xFFFFFFFFL);
@@ -87,6 +119,80 @@ public final class ShaderPasses {
             warnedNoSegmentOit = true;
             LOGGER.warn("Pure Metal: the shaders probe was not available on the OIT path; the effects that need it stay off (logged once)");
         }
+        if (packed && size == 0) {
+            breakPacking("the P1 light pass could not run on the OIT path");
+        }
+    }
+
+    // ---- P0 light packing window -------------------------------------------------------------------------------------------
+
+    /**
+     * Head of {@code executeSolid}: opens the packing window for passes that draw into {@code worldColor} (the main target's color texture,
+     * the RGBA16F one when the HDR world target is swapped in). Does nothing with Shaders off or after packing broke.
+     */
+    public static void beginOpaque(final @Nullable Object worldColor) {
+        packedPipelines = 0;
+        if (!Shaders.ao() || worldColor == null || (packBroken && packBrokenGeneration == Shaders.generation())) {
+            packOpen = false;
+            packWorldColor = null;
+            return;
+        }
+        packWorldColor = worldColor;
+        packOpen = true;
+    }
+
+    /** True while the window is open and {@code colorTexture} is the world color texture: pass setups of terrain pipelines may use their pack variant. */
+    public static boolean packTarget(final Object colorTexture) {
+        return packOpen && colorTexture == packWorldColor;
+    }
+
+    /** A pass set a pipeline's pack variant in the window: the frame has (or may have) packed alpha for P1 to decode. */
+    public static void notePackedPipeline() {
+        packedPipelines++;
+    }
+
+    /** Closes the window; true when a pack variant was set in it. */
+    private static boolean closeWindow() {
+        boolean packed = packedPipelines > 0;
+        packOpen = false;
+        packWorldColor = null;
+        packedPipelines = 0;
+        return packed;
+    }
+
+    /** After the level (GameRenderer): a window still open here means the P1 hook never ran after the opaque draws. */
+    public static void endLevel() {
+        if (packOpen || packedPipelines > 0) {
+            if (closeWindow()) {
+                breakPacking("the P1 hook did not run after the opaque draws");
+            }
+        }
+    }
+
+    private static boolean forceLightPass() {
+        return SEGMENT_TEST || DEBUG_LIGHT;
+    }
+
+    private static int lightFlags() {
+        return DEBUG_LIGHT ? LIGHT_DEBUG : 0;
+    }
+
+    private static void noteFrameWithoutPacked() {
+        if (Shaders.ao() && !packBroken && ++framesWithoutPacked == 600 && !warnedNoPacked) {
+            warnedNoPacked = true;
+            LOGGER.info("Pure Metal: no opaque terrain draw wrote shaders light data in 600 frames (no patched terrain program is in use, or its pack variant is not built); light dependent effects stay neutral (logged once)");
+        }
+    }
+
+    private static void breakPacking(final String why) {
+        packBroken = true;
+        packBrokenGeneration = Shaders.generation();
+        LOGGER.warn("Pure Metal: shaders light packing is off until the preset changes: {}", why);
+    }
+
+    /** Frees the light texture on the native side (the HDR world target went away: Shaders off, no level). */
+    public static void releaseLight() {
+        MetalShaders.releaseLight();
     }
 
     /** Records the matrix the level projection buffer is about to upload (jitter included). Read-only: the matrix is not changed. */

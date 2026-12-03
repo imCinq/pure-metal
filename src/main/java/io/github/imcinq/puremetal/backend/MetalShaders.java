@@ -15,23 +15,41 @@ public final class MetalShaders {
     }
 
     /**
-     * Splits the pass behind {@code backend} (store, identity compute probe, reload, state replay). Returns false when the native
-     * probe skipped (the pass is reopened and replayed anyway), or, with nothing changed, when the backend is not a Pure Metal pass or the pass does not meet the segment contract.
+     * Splits the pass behind {@code backend} (store, the P1 light pass, reload, state replay). Returns false when the native pass skipped (the pass is
+     * reopened and replayed anyway), or, with nothing changed, when the backend is not a Pure Metal pass or the pass does not meet the segment contract.
+     * {@code flags}: bit 0 = show the decoded light as color (debug view).
      */
-    public static boolean segmentProbe(final RenderPassBackend backend) {
-        return backend instanceof MetalRenderPass pass && pass.segment((device, color, depth) -> MetalNative.shadersSegmentProbe(device, color, depth) != 0);
+    public static boolean segmentLight(final RenderPassBackend backend, final int flags) {
+        return backend instanceof MetalRenderPass pass && pass.segment((device, color, depth) -> MetalNative.shadersLightPass(device, color, depth, flags) != 0);
     }
 
-    /** The identity probe as a standalone step (no render pass open): reads {@code depth}, validates {@code color}'s size. Returns the size as {@code width << 32 | height}, or 0 when it was not encoded. */
-    public static long standaloneProbe(final GpuTextureView color, final GpuTextureView depth) {
+    /**
+     * The P1 light pass as a standalone step (no render pass open): decodes the packed alpha of {@code color} (it is loaded and stored by the step, only its
+     * alpha written, and read through the pass itself) with the geometry mask from {@code depth}. Returns the size as {@code width << 32 | height}, or 0
+     * when it was not encoded.
+     */
+    public static long standaloneLight(final GpuTextureView color, final GpuTextureView depth, final int flags) {
         if (!(color instanceof MetalTextureView c) || !(depth instanceof MetalTextureView d) || c.isClosed() || d.isClosed()) {
             return 0L;
         }
         MetalDevice device = MetalDevice.current;
-        if (device == null || MetalNative.shadersSegmentProbe(device.handle(), c.handle(), d.handle()) == 0) {
+        if (device == null) {
+            return 0L;
+        }
+        // The color is loaded and written: a presented target must be on its current native texture first (same as a pass that loads it).
+        c.metalTexture().beforeWrite(false);
+        if (MetalNative.shadersLightPass(device.handle(), c.handle(), d.handle(), flags) == 0) {
             return 0L;
         }
         return ((long)d.getWidth(0) << 32) | (d.getHeight(0) & 0xFFFFFFFFL);
+    }
+
+    /** Releases the private light texture (it is reallocated on demand). */
+    public static void releaseLight() {
+        MetalDevice device = MetalDevice.current;
+        if (device != null) {
+            MetalNative.shadersLightRelease(device.handle());
+        }
     }
 
     /** The size of the pass behind {@code backend} as {@code width << 32 | height}, or 0 when it is not a Pure Metal pass. */

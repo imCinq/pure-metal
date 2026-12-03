@@ -56,7 +56,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersSegmentProbe, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve;
 
     private MetalNative() {
     }
@@ -219,7 +219,8 @@ public final class MetalNative {
         H_temporalPrepare = fn("pm_temporal_prepare", false, I, L, L, L, L, L, I);
         H_temporalUpscale = fn("pm_temporal_upscale", false, I, L, L, L, L, F, F, I);
         H_temporalInfo = fn("pm_temporal_info", false, I, L, L, I);
-        H_shadersSegmentProbe = fn("pm_shaders_segment_probe", false, I, L, L, L);
+        H_shadersLightPass = fn("pm_shaders_light_pass", false, I, L, L, L, I);
+        H_shadersLightRelease = fn("pm_shaders_light_release", false, null, L);
         H_temporalPrepareSpec = fn("pm_temporal_prepare_spec", false, I, L, L, L, L, L, L, I);
         H_shadersResolvePrepare = fn("pm_shaders_resolve_prepare", false, I, L);
         H_shadersResolve = fn("pm_shaders_resolve", false, I, L, L, L, L, I, F, I);
@@ -923,10 +924,21 @@ public final class MetalNative {
         }
     }
 
-    /** Between the halves of a split render pass: the identity compute pass of the Shaders feature. 1 = encoded, 0 = skipped. */
-    static int shadersSegmentProbe(final long device, final long colorView, final long depthView) {
+    /**
+     * The Shaders P1 light pass (a render pass of its own, between the halves of a split world pass or standalone): decodes the packed alpha of the
+     * color view into the private light texture and restores the alpha. {@code flags} bit 0: debug view. 1 = encoded, 0 = skipped.
+     */
+    static int shadersLightPass(final long device, final long colorView, final long depthView, final int flags) {
         try {
-            return (int) H_shadersSegmentProbe.invokeExact(device, colorView, depthView);
+            return (int) H_shadersLightPass.invokeExact(device, colorView, depthView, flags);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    static void shadersLightRelease(final long device) {
+        try {
+            H_shadersLightRelease.invokeExact(device);
         } catch (Throwable t) {
             throw rethrow(t);
         }

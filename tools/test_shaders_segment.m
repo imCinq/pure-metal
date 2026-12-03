@@ -1,5 +1,5 @@
-// Offscreen regression for the Shaders phase 0 pass segment (Metal 3 and Metal 4): a world pass is split with
-// pm_pass_end -> pm_shaders_segment_probe (identity compute) -> pm_pass_begin(Load, Load), the state the Java layer replays
+// Offscreen regression for the Shaders pass segment (Metal 3 and Metal 4): a world pass is split with
+// pm_pass_end -> pm_shaders_light_pass (the P1 light pass; on a scene without packed light it must change nothing) -> pm_pass_begin(Load, Load), the state the Java layer replays
 // (MetalRenderPass.segment) is sent again, and the second draw, which relies only on that replayed state, must give exactly the
 // bytes the same two draws give inside one unsplit pass. The test includes puremetal.m, so it calls the real native entry points; only
 // the replay is mirrored by hand here (it lives in Java), in the same order as MetalRenderPass.reopen.
@@ -56,7 +56,7 @@ static void bind_all(PMDevice *d, const State *s) {
 typedef struct {
     uint8_t color[W * H * 4];
     float depth[W * H];
-    uint16_t scratch[W * H];
+    uint16_t scratch[W * H]; // the light texture (RG8Uint: two bytes per pixel)
     uint64_t encoders;
     int probeResult;
 } Result;
@@ -76,7 +76,7 @@ static void run(PMDevice *d, uint64_t *seq, int mode, const State *st, void *col
     out->probeResult = -1;
     if (mode != 0) {
         pm_pass_end(d);
-        out->probeResult = pm_shaders_segment_probe(d, mode == 2 ? otherH : colorH, depthH);
+        out->probeResult = pm_shaders_light_pass(d, mode == 2 ? otherH : colorH, depthH, 0);
         // mode 2 passes a color view of another size: the probe refuses before it encodes or ends anything.
         assert(out->probeResult == (mode == 2 ? 0 : 1));
         assert(pm_pass_begin(d, 1, colors, keepLoad, clears, depthH, mode == 3 ? 1 : 0, 0.0, W, H, 0, 0, W, H, "Solid") == 1);
@@ -92,8 +92,8 @@ static void run(PMDevice *d, uint64_t *seq, int mode, const State *st, void *col
     out->encoders = pm_take_stat(d, 0);
     pm_copy_texture_to_buffer(d, colorH, 0, 0, 0, 0, W, H, rbColor, 0, W * 4);
     pm_copy_texture_to_buffer(d, depthH, 0, 0, 0, 0, W, H, rbDepth, 0, W * 4);
-    BOOL haveScratch = mode == 1 && d->shScratch;
-    if (haveScratch) pm_copy_texture_to_buffer(d, d->shScratch, 0, 0, 0, 0, W, H, rbScratch, 0, W * 2);
+    BOOL haveScratch = mode == 1 && d->shLight;
+    if (haveScratch) pm_copy_texture_to_buffer(d, d->shLight, 0, 0, 0, 0, W, H, rbScratch, 0, W * 2);
     submit_and_wait(d, seq);
     memcpy(out->color, pm_buffer_contents(rbColor), sizeof(out->color));
     memcpy(out->depth, pm_buffer_contents(rbDepth), sizeof(out->depth));
@@ -168,27 +168,17 @@ static void run_suite(PMDevice *d, uint64_t *seq) {
     static Result base, seg, skipped, depthControl, scissorControl;
     // With the switch off nothing of the probe exists.
     run(d, seq, 0, &st, colorH, depthH, otherH, &base, rbColor, rbDepth, rbScratch);
-    assert(d->shScratch == NULL && d->shProbePipeline == NULL && d->shLibrary == NULL);
+    assert(d->shLight == NULL && d->shLightLibrary == NULL && d->shLightPipeline[0][0] == NULL);
     assert(base.encoders == 1);
 
     run(d, seq, 1, &st, colorH, depthH, otherH, &seg, rbColor, rbDepth, rbScratch);
-    assert(seg.encoders == 3); // render, compute probe, render
+    assert(seg.encoders == 3); // render, light pass, render
     assert(differing(base.color, seg.color, sizeof(base.color)) == 0);
     assert(memcmp(base.depth, seg.depth, sizeof(base.depth)) == 0);
-    assert(d->shScratch && d->shScratchW == W && d->shScratchH == H);
-    // The probe never wrote the attachments (the images above are identical), and its scratch holds the depth the first half had
-    // stored when it ran, which is triangle A alone (0.7 where A covers, 0 elsewhere; half precision), never more than the final depth.
-    int covered = 0;
-    for (int i = 0; i < W * H; i++) {
-        uint16_t bits = seg.scratch[i];
-        _Float16 half;
-        memcpy(&half, &bits, sizeof(half));
-        float value = (float)half;
-        assert(value == 0.0f || fabsf(value - 0.7f) < 2e-3f);
-        assert(value <= seg.depth[i] + 2e-3f);
-        covered += value > 0.5f;
-    }
-    assert(covered > 100);
+    assert(d->shLight && d->shLightW == W && d->shLightH == H);
+    // The scene has no packed light (every alpha is 1 where drawn, 0 elsewhere, which the geometry mask rejects), so the pass changed nothing (the
+    // images above are identical) and its light texture holds "no data" (255, 255) in every pixel.
+    for (int i = 0; i < W * H; i++) assert(seg.scratch[i] == 0xFFFF);
 
     run(d, seq, 2, &st, colorH, depthH, otherH, &skipped, rbColor, rbDepth, rbScratch);
     assert(skipped.encoders == 1); // a refused probe leaves the encoder open and the reopened pass merges back
@@ -204,26 +194,26 @@ static void run_suite(PMDevice *d, uint64_t *seq) {
     // A size change reallocates the scratch; the old one is released (deferred in Metal 4).
     void *colorB = pm_retain(make_private_tex(d, MTLPixelFormatRGBA8Unorm, W / 2, H / 2, targetUsage));
     void *depthB = pm_retain(make_private_tex(d, MTLPixelFormatDepth32Float, W / 2, H / 2, targetUsage));
-    void *scratchBefore = d->shScratch;
+    void *scratchBefore = d->shLight;
     void *colorsB[1] = { colorB };
     int clearLoad[1] = { 1 };
     float clears[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     assert(pm_pass_begin(d, 1, colorsB, clearLoad, clears, depthB, 1, 0.0, W / 2, H / 2, 0, 0, W / 2, H / 2, "Small") == 1);
     pm_pass_end(d);
-    assert(pm_shaders_segment_probe(d, colorB, depthB) == 1);
-    assert(d->shScratchW == W / 2 && d->shScratchH == H / 2 && d->shScratch != scratchBefore);
+    assert(pm_shaders_light_pass(d, colorB, depthB, 0) == 1);
+    assert(d->shLightW == W / 2 && d->shLightH == H / 2 && d->shLight != scratchBefore);
     submit_and_wait(d, seq);
 
     // A depth that cannot be read as a plain depth plane (no ShaderRead) is refused with nothing encoded.
     void *depthNoRead = pm_retain(make_private_tex(d, MTLPixelFormatDepth32Float, W / 2, H / 2, MTLTextureUsageRenderTarget));
-    assert(pm_shaders_segment_probe(d, colorB, depthNoRead) == 0);
+    assert(pm_shaders_light_pass(d, colorB, depthNoRead, 0) == 0);
     pm_release(depthNoRead);
 
     pm_release(colorB); pm_release(depthB);
     pm_release(colorH); pm_release(depthH); pm_release(otherH);
     pm_release(rbColor); pm_release(rbDepth); pm_release(rbScratch);
     pm_release(vb); pm_release(ib); pm_release(ub); pm_release(checkerH); pm_release(sampler); pm_release(dss);
-    printf("PASS shaders segment (%s): identical color and depth, probe wrote depth, controls differ (A/B diff bytes: depth control %d, scissor control %d)\n",
+    printf("PASS shaders segment (%s): identical color and depth, light pass wrote no data, controls differ (A/B diff bytes: depth control %d, scissor control %d)\n",
            d->m4 ? "Metal 4" : "Metal 3", differing(base.color, depthControl.color, sizeof(base.color)),
            differing(base.color, scissorControl.color, sizeof(base.color)));
 }

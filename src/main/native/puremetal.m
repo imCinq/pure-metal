@@ -529,12 +529,14 @@ typedef struct PMDevice {
     void *txScaler, *txColor, *txMotion, *txDepth, *txOut, *txExposure, *txReactive;
     void *txLibrary, *txMotionPipeline, *txHandPipeline, *txHandCopyPipeline, *txCopyPipeline;
     void *txMotionReactivePipeline, *txHandReactivePipeline, *txHandCopyReactivePipeline;
-    // Shaders segment probe (pm_shaders_segment_probe): the identity compute pass between the two halves of a split world pass.
-    // Render thread only. The scratch texture is private R16F in the depth's size, allocated on first use.
-    void *shLibrary, *shProbePipeline, *shScratch;
-    NSUInteger shScratchW, shScratchH;
-    NSUInteger shFailW, shFailH;   // sizes whose scratch allocation failed (retried when the size changes)
-    int shPipelineFailed, shSkipLogged;
+    // Shaders P1 light pass (pm_shaders_light_pass): decodes the light packed into the world color's alpha and restores the alpha, between the two
+    // halves of a split world pass or standalone. Render thread only. The light texture is private RG8Uint in the world's size (R = sky 0..15, G = block
+    // 0..15 with 15 = emissive, 255 in both = no data), allocated on first use, reallocated with the target and released with it.
+    // Pipelines: [color format: 0 RGBA8Unorm, 1 RGBA16Float][debug view].
+    void *shLightLibrary, *shLightPipeline[2][2], *shLight;
+    NSUInteger shLightW, shLightH;
+    NSUInteger shFailW, shFailH;   // sizes whose light texture allocation failed (retried when the size changes)
+    int shPipelineFailed[2][2], shSkipLogged;
     uint64_t shProbes, shEncodeNs, shLoggedMs;
     // Shaders P2b (pm_shaders_resolve): the fullscreen resolve of the RGBA16F world into the 8-bit target, and the frame data.
     // Render thread only. The pipeline is keyed to the 8-bit target's format; a failed build is not retried for that format.
@@ -3940,10 +3942,10 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->txMotionReactivePipeline);
         pm_release(d->txHandReactivePipeline);
         pm_release(d->txHandCopyReactivePipeline);
-        pm_release(d->shScratch);
-        pm_release(d->shProbePipeline);
-        pm_release(d->shLibrary);
-        d->shScratch = d->shProbePipeline = d->shLibrary = NULL;
+        pm_release(d->shLight);
+        for (int f = 0; f < 2; f++) for (int g = 0; g < 2; g++) { pm_release(d->shLightPipeline[f][g]); d->shLightPipeline[f][g] = NULL; }
+        pm_release(d->shLightLibrary);
+        d->shLight = d->shLightLibrary = NULL;
         pm_release(d->shResolvePipeline);
         pm_release(d->shResolveDepthPipeline);
         pm_release(d->shResolveLibrary);
@@ -6863,30 +6865,110 @@ static void dispatch_temporal(id<MTLComputeCommandEncoder> e, id<MTLComputePipel
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Shaders phase 0: the identity compute pass that runs between the two halves of a split world pass (MetalRenderPass.segment).
-// It only proves the sequence (store, compute, reload) and gives later phases a place to run; it never touches the color or depth.
-static NSString *const SHADERS_PROBE_SHADER =
+// Shaders phase 2, P1 light pass. P0 (the patched opaque terrain programs, see LightPackShaderPatch) packs the light of every opaque terrain
+// pixel into the world color's alpha: alpha = ((sky4 << 3) | block3) / 255, always below 128/255, where block3 = 7 means block light 14..15
+// (emissive) and 0..6 stand for round(block * 6 / 13). A terrain pixel with any other alpha holds "no light data": entities, sky (cleared to alpha 0,
+// which is why the geometry mask below is needed), unpatched programs, resource pack textures with partial alpha (raised to 128/255 by the packing).
+// This pass decodes a pixel as packed when it has geometry (depth > 0, reverse Z, cleared to 0) and alpha < 0.5, writes
+// the light texture for every pixel, and restores alpha to exactly 1.0 for every packed pixel, because the packing only ever replaces an alpha of
+// 1.0 (a fragment alpha below 0.999 is not packed) and the opaque stage has no blending: 1.0 is what the target held before. Every other pixel keeps
+// its bits.
+//
+// It is a render pass of its own (not compute): the world color textures have no shader write usage (that would cost them lossless
+// compression), but a render pass can read the framebuffer ([[color(0)]]) and write only the alpha channel. Attachments: color 0 (the world,
+// Load / Store, write mask alpha only, or all channels for the debug view) and color 1 (the light texture, DontCare / Store). The depth is read as
+// a texture in the fragment stage, so the pass carries no depth attachment and costs the world no depth load or store.
+// Both entry points run on Metal 3 and Metal 4: the attachments get their barriers from the pass descriptor (m4_attachment), the depth read from
+// bind_texture (m4_read), and the encoder is the same kind every fullscreen pass uses.
+static NSString *const SHADERS_LIGHT_SHADER =
     @"#include <metal_stdlib>\n"
      "using namespace metal;\n"
-     "kernel void pm_sh_probe(texture2d<float, access::read> depth [[texture(0)]],\n"
-     "                        texture2d<float, access::write> scratch [[texture(1)]],\n"
-     "                        uint2 gid [[thread_position_in_grid]]) {\n"
-     "  if (gid.x >= depth.get_width() || gid.y >= depth.get_height()) return;\n"
-     "  scratch.write(float4(depth.read(gid).r, 0.0, 0.0, 0.0), gid);\n"
+     "struct V { float4 pos [[position]]; };\n"
+     "struct O { float4 color [[color(0)]]; uint4 light [[color(1)]]; };\n"
+     "vertex V pm_sh_light_vs(uint vid [[vertex_id]]) {\n"
+     "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
+     "  V o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;\n"
+     "}\n"
+     "O pm_sh_light_core(float4 pos, float4 dst, texture2d<float, access::read> depth, bool debug) {\n"
+     "  uint2 c = uint2(pos.xy);\n"
+     "  float a = dst.a;\n"
+     "  bool packed = depth.read(c).r > 0.0 && a >= 0.0 && a < 0.5;\n"
+     "  uint code = packed ? uint(a * 255.0 + 0.5) : 0u;\n"
+     "  uint sky = code >> 3u;\n"
+     "  uint b3 = code & 7u;\n"
+     "  uint blk = b3 == 7u ? 15u : (b3 * 13u + 3u) / 6u;\n"
+     "  O o;\n"
+     "  float3 rgb = dst.rgb;\n"
+     "  if (debug) {\n"
+     "    rgb = packed ? clamp(float3(0.0, 0.25, 1.0) * (float(sky) / 15.0) + float3(1.0, 0.5, 0.0) * (float(blk) / 15.0), 0.0, 1.0) : float3(1.0, 0.0, 1.0);\n"
+     "  }\n"
+     "  o.color = float4(rgb, packed ? 1.0 : a);\n"
+     "  o.light = packed ? uint4(sky, blk, 0u, 0u) : uint4(255u, 255u, 0u, 0u);\n"
+     "  return o;\n"
+     "}\n"
+     "fragment O pm_sh_light_fs(V in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]]) {\n"
+     "  return pm_sh_light_core(in.pos, dst, depth, false);\n"
+     "}\n"
+     "fragment O pm_sh_light_debug_fs(V in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]]) {\n"
+     "  return pm_sh_light_core(in.pos, dst, depth, true);\n"
      "}\n";
 
 static BOOL temporal_depth_ok(MTLPixelFormat f);
+static MTLCompileOptions *shaders_safe_options(void);
 
 static void shaders_skip(PMDevice *d, const char *why) {
     if (d->shSkipLogged) return;
     d->shSkipLogged = 1;
-    NSLog(@"Pure Metal: the shaders segment probe is skipped: %s (logged once)", why);
+    NSLog(@"Pure Metal: the shaders light pass is skipped: %s (logged once)", why);
 }
 
-// Called between pm_pass_end and the pass's reopening (Load on every attachment). Returns 1 when the compute pass was encoded, 0 when
-// it was skipped (nothing was encoded or ended in that case, so the reopened pass merges back into the open encoder as usual).
-// `colorView` is only validated (same size as the depth); it is never written.
-PM_EXPORT int pm_shaders_segment_probe(PMDevice *d, void *colorView, void *depthView) {
+// The light pass pipeline for a world color format (RGBA8Unorm or RGBA16Float) and view mode; built once. Returns nil on failure (not retried).
+static id<MTLRenderPipelineState> ensure_shaders_light_pipeline(PMDevice *d, MTLPixelFormat format, int debug) {
+    int f = format == MTLPixelFormatRGBA16Float ? 1 : 0, g = debug ? 1 : 0;
+    if (d->shLightPipeline[f][g]) return PM_OBJ(id<MTLRenderPipelineState>, d->shLightPipeline[f][g]);
+    if (d->shPipelineFailed[f][g]) return nil;
+    NSError *error = nil;
+    if (!d->shLightLibrary) {
+        id<MTLLibrary> lib = pm_new_library(d, SHADERS_LIGHT_SHADER, shaders_safe_options(), &error);
+        if (!lib) {
+            d->shPipelineFailed[f][g] = 1;
+            NSLog(@"Pure Metal: the shaders light shader failed to compile (%@); the light pass is skipped", error.localizedDescription);
+            return nil;
+        }
+        d->shLightLibrary = pm_retain(lib);
+    }
+    id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shLightLibrary);
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.label = debug ? @"Pure Metal shaders light (debug)" : @"Pure Metal shaders light";
+    p.vertexFunction = [lib newFunctionWithName:@"pm_sh_light_vs"];
+    p.fragmentFunction = [lib newFunctionWithName:debug ? @"pm_sh_light_debug_fs" : @"pm_sh_light_fs"];
+    p.colorAttachments[0].pixelFormat = format;
+    // Only the alpha channel is written (the framebuffer read gives the rest back unchanged); the debug view replaces the color too.
+    p.colorAttachments[0].writeMask = debug ? MTLColorWriteMaskAll : MTLColorWriteMaskAlpha;
+    p.colorAttachments[1].pixelFormat = MTLPixelFormatRG8Uint;
+    id<MTLRenderPipelineState> state = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error];
+    if (!state) {
+        d->shPipelineFailed[f][g] = 1;
+        NSLog(@"Pure Metal: the shaders light pipeline failed to build (%@); the light pass is skipped", error.localizedDescription);
+        return nil;
+    }
+    d->shLightPipeline[f][g] = pm_retain(state);
+    return state;
+}
+
+PM_EXPORT void pm_shaders_light_release(PMDevice *d) {
+    if (!d) return;
+    pm_release(d->shLight);
+    d->shLight = NULL;
+    d->shLightW = d->shLightH = 0;
+    d->shFailW = d->shFailH = 0;
+}
+
+// Runs the P1 light pass over the world: `colorView` (RGBA8Unorm or RGBA16Float render target, its alpha holds the packed light) is loaded and
+// stored with only its alpha written (all channels for flags bit 0, the debug view), `depthView` (Depth32Float or Depth32Float_Stencil8, same size)
+// is read as a texture. Called between pm_pass_end and the pass's reopening (Load on every attachment), or standalone. Returns 1 when the pass was
+// encoded, 0 when it was skipped (nothing was encoded or ended in that case, so the reopened pass merges back into the open encoder as usual).
+PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthView, int flags) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
         if (!d || !colorView || !depthView) return 0;
@@ -6898,66 +6980,74 @@ PM_EXPORT int pm_shaders_segment_probe(PMDevice *d, void *colorView, void *depth
             shaders_skip(d, "the depth texture is not shader-readable depth");
             return 0;
         }
-        if (color.sampleCount != 1 || color.width != depth.width || color.height != depth.height) {
-            shaders_skip(d, "the color and depth attachments differ in size or sample count");
+        if (color.sampleCount != 1 || color.textureType != MTLTextureType2D || color.width != depth.width || color.height != depth.height
+                || (color.pixelFormat != MTLPixelFormatRGBA8Unorm && color.pixelFormat != MTLPixelFormatRGBA16Float)
+                || !(color.usage & MTLTextureUsageRenderTarget) || color.storageMode == MTLStorageModeMemoryless) {
+            shaders_skip(d, "the color attachment is not a single-sample RGBA8 or RGBA16F render target of the depth's size");
             return 0;
         }
-        if (d->shPipelineFailed) return 0;
-        if (!d->shProbePipeline) {
-            NSError *error = nil;
-            id<MTLLibrary> lib = pm_new_library(d, SHADERS_PROBE_SHADER, nil, &error);
-            id<MTLComputePipelineState> pipe = lib ? pm_new_compute_pipeline(d, lib, @"pm_sh_probe", &error) : nil;
-            if (!pipe) {
-                d->shPipelineFailed = 1;
-                NSLog(@"Pure Metal: the shaders segment probe pipeline failed to build (%@); the split is skipped", error.localizedDescription);
-                return 0;
-            }
-            d->shLibrary = pm_retain(lib);
-            d->shProbePipeline = pm_retain(pipe);
-        }
-        // Scratch: allocated on first use, reallocated when the size changes. pm_release defers the old one past any frame still
+        int debug = (flags & 1) ? 1 : 0;
+        id<MTLRenderPipelineState> pipe = ensure_shaders_light_pipeline(d, color.pixelFormat, debug);
+        if (!pipe) return 0;
+        // The light texture: allocated on first use, reallocated when the size changes. pm_release defers the old one past any frame still
         // using it (Metal 4) and Metal 3 command buffers retain what their encoders were given.
-        if (d->shScratch && d->shScratchW == depth.width && d->shScratchH == depth.height) {
+        if (d->shLight && d->shLightW == depth.width && d->shLightH == depth.height) {
             // Back at a size that works: forget an earlier failure so that size is retried once if it comes back.
             d->shFailW = d->shFailH = 0;
         } else {
             if (d->shFailW == depth.width && d->shFailH == depth.height) return 0;
-            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Uint
                                                                                           width:depth.width height:depth.height mipmapped:NO];
             td.storageMode = MTLStorageModePrivate;
-            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-            id<MTLTexture> scratch = [DEV_MTL(d) newTextureWithDescriptor:td];
-            if (!scratch) {
+            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            id<MTLTexture> fresh = [DEV_MTL(d) newTextureWithDescriptor:td];
+            if (!fresh) {
                 d->shFailW = depth.width;
                 d->shFailH = depth.height;
-                NSLog(@"Pure Metal: could not allocate the shaders segment scratch texture (%lux%lu); the split is skipped at this size",
+                NSLog(@"Pure Metal: could not allocate the shaders light texture (%lux%lu); the light pass is skipped at this size",
                       (unsigned long)depth.width, (unsigned long)depth.height);
                 return 0;
             }
-            scratch.label = @"Pure Metal shaders scratch";
-            pm_release(d->shScratch);
-            d->shScratch = pm_retain(scratch);
-            d->shScratchW = depth.width;
-            d->shScratchH = depth.height;
+            fresh.label = @"Pure Metal shaders light";
+            pm_release(d->shLight);
+            d->shLight = pm_retain(fresh);
+            d->shLightW = depth.width;
+            d->shLightH = depth.height;
             d->shFailW = d->shFailH = 0;
         }
         double begin = CACurrentMediaTime();
-        // The same steps every compute helper takes: the parked pass ends with its normal store actions (end_parked inside
-        // current_cb: store actions, Metal 4 publish, timestamps, traces), deferred clears flush, and the encoder opens in the
-        // frame's command buffer. In Metal 4 temporal_encoder registers the depth read and the scratch write with m4_use (barriers
-        // behind the render encoder that wrote the depth) and binds both through the argument table.
+        // The same steps every fullscreen pass takes: the parked pass ends with its normal store actions (end_parked inside current_cb: store actions,
+        // Metal 4 publish, timestamps, traces), deferred clears flush, and the encoder opens in the frame's command buffer.
         end_blit(d);
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
-        id<MTLComputeCommandEncoder> e = temporal_encoder(d, cb, depth, PM_OBJ(id<MTLTexture>, d->shScratch), nil, nil, nil, nil, false, NULL);
+        id<MTLTexture> light = PM_OBJ(id<MTLTexture>, d->shLight);
+        MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
+        rp.colorAttachments[0].texture = color;
+        rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[1].texture = light;
+        rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+        bool timed = !d->m4 && d->passTiming && pass_time_begin(d, cb, rp, "Pure Metal shaders light", (int)color.width, (int)color.height, false);
+        int m4Key = d->m4 && d->passTiming ? pass_time_key(d, "Pure Metal shaders light", (int)color.width, (int)color.height, false) : -1;
+        id<MTLRenderCommandEncoder> e = new_render_encoder(d, cb, rp, "Pure Metal shaders light", m4Key);
+        if (!e && timed) pass_time_undo(d);
         if (!e) {
-            shaders_skip(d, "the compute encoder could not be created");
+            shaders_skip(d, "the render encoder could not be created");
             return 0;
         }
-        e.label = @"Pure Metal shaders probe";
+        e.label = @"Pure Metal shaders light";
         d->stats[0]++;
         PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
-        dispatch_temporal(e, PM_OBJ(id<MTLComputePipelineState>, d->shProbePipeline), depth.width, depth.height);
+        d->stats[5] += color.allocatedSize;
+        [e setRenderPipelineState:pipe];
+        [e setViewport:(MTLViewport){ 0.0, 0.0, (double)color.width, (double)color.height, 0.0, 1.0 }];
+        [e setScissorRect:(MTLScissorRect){ 0, 0, color.width, color.height }];
+        [e setCullMode:MTLCullModeNone];
+        bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
         [e endEncoding];
         // Debug mode only (device labels on): one line per second, never per frame.
         if (d->debugLabels) {
@@ -6966,7 +7056,7 @@ PM_EXPORT int pm_shaders_segment_probe(PMDevice *d, void *colorView, void *depth
             uint64_t nowMs = (uint64_t)(CACurrentMediaTime() * 1000.0);
             if (nowMs - d->shLoggedMs >= 1000) {
                 if (d->shLoggedMs) {
-                    NSLog(@"Pure Metal shaders segment: %llu probes, %.3f ms CPU encode each (%lux%lu)", (unsigned long long)d->shProbes,
+                    NSLog(@"Pure Metal shaders segment: %llu light passes, %.3f ms CPU encode each (%lux%lu)", (unsigned long long)d->shProbes,
                           (double)d->shEncodeNs / 1e6 / (double)d->shProbes, (unsigned long)depth.width, (unsigned long)depth.height);
                 }
                 d->shLoggedMs = nowMs;

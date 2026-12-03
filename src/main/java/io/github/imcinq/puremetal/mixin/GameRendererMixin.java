@@ -117,6 +117,10 @@ public abstract class GameRendererMixin {
     // RenderScale.end resolves at the end of the world instead.
     @Inject(method = "render", require = 0, at = @At(value = "INVOKE", shift = At.Shift.AFTER, target = "Lnet/minecraft/client/renderer/GameRenderer;renderLevel()V"))
     private void puremetal$resolveWorld(final CallbackInfo ci) {
+        if (ShaderPasses.enabled()) {
+            // A packing window still open here means the P1 hook never ran after the opaque draws (see ShaderPasses.endLevel).
+            ShaderPasses.endLevel();
+        }
         if (WorldHdr.active()) {
             // The world depth is read after the resolve only by MetalFX Temporal's hand patch (RenderScale.end) and by vanilla post effects;
             // otherwise the HUD clears it next and the world pass does not need to store it.

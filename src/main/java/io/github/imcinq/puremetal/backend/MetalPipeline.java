@@ -105,6 +105,20 @@ final class MetalPipeline implements BackendRenderPipeline {
     /** Render thread only: strict states already queued for a background build. */
     private final boolean[] strictStateQueued = new boolean[2 * (MetalConst.FORMAT_NAMES.size() + 1)];
     private static final long STATE_FAILED = -1L;
+    /**
+     * Shaders phase 2 (P0 light packing): the translated stages of a terrain pipeline whose programs carry the PM_LIGHT_PACK specialization constant
+     * (LightPackShaderPatch) and whose color target is a plain no-blend RGBA8 one, else null. The pack variant (both functions compiled with the constant
+     * set, one state per depth format) is built lazily on a worker the first time a draw asks for it ({@link #packState}), never while Shaders is off.
+     */
+    private volatile @Nullable List<StageSource> packSources;
+    private final Object packLock = new Object();
+    private long vertexFunctionPack;
+    private long fragmentFunctionPack;
+    private boolean packFunctionsFailed;
+    /** Pack states per state key slot: 0 = not built, {@link #STATE_FAILED} = failed. */
+    private final java.util.concurrent.atomic.AtomicLongArray packStates = new java.util.concurrent.atomic.AtomicLongArray(2 * (MetalConst.FORMAT_NAMES.size() + 1));
+    /** Render thread only: pack states already queued for a background build. */
+    private final boolean[] packStateQueued = new boolean[2 * (MetalConst.FORMAT_NAMES.size() + 1)];
     /** Strict worker jobs running on this pipeline; guarded by strictLock. The last one releases a pipeline closed meanwhile. */
     private int strictJobs;
     final int primitive;
@@ -235,6 +249,7 @@ final class MetalPipeline implements BackendRenderPipeline {
         boolean mathAb = MathGroups.AB && MathGroups.isSelected(mathGroup);
         boolean relaxedBase = terrain && !ab && !MathGroups.AB;
         List<StageSource> strictSources = relaxedBase ? new java.util.ArrayList<>() : null;
+        List<StageSource> packList = new java.util.ArrayList<>(2);
         if (MathGroups.AB) {
             MathGroups.record(mathGroup, info.name(), shaderNames);
         }
@@ -250,6 +265,9 @@ final class MetalPipeline implements BackendRenderPipeline {
                 boolean fragment = shader.module().type() != ShaderType.VERTEX;
                 if (relaxedBase) {
                     strictSources.add(new StageSource(msl, label, constant, fragment));
+                }
+                if (msl.source().contains("function_constant(" + io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID + ")")) {
+                    packList.add(new StageSource(msl, label, io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID, fragment));
                 }
                 long function = constant >= 0
                     ? device.compileFunction(msl, label, constant, 1, relaxedBase)
@@ -283,6 +301,10 @@ final class MetalPipeline implements BackendRenderPipeline {
                 throw new IllegalStateException("no vertex shader");
             }
             pipeline = new MetalPipeline(device, info, bindings, vertexFunction, fragmentFunction, fragmentFunctionOff, fragmentFunctionFast, family, waitFamily, relaxedBase, strictSources, vertexFunctionFast, mathGroup.ordinal());
+            if (packList.size() == 2 && packList.get(0).fragment() != packList.get(1).fragment() && packEligible(info)
+                && !ab && !mathAb && fragmentFunctionOff == 0L && fragmentFunctionFast == 0L && !io.github.imcinq.puremetal.bench.Bench.abRequested()) {
+                pipeline.packSources = packList;
+            }
             if (relaxedBase) {
                 LOGGER.info("Pure Metal: relaxed terrain math (vertex and fragment) compiled for {}", info.name());
                 // If the family has to switch to strict math (now or later) this pipeline builds its strict variant in the background first.
@@ -313,6 +335,95 @@ final class MetalPipeline implements BackendRenderPipeline {
                 device.releaseFunction(vertexFunctionFast);
             }
             return null;
+        }
+    }
+
+    /** The pack variant only makes sense for a single plain RGBA8 color target without blending that writes every channel (alpha is the carrier). */
+    private static boolean packEligible(final CreateInfo info) {
+        List<@Nullable ColorTargetState> colors = info.colorTargetStates();
+        if (colors.size() != 1 || colors.get(0) == null) {
+            return false;
+        }
+        ColorTargetState color = colors.get(0);
+        return color.blendFunction().isEmpty() && color.writeMask() == ColorTargetState.WRITE_ALL && color.format() == com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM;
+    }
+
+    /** True when this pipeline has a light packing variant (its draws in the opaque window may ask {@link #packState}). */
+    boolean packable() {
+        return this.packSources != null;
+    }
+
+    /**
+     * The state of the light packing variant for a pass with this depth format, or 0 when it is not (yet) available: the caller then draws the plain
+     * state, so no draw is ever skipped or stalled. The first call per format queues the build on a worker (functions with PM_LIGHT_PACK set, then the
+     * state); later calls return it once published. Never available for a pipeline whose family drew or turned strict (the strict fallback has no pack
+     * variant) or that is closed. Render thread only.
+     */
+    long packState(final int depthFormat, final boolean hdrColor) {
+        if (this.packSources == null || this.closed || (this.waitFamily != null && !this.waitFamily.strict()) || (this.terrain && this.family.strict())) {
+            return 0L;
+        }
+        int key = hdrColor ? depthFormat + HDR_KEY : depthFormat;
+        int slot = key + 1;
+        long state = this.packStates.get(slot);
+        if (state > 0L) {
+            return state;
+        }
+        if (state == 0L && !this.packStateQueued[slot]) {
+            this.packStateQueued[slot] = true;
+            STRICT_WORKERS.execute(() -> this.buildPackState(key));
+        }
+        return 0L;
+    }
+
+    /** Worker thread: compiles the pack functions once, then builds the state for one state key and publishes it. */
+    private void buildPackState(final int key) {
+        if (!this.beginStrictJob()) {
+            return;
+        }
+        try {
+            int slot = key + 1;
+            if (!this.ensurePackFunctions()) {
+                this.packStates.set(slot, STATE_FAILED);
+                return;
+            }
+            long state = this.createState(key, this.vertexFunctionPack, this.fragmentFunctionPack);
+            this.packStates.set(slot, state == 0L ? STATE_FAILED : state);
+            if (state != 0L) {
+                LOGGER.info("Pure Metal: light packing variant ready for {} (state key {})", this.name, key);
+            }
+        } catch (RuntimeException e) {
+            this.packStates.set(key + 1, STATE_FAILED);
+            LOGGER.error("Pure Metal couldn't build the light packing variant for {}; it draws without light data: {}", this.name, Redact.home(e.getMessage()));
+        } finally {
+            this.endStrictJob();
+        }
+    }
+
+    private boolean ensurePackFunctions() {
+        synchronized (this.packLock) {
+            if (this.packFunctionsFailed) {
+                return false;
+            }
+            if (this.vertexFunctionPack != 0L && this.fragmentFunctionPack != 0L) {
+                return true;
+            }
+            List<StageSource> sources = this.packSources;
+            try {
+                for (StageSource stage : sources) {
+                    long function = this.device.compileFunction(stage.msl(), stage.label(), stage.constant(), 1, this.relaxedBase);
+                    if (stage.fragment()) {
+                        this.fragmentFunctionPack = function;
+                    } else {
+                        this.vertexFunctionPack = function;
+                    }
+                }
+                return this.vertexFunctionPack != 0L && this.fragmentFunctionPack != 0L;
+            } catch (RuntimeException e) {
+                this.packFunctionsFailed = true;
+                LOGGER.error("Pure Metal couldn't compile the light packing functions for {}: {}", this.name, Redact.home(e.getMessage()));
+                return false;
+            }
         }
     }
 
@@ -636,5 +747,15 @@ final class MetalPipeline implements BackendRenderPipeline {
         this.device.releaseFunction(this.vertexFunctionFast);
         this.device.releaseFunction(this.vertexFunctionStrict);
         this.device.releaseFunction(this.fragmentFunctionStrict);
+        for (int i = 0; i < this.packStates.length(); i++) {
+            long state = this.packStates.get(i);
+            if (state != 0L && state != STATE_FAILED) {
+                MetalNative.release(state);
+            }
+        }
+        synchronized (this.packLock) {
+            this.device.releaseFunction(this.vertexFunctionPack);
+            this.device.releaseFunction(this.fragmentFunctionPack);
+        }
     }
 }

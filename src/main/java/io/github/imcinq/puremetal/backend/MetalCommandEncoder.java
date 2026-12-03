@@ -307,7 +307,8 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
             }
             // Only the Shaders HDR world target's texture (by identity, not format: Minecraft's own OIT targets are RGBA16F too) draws through RGBA16F variants of 8-bit pipelines.
             boolean colorHdr = n > 0 && colors.get(0) != null && io.github.imcinq.puremetal.visual.WorldHdr.isHdrTexture(((MetalTextureView)colors.get(0).textureView()).texture());
-            this.currentRenderPass = new MetalRenderPass(this, area, width, height, depthFormat, colorHdr, segmentTargets);
+            this.currentRenderPass = new MetalRenderPass(this, area, width, height, depthFormat, colorHdr, segmentTargets,
+                n > 0 && colors.get(0) != null ? ((MetalTextureView)colors.get(0).textureView()).texture() : null);
             Debug.passes++;
         }
         return this.currentRenderPass;

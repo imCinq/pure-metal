@@ -45,6 +45,8 @@ final class MetalRenderPass implements RenderPassBackend {
     private final int depthFormat;
     /** The first color attachment is RGBA16F (the Shaders HDR world target): pipelines draw through their RGBA16F state variant. */
     private final boolean colorHdr;
+    /** The first color attachment's texture (null without color): only the world color texture takes the Shaders light packing variants, see {@link #applyPipeline}. */
+    private final @Nullable Object colorTexture;
     private @Nullable MetalPipeline pipeline;
     private final List<@Nullable Object> uniforms = new ArrayList<>();
     private boolean bindingsDirty;
@@ -91,9 +93,10 @@ final class MetalRenderPass implements RenderPassBackend {
 
     MetalRenderPass(
         final MetalCommandEncoder encoder, final RenderPass.RenderArea renderArea, final int width, final int height, final int depthFormat,
-        final boolean colorHdr, final @Nullable SegmentTargets segmentTargets
+        final boolean colorHdr, final @Nullable SegmentTargets segmentTargets, final @Nullable Object colorTexture
     ) {
         this.segmentTargets = segmentTargets;
+        this.colorTexture = colorTexture;
         this.vertexBuffers = segmentTargets == null ? null : new MetalBuffer[MAX_VERTEX_SLOTS];
         this.vertexOffsets = segmentTargets == null ? null : new long[MAX_VERTEX_SLOTS];
         this.groupLabels = segmentTargets == null || !encoder.device().debugLabels() ? null : new ArrayList<>();
@@ -314,7 +317,18 @@ final class MetalRenderPass implements RenderPassBackend {
      * is the one that was set before the segment, so its uniform values (and the push-constant region the probe reads) are kept.
      */
     private void applyPipeline(final MetalPipeline metalPipeline, final boolean replay) {
-        long state = metalPipeline.state(this.depthFormat, this.colorHdr);
+        long state = 0L;
+        // Shaders P0: in the opaque window of the world pass, terrain pipelines draw through their light packing variant once it is built
+        // (until then, and always with Shaders off, the plain state: nothing is skipped or stalled). Off: one boolean read per pipeline change.
+        if (metalPipeline.packable() && this.colorTexture != null && io.github.imcinq.puremetal.visual.ShaderPasses.packTarget(this.colorTexture)) {
+            state = metalPipeline.packState(this.depthFormat, this.colorHdr);
+            if (state != 0L) {
+                io.github.imcinq.puremetal.visual.ShaderPasses.notePackedPipeline();
+            }
+        }
+        if (state == 0L) {
+            state = metalPipeline.state(this.depthFormat, this.colorHdr);
+        }
         if (state == 0L) {
             // Logged once by the pipeline; skip its draws rather than crash.
             this.pipeline = null;
