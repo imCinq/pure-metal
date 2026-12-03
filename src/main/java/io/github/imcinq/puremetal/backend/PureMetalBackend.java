@@ -89,7 +89,7 @@ public final class PureMetalBackend implements GpuBackend {
         if (conflict != null) {
             if (conflict.endsWith("(distanthorizons)")) {
                 return "Distant Horizons is installed but Pure Metal's support for it is off or can't be used (see the log). "
-                    + "To use Metal, remove DH, or use an official DH build (tested on 3.3.4) on Fabric without Iris, with its rendering engine on AUTO and without -D" + DistantHorizonsExperiment.PROPERTY + "=false";
+                    + "To use Metal, remove DH, or use a DH build that keeps what Pure Metal relies on (tested on 3.3.4), without Iris, with its rendering engine on AUTO or BLAZE_3D and without -D" + DistantHorizonsExperiment.PROPERTY + "=false";
             }
             return conflict + " is installed and draws with OpenGL directly (add -Dpuremetal.ignoreIncompatibleMods=true to try anyway)";
         }

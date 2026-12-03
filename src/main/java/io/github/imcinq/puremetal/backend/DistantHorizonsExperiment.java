@@ -116,7 +116,7 @@ public final class DistantHorizonsExperiment {
             }
             LOGGER.info("Pure Metal: Distant Horizons path is on (DH 3.3.4 is the tested version). If Metal is selected, DH sees the Vulkan API label while rendering through Metal.");
             return Status.ACTIVE;
-        } catch (Exception error) {
+        } catch (Exception | LinkageError error) {
             LOGGER.warn("Pure Metal: DH preflight failed; using the normal backend fallback ({})", error.getClass().getSimpleName());
             return Status.ERROR;
         }

@@ -10,7 +10,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 /** DH 3.3.4 has no Metal/unknown enum; use its non-OpenGL branch only on our Metal device. */
 @Mixin(targets = "com.seibel.distanthorizons.common.wrappers.minecraft.MinecraftRenderWrapper", remap = false)
 abstract class DistantHorizonsApiMixin {
-    @Inject(method = "getMcRenderingApi", at = @At("HEAD"), cancellable = true, remap = false)
+    @Inject(method = "getMcRenderingApi()Lcom/seibel/distanthorizons/api/enums/config/EDhApiRenderingApi;", at = @At("HEAD"), cancellable = true, remap = false)
     private void puremetal$dhMetalApi(CallbackInfoReturnable<Object> result) {
         if (!"Metal".equals(RenderSystem.getDevice().getDeviceInfo().backendName())) return;
         result.setReturnValue(DistantHorizonsExperiment.nonGlApi());

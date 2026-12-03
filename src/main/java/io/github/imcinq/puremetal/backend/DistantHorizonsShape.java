@@ -3,10 +3,14 @@ package io.github.imcinq.puremetal.backend;
 import java.nio.charset.StandardCharsets;
 import java.util.function.Function;
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
+import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
@@ -17,7 +21,9 @@ import org.objectweb.asm.tree.MethodNode;
  *   1. the hook target exists: MinecraftRenderWrapper.getMcRenderingApi() returning EDhApiRenderingApi, and EDhApiRenderingApi.VULKAN;
  *   2. DH reads the backend name nowhere else, so the label Pure Metal returns is the only thing DH learns about the backend;
  *   3. DH consults that label (some code outside the wrapper calls getMcRenderingApi), so it decides DH's renderer;
- *   4. DH references no Vulkan-backend internals (classes or reflective names), which do not exist behind the Metal device.
+ *   4. DH references no Vulkan-backend internals (classes or reflective names), which do not exist behind the Metal device;
+ *   5. DH's AUTO rendering engine resolves to Blaze3D (VersionConstants.getDefaultRenderingEngine() names BLAZE_3D, not OPEN_GL),
+ *      so AUTO never picks DH's raw OpenGL engine.
  * Any doubt is a refusal (the game keeps its normal backend). ASM only, so it is testable offline (tools/TestDistantHorizonsShape.java).
  */
 public final class DistantHorizonsShape {
@@ -25,6 +31,9 @@ public final class DistantHorizonsShape {
     static final String API = "com/seibel/distanthorizons/api/enums/config/EDhApiRenderingApi";
     static final String GET_API = "getMcRenderingApi";
     static final String GET_API_DESC = "()L" + API + ";";
+    static final String VERSION_CONSTANTS = "com/seibel/distanthorizons/common/wrappers/VersionConstants";
+    static final String ENGINE = "com/seibel/distanthorizons/api/enums/config/EDhApiRenderingEngine";
+    static final String DEFAULT_ENGINE = "getDefaultRenderingEngine";
     /** Vulkan-backend internals, as class names and as reflective (dotted) names. */
     private static final String[] VULKAN = {
         "com/mojang/renderpearl/backend/vulkan", "com.mojang.renderpearl.backend.vulkan",
@@ -49,6 +58,8 @@ public final class DistantHorizonsShape {
             if (wrapperBytes == null || apiBytes == null) return "MinecraftRenderWrapper or EDhApiRenderingApi is missing";
             if (!hookTarget(parse(wrapperBytes))) return "getMcRenderingApi() changed";
             if (!vulkanConstant(parse(apiBytes))) return "EDhApiRenderingApi.VULKAN changed";
+            byte[] versionBytes = read.apply(VERSION_CONSTANTS + ".class");
+            if (versionBytes == null || !autoIsBlaze(parse(versionBytes))) return "DH's AUTO rendering engine may not be Blaze3D";
             int scanned = 0;
             boolean consulted = false;
             for (String entry : classes) {
@@ -59,18 +70,15 @@ public final class DistantHorizonsShape {
                 // Names are searched in the raw constant pool, so every class must at least be a class file.
                 if (bytes.length < 10 || (bytes[0] & 0xff) != 0xCA || (bytes[1] & 0xff) != 0xFE || (bytes[2] & 0xff) != 0xBA || (bytes[3] & 0xff) != 0xBE) return "not a class file: " + entry;
                 for (int i = 0; i < VULKAN.length; i++) if (contains(bytes, VULKAN_BYTES[i])) return entry + " references Vulkan-backend internals (" + VULKAN[i] + ")";
-                boolean backend = contains(bytes, BACKEND_NAME), api = contains(bytes, GET_API_BYTES);
-                if (!backend && !api) continue;
-                // Outside the wrapper, any mention of the backend name (a call or a reflective string) is refused.
-                if (backend && !entry.equals(WRAPPER + ".class")) return entry + " reads the GPU backend name";
+                if (!contains(bytes, BACKEND_NAME) && !contains(bytes, GET_API_BYTES)) continue;
                 ClassNode node = parse(bytes);
                 for (MethodNode m : node.methods) {
                     if (m.instructions == null) continue;
+                    boolean hook = WRAPPER.equals(node.name) && GET_API.equals(m.name) && GET_API_DESC.equals(m.desc);
                     for (AbstractInsnNode insn : m.instructions) {
-                        if (!(insn instanceof MethodInsnNode call)) continue;
-                        if ("backendName".equals(call.name) && !(WRAPPER.equals(node.name) && GET_API.equals(m.name) && GET_API_DESC.equals(m.desc)))
-                            return node.name + "." + m.name + " reads the GPU backend name";
-                        if (GET_API.equals(call.name) && GET_API_DESC.equals(call.desc) && !WRAPPER.equals(node.name)) consulted = true;
+                        // The backend name may be read only inside the hooked method: as a call, a method reference or a reflective name.
+                        if (!hook && readsBackendName(insn)) return node.name + "." + m.name + " reads the GPU backend name";
+                        if (insn instanceof MethodInsnNode call && GET_API.equals(call.name) && GET_API_DESC.equals(call.desc) && !WRAPPER.equals(node.name)) consulted = true;
                     }
                 }
             }
@@ -87,13 +95,43 @@ public final class DistantHorizonsShape {
         return node;
     }
 
-    private static boolean hookTarget(ClassNode wrapper) {
-        for (MethodNode m : wrapper.methods) {
-            if (GET_API.equals(m.name) && GET_API_DESC.equals(m.desc)) {
-                return (m.access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) == 0 && m.instructions != null && m.instructions.size() > 0;
-            }
+    private static boolean readsBackendName(AbstractInsnNode insn) {
+        if (insn instanceof MethodInsnNode call) return "backendName".equals(call.name);
+        if (insn instanceof LdcInsnNode ldc) return "backendName".equals(ldc.cst) || (ldc.cst instanceof Handle h && "backendName".equals(h.getName()));
+        if (insn instanceof InvokeDynamicInsnNode indy) {
+            for (Object arg : indy.bsmArgs) if (arg instanceof Handle h && "backendName".equals(h.getName())) return true;
         }
         return false;
+    }
+
+    /** Exactly one getMcRenderingApi (no overloads, so the mixin's target is unambiguous), a non-static method with code. */
+    private static boolean hookTarget(ClassNode wrapper) {
+        MethodNode found = null;
+        for (MethodNode m : wrapper.methods) {
+            if (!GET_API.equals(m.name)) continue;
+            if (found != null || !GET_API_DESC.equals(m.desc)) return false;
+            found = m;
+        }
+        return found != null && (found.access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) == 0
+            && found.instructions != null && found.instructions.size() > 0;
+    }
+
+    /** getDefaultRenderingEngine() exists, names BLAZE_3D and never OPEN_GL (AUTO resolves through it). */
+    private static boolean autoIsBlaze(ClassNode constants) {
+        boolean blaze = false, found = false;
+        for (MethodNode m : constants.methods) {
+            if (!DEFAULT_ENGINE.equals(m.name) || !("()L" + ENGINE + ";").equals(m.desc) || m.instructions == null) continue;
+            found = true;
+            for (AbstractInsnNode insn : m.instructions) {
+                if (insn instanceof FieldInsnNode f && ENGINE.equals(f.owner)) {
+                    if (!"BLAZE_3D".equals(f.name)) return false;
+                    blaze = true;
+                } else if (insn instanceof MethodInsnNode || insn instanceof InvokeDynamicInsnNode) {
+                    return false;
+                }
+            }
+        }
+        return found && blaze;
     }
 
     private static boolean vulkanConstant(ClassNode api) {

@@ -8,6 +8,7 @@ import java.util.function.UnaryOperator;
 import java.util.zip.ZipFile;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.*;
 
@@ -85,6 +86,15 @@ public final class TestDistantHorizonsShape {
         return w.toByteArray();
     }
 
+    static byte[] fieldProbe() {
+        ClassNode c = new ClassNode();
+        c.version = Opcodes.V21; c.access = Opcodes.ACC_PUBLIC; c.name = "com/seibel/distanthorizons/Field"; c.superName = "java/lang/Object";
+        c.fields.add(new FieldNode(Opcodes.ACC_PUBLIC, "backendName", "Ljava/lang/String;", null, null));
+        ClassWriter w = new ClassWriter(0);
+        c.accept(w);
+        return w.toByteArray();
+    }
+
     public static void main(String[] args) throws Exception {
         for (int j = 0; j < args.length; j++) {
             Jar jar = load(args[j]);
@@ -140,6 +150,38 @@ public final class TestDistantHorizonsShape {
                 System.out.println((ok ? "PASS " : "FAIL ") + "unreadable class -> " + (r == null ? "accepted" : "refused: " + r));
             }
             expect("corrupt class bytes", false, jar.plus("com/seibel/distanthorizons/Bad.class", new byte[] {(byte) 0xCA, (byte) 0xFE, 0, 0}));
+            // Review fixes: overloads, AUTO engine, method references and reflective names inside the wrapper.
+            String vc = "com/seibel/distanthorizons/common/wrappers/VersionConstants.class";
+            String engine = "com/seibel/distanthorizons/api/enums/config/EDhApiRenderingEngine";
+            expect("getMcRenderingApi overload added", false, jar.with(WRAPPER, c -> {
+                MethodNode m = new MethodNode(Opcodes.ACC_PUBLIC, "getMcRenderingApi", "(Z)V", null, null);
+                m.instructions.add(new InsnNode(Opcodes.RETURN)); m.maxStack = 0; m.maxLocals = 2;
+                c.methods.add(0, m); return c;}));
+            expect("AUTO engine defaults to OpenGL", false, jar.with(vc, c -> {
+                for (AbstractInsnNode i : method(c, "getDefaultRenderingEngine").instructions) if (i instanceof FieldInsnNode f && f.owner.equals(engine)) f.name = "OPEN_GL";
+                return c;}));
+            expect("AUTO engine decided at runtime", false, jar.with(vc, c -> {
+                MethodNode m = method(c, "getDefaultRenderingEngine");
+                m.instructions.insert(new InsnNode(Opcodes.POP2));
+                m.instructions.insert(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/System", "nanoTime", "()J"));
+                m.maxStack = 4; return c;}));
+            expect("VersionConstants missing", false, jar.with(vc, c -> null));
+            expect("backend name via method reference in the wrapper", false, jar.with(WRAPPER, c -> {
+                MethodNode m = new MethodNode(Opcodes.ACC_PUBLIC, "nameRef", "()V", null, null);
+                Handle bsm = new Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/LambdaMetafactory", "metafactory",
+                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;", false);
+                m.instructions.add(new InvokeDynamicInsnNode("get", "()Ljava/util/function/Function;", bsm,
+                    org.objectweb.asm.Type.getType("(Ljava/lang/Object;)Ljava/lang/Object;"),
+                    new Handle(Opcodes.H_INVOKEINTERFACE, dev, "backendName", "()Ljava/lang/String;", true),
+                    org.objectweb.asm.Type.getType("(L" + dev + ";)Ljava/lang/String;")));
+                m.instructions.add(new InsnNode(Opcodes.POP)); m.instructions.add(new InsnNode(Opcodes.RETURN));
+                m.maxStack = 1; m.maxLocals = 1; c.methods.add(m); return c;}));
+            expect("backend name named reflectively in the wrapper", false, jar.with(WRAPPER, c -> {
+                MethodNode m = new MethodNode(Opcodes.ACC_PUBLIC, "nameLdc", "()V", null, null);
+                m.instructions.add(new LdcInsnNode("backendName")); m.instructions.add(new InsnNode(Opcodes.POP)); m.instructions.add(new InsnNode(Opcodes.RETURN));
+                m.maxStack = 1; m.maxLocals = 1; c.methods.add(m); return c;}));
+            expect("log text mentioning backendName", true, jar.plus("com/seibel/distanthorizons/Log.class", probe("com/seibel/distanthorizons/Log", null, null, null, "backendName changed to Vk")));
+            expect("field named backendName", true, jar.plus("com/seibel/distanthorizons/Field.class", fieldProbe()));
             // Unrelated changes stay accepted (what a normal DH update looks like).
             expect("unrelated class added", true, jar.plus("com/seibel/distanthorizons/Extra.class", probe("com/seibel/distanthorizons/Extra", "java/lang/Object", "hashCode", "()I", null)));
             expect("unrelated OpenGL use added", true, jar.plus("com/seibel/distanthorizons/Gl.class", probe("com/seibel/distanthorizons/Gl", "org/lwjgl/opengl/GL11C", "glFlush", "()V", null)));
