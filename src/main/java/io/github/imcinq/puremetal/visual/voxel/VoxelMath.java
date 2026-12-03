@@ -118,6 +118,18 @@ public final class VoxelMath {
         return y >= 0 && y < HEIGHT_Y ? y : -1;
     }
 
+    /**
+     * True when {@code count} payloads of {@code len} bytes, each starting on an {@code align} boundary, fit in a slot of {@code slotBytes} whose
+     * first {@code used} bytes are taken (the last payload is not padded, but every earlier one is).
+     */
+    public static boolean stagingFits(final int used, final int slotBytes, final int align, final int len, final int count) {
+        if (len <= 0 || count <= 0 || used < 0) {
+            return false;
+        }
+        long step = ((long)len + align - 1) & -(long)align;
+        return (long)used + step * (count - 1) + len <= slotBytes;
+    }
+
     /** Section index (0..23) inside the volume of a world section Y (blockY >> 4), or -1 when it is outside. */
     public static int sectionIndex(final int sectionY, final int volumeMinY) {
         int s = sectionY - (volumeMinY >> 4);

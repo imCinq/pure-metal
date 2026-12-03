@@ -57,8 +57,16 @@ public final class TestVoxelVolume {
         check("bottom slab is 6 (4 eighths)", id(bottom) == 6);
         check("top slab is 11", id(top) == 11);
         check("double slab is 1", id(dbl) == 1);
+        check("staging preflight counts alignment (12800 free, 3 sections of 4104 do not fit; 2 do; one column fits)",
+            !VoxelMath.stagingFits(262144 - 12800, 262144, 256, 4104, 3) && VoxelMath.stagingFits(262144 - 12800, 262144, 256, 4104, 2)
+            && VoxelMath.stagingFits(0, 2 * 1024 * 1024, 256, 98304 + 192, 1) && !VoxelMath.stagingFits(0, 4096, 256, 4104, 1) && !VoxelMath.stagingFits(0, 1000, 256, 0, 1));
         check("carpet rounds up to 3", id(Blocks.MOSS_CARPET.defaultBlockState()) == 3);
-        check("snow layer 1 is 3 or 4", id(Blocks.SNOW.defaultBlockState()) >= 3 && id(Blocks.SNOW.defaultBlockState()) <= 4);
+        boolean snowOk = true;
+        for (int layers = 1; layers <= 8; layers++) {
+            int v = id(Blocks.SNOW.defaultBlockState().setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, layers));
+            snowOk &= v == (layers == 8 ? 1 : 2 + layers);
+        }
+        check("snow layers 1..8 follow the outline height (2 layers = 2/16 -> id 3, 8 layers = full block)", snowOk);
         check("farmland and dirt path are 9 or 10", id(Blocks.FARMLAND.defaultBlockState()) >= 9 && id(Blocks.DIRT_PATH.defaultBlockState()) >= 9);
         boolean stairsOk = true;
         int stairStates = 0;

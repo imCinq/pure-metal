@@ -7140,8 +7140,13 @@ PM_EXPORT int pm_copy_buffer_to_texture3d_batch(PMDevice *d, void *src, const PM
             if (c->w == 0 || c->h == 0 || c->d == 0) return 0;
             if ((uint64_t)c->x + c->w > t.width || (uint64_t)c->y + c->h > t.height || (uint64_t)c->z + c->d > t.depth) return 0;
             if (c->srcOffset % bpp || c->bytesPerRow < c->w * bpp || c->bytesPerImage < (uint64_t)c->bytesPerRow * c->h) return 0;
-            uint64_t end = c->srcOffset + (uint64_t)(c->d - 1) * c->bytesPerImage + (uint64_t)(c->h - 1) * c->bytesPerRow + c->w * bpp;
-            if (end > (uint64_t)buffer.length) return 0;
+            // Overflow-safe source range: a negative Java offset arrives as a huge unsigned value and must not wrap into range.
+            uint64_t len = (uint64_t)buffer.length, imgs, rows, span, end;
+            if (c->srcOffset > len) return 0;
+            if (__builtin_mul_overflow((uint64_t)(c->d - 1), (uint64_t)c->bytesPerImage, &imgs)) return 0;
+            if (__builtin_mul_overflow((uint64_t)(c->h - 1), (uint64_t)c->bytesPerRow, &rows)) return 0;
+            if (__builtin_add_overflow(imgs, rows, &span) || __builtin_add_overflow(span, (uint64_t)c->w * bpp, &span)) return 0;
+            if (__builtin_add_overflow(c->srcOffset, span, &end) || end > len) return 0;
         }
         id<MTLBlitCommandEncoder> blit = blit_encoder(d, 1);
         if (!blit) return 0;

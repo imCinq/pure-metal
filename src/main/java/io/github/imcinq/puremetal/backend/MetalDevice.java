@@ -787,6 +787,12 @@ final class MetalDevice implements GpuDeviceBackend {
         }
         if (interrupted) Thread.currentThread().interrupt();
         current = null;
+        try {
+            // The voxel volume owns native textures and a worker thread; free them with the device (no join: the worker is a daemon and is interrupted).
+            io.github.imcinq.puremetal.visual.voxel.VoxelFeed.shutdown();
+        } catch (RuntimeException | LinkageError error) {
+            LOGGER.warn("Pure Metal: voxel volume cleanup failed at shutdown", error);
+        }
         if (!compilationsDrained) {
             // A compilation thread may still be inside native device calls; leak the device rather than free under it.
             LOGGER.error("Pure Metal: background shader compilation did not finish at shutdown; the Metal device is left alive");

@@ -53,14 +53,16 @@ public final class ShaderPasses {
      */
     private static final int VOXEL_DEBUG_MODE = "voxels".equals(System.getProperty("puremetal.shadersDebug")) ? VoxelDebug.MODE_VOXELS
         : "voxeldiff".equals(System.getProperty("puremetal.shadersDebug")) ? VoxelDebug.MODE_DIFF : 0;
-    // The camera of the level draw (captureCamera): position and view rotation, for the voxel debug view.
-    private static final float[] VIEW_ROTATION = new float[16];
-    private static double cameraX;
-    private static double cameraY;
-    private static double cameraZ;
-    private static boolean haveCamera;
-    private static final byte[] BOX_TABLE = VoxelShapes.boxTable();
-    private static final int[] DEBUG_WINDOW = new int[11];
+    /** The voxel debug data (camera, window, box table): a holder class, so nothing is allocated unless the debug view is asked for at Medium or High. */
+    private static final class VoxelDebugData {
+        static final float[] VIEW_ROTATION = new float[16];
+        static final byte[] BOX_TABLE = VoxelShapes.boxTable();
+        static final int[] WINDOW = new int[11];
+        static double cameraX;
+        static double cameraY;
+        static double cameraZ;
+        static boolean haveCamera;
+    }
     /** The packing window (render thread only): open between the head of executeSolid and the P1 hook, for passes that draw into {@link #packWorldColor}. */
     private static boolean packOpen;
     /** A light pass ran since the last release (its private light texture may exist). */
@@ -105,8 +107,11 @@ public final class ShaderPasses {
             return;
         }
         lightAllocated = true;
-        long passSize = pass instanceof FrontendRenderPassAccessor sized ? MetalShaders.passSize(sized.puremetal$backend()) : 0L;
-        boolean voxelDebug = passSize != 0L && prepareVoxelDebug((int)(passSize >>> 32), (int)(passSize & 0xFFFFFFFFL));
+        boolean voxelDebug = false;
+        if (voxelDebugWanted()) {
+            long passSize = pass instanceof FrontendRenderPassAccessor sized ? MetalShaders.passSize(sized.puremetal$backend()) : 0L;
+            voxelDebug = passSize != 0L && prepareVoxelDebug((int)(passSize >>> 32), (int)(passSize & 0xFFFFFFFFL));
+        }
         boolean done = pass instanceof FrontendRenderPassAccessor accessor && MetalShaders.segmentLight(accessor.puremetal$backend(), lightFlags(), voxelDebug);
         if (done && !loggedSegment) {
             loggedSegment = true;
@@ -136,7 +141,7 @@ public final class ShaderPasses {
             return;
         }
         lightAllocated = true;
-        boolean voxelDebug = prepareVoxelDebug(depth.getWidth(0), depth.getHeight(0));
+        boolean voxelDebug = voxelDebugWanted() && prepareVoxelDebug(depth.getWidth(0), depth.getHeight(0));
         long size = MetalShaders.standaloneLight(color, depth, lightFlags(), voxelDebug);
         if (size != 0 && !loggedSegmentOit) {
             loggedSegmentOit = true;
@@ -201,8 +206,13 @@ public final class ShaderPasses {
         }
     }
 
+    /** The voxel debug view is requested (-Dpuremetal.shadersDebug) and the voxel volume is on (Medium or High): flag checks only. */
+    private static boolean voxelDebugWanted() {
+        return VOXEL_DEBUG_MODE != 0 && VoxelFeed.wanted();
+    }
+
     private static boolean forceLightPass() {
-        return SEGMENT_TEST || DEBUG_LIGHT || VOXEL_DEBUG_MODE != 0;
+        return SEGMENT_TEST || DEBUG_LIGHT || voxelDebugWanted();
     }
 
     /**
@@ -210,24 +220,24 @@ public final class ShaderPasses {
      * level projection is captured. Read-only; Shaders Off never gets here.
      */
     public static void captureCamera(final CameraRenderState camera) {
-        if (VOXEL_DEBUG_MODE == 0) {
+        if (!voxelDebugWanted()) {
             return;
         }
-        camera.viewRotationMatrix.get(VIEW_ROTATION);
-        cameraX = camera.pos.x;
-        cameraY = camera.pos.y;
-        cameraZ = camera.pos.z;
-        haveCamera = true;
+        camera.viewRotationMatrix.get(VoxelDebugData.VIEW_ROTATION);
+        VoxelDebugData.cameraX = camera.pos.x;
+        VoxelDebugData.cameraY = camera.pos.y;
+        VoxelDebugData.cameraZ = camera.pos.z;
+        VoxelDebugData.haveCamera = true;
     }
 
     /** Fills the voxel debug block for a pass of the given size; true when the debug march should run after the light pass. */
     private static boolean prepareVoxelDebug(final int width, final int height) {
-        if (VOXEL_DEBUG_MODE == 0 || !haveCamera || levelProjectionFrame == 0 || !VoxelFeed.debugReady() || !VoxelFeed.debugWindow(DEBUG_WINDOW)) {
+        if (!voxelDebugWanted() || !VoxelDebugData.haveCamera || levelProjectionFrame == 0 || !VoxelFeed.debugReady() || !VoxelFeed.debugWindow(VoxelDebugData.WINDOW)) {
             return false;
         }
         java.nio.ByteBuffer params = MetalVoxels.debugParams();
         return params != null
-            && VoxelDebug.fill(params, LEVEL_PROJECTION, VIEW_ROTATION, cameraX, cameraY, cameraZ, width, height, VOXEL_DEBUG_MODE, DEBUG_WINDOW, BOX_TABLE);
+            && VoxelDebug.fill(params, LEVEL_PROJECTION, VoxelDebugData.VIEW_ROTATION, VoxelDebugData.cameraX, VoxelDebugData.cameraY, VoxelDebugData.cameraZ, width, height, VOXEL_DEBUG_MODE, VoxelDebugData.WINDOW, VoxelDebugData.BOX_TABLE);
     }
 
     private static int lightFlags() {

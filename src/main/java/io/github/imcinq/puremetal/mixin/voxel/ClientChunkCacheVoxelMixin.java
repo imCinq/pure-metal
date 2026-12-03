@@ -33,4 +33,12 @@ public abstract class ClientChunkCacheVoxelMixin {
             VoxelFeed.onChunkDropped(pos);
         }
     }
+
+    /** updateViewRadius builds a new storage and keeps only the chunks still in range, without calling drop for the others. */
+    @Inject(method = "updateViewRadius", at = @At("RETURN"), require = 0)
+    private void puremetal$voxelViewRadius(final int radius, final CallbackInfo ci) {
+        if (VoxelFeed.running()) {
+            VoxelFeed.onViewRadiusChanged();
+        }
+    }
 }

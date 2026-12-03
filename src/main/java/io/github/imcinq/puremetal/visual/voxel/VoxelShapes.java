@@ -192,12 +192,10 @@ public final class VoxelShapes {
         if ((block instanceof TransparentBlock && !(block instanceof TintedGlassBlock)) || block == Blocks.GLASS_PANE || block instanceof StainedGlassPaneBlock) {
             return EMPTY;
         }
-        VoxelShape shape = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+        // Snow: the collision shape is one layer lower than what is drawn (layers - 1), so the outline gives the real height (2 layers trace as 2, 8 as a block).
+        VoxelShape shape = block instanceof SnowLayerBlock ? state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO) : state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
         if (shape.isEmpty()) {
-            if (!(block instanceof SnowLayerBlock)) {
-                return EMPTY;
-            }
-            shape = state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+            return EMPTY;
         }
         return classifyShape(shape.toAabbs(), state.canOcclude() || !state.propagatesSkylightDown());
     }

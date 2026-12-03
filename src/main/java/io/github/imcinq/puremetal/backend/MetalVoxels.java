@@ -1,5 +1,6 @@
 package io.github.imcinq.puremetal.backend;
 
+import io.github.imcinq.puremetal.visual.voxel.VoxelMath;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -127,7 +128,12 @@ public final class MetalVoxels {
 
     /** Frees everything; the GPU may still read the textures this frame (native release is deferred past in-flight frames). Safe to call twice. */
     public static void release() {
-        flushAll();
+        // Pending copies target textures that are about to be freed: drop them instead of encoding them.
+        for (int t = 0; t < 3; t++) {
+            for (int s = 0; s < 2; s++) {
+                pendingCount[t][s] = 0;
+            }
+        }
         long[] handles = {volume, coarse, height, zeroBuffer};
         volume = coarse = height = zeroBuffer = 0L;
         for (long h : handles) {
@@ -190,6 +196,21 @@ public final class MetalVoxels {
         return open < 0 ? 0 : Math.max(0, SLOT_BYTES - used);
     }
 
+    /** True when {@code count} payloads of {@code len} bytes each, staged one after another (each start aligned), fit in the open slot. */
+    public static boolean stagingFits(final int len, final int count) {
+        if (open < 0 || len <= 0 || count <= 0) {
+            return false;
+        }
+        return VoxelMath.stagingFits(used, SLOT_BYTES, ALIGN, len, count);
+    }
+
+    /** Gives back the staged bytes from {@code offset} on (the offset returned by the last stage calls; nothing referenced them yet). */
+    public static void unstage(final int offset) {
+        if (open >= 0 && offset >= 0 && offset <= used) {
+            used = offset;
+        }
+    }
+
     /** Copies {@code len} bytes into the open slot and returns their offset there, or -1 when they do not fit. */
     public static int stage(final byte[] src, final int srcOffset, final int len) {
         if (open < 0 || len <= 0 || used + len > SLOT_BYTES) {
@@ -227,6 +248,10 @@ public final class MetalVoxels {
         final int target, final boolean zero, final long srcOffset, final int bytesPerRow, final int bytesPerImage,
         final int x, final int y, final int z, final int w, final int h, final int d, final int keyLo, final int keyHi
     ) {
+        if (!zero && srcOffset < 0L) {
+            refused++; // an unstaged payload: never reaches Metal
+            return;
+        }
         long[] bits = touched[target];
         boolean conflict = false;
         for (int k = keyLo; k < keyHi && !conflict; k++) {

@@ -162,6 +162,17 @@ static void test_upload(PMDevice *d, uint64_t *seq) {
     assert(pm_copy_buffer_to_texture3d_batch(d, stage, &narrow, 1, vol) == 0);
     PMCopy3D mixed[2] = { fine, beyondX };
     assert(pm_copy_buffer_to_texture3d_batch(d, stage, mixed, 2, vol) == 0); // one bad copy refuses the whole batch
+    // A Java -1 (staging overflow) sign-extends to 2^64 - 1 and must not wrap into range; nor may near-wrap offsets or a source range that ends exactly past the buffer.
+    PMCopy3D neg = copy3d((uint64_t)-1, 16, 256, 0, 0, 0, 16, 16, 16);
+    PMCopy3D nearWrap = copy3d((uint64_t)-4096, 16, 256, 0, 0, 0, 16, 16, 16);
+    PMCopy3D pastEnd = copy3d(VOL_BYTES - 4095, 16, 256, 0, 0, 0, 16, 16, 16);
+    PMCopy3D lastOk = copy3d(VOL_BYTES - 4096, 16, 256, 240, 240, 368, 16, 16, 16);
+    assert(pm_copy_buffer_to_texture3d_batch(d, stage, &neg, 1, vol) == 0);
+    assert(pm_copy_buffer_to_texture3d_batch(d, stage, &nearWrap, 1, vol) == 0);
+    assert(pm_copy_buffer_to_texture3d_batch(d, stage, &pastEnd, 1, vol) == 0);
+    assert(pm_copy_buffer_to_texture3d_batch(d, stage, &lastOk, 1, vol) == 1);
+    PMCopy3D hugeImage = copy3d(0, 16, 0xFFFFFFFFu, 0, 0, 0, 16, 16, 16);
+    assert(pm_copy_buffer_to_texture3d_batch(d, stage, &hugeImage, 1, vol) == 0);
     PMCopy3D odd = copy3d(1, 32, 512, 0, 0, 0, 16, 16, 1);
     assert(pm_copy_buffer_to_texture3d_batch(d, stage, &odd, 1, hgt) == 0);  // odd source offset for R16
     void *tiny = pm_buffer_create(d, 1000);

@@ -54,6 +54,7 @@ public final class VoxelFeed {
 
     /** True while the volume exists; read by the hooks of every chunk and block change, so it is the cheapest possible test. */
     private static volatile boolean active;
+    private static volatile boolean reconcileRequested;
     private static @Nullable State state;
     private static int failedGeneration = -1;
     private static boolean loggedStart;
@@ -101,6 +102,13 @@ public final class VoxelFeed {
         }
         s.window.chunkUnloaded(pos.x(), pos.z());
         s.heights.chunkUnloaded(pos.x(), pos.z());
+    }
+
+    /** The client view distance changed: ClientChunkCache.updateViewRadius discards chunks without calling drop, so reconcile on the next frame. */
+    public static void onViewRadiusChanged() {
+        if (active) {
+            reconcileRequested = true;
+        }
     }
 
     /** A block of a client chunk changed state (place, break, any update that went through LevelChunk.setBlockState). */
@@ -180,6 +188,10 @@ public final class VoxelFeed {
             if (moved >= 32) {
                 s.burst = BURST_FRAMES; // teleport, dimension change, first start
             }
+        }
+        if (reconcileRequested || ++s.frames % RECONCILE_FRAMES == 0) {
+            reconcileRequested = false;
+            s.reconcile(level);
         }
         boolean burst = s.burst > 0;
         if (burst) {
@@ -297,6 +309,7 @@ public final class VoxelFeed {
         }
     }
 
+    private static final int RECONCILE_FRAMES = 30;
     private static final int FULL_OUT = VoxelMath.COLUMN_BYTES + VoxelMath.COLUMN_COARSE_BYTES;
     private static final int SECTION_OUT = VoxelMath.SECTION_BYTES + VoxelMath.SECTION_COARSE_BYTES;
 
@@ -309,6 +322,7 @@ public final class VoxelFeed {
         int centerBlockY;
         int centerBlockZ;
         int burst;
+        int frames;
         final int[] order = new int[VoxelMath.SLOTS];
         final int[] heightOrder = new int[VoxelMath.HEIGHT_SLOTS];
         final AtomicInteger liveEpoch = new AtomicInteger();
@@ -399,6 +413,26 @@ public final class VoxelFeed {
             }
         }
 
+        /**
+         * Drops every slot whose chunk the client no longer has (updateViewRadius and updateViewCenter discard chunks without drop). 256 + 1024
+         * getChunkNow lookups, run every {@link #RECONCILE_FRAMES} frames and on a view radius change.
+         */
+        void reconcile(final ClientLevel lvl) {
+            var source = lvl.getChunkSource();
+            for (int slot = 0; slot < VoxelMath.SLOTS; slot++) {
+                if (this.window.loaded[slot] && source.getChunkNow(this.window.ownerX[slot], this.window.ownerZ[slot]) == null) {
+                    this.window.chunkUnloaded(this.window.ownerX[slot], this.window.ownerZ[slot]);
+                }
+            }
+            for (int slot = 0; slot < VoxelMath.HEIGHT_SLOTS; slot++) {
+                int hx = this.heights.ownerX[slot];
+                int hz = this.heights.ownerZ[slot];
+                if (this.heights.dataNonZero[slot] && !this.heights.zeroPending[slot] && hx != Integer.MIN_VALUE && source.getChunkNow(hx, hz) == null) {
+                    this.heights.chunkUnloaded(hx, hz);
+                }
+            }
+        }
+
         int backlog() {
             int n = this.inFlight + this.finished.size();
             for (int slot = 0; slot < VoxelMath.SLOTS; slot++) {
@@ -436,7 +470,7 @@ public final class VoxelFeed {
                 count++;
             }
             int hcount = 0;
-            for (int i = 0; i < VoxelMath.HEIGHT_SLOTS && hcount < limit; i++) {
+            for (int i = 0; i < VoxelMath.HEIGHT_SLOTS; i++) { // uncapped: tiny copies, and stale heights must never stay visible
                 int slot = this.heightOrder[i];
                 if (!this.heights.zeroPending[slot]) {
                     continue;
@@ -452,6 +486,8 @@ public final class VoxelFeed {
         }
 
         // ---- worker results -> uploads --------------------------------------------------------------------------------------
+
+        private final int[] sectionOffsets = new int[VoxelMath.SECTIONS];
 
         void uploadResults(final long deadline) {
             for (Job j; (j = this.out.poll()) != null; ) {
@@ -485,23 +521,31 @@ public final class VoxelFeed {
             int sx = j.slot & 15;
             int sz = j.slot >> 4;
             if (j.full) {
-                if (MetalVoxels.stagingFree() < FULL_OUT) {
+                if (!MetalVoxels.stagingFits(FULL_OUT, 1)) {
                     return false;
                 }
+                int at = MetalVoxels.stage(j.out, 0, FULL_OUT);
+                if (at < 0) {
+                    return false; // never upload an invalid offset: the job stays queued
+                }
                 if (!this.window.acceptColumn(j.slot, j.epoch, j.rev, j.cx, j.cz)) {
+                    MetalVoxels.unstage(at);
                     return true;
                 }
-                int at = MetalVoxels.stage(j.out, 0, FULL_OUT);
                 MetalVoxels.copy(MetalVoxels.TARGET_VOLUME, false, at, 16, 256, sx * 16, sz * 16, 0, 16, 16, VoxelMath.HEIGHT_Y, j.slot * 24, j.slot * 24 + 24);
                 MetalVoxels.copy(MetalVoxels.TARGET_COARSE, false, at + VoxelMath.COLUMN_BYTES, 2, 4, sx * 2, sz * 2, 0, 2, 2, VoxelMath.COARSE_Y, j.slot * 24, j.slot * 24 + 24);
                 this.uploadsThisSecond++;
                 return true;
             }
-            if (MetalVoxels.stagingFree() < SECTION_OUT * j.sectionCount) {
+            // Stage every accepted section first (all or nothing), then issue the copies.
+            if (!MetalVoxels.stagingFits(SECTION_OUT, j.sectionCount)) {
                 return false;
             }
+            int[] offsets = this.sectionOffsets;
+            int first = -1;
             int offset = 0;
             for (int s = 0; s < VoxelMath.SECTIONS; s++) {
+                offsets[s] = -1;
                 if ((j.sectionMask & (1 << s)) == 0) {
                     continue;
                 }
@@ -511,6 +555,22 @@ public final class VoxelFeed {
                     continue;
                 }
                 int at = MetalVoxels.stage(j.out, base, SECTION_OUT);
+                if (at < 0) {
+                    if (first >= 0) {
+                        MetalVoxels.unstage(first);
+                    }
+                    return false;
+                }
+                if (first < 0) {
+                    first = at;
+                }
+                offsets[s] = at;
+            }
+            for (int s = 0; s < VoxelMath.SECTIONS; s++) {
+                int at = offsets[s];
+                if (at < 0) {
+                    continue;
+                }
                 MetalVoxels.copy(MetalVoxels.TARGET_VOLUME, false, at, 16, 256, sx * 16, sz * 16, s * 16, 16, 16, 16, j.slot * 24 + s, j.slot * 24 + s + 1);
                 MetalVoxels.copy(MetalVoxels.TARGET_COARSE, false, at + VoxelMath.SECTION_BYTES, 2, 4, sx * 2, sz * 2, s * 2, 2, 2, 2, j.slot * 24 + s, j.slot * 24 + s + 1);
                 this.uploadsThisSecond++;
@@ -534,7 +594,7 @@ public final class VoxelFeed {
                 int cz = this.heights.ownerZ[slot];
                 LevelChunk chunk = lvl.getChunkSource().getChunkNow(cx, cz);
                 if (chunk == null) {
-                    this.heights.dirty[slot] = false;
+                    this.heights.chunkUnloaded(cx, cz); // not dirty any more, and zero whatever the slot still shows
                     continue;
                 }
                 boolean any = false;

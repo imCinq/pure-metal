@@ -53,8 +53,9 @@ public final class HeightWindow {
                 this.ownerX[slot] = wx;
                 this.ownerZ[slot] = wz;
                 this.dirty[slot] = probe.loaded(wx, wz);
-                // The old owner's values are wrong for the new one: zero them unless the new values replace them right away.
-                this.zeroPending[slot] = this.dataNonZero[slot] && !this.dirty[slot];
+                // The old owner's values are wrong for the new one: always zero them (a deferred value upload must never leave them visible);
+                // the value upload, when it comes, overwrites the zeros in order.
+                this.zeroPending[slot] = this.dataNonZero[slot];
             }
         }
         return changed;
@@ -72,8 +73,7 @@ public final class HeightWindow {
     public void chunkLoaded(final int cx, final int cz) {
         int slot = this.slotOf(cx, cz);
         if (slot >= 0) {
-            this.dirty[slot] = true;
-            this.zeroPending[slot] = false;
+            this.dirty[slot] = true; // a pending zero (a previous owner's data) stays pending until the values replace it
         }
     }
 
