@@ -541,6 +541,7 @@ typedef struct PMDevice {
     void *shResolveLibrary, *shResolvePipeline, *shResolveDepthPipeline;
     MTLPixelFormat shResolveDepthFormat;
     MTLPixelFormat shResolveFormat, shResolveFailedFormat;
+    int shDeferredResolveFailed;
     int shResolveSkipLogged;
     PMShFrame shFrame;
     uint64_t txScalerGen;   // incremented each time a temporal scaler is created (detects recreations without pointer comparison)
@@ -5989,6 +5990,11 @@ static void flush_backdrop(PMDevice *d) {
             draw_stretch(d, e, PM_OBJ(id<MTLTexture>, srcHandle), (int)dst.width, (int)dst.height, false, sharp, zeroAlpha, resolve, resolveFrame, resolveAmp);
             PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
             [e endEncoding];
+        } else if (resolve) {
+            // A folded shaders resolve stays a soft failure like the own-pass one: this frame's world is lost, the device stays
+            // healthy, and the next pm_shaders_resolve refuses so Java turns the HDR target off.
+            d->shDeferredResolveFailed = 1;
+            NSLog(@"Pure Metal: could not create the encoder for the folded shaders resolve; the HDR world target turns off");
         } else {
             set_error(d, @"could not create the upscale encoder");
         }
@@ -7110,6 +7116,10 @@ PM_EXPORT int pm_shaders_resolve(PMDevice *d, void *srcView, void *dstView, cons
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
         if (!d || !srcView || !dstView) return 0;
+        if (d->shDeferredResolveFailed) {
+            d->shDeferredResolveFailed = 0;
+            return 0;
+        }
         id<MTLTexture> src = PM_OBJ(id<MTLTexture>, srcView);
         id<MTLTexture> dst = PM_OBJ(id<MTLTexture>, dstView);
         if (src.pixelFormat != MTLPixelFormatRGBA16Float || src.sampleCount != 1 || src.textureType != MTLTextureType2D
