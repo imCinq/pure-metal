@@ -12,7 +12,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 abstract class DistantHorizonsApiMixin {
     @Inject(method = "getMcRenderingApi()Lcom/seibel/distanthorizons/api/enums/config/EDhApiRenderingApi;", at = @At("HEAD"), cancellable = true, remap = false)
     private void puremetal$dhMetalApi(CallbackInfoReturnable<Object> result) {
-        if (!"Metal".equals(RenderSystem.getDevice().getDeviceInfo().backendName())) return;
+        // tryGetDevice: before the device exists (or after shutdown) DH keeps its own answer instead of crashing here.
+        var device = RenderSystem.tryGetDevice();
+        if (device == null || !"Metal".equals(device.getDeviceInfo().backendName())) return;
         result.setReturnValue(DistantHorizonsExperiment.nonGlApi());
     }
 }
