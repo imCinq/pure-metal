@@ -14,6 +14,8 @@ Temporal; Off is byte-identical to today with zero cost.
 The approved tooltip promised "textures and colors stay vanilla"; that promise is dropped. New tooltip text is written in
 phase 9 from what actually ships.
 
+Reference: github.com/GaelQuinta/minecraft-metal-shaders is studied for ideas, parameters and documented pitfalls only. None of its code is copied; every shader here is written for Pure Metal.
+
 ## Features
 
 | Feature | Approach (decision) | Where |

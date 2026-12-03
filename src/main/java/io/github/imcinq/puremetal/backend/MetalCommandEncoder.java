@@ -287,7 +287,8 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
                     clearDepth = depth.clearValue().getAsDouble();
                 }
             }
-            long label = this.device.debugLabels() || io.github.imcinq.puremetal.bench.SubmissionProfile.ENABLED || io.github.imcinq.puremetal.bench.Bench.SECONDS > 0 ? MemoryUtil.memAddress(stack.UTF8Safe(descriptor.label().get())) : 0L;
+            String labelText = this.device.debugLabels() || io.github.imcinq.puremetal.bench.SubmissionProfile.ENABLED || io.github.imcinq.puremetal.bench.Bench.SECONDS > 0 ? descriptor.label().get() : null;
+            long label = labelText != null ? MemoryUtil.memAddress(stack.UTF8Safe(labelText)) : 0L;
             int ok = MetalNative.passBegin(
                 this.handle(), n, MemoryUtil.memAddress(textures), MemoryUtil.memAddress(loads), MemoryUtil.memAddress(clears),
                 depthHandle, depthLoad, clearDepth, width, height, area.x(), area.y(), area.width(), area.height(), label
@@ -295,7 +296,15 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
             if (ok == 0) {
                 throw new IllegalStateException("Metal could not start render pass " + descriptor.label().get());
             }
-            this.currentRenderPass = new MetalRenderPass(this, area, width, height, depthFormat);
+            // Only when the Shaders switch is on: whether this pass can be split (see MetalRenderPass.segment) and what it needs to reopen.
+            MetalRenderPass.SegmentTargets segmentTargets = null;
+            if (io.github.imcinq.puremetal.visual.ShaderPasses.enabled()) {
+                segmentTargets = MetalRenderPass.segmentTargets(
+                    n, n == 1 && colors.get(0) != null ? (MetalTextureView)colors.get(0).textureView() : null,
+                    depth != null ? (MetalTextureView)depth.textureView() : null, area, width, height, labelText
+                );
+            }
+            this.currentRenderPass = new MetalRenderPass(this, area, width, height, depthFormat, segmentTargets);
             Debug.passes++;
         }
         return this.currentRenderPass;

@@ -513,7 +513,14 @@ typedef struct PMDevice {
     void *txScaler, *txColor, *txMotion, *txDepth, *txOut, *txExposure, *txReactive;
     void *txLibrary, *txMotionPipeline, *txHandPipeline, *txHandCopyPipeline, *txCopyPipeline;
     void *txMotionReactivePipeline, *txHandReactivePipeline, *txHandCopyReactivePipeline;
-    uint64_t txScalerGen;    // incremented each time a temporal scaler is created (detects recreations without pointer comparison)
+    // Shaders segment probe (pm_shaders_segment_probe): the identity compute pass between the two halves of a split world pass.
+    // Render thread only. The scratch texture is private R16F in the depth's size, allocated on first use.
+    void *shLibrary, *shProbePipeline, *shScratch;
+    NSUInteger shScratchW, shScratchH;
+    NSUInteger shFailW, shFailH;   // sizes whose scratch allocation failed (retried when the size changes)
+    int shPipelineFailed, shSkipLogged;
+    uint64_t shProbes, shEncodeNs, shLoggedMs;
+    uint64_t txScalerGen;   // incremented each time a temporal scaler is created (detects recreations without pointer comparison)
     NSUInteger txInW, txInH, txDstW, txDstH; // txDst* is the full-size target
     NSUInteger txCapW, txCapH, txOutW, txOutH;
     float txMinScale, txMaxScale;
@@ -3905,6 +3912,10 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->txMotionReactivePipeline);
         pm_release(d->txHandReactivePipeline);
         pm_release(d->txHandCopyReactivePipeline);
+        pm_release(d->shScratch);
+        pm_release(d->shProbePipeline);
+        pm_release(d->shLibrary);
+        d->shScratch = d->shProbePipeline = d->shLibrary = NULL;
         pm_release(d->profileCounterSet);
         if (d->passSamples) {
             pm_release(d->passSamples->buffer);
@@ -6779,6 +6790,119 @@ static id<MTLComputeCommandEncoder> temporal_encoder(PMDevice *d, id<MTLCommandB
 static void dispatch_temporal(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> pipeline, NSUInteger w, NSUInteger h) {
     [e setComputePipelineState:pipeline];
     [e dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shaders phase 0: the identity compute pass that runs between the two halves of a split world pass (MetalRenderPass.segment).
+// It only proves the sequence (store, compute, reload) and gives later phases a place to run; it never touches the color or depth.
+static NSString *const SHADERS_PROBE_SHADER =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "kernel void pm_sh_probe(texture2d<float, access::read> depth [[texture(0)]],\n"
+     "                        texture2d<float, access::write> scratch [[texture(1)]],\n"
+     "                        uint2 gid [[thread_position_in_grid]]) {\n"
+     "  if (gid.x >= depth.get_width() || gid.y >= depth.get_height()) return;\n"
+     "  scratch.write(float4(depth.read(gid).r, 0.0, 0.0, 0.0), gid);\n"
+     "}\n";
+
+static BOOL temporal_depth_ok(MTLPixelFormat f);
+
+static void shaders_skip(PMDevice *d, const char *why) {
+    if (d->shSkipLogged) return;
+    d->shSkipLogged = 1;
+    NSLog(@"Pure Metal: the shaders segment probe is skipped: %s (logged once)", why);
+}
+
+// Called between pm_pass_end and the pass's reopening (Load on every attachment). Returns 1 when the compute pass was encoded, 0 when
+// it was skipped (nothing was encoded or ended in that case, so the reopened pass merges back into the open encoder as usual).
+// `colorView` is only validated (same size as the depth); it is never written.
+PM_EXPORT int pm_shaders_segment_probe(PMDevice *d, void *colorView, void *depthView) {
+    PM_ENC_SCOPE(PM_ENC_UPSCALE);
+    @autoreleasepool {
+        if (!d || !colorView || !depthView) return 0;
+        id<MTLTexture> color = PM_OBJ(id<MTLTexture>, colorView);
+        id<MTLTexture> depth = PM_OBJ(id<MTLTexture>, depthView);
+        // Same depth contract as pm_temporal_prepare: readable as a plain depth plane, never memoryless, one sample.
+        if (!temporal_depth_ok(depth.pixelFormat) || !(depth.usage & MTLTextureUsageShaderRead)
+                || depth.storageMode == MTLStorageModeMemoryless || depth.sampleCount != 1 || depth.textureType != MTLTextureType2D) {
+            shaders_skip(d, "the depth texture is not shader-readable depth");
+            return 0;
+        }
+        if (color.sampleCount != 1 || color.width != depth.width || color.height != depth.height) {
+            shaders_skip(d, "the color and depth attachments differ in size or sample count");
+            return 0;
+        }
+        if (d->shPipelineFailed) return 0;
+        if (!d->shProbePipeline) {
+            NSError *error = nil;
+            id<MTLLibrary> lib = pm_new_library(d, SHADERS_PROBE_SHADER, nil, &error);
+            id<MTLComputePipelineState> pipe = lib ? pm_new_compute_pipeline(d, lib, @"pm_sh_probe", &error) : nil;
+            if (!pipe) {
+                d->shPipelineFailed = 1;
+                NSLog(@"Pure Metal: the shaders segment probe pipeline failed to build (%@); the split is skipped", error.localizedDescription);
+                return 0;
+            }
+            d->shLibrary = pm_retain(lib);
+            d->shProbePipeline = pm_retain(pipe);
+        }
+        // Scratch: allocated on first use, reallocated when the size changes. pm_release defers the old one past any frame still
+        // using it (Metal 4) and Metal 3 command buffers retain what their encoders were given.
+        if (!d->shScratch || d->shScratchW != depth.width || d->shScratchH != depth.height) {
+            if (d->shFailW == depth.width && d->shFailH == depth.height) return 0;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+                                                                                          width:depth.width height:depth.height mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            id<MTLTexture> scratch = [DEV_MTL(d) newTextureWithDescriptor:td];
+            if (!scratch) {
+                d->shFailW = depth.width;
+                d->shFailH = depth.height;
+                NSLog(@"Pure Metal: could not allocate the shaders segment scratch texture (%lux%lu); the split is skipped at this size",
+                      (unsigned long)depth.width, (unsigned long)depth.height);
+                return 0;
+            }
+            scratch.label = @"Pure Metal shaders scratch";
+            pm_release(d->shScratch);
+            d->shScratch = pm_retain(scratch);
+            d->shScratchW = depth.width;
+            d->shScratchH = depth.height;
+            d->shFailW = d->shFailH = 0;
+        }
+        double begin = CACurrentMediaTime();
+        // The same steps every compute helper takes: the parked pass ends with its normal store actions (end_parked inside
+        // current_cb: store actions, Metal 4 publish, timestamps, traces), deferred clears flush, and the encoder opens in the
+        // frame's command buffer. In Metal 4 temporal_encoder registers the depth read and the scratch write with m4_use (barriers
+        // behind the render encoder that wrote the depth) and binds both through the argument table.
+        end_blit(d);
+        id<MTLCommandBuffer> cb = current_cb(d);
+        if (!cb) return 0;
+        id<MTLComputeCommandEncoder> e = temporal_encoder(d, cb, depth, PM_OBJ(id<MTLTexture>, d->shScratch), nil, nil, nil, nil, false, NULL);
+        if (!e) {
+            shaders_skip(d, "the compute encoder could not be created");
+            return 0;
+        }
+        e.label = @"Pure Metal shaders probe";
+        d->stats[0]++;
+        PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+        dispatch_temporal(e, PM_OBJ(id<MTLComputePipelineState>, d->shProbePipeline), depth.width, depth.height);
+        [e endEncoding];
+        // Debug mode only (device labels on): one line per second, never per frame.
+        if (d->debugLabels) {
+            d->shProbes++;
+            d->shEncodeNs += (uint64_t)((CACurrentMediaTime() - begin) * 1e9);
+            uint64_t nowMs = (uint64_t)(CACurrentMediaTime() * 1000.0);
+            if (nowMs - d->shLoggedMs >= 1000) {
+                if (d->shLoggedMs) {
+                    NSLog(@"Pure Metal shaders segment: %llu probes, %.3f ms CPU encode each (%lux%lu)", (unsigned long long)d->shProbes,
+                          (double)d->shEncodeNs / 1e6 / (double)d->shProbes, (unsigned long)depth.width, (unsigned long)depth.height);
+                }
+                d->shLoggedMs = nowMs;
+                d->shProbes = 0;
+                d->shEncodeNs = 0;
+            }
+        }
+        return 1;
+    }
 }
 
 // Once a second, from a completion handler: logs the hand-pass breakdown (ms per span, command buffers per span) and resets it.

@@ -56,7 +56,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersSegmentProbe;
 
     private MetalNative() {
     }
@@ -219,6 +219,7 @@ public final class MetalNative {
         H_temporalPrepare = fn("pm_temporal_prepare", false, I, L, L, L, L, L, I);
         H_temporalUpscale = fn("pm_temporal_upscale", false, I, L, L, L, L, F, F, I);
         H_temporalInfo = fn("pm_temporal_info", false, I, L, L, I);
+        H_shadersSegmentProbe = fn("pm_shaders_segment_probe", false, I, L, L, L);
     }
 
     /**
@@ -883,6 +884,15 @@ public final class MetalNative {
     static int temporalPrepare(final long a0, final long a1, final long a2, final long a3, final long a4, final int flags) {
         try {
             return (int) H_temporalPrepare.invokeExact(a0, a1, a2, a3, a4, flags);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Between the halves of a split render pass: the identity compute pass of the Shaders feature. 1 = encoded, 0 = skipped. */
+    static int shadersSegmentProbe(final long device, final long colorView, final long depthView) {
+        try {
+            return (int) H_shadersSegmentProbe.invokeExact(device, colorView, depthView);
         } catch (Throwable t) {
             throw rethrow(t);
         }

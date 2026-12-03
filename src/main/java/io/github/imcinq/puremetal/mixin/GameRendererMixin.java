@@ -9,6 +9,7 @@ import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import io.github.imcinq.puremetal.scale.RenderScale;
 import io.github.imcinq.puremetal.scale.TemporalUpscaler;
+import io.github.imcinq.puremetal.visual.ShaderPasses;
 import java.util.List;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.GameRenderer;
@@ -130,10 +131,18 @@ public abstract class GameRendererMixin {
         }
         TemporalUpscaler.hookRan(TemporalUpscaler.HOOK_LEVEL);
         if (!RenderScale.temporalFrame()) {
+            if (ShaderPasses.enabled()) {
+                ShaderPasses.captureLevelProjection(projection);
+            }
             return original.call(buffer, projection);
         }
         CameraRenderState camera = this.gameRenderState.levelRenderState.cameraRenderState;
-        return original.call(buffer, TemporalUpscaler.levelProjection(projection, camera));
+        Matrix4f uploaded = TemporalUpscaler.levelProjection(projection, camera);
+        if (ShaderPasses.enabled()) {
+            // The exact matrix that is uploaded: vanilla's projection plus this frame's jitter.
+            ShaderPasses.captureLevelProjection(uploaded);
+        }
+        return original.call(buffer, uploaded);
     }
 
     // The hand clears the depth, so the motion vectors are derived from it just before it is drawn.

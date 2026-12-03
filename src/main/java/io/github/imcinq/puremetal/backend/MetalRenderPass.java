@@ -4,15 +4,19 @@ import com.mojang.logging.LogUtils;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.GpuQueryPool;
+import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.pipeline.UniformType;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
 import com.mojang.renderpearl.backend.api.RenderPassBackend;
+import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.util.TextureViewAndSampler;
 import io.github.imcinq.puremetal.bench.Bench;
 import java.nio.ByteBuffer;
+import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
+import java.nio.LongBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -46,6 +50,27 @@ final class MetalRenderPass implements RenderPassBackend {
     private @Nullable MetalBuffer indexBuffer;
     private IndexType indexType = IndexType.SHORT;
     private int debugGroups;
+    /**
+     * What a pass needs to split itself and reopen (see {@link #segment}): the attachments (views, so a presented target that
+     * rotated to a spare native texture is followed) and the label of the native pass. Null when the pass does not meet the contract.
+     */
+    record SegmentTargets(MetalTextureView color, MetalTextureView depth, @Nullable String label) {
+    }
+
+    private static final int MAX_VERTEX_SLOTS = 8;
+    private final @Nullable SegmentTargets segmentTargets;
+    // State recorded only when segmentTargets != null (the Shaders switch was on when the pass was created); with the switch off
+    // every field below stays null/zero and no setter does anything beyond what it did before the segment existed.
+    private boolean viewportSet;
+    private int viewportX, viewportY, viewportWidth, viewportHeight;
+    private boolean scissorSet;
+    private int scissorX, scissorY, scissorWidth, scissorHeight;
+    private final @Nullable MetalBuffer[] vertexBuffers;
+    private final long[] vertexOffsets;
+    private byte @Nullable [] pushBytes;
+    private int pushLength = -1;
+    private final @Nullable List<String> groupLabels;
+    private boolean inSegment;
     private float probeRegionX,probeRegionY,probeRegionZ;
     private boolean probeRegionKnown;
     private static boolean probeStateLogged;
@@ -62,7 +87,14 @@ final class MetalRenderPass implements RenderPassBackend {
     private final long objects = this.indices + MAX_BINDINGS * 4L;
     private final long offsets = this.objects + MAX_BINDINGS * 8L;
 
-    MetalRenderPass(final MetalCommandEncoder encoder, final RenderPass.RenderArea renderArea, final int width, final int height, final int depthFormat) {
+    MetalRenderPass(
+        final MetalCommandEncoder encoder, final RenderPass.RenderArea renderArea, final int width, final int height, final int depthFormat,
+        final @Nullable SegmentTargets segmentTargets
+    ) {
+        this.segmentTargets = segmentTargets;
+        this.vertexBuffers = segmentTargets == null ? null : new MetalBuffer[MAX_VERTEX_SLOTS];
+        this.vertexOffsets = segmentTargets == null ? null : new long[MAX_VERTEX_SLOTS];
+        this.groupLabels = segmentTargets == null || !encoder.device().debugLabels() ? null : new ArrayList<>();
         this.encoder = encoder;
         this.device = encoder.handle();
         this.renderArea = renderArea;
@@ -85,12 +117,160 @@ final class MetalRenderPass implements RenderPassBackend {
         MemoryUtil.nmemFree(this.scratch);
     }
 
+    /**
+     * What a pass must satisfy to be split by {@link #segment}: exactly one single-sample color attachment and a depth attachment
+     * that shaders can read (all Pure Metal textures are private, single-sample and shader-readable, never memoryless; the depth
+     * format and size are what can differ), both the size of the render area, which is the whole attachment. Null otherwise.
+     */
+    static @Nullable SegmentTargets segmentTargets(
+        final int colorCount, final @Nullable MetalTextureView color, final @Nullable MetalTextureView depth,
+        final RenderPass.RenderArea area, final int width, final int height, final @Nullable String label
+    ) {
+        if (colorCount != 1 || color == null || depth == null || width <= 0 || height <= 0) {
+            return null;
+        }
+        if (area.x() != 0 || area.y() != 0 || area.width() != width || area.height() != height) {
+            return null;
+        }
+        if (color.getWidth(0) != width || color.getHeight(0) != height || depth.getWidth(0) != width || depth.getHeight(0) != height) {
+            return null;
+        }
+        GpuFormat depthFormat = depth.texture().getFormat();
+        if (depthFormat != GpuFormat.D32_FLOAT && depthFormat != GpuFormat.D32_FLOAT_S8_UINT) {
+            return null;
+        }
+        if ((depth.texture().usage() & GpuTexture.USAGE_TEXTURE_BINDING) == 0) {
+            return null;
+        }
+        return new SegmentTargets(color, depth, label);
+    }
+
+    /**
+     * Runs {@code work} between two halves of this one logical pass: the native pass ends through its normal close path (store
+     * actions, deferred clears, traces, timestamps, Metal 4 publish), {@code work} records its own encoders, and the pass reopens
+     * with Load on the color and the depth (no clear, so what the first half drew is the second half's starting point) and every
+     * piece of state the frontend set is replayed. The frontend does not know about the split and will not send that state again.
+     * Returns false, with nothing changed, if the pass does not qualify. If {@code work} throws, the pass is still reopened first.
+     *
+     * <p>Why each item is replayed (a new native encoder has none of it; {@code pm_pass_begin} resets the native binding cache
+     * ({@code bindings}, {@code stateSet}, inline bytes, index buffer) on its normal and its merged path alike, so replaying sets
+     * a fresh cache instead of colliding with a stale one):
+     * <ul>
+     * <li>debug groups: so later draws are still inside the groups the frontend opened, and its pops match;
+     * <li>pipeline, through {@link #applyPipeline}: render pipeline, depth-stencil state, cull, fill mode, depth bias, stencil
+     * reference (everything {@code pm_pass_set_pipeline} owns); uniform values stay in the Java list;
+     * <li>viewport and scissor: a new encoder starts with the full attachment and the render area, so only a different
+     * value the frontend set has to be sent again;
+     * <li>vertex buffers per slot and the index buffer with its type: draws that follow assume them bound;
+     * <li>push constants (inline bytes at their own slot): a draw after the split reads them without being sent again;
+     * <li>{@code bindingsDirty}: every uniform buffer, texture, sampler and texel view is rebound at the next draw.
+     * </ul>
+     */
+    boolean segment(final SegmentWork work) {
+        SegmentTargets targets = this.segmentTargets;
+        if (targets == null || this.closed || this.inSegment || targets.color().isClosed() || targets.depth().isClosed()) {
+            return false;
+        }
+        this.inSegment = true;
+        try {
+            if (this.encoder.device().debugLabels()) {
+                for (int i = 0; i < this.debugGroups; i++) {
+                    MetalNative.popDebugGroup(this.device);
+                }
+            }
+            MetalNative.passEnd(this.device);
+            Throwable failure = null;
+            try {
+                work.run(this.device, targets.color().handle(), targets.depth().handle());
+            } catch (RuntimeException | Error error) {
+                failure = error;
+            }
+            try {
+                this.reopen(targets);
+            } catch (RuntimeException | Error error) {
+                if (failure == null) {
+                    failure = error;
+                } else {
+                    failure.addSuppressed(error);
+                }
+            }
+            if (failure instanceof RuntimeException error) {
+                throw error;
+            }
+            if (failure instanceof Error error) {
+                throw error;
+            }
+            return true;
+        } finally {
+            this.inSegment = false;
+        }
+    }
+
+    private void reopen(final SegmentTargets targets) {
+        // Same as the first open of a non-clearing pass: a presented target may have to rotate to a spare texture first.
+        targets.color().metalTexture().beforeWrite(false);
+        long colorHandle = targets.color().handle();
+        long depthHandle = targets.depth().handle();
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            LongBuffer textures = stack.longs(colorHandle);
+            IntBuffer loads = stack.ints(0);
+            FloatBuffer clears = stack.callocFloat(4);
+            long label = targets.label() == null ? 0L : MemoryUtil.memAddress(stack.UTF8Safe(targets.label()));
+            int ok = MetalNative.passBegin(
+                this.device, 1, MemoryUtil.memAddress(textures), MemoryUtil.memAddress(loads), MemoryUtil.memAddress(clears),
+                depthHandle, 0, 0.0, this.width, this.height,
+                this.renderArea.x(), this.renderArea.y(), this.renderArea.width(), this.renderArea.height(), label
+            );
+            if (ok == 0) {
+                throw new IllegalStateException("Metal could not reopen the render pass after the shaders segment");
+            }
+        }
+        if (this.groupLabels != null) {
+            for (String text : this.groupLabels) {
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    MetalNative.pushDebugGroup(this.device, MemoryUtil.memAddress(stack.UTF8Safe(text)));
+                }
+            }
+        }
+        MetalPipeline replayPipeline = this.pipeline;
+        if (replayPipeline != null) {
+            this.applyPipeline(replayPipeline, true);
+        }
+        if (this.viewportSet) {
+            MetalNative.passSetViewport(this.device, this.viewportX, this.viewportY, this.viewportWidth, this.viewportHeight);
+        }
+        if (this.scissorSet) {
+            MetalNative.passSetScissor(this.device, this.scissorX, this.scissorY, this.scissorWidth, this.scissorHeight);
+        }
+        for (int slot = 0; slot < MAX_VERTEX_SLOTS; slot++) {
+            MetalBuffer buffer = this.vertexBuffers[slot];
+            if (buffer != null && !buffer.isClosed()) {
+                MetalNative.passSetVertexBuffer(this.device, slot, buffer.use().handle(), this.vertexOffsets[slot]);
+            }
+        }
+        if (this.indexBuffer != null && !this.indexBuffer.isClosed()) {
+            MetalNative.passSetIndexBuffer(this.device, this.indexBuffer.use().handle(), this.indexType == IndexType.INT ? 1 : 0);
+        }
+        if (this.pushLength >= 0 && this.pushLength <= 4096) {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                ByteBuffer bytes = stack.malloc(Math.max(this.pushLength, 1));
+                bytes.put(0, this.pushBytes, 0, this.pushLength);
+                MetalNative.passSetBytes(this.device, MemoryUtil.memAddress(bytes), this.pushLength, MetalPipeline.PUSH_CONSTANT_INDEX);
+            }
+        }
+        this.bindingsDirty = true;
+    }
+
     @Override
     public void pushDebugGroup(final Supplier<String> label) {
         this.debugGroups++;
         if (this.encoder.device().debugLabels()) {
+            String text = label.get();
+            if (this.groupLabels != null) {
+                this.groupLabels.add(text);
+            }
             try (MemoryStack stack = MemoryStack.stackPush()) {
-                MetalNative.pushDebugGroup(this.device, MemoryUtil.memAddress(stack.UTF8Safe(label.get())));
+                MetalNative.pushDebugGroup(this.device, MemoryUtil.memAddress(stack.UTF8Safe(text)));
             }
         }
     }
@@ -102,6 +282,9 @@ final class MetalRenderPass implements RenderPassBackend {
         }
         this.debugGroups--;
         if (this.encoder.device().debugLabels()) {
+            if (this.groupLabels != null && !this.groupLabels.isEmpty()) {
+                this.groupLabels.removeLast();
+            }
             MetalNative.popDebugGroup(this.device);
         }
     }
@@ -111,6 +294,14 @@ final class MetalRenderPass implements RenderPassBackend {
         if (!(pipeline instanceof MetalPipeline metalPipeline)) {
             throw new IllegalArgumentException("Pipeline must be a Pure Metal pipeline");
         }
+        this.applyPipeline(metalPipeline, false);
+    }
+
+    /**
+     * The one path that sets a pipeline, for the frontend's call and for the replay after a segment. {@code replay}: the pipeline
+     * is the one that was set before the segment, so its uniform values (and the push-constant region the probe reads) are kept.
+     */
+    private void applyPipeline(final MetalPipeline metalPipeline, final boolean replay) {
         long state = metalPipeline.state(this.depthFormat);
         if (state == 0L) {
             // Logged once by the pipeline; skip its draws rather than crash.
@@ -118,10 +309,12 @@ final class MetalRenderPass implements RenderPassBackend {
             return;
         }
         this.pipeline = metalPipeline;
-        this.probeRegionKnown = false;
-        this.uniforms.clear();
-        for (int i = 0; i < metalPipeline.uniforms().size(); i++) {
-            this.uniforms.add(null);
+        if (!replay) {
+            this.probeRegionKnown = false;
+            this.uniforms.clear();
+            for (int i = 0; i < metalPipeline.uniforms().size(); i++) {
+                this.uniforms.add(null);
+            }
         }
         this.bindingsDirty = true;
         MetalNative.passSetPipeline(
@@ -151,6 +344,16 @@ final class MetalRenderPass implements RenderPassBackend {
                 this.probeRegionKnown=true;
             }
             MetalNative.passSetBytes(this.device, MemoryUtil.memAddress(value), value.remaining(), MetalPipeline.PUSH_CONSTANT_INDEX);
+            if (this.segmentTargets != null) {
+                int length = value.remaining();
+                byte[] bytes = this.pushBytes;
+                if (bytes == null || bytes.length < length) {
+                    bytes = new byte[Math.max(length, 64)];
+                    this.pushBytes = bytes;
+                }
+                value.get(value.position(), bytes, 0, length);
+                this.pushLength = length;
+            }
         }
     }
 
@@ -162,6 +365,13 @@ final class MetalRenderPass implements RenderPassBackend {
         int x1 = Math.clamp((long)x + width, x0, this.width);
         int y1 = Math.clamp((long)y + height, y0, this.height);
         MetalNative.passSetScissor(this.device, x0, y0, x1 - x0, y1 - y0);
+        if (this.segmentTargets != null) {
+            this.scissorSet = true;
+            this.scissorX = x0;
+            this.scissorY = y0;
+            this.scissorWidth = x1 - x0;
+            this.scissorHeight = y1 - y0;
+        }
     }
 
     @Override
@@ -175,12 +385,25 @@ final class MetalRenderPass implements RenderPassBackend {
             throw new IllegalStateException("Cannot setViewport on a closed render pass");
         }
         MetalNative.passSetViewport(this.device, x, y, width, height);
+        if (this.segmentTargets != null && width > 0 && height > 0) {
+            // The native call ignores an empty viewport, so it is not part of the state to replay either.
+            this.viewportSet = true;
+            this.viewportX = x;
+            this.viewportY = y;
+            this.viewportWidth = width;
+            this.viewportHeight = height;
+        }
     }
 
     @Override
     public void setVertexBuffer(final int slot, final @Nullable GpuBufferSlice vertexBuffer) {
         if (vertexBuffer != null) {
-            MetalNative.passSetVertexBuffer(this.device, slot, ((MetalBuffer)vertexBuffer.buffer()).use().handle(), vertexBuffer.offset());
+            MetalBuffer buffer = ((MetalBuffer)vertexBuffer.buffer()).use();
+            MetalNative.passSetVertexBuffer(this.device, slot, buffer.handle(), vertexBuffer.offset());
+            if (this.segmentTargets != null && slot >= 0 && slot < MAX_VERTEX_SLOTS) {
+                this.vertexBuffers[slot] = buffer;
+                this.vertexOffsets[slot] = vertexBuffer.offset();
+            }
         }
     }
 
