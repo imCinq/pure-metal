@@ -4110,7 +4110,20 @@ PM_EXPORT void *pm_library_function(void *library, const char *name) {
     @autoreleasepool {
         id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, library);
         NSString *fnName = [NSString stringWithUTF8String:name];
-        return pm_retain(pm_track_function([lib newFunctionWithName:fnName], lib, fnName, nil, nil));
+        id<MTLFunction> fn = [lib newFunctionWithName:fnName];
+        // A function with function constants (the Shaders light pack constant in the patched terrain programs) cannot build a
+        // pipeline until it is specialized, even when every constant is optional: specialize with no values, so each constant
+        // takes its declared default (light packing off).
+        if (fn && fn.functionConstantsDictionary.count > 0) {
+            NSError *error = nil;
+            id<MTLFunction> specialized = [lib newFunctionWithName:fnName constantValues:[MTLFunctionConstantValues new] error:&error];
+            if (!specialized) {
+                NSLog(@"Pure Metal: could not specialize %@ with default constants (%@)", fnName, error.localizedDescription);
+                return NULL;
+            }
+            fn = specialized;
+        }
+        return pm_retain(pm_track_function(fn, lib, fnName, nil, nil));
     }
 }
 
