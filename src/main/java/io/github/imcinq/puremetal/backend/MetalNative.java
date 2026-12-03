@@ -56,7 +56,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass;
 
     private MetalNative() {
     }
@@ -227,6 +227,7 @@ public final class MetalNative {
         H_texture3dCreate = fn("pm_texture3d_create", false, L, L, I, I, I, I);
         H_copy3dBatch = fn("pm_copy_buffer_to_texture3d_batch", false, I, L, L, L, I, L);
         H_shadersVoxelDebug = fn("pm_shaders_voxel_debug", false, I, L, L, L, L, L, L, I);
+        H_shadersSunPass = fn("pm_shaders_sun_pass", false, I, L, L, L, L, L, L, L, I, L, I);
     }
 
     /**
@@ -961,6 +962,18 @@ public final class MetalNative {
     static int shadersVoxelDebug(final long device, final long colorView, final long depthView, final long volume, final long coarse, final long params, final int paramBytes) {
         try {
             return (int) H_shadersVoxelDebug.invokeExact(device, colorView, depthView, volume, coarse, params, paramBytes);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** The Shaders phase 4 sun pass (trace, filter, relight) over the world color; 1 = encoded, 0 = skipped. Block sizes are checked against the native structs. */
+    static int shadersSunPass(
+        final long device, final long colorView, final long depthView, final long volume, final long coarse, final long height, final long voxParams, final int voxBytes,
+        final long sunParams, final int sunBytes
+    ) {
+        try {
+            return (int) H_shadersSunPass.invokeExact(device, colorView, depthView, volume, coarse, height, voxParams, voxBytes, sunParams, sunBytes);
         } catch (Throwable t) {
             throw rethrow(t);
         }

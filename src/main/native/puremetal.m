@@ -539,6 +539,12 @@ typedef struct PMDevice {
     // Shaders phase 3 voxel debug view (pm_shaders_voxel_debug): pipelines per world color format [RGBA8Unorm, RGBA16Float]. Render thread only.
     void *shVoxLibrary, *shVoxPipeline[2];
     int shVoxFailed[2], shVoxSkipLogged;
+    // Shaders phase 4 (pm_shaders_sun_pass): library and pipelines [trace, filter, relight RGBA8, relight RGBA16F], the half resolution targets (visibility,
+    // position, normal, filter ping-pong) and the debug counters. Render thread only.
+    void *shSunLibrary, *shSunPipe[4], *shSunT0, *shSunT1, *shSunT2, *shSunF0;
+    int shSunLibraryFailed, shSunFailed[4];
+    NSUInteger shSunW, shSunH, shSunFailW, shSunFailH;
+    uint64_t shSunPasses, shSunEncodeNs, shSunLoggedMs;
     int shPipelineFailed[2][2], shSkipLogged;
     uint64_t shProbes, shEncodeNs, shLoggedMs;
     // Shaders P2b (pm_shaders_resolve): the fullscreen resolve of the RGBA16F world into the 8-bit target, and the frame data.
@@ -743,6 +749,8 @@ typedef struct PMDevice {
     void *uploadBlit;
     char error[512];
 } PMDevice;
+static void sun_release_textures(PMDevice *d); // Shaders phase 4 half resolution targets
+
 
 static void reset_temporal(PMDevice *d);
 static int ensure_upscale_pipeline(PMDevice *d, MTLPixelFormat format);
@@ -3952,6 +3960,10 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         for (int f = 0; f < 2; f++) { pm_release(d->shVoxPipeline[f]); d->shVoxPipeline[f] = NULL; }
         pm_release(d->shVoxLibrary);
         d->shVoxLibrary = NULL;
+        for (int f = 0; f < 4; f++) { pm_release(d->shSunPipe[f]); d->shSunPipe[f] = NULL; }
+        pm_release(d->shSunLibrary);
+        d->shSunLibrary = NULL;
+        sun_release_textures(d);
         pm_release(d->shResolvePipeline);
         pm_release(d->shResolveDepthPipeline);
         pm_release(d->shResolveLibrary);
@@ -6981,6 +6993,8 @@ PM_EXPORT void pm_shaders_light_release(PMDevice *d) {
     d->shLight = NULL;
     d->shLightW = d->shLightH = 0;
     d->shFailW = d->shFailH = 0;
+    sun_release_textures(d);
+    d->shSunFailW = d->shSunFailH = 0;
 }
 
 // Runs the P1 light pass over the world: `colorView` (RGBA8Unorm or RGBA16Float render target, its alpha holds the packed light) is loaded and
@@ -7191,7 +7205,7 @@ struct VoxP {
     uint filled[8];
     uchar boxes[1152];
 };
-struct VoxHit { bool hit; bool unknown; float t; float tEnd; float3 n; uint id; };
+struct VoxHit { bool hit; bool unknown; float t; float tBeg; float tEnd; float3 n; uint id; };
 vertex VoxV pm_sh_vox_vs(uint vid [[vertex_id]]) {
     float2 p = float2((vid << 1) & 2, vid & 2);
     VoxV o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;
@@ -7207,7 +7221,7 @@ bool vox_filled(constant VoxP &p, int lx, int lz) {
     uint bit = iz * 16u + ix;
     return ((p.filled[bit >> 5] >> (bit & 31u)) & 1u) != 0u;
 }
-bool vox_box_hit(constant VoxP &p, uint id, float3 ro, float3 inv, float3 dd, float tLo, float3 nIn, thread float &tHit, thread float3 &nHit) {
+bool vox_box_hit(constant VoxP &p, uint id, float3 ro, float3 inv, float3 dd, float tLo, float tEntry, float3 nIn, thread float &tHit, thread float3 &nHit) {
     bool found = false;
     float best = 1.0e30;
     for (uint i = 0u; i < 3u; i++) {
@@ -7221,7 +7235,7 @@ bool vox_box_hit(constant VoxP &p, uint id, float3 ro, float3 inv, float3 dd, fl
         float3 hi = max(t0, t1);
         float tn = max(max(lo.x, lo.y), lo.z);
         float tf = min(min(hi.x, hi.y), hi.z);
-        if (tn <= tf && tf >= tLo) {
+        if (tn <= tf && tf >= tLo && tn > tEntry) {
             float th = max(tn, tLo);
             if (th < best) {
                 best = th;
@@ -7239,14 +7253,29 @@ bool vox_box_hit(constant VoxP &p, uint id, float3 ro, float3 inv, float3 dd, fl
     tHit = best;
     return found;
 }
-VoxHit vox_trace(constant VoxP &p, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse, float3 o, float3 d, float tMax) {
-    VoxHit r; r.hit = false; r.unknown = false; r.t = tMax; r.tEnd = 0.0; r.n = float3(0.0, 1.0, 0.0); r.id = 0u;
+uint vox_hash(int3 a, uint salt) {
+    uint h = as_type<uint>(a.x) * 0x8da6b343u ^ as_type<uint>(a.y) * 0xd8163841u ^ as_type<uint>(a.z) * 0xcb1ab31fu ^ salt * 0x9e3779b9u;
+    h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16;
+    return h;
+}
+bool vox_leaf_solid(constant VoxP &p, int3 v, float3 q, float3 entryNormal) {
+    float3 f = clamp(q - float3(v), 0.0, 0.999);
+    int3 sub = int3(floor(f * 4.0));
+    if (entryNormal.x != 0.0) sub.x = 0;
+    if (entryNormal.y != 0.0) sub.y = 0;
+    if (entryNormal.z != 0.0) sub.z = 0;
+    uint salt = uint(sub.x) | (uint(sub.y) << 2) | (uint(sub.z) << 4);
+    return float(vox_hash(v + p.winMin.xyz, salt) & 0xFFFFu) < 0.62 * 65536.0;
+}
+VoxHit vox_trace_ex(constant VoxP &p, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse, float3 o, float3 d, float tMax, uint flags, float tMin) {
+    VoxHit r; r.hit = false; r.unknown = false; r.t = tMax; r.tBeg = 0.0; r.tEnd = 0.0; r.n = float3(0.0, 1.0, 0.0); r.id = 0u;
     float3 dd = select(d, float3(1.0e-8), abs(d) < 1.0e-8);
     float3 inv = 1.0 / dd;
     float3 ta = (float3(0.0) - o) * inv;
     float3 tb = (float3(256.0, 384.0, 256.0) - o) * inv;
     float tIn = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), max(min(ta.z, tb.z), 0.0));
     float tOut = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), min(max(ta.z, tb.z), tMax));
+    r.tBeg = tIn;
     r.tEnd = tOut;
     if (tIn >= tOut) return r;
     float t = tIn;
@@ -7260,12 +7289,14 @@ VoxHit vox_trace(constant VoxP &p, texture3d<uint, access::read> vol, texture3d<
     for (int i = 0; i < 200; i++) {
         if (cc.x < 0 || cc.x > 31 || cc.z < 0 || cc.z > 31 || cc.y < 0 || cc.y > 47) break;
         float tExit = min(min(tNext.x, tNext.y), tNext.z);
-        if (!vox_filled(p, cc.x * 8, cc.z * 8)) {
-            r.hit = true; r.unknown = true; r.t = t; r.n = nrm; return r;
+        bool known = vox_filled(p, cc.x * 8, cc.z * 8);
+        if (!known) {
+            if ((flags & 2u) == 0u) { r.hit = true; r.unknown = true; r.t = t; r.n = nrm; return r; }
+            r.unknown = true;
         }
         uint cx = as_type<uint>((p.winMin.x >> 3) + cc.x) & 31u;
         uint cz = as_type<uint>((p.winMin.z >> 3) + cc.z) & 31u;
-        if (coarse.read(uint3(cx, cz, uint(cc.y))).x != 0u) {
+        if (known && coarse.read(uint3(cx, cz, uint(cc.y))).x != 0u) {
             float tLim = min(tExit, tOut);
             float3 pf = o + dd * t;
             int3 lo = cc * 8;
@@ -7278,11 +7309,14 @@ VoxHit vox_trace(constant VoxP &p, texture3d<uint, access::read> vol, texture3d<
                 uint id = vox_read(vol, p, v);
                 if (id != 0u) {
                     if (id <= 2u) {
-                        r.hit = true; r.t = tv; r.n = nv; r.id = id; return r;
-                    }
-                    float th; float3 nh;
-                    if (vox_box_hit(p, id, o - float3(v), inv, dd, tv, nv, th, nh)) {
-                        r.hit = true; r.t = th; r.n = nh; r.id = id; return r;
+                        if (tv >= tMin && (id == 1u || (flags & 1u) == 0u || vox_leaf_solid(p, v, o + dd * tv, nv))) {
+                            r.hit = true; r.t = tv; r.n = nv; r.id = id; return r;
+                        }
+                    } else {
+                        float th; float3 nh;
+                        if (vox_box_hit(p, id, o - float3(v), inv, dd, tv, tMin, nv, th, nh)) {
+                            r.hit = true; r.t = th; r.n = nh; r.id = id; return r;
+                        }
                     }
                 }
                 float tex = min(min(tn2.x, tn2.y), tn2.z);
@@ -7299,6 +7333,9 @@ VoxHit vox_trace(constant VoxP &p, texture3d<uint, access::read> vol, texture3d<
         else { cc.z += stp.z; t = tNext.z; tNext.z += tDelta.z; nrm = float3(0.0, 0.0, -float(stp.z)); }
     }
     return r;
+}
+VoxHit vox_trace(constant VoxP &p, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse, float3 o, float3 d, float tMax) {
+    return vox_trace_ex(p, vol, coarse, o, d, tMax, 0u, -1.0e30);
 }
 float3 vox_class_color(uint id) {
     if (id == 1u) return float3(0.72, 0.72, 0.72);
@@ -7440,6 +7477,646 @@ PM_EXPORT int pm_shaders_voxel_debug(PMDevice *d, void *colorView, void *depthVi
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
         [e endEncoding];
+        return 1;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shaders phase 4: sun shadows and the relight. Four fullscreen passes after the P1 light pass (pm_shaders_sun_pass):
+//   trace   half resolution: per half pixel the nearest of its 2x2 full resolution pixels, its position (camera rule: the inverse of the effective view-projection),
+//           a geometric normal from depth differences, the voxel shadow ray toward the sun/moon (coarse grid + volume, then the heightmap beyond the volume), contact
+//           shadows. Writes (visibility, blocker distance, sky light, unknown flag), (position, view depth) and (normal, valid).
+//   filter  x2: edge-stopping A-Trous over the half resolution visibility (plane distance, normal and sky light weights, radius from blocker distance x sun size).
+//   relight full resolution: joint bilateral upsample of the visibility and the relight of the world color (vanilla lightmap function evaluated with the pixel's
+//           sky and block light, see docs/SHADERS.md, "Phase 4 as built").
+// The sun parameter block (SunP) is PMSunParams below and SunPass.java; the voxel block (VoxP) is the one of the voxel debug view.
+static NSString *const SHADERS_SUN_SHADER = PM_MSL(
+struct SunP {
+    float4x4 viewProj;
+    float4x4 invViewProj;
+    float4 light;
+    float4 lightColor;
+    float4 lm0;
+    float4 lm1;
+    float4 lm2;
+    float4 lm3;
+    float4 lm4;
+    float4 fog;
+    float4 cfg;
+    int4 hMin;
+    uint4 dims;
+};
+struct SunV { float4 pos [[position]]; };
+vertex SunV pm_sh_sun_vs(uint vid [[vertex_id]]) {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    SunV o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;
+}
+struct Surf { float3 p; float w; bool ok; };
+Surf sun_surf(constant SunP &s, texture2d<float, access::read> depth, int2 c) {
+    Surf r; r.p = float3(0.0); r.w = 1.0; r.ok = false;
+    if (c.x < 0 || c.y < 0 || c.x >= int(s.dims.x) || c.y >= int(s.dims.y)) return r;
+    float z = depth.read(uint2(c)).x;
+    if (!(z > 0.0 && z <= 1.0)) return r;
+    float2 ndc = (float2(c) + 0.5) / float2(float(s.dims.x), float(s.dims.y)) * 2.0 - 1.0;
+    float4 h = s.invViewProj * float4(ndc, z, 1.0);
+    if (!(h.w > 1.0e-7)) return r;
+    float3 pp = h.xyz / h.w;
+    float ww = 1.0 / h.w;
+    if (!(ww < 1.0e5 && abs(pp.x) < 1.0e5 && abs(pp.y) < 1.0e5 && abs(pp.z) < 1.0e5)) return r;
+    r.p = pp; r.w = ww; r.ok = true;
+    return r;
+}
+float3 sun_normal(constant SunP &s, texture2d<float, access::read> depth, int2 c, Surf c0) {
+    Surf l = sun_surf(s, depth, c + int2(-1, 0));
+    Surf r = sun_surf(s, depth, c + int2(1, 0));
+    Surf u = sun_surf(s, depth, c + int2(0, -1));
+    Surf d = sun_surf(s, depth, c + int2(0, 1));
+    float dl = l.ok ? abs(l.w - c0.w) : 1.0e9;
+    float dr = r.ok ? abs(r.w - c0.w) : 1.0e9;
+    float du = u.ok ? abs(u.w - c0.w) : 1.0e9;
+    float dd = d.ok ? abs(d.w - c0.w) : 1.0e9;
+    float3 view = -normalize(c0.p);
+    if (min(dl, dr) > 1.0e8 || min(du, dd) > 1.0e8) return view;
+    float3 dx = dr < dl ? r.p - c0.p : c0.p - l.p;
+    float3 dy = dd < du ? d.p - c0.p : c0.p - u.p;
+    float3 n = cross(dx, dy);
+    float len = length(n);
+    if (!(len > 1.0e-12)) return view;
+    n = n / len;
+    if (dot(n, view) < 0.0) n = -n;
+    float3 a = abs(n);
+    float m = max(a.x, max(a.y, a.z));
+    if (m > 0.93) {
+        n = a.x == m ? float3(sign(n.x), 0.0, 0.0) : (a.y == m ? float3(0.0, sign(n.y), 0.0) : float3(0.0, 0.0, sign(n.z)));
+    }
+    return n;
+}
+uint sun_voxel_id(constant VoxP &p, texture3d<uint, access::read> vol, float3 q) {
+    int3 v = int3(floor(q));
+    if (v.x < 0 || v.y < 0 || v.z < 0 || v.x > 255 || v.y > 383 || v.z > 255) return 0u;
+    return vox_read(vol, p, v);
+}
+bool sun_height(constant VoxP &p, constant SunP &s, texture2d<uint, access::read> hmap, float3 o, float3 d, float t0, float t1) {
+    float t = t0;
+    for (int i = 0; i < 112 && t < t1; i++) {
+        float3 q = o + d * t;
+        if (q.y > 384.0) break;
+        int bx = int(floor(float(p.winMin.x) + q.x));
+        int bz = int(floor(float(p.winMin.z) + q.z));
+        int ix = bx - s.hMin.x;
+        int iz = bz - s.hMin.z;
+        if (ix < 0 || ix >= 512 || iz < 0 || iz >= 512) break;
+        float h = float(hmap.read(uint2(as_type<uint>(bx) & 511u, as_type<uint>(bz) & 511u)).x);
+        if (h > 0.0 && q.y < h - 0.35) return true;
+        t += max(1.5, 0.03 * t);
+    }
+    return false;
+}
+float sun_contact(constant SunP &s, constant VoxP &p, texture2d<float, access::read> depth, texture2d<uint, access::read> light, texture3d<uint, access::read> vol,
+                  float3 P, float3 N, float3 L, float3 vbase, float jitter) {
+    float stepLen = 2.6 / 8.0;
+    for (int i = 0; i < 8; i++) {
+        float sd = (float(i) + jitter) * stepLen + 0.06;
+        float3 q = P + N * 0.02 + L * sd;
+        float4 cq = s.viewProj * float4(q, 1.0);
+        if (!(cq.w > 0.05)) break;
+        float2 ndc = cq.xy / cq.w;
+        if (abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0) break;
+        int2 pix = int2((ndc * 0.5 + 0.5) * float2(float(s.dims.x), float(s.dims.y)));
+        Surf o = sun_surf(s, depth, pix);
+        if (!o.ok) continue;
+        float dW = cq.w - o.w;
+        if (dW > 0.03 + 0.04 * sd && dW < 0.45 && dot(o.p - P, N) > 0.07) {
+            if (light.read(uint2(pix)).x == 255u) return 1.0;
+            if (sun_voxel_id(p, vol, vbase + (q - P)) == 0u) return 1.0;
+        }
+    }
+    return 0.0;
+}
+struct TraceOut { float4 a [[color(0)]]; float4 pos [[color(1)]]; float4 nrm [[color(2)]]; };
+fragment TraceOut pm_sh_sun_trace_fs(SunV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
+                                     texture3d<uint, access::read> vol [[texture(2)]], texture3d<uint, access::read> coarse [[texture(3)]],
+                                     texture2d<uint, access::read> hmap [[texture(4)]], constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]]) {
+    int2 h = int2(in.pos.xy);
+    int2 base = h * 2;
+    int2 best = base;
+    float zb = -1.0;
+    for (int k = 0; k < 4; k++) {
+        int2 c = min(base + int2(k & 1, k >> 1), int2(int(s.dims.x), int(s.dims.y)) - 1);
+        float z = depth.read(uint2(c)).x;
+        if (z > zb) { zb = z; best = c; }
+    }
+    TraceOut o;
+    o.a = float4(1.0, 0.0, 2.0, 0.0); o.pos = float4(0.0); o.nrm = float4(0.0);
+    Surf c0 = sun_surf(s, depth, best);
+    if (!c0.ok) return o;
+    float3 N = sun_normal(s, depth, best, c0);
+    uint2 ld = light.read(uint2(best)).xy;
+    bool has = ld.x != 255u;
+    float skyN = has ? float(ld.x) / 15.0 : 2.0;
+    float vis = 1.0;
+    float blocker = 0.0;
+    float flag = 0.0;
+    uint flags = uint(s.cfg.x + 0.5);
+    float3 L = s.light.xyz;
+    float ndl = dot(N, L);
+    float3 vb = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + c0.p;
+    float dist = c0.w;
+    float3 inside = vb - N * 0.02;
+    bool leaf = sun_voxel_id(p, vol, inside) == 2u;
+    bool receives = (flags & 1u) != 0u && (!has || ld.x > 0u) && (leaf || ndl > 0.0);
+    if (receives) {
+        float3 o0 = vb + N * (0.015 + 0.0006 * dist) + L * (0.005 + 0.0003 * dist);
+        float tMin = 0.004;
+        if (leaf) {
+            o0 = inside;
+            float3 dd = select(L, float3(1.0e-8), abs(L) < 1.0e-8);
+            float3 inv = 1.0 / dd;
+            int3 vv = int3(floor(inside));
+            float3 tn = (float3(vv + select(int3(0), int3(1), dd > 0.0)) - inside) * inv;
+            tMin = min(min(tn.x, tn.y), tn.z) - 1.0e-3;
+        }
+        VoxHit r = vox_trace_ex(p, vol, coarse, o0, L, 4096.0, 3u, tMin);
+        if (r.unknown) flag = 1.0;
+        bool blockedHit = r.hit;
+        float tHit = r.t;
+        if (!blockedHit && s.hMin.y != 0) {
+            float ts = 2.5 + 0.02 * dist;
+            bool crosses = r.tBeg < r.tEnd;
+            bool hh = false;
+            if (!crosses) {
+                hh = sun_height(p, s, hmap, o0, L, ts, 1.0e9);
+            } else {
+                if (r.tBeg > ts) hh = sun_height(p, s, hmap, o0, L, ts, r.tBeg);
+                if (!hh) hh = sun_height(p, s, hmap, o0, L, max(r.tEnd, ts), 1.0e9);
+            }
+            if (hh) { blockedHit = true; tHit = max(r.tEnd, ts); }
+        }
+        if (blockedHit) { vis = 0.0; blocker = max(tHit, 0.05); }
+        if ((flags & 2u) != 0u && vis > 0.5) {
+            uint3 cell = uint3(as_type<uint>(int(floor((c0.p.x + p.camFrac.x) * 8.0)) + p.camBlock.x * 8),
+                               as_type<uint>(int(floor((c0.p.y + p.camFrac.y) * 8.0)) + p.camBlock.y * 8),
+                               as_type<uint>(int(floor((c0.p.z + p.camFrac.z) * 8.0)) + p.camBlock.z * 8));
+            float jit = float(vox_hash(int3(cell), 77u) & 0xFFFFu) / 65536.0;
+            if (sun_contact(s, p, depth, light, vol, c0.p, N, L, vb, jit) > 0.5) {
+                vis = min(vis, 1.0 - s.cfg.z);
+                blocker = max(blocker, 0.4);
+            }
+        }
+    }
+    o.a = float4(vis, blocker, skyN, flag);
+    o.pos = float4(c0.p, c0.w);
+    o.nrm = float4(N, leaf ? 1.0 : 0.5);
+    return o;
+}
+float sun_radius(constant SunP &s, float blocker, float dist) {
+    if (blocker <= 0.0) return 0.0;
+    float px = blocker * s.lm4.z * s.lm4.w / max(dist, 0.5);
+    return clamp(px * 0.25, 0.6, 3.5);
+}
+fragment float4 pm_sh_sun_filter_fs(SunV in [[stage_in]], texture2d<float, access::read> t0 [[texture(0)]], texture2d<float, access::read> t1 [[texture(1)]],
+                                    texture2d<float, access::read> t2 [[texture(2)]], constant SunP &s [[buffer(0)]], constant uint &passIndex [[buffer(1)]]) {
+    int2 h = int2(in.pos.xy);
+    float4 c = t0.read(uint2(h));
+    float4 cn = t2.read(uint2(h));
+    if (cn.w < 0.25) return c;
+    float4 cp = t1.read(uint2(h));
+    float dist = length(cp.xyz);
+    float rc = sun_radius(s, c.y, dist);
+    float stepPx = passIndex == 0u ? 1.0 : 2.0;
+    float tol = 0.03 + 0.006 * dist;
+    float sumV = c.x;
+    float sumW = 1.0;
+    float maxB = c.y;
+    int2 lim = int2(int(s.dims.z), int(s.dims.w));
+    for (int iy = -1; iy <= 1; iy++) {
+        for (int ix = -1; ix <= 1; ix++) {
+            if (ix == 0 && iy == 0) continue;
+            int2 t = h + int2(ix, iy) * int(stepPx);
+            if (t.x < 0 || t.y < 0 || t.x >= lim.x || t.y >= lim.y) continue;
+            float4 tc = t0.read(uint2(t));
+            float d = length(float2(float(ix), float(iy))) * stepPx;
+            float gate = saturate(max(rc, sun_radius(s, tc.y, dist)) - d + 0.5);
+            if (gate <= 0.0) continue;
+            float4 tn = t2.read(uint2(t));
+            if (tn.w < 0.25) continue;
+            float4 tp = t1.read(uint2(t));
+            float pd = 0.5 * (abs(dot(tp.xyz - cp.xyz, cn.xyz)) + abs(dot(tp.xyz - cp.xyz, tn.xyz)));
+            float wd = exp(-(pd * pd) / (tol * tol));
+            float nd = saturate(dot(cn.xyz, tn.xyz));
+            float n2 = nd * nd;
+            float n4 = n2 * n2;
+            float wn = n4 * n4;
+            float ws = exp(-abs(c.z - tc.z) * 6.0);
+            float kx = (ix == 0 ? 2.0 : 1.0) * (iy == 0 ? 2.0 : 1.0) / 4.0;
+            float w = kx * gate * wd * wn * ws;
+            sumV += tc.x * w;
+            sumW += w;
+            if (w > 0.02) maxB = max(maxB, tc.y);
+        }
+    }
+    return float4(sumV / sumW, maxB, c.z, c.w);
+}
+float lm_bright(float level) { return level / (4.0 - 3.0 * level); }
+float3 lm_notgamma(float3 c) {
+    float m = max(max(c.x, c.y), c.z);
+    float mi = 1.0 - m;
+    float ms = 1.0 - mi * mi * mi * mi;
+    return m > 1.0e-5 ? c * (ms / m) : c;
+}
+float3 lm_block(constant SunP &s, float blockLevel) {
+    float pm = (2.0 * blockLevel - 1.0) * (2.0 * blockLevel - 1.0);
+    return mix(s.lm2.xyz, float3(1.0), 0.9 * pm) * (lm_bright(blockLevel) * s.lm1.w);
+}
+float3 lm_finish(constant SunP &s, float3 c) {
+    c = mix(c, c * float3(0.7, 0.6, 0.6), s.lm4.y);
+    c = clamp(c - s.lm4.x, 0.0, 1.0);
+    return mix(c, lm_notgamma(c), s.lm2.w);
+}
+float3 lm_pre(constant SunP &s, float skyLevel, float blockLevel, float skyScale, float3 skyTint) {
+    float3 c = max(s.lm0.xyz, s.lm3.xyz * s.lm3.w);
+    c += s.lm1.xyz * (lm_bright(skyLevel) * s.lm0.w) * skyScale * skyTint;
+    c += lm_block(s, blockLevel);
+    return c;
+}
+float sun_lin_fog(float d, float a, float b) { return d <= a ? 0.0 : (d >= b ? 1.0 : (d - a) / (b - a)); }
+float3 sun_term(constant SunP &s, float3 N, float3 v, float vis, float gate, bool leaf) {
+    float3 L = s.light.xyz;
+    float ndl = dot(N, L);
+    float visE = mix(s.lightColor.w, 1.0, vis);
+    float3 c = s.lightColor.xyz;
+    if (leaf) {
+        float wrap = saturate((ndl + 0.4) / 1.4) * 0.85;
+        float scatter = pow(saturate(dot(v, L)), 4.0) * 0.6;
+        return (c * wrap + c * float3(0.85, 1.0, 0.45) * scatter) * visE * gate;
+    }
+    return c * (visE * max(ndl, 0.0) * gate);
+}
+float3 sun_shoulder(float3 c, float3 x) {
+    float3 over = max(x - 0.92, 0.0);
+    float3 soft = min(x, 0.92) + 0.08 * (1.0 - exp(-over / 0.08));
+    return select(x, max(soft, c), x > c);
+}
+float sun_sky_estimate(constant VoxP &p, constant SunP &s, texture2d<uint, access::read> hmap, float3 vb) {
+    int bx = int(floor(float(p.winMin.x) + vb.x));
+    int bz = int(floor(float(p.winMin.z) + vb.z));
+    int ix = bx - s.hMin.x;
+    int iz = bz - s.hMin.z;
+    if (s.hMin.y == 0 || ix < 0 || ix >= 512 || iz < 0 || iz >= 512) return -1.0;
+    float h = float(hmap.read(uint2(as_type<uint>(bx) & 511u, as_type<uint>(bz) & 511u)).x);
+    if (h <= 0.0) return -1.0;
+    return vb.y + 0.25 >= h ? 1.0 : 0.0;
+}
+fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
+                                     texture2d<uint, access::read> light [[texture(1)]], texture2d<float, access::read> t0 [[texture(2)]],
+                                     texture2d<float, access::read> t1 [[texture(3)]], texture2d<float, access::read> t2 [[texture(4)]],
+                                     texture3d<uint, access::read> vol [[texture(5)]], texture2d<uint, access::read> hmap [[texture(6)]],
+                                     constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]]) {
+    int2 f = int2(in.pos.xy);
+    Surf c0 = sun_surf(s, depth, f);
+    if (!c0.ok) return dst;
+    uint2 ld = light.read(uint2(f)).xy;
+    bool has = ld.x != 255u;
+    float mySky = has ? float(ld.x) / 15.0 : 2.0;
+    float2 hp = (float2(f) + 0.5) * 0.5 - 0.5;
+    int2 h0 = int2(floor(hp));
+    float2 fr = hp - floor(hp);
+    int2 lim = int2(int(s.dims.z), int(s.dims.w));
+    float tol = 0.03 + 0.006 * c0.w;
+    float4 tnA[4];
+    float4 tcA[4];
+    float4 tpA[4];
+    float bwA[4];
+    float3 nSum = float3(0.0);
+    for (int k = 0; k < 4; k++) {
+        int2 t = h0 + int2(k & 1, k >> 1);
+        tnA[k] = float4(0.0); tcA[k] = float4(0.0); tpA[k] = float4(0.0);
+        bwA[k] = ((k & 1) != 0 ? fr.x : 1.0 - fr.x) * ((k >> 1) != 0 ? fr.y : 1.0 - fr.y);
+        if (t.x < 0 || t.y < 0 || t.x >= lim.x || t.y >= lim.y) continue;
+        float4 tn = t2.read(uint2(t));
+        if (tn.w < 0.25) continue;
+        tnA[k] = tn;
+        tcA[k] = t0.read(uint2(t));
+        tpA[k] = t1.read(uint2(t));
+        nSum += tn.xyz * bwA[k];
+    }
+    float nLen = length(nSum);
+    float3 N = nLen > 1.0e-4 ? nSum / nLen : float3(0.0, 1.0, 0.0);
+    bool interior = nLen > 0.999 * (bwA[0] + bwA[1] + bwA[2] + bwA[3]) && tnA[0].w > 0.0 && tnA[1].w > 0.0 && tnA[2].w > 0.0 && tnA[3].w > 0.0;
+    if (interior) {
+        for (int k = 0; k < 4; k++) {
+            float pd0 = abs(dot(tpA[k].xyz - c0.p, N));
+            if (pd0 > 0.5 * tol) interior = false;
+        }
+    }
+    if (!interior) N = sun_normal(s, depth, f, c0);
+    float sumV = 0.0;
+    float sumW = 0.0;
+    float rawV = 0.0;
+    float rawW = 0.0;
+    float leafW = 0.0;
+    for (int k = 0; k < 4; k++) {
+        if (tnA[k].w < 0.25) continue;
+        float pd = abs(dot(tpA[k].xyz - c0.p, N));
+        float wd = exp(-(pd * pd) / (tol * tol));
+        float nd = saturate(dot(N, tnA[k].xyz));
+        float n2 = nd * nd;
+        float n4 = n2 * n2;
+        float wn = n4 * n4;
+        float ws = exp(-abs(mySky - tcA[k].z) * 6.0);
+        float w = bwA[k] * wd * wn * ws;
+        sumV += tcA[k].x * w; sumW += w;
+        rawV += tcA[k].x * bwA[k]; rawW += bwA[k];
+        leafW += w * (tnA[k].w > 0.75 ? 1.0 : 0.0);
+    }
+    float vis = sumW > 1.0e-3 ? sumV / sumW : (rawW > 1.0e-4 ? rawV / rawW : 1.0);
+    uint mode = uint(s.cfg.w + 0.5);
+    if (mode == 1u) return float4(float3(vis), dst.a);
+    if (mode == 2u) return float4(N * 0.5 + 0.5, dst.a);
+    uint flags = uint(s.cfg.x + 0.5);
+    float3 v = normalize(c0.p);
+    float sphD = length(c0.p);
+    float cylD = max(length(c0.p.xz), abs(c0.p.y));
+    float fogF = max(sun_lin_fog(sphD, s.fog.x, s.fog.y), sun_lin_fog(cylD, s.fog.z, s.fog.w)) * s.cfg.y;
+    float gateFog = 1.0 - fogF;
+    float day = s.light.w;
+    float hemi = 0.10 + 0.10 * (N.y * 0.5 + 0.5);
+    float skyScale = mix(1.0, hemi, day);
+    float3 skyTint = mix(float3(1.0), float3(0.90, 0.97, 1.08), day);
+    float3 vb = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + c0.p;
+    float3 R = float3(1.0);
+    if (!has) {
+        float se = sun_sky_estimate(p, s, hmap, vb);
+        if (se > 0.5 && (flags & 4u) != 0u) {
+            float3 amb = lm_finish(s, lm_pre(s, 1.0, 0.0, skyScale, skyTint));
+            float3 su = sun_term(s, N, v, vis, 1.0, false);
+            float3 s1 = sun_term(s, N, v, 1.0, 1.0, false);
+            R = mix(float3(1.0), (amb + su) / max(amb + s1, 0.03), gateFog);
+        }
+    } else if ((flags & 4u) != 0u) {
+        float sk = float(ld.x) / 15.0;
+        float bk = float(ld.y) / 15.0;
+        float skyGate = smoothstep(4.0, 9.0, float(ld.x));
+        bool leaf = leafW > 0.5 * max(sumW, 1.0e-4);
+        float3 preOld = lm_pre(s, sk, bk, 1.0, float3(1.0));
+        float3 lold = lm_finish(s, preOld);
+        float3 lamb = lm_finish(s, lm_pre(s, sk, bk, skyScale, skyTint));
+        float3 su = sun_term(s, N, v, vis, skyGate, leaf);
+        float3 blk = lm_block(s, bk);
+        float wB = saturate(dot(blk, float3(0.299, 0.587, 0.114)) / max(dot(preOld, float3(0.299, 0.587, 0.114)), 1.0e-3));
+        float3 an = abs(N);
+        float fShade = (an.x * 0.6 + an.z * 0.8 + max(N.y, 0.0) + max(-N.y, 0.0) * 0.5) / (an.x + an.y + an.z);
+        float fRes = mix(fShade, 1.0, 0.8 * day);
+        float fix = mix(fRes / fShade, 1.0, wB);
+        float3 rFull = (lamb + su) / max(lold, 0.03) * fix;
+        float gate = gateFog * smoothstep(0.0, 6.0, float(ld.x));
+        R = clamp(mix(float3(1.0), rFull, gate), 0.05, 3.0);
+    }
+    if (mode == 3u) return float4(R * 0.5, dst.a);
+    float3 outc = sun_shoulder(dst.rgb, dst.rgb * R);
+    if (!(abs(outc.x) < 1.0e4 && abs(outc.y) < 1.0e4 && abs(outc.z) < 1.0e4)) return dst;
+    return float4(outc, dst.a);
+}
+);
+
+// Parameter block of the sun pass; the layout is shared with SunP in the shader above and with the Java side (SunPass.PARAM_BYTES).
+typedef struct {
+    float viewProj[16];
+    float invViewProj[16];
+    float light[4];        // xyz direction to the light, w dayness
+    float lightColor[4];   // rgb, a shadow floor
+    float lm0[4];          // vanilla lightmap: ambient rgb, sky factor
+    float lm1[4];          // sky light color rgb, block factor
+    float lm2[4];          // block light tint rgb, brightness
+    float lm3[4];          // night vision color rgb, night vision factor
+    float lm4[4];          // darkness scale, boss darkening, penumbra tangent, pixels per unit at distance 1
+    float fog[4];          // environmental start and end, render distance start and end
+    float cfg[4];          // flags, fog alpha, contact strength, debug mode
+    int32_t hMin[4];       // heightmap window minimum block x, valid, minimum block z, unused
+    uint32_t dims[4];      // full width, full height, half width, half height
+} PMSunParams;
+_Static_assert(sizeof(PMSunParams) == 64 + 64 + 16 * 9 + 16 + 16, "PMSunParams layout is shared with the shader and the Java side");
+
+static void sun_release_textures(PMDevice *d) {
+    pm_release(d->shSunT0); pm_release(d->shSunT1); pm_release(d->shSunT2); pm_release(d->shSunF0);
+    d->shSunT0 = d->shSunT1 = d->shSunT2 = d->shSunF0 = NULL;
+    d->shSunW = d->shSunH = 0;
+}
+
+static id<MTLTexture> sun_target(PMDevice *d, MTLPixelFormat format, NSUInteger w, NSUInteger h, NSString *label) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> t = [DEV_MTL(d) newTextureWithDescriptor:td];
+    t.label = label;
+    return t;
+}
+
+// The half resolution targets of the sun pass, (re)allocated with the world size. False on failure (not retried at that size).
+static int ensure_sun_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH) {
+    NSUInteger hw = (fullW + 1) / 2, hh = (fullH + 1) / 2;
+    if (d->shSunT0 && d->shSunW == hw && d->shSunH == hh) return 1;
+    if (d->shSunFailW == hw && d->shSunFailH == hh) return 0;
+    id<MTLTexture> a = sun_target(d, MTLPixelFormatRGBA16Float, hw, hh, @"Pure Metal sun visibility");
+    id<MTLTexture> b = sun_target(d, MTLPixelFormatRGBA16Float, hw, hh, @"Pure Metal sun position");
+    id<MTLTexture> c = sun_target(d, MTLPixelFormatRGBA8Snorm, hw, hh, @"Pure Metal sun normal");
+    id<MTLTexture> e = sun_target(d, MTLPixelFormatRGBA16Float, hw, hh, @"Pure Metal sun filter");
+    if (!a || !b || !c || !e) {
+        d->shSunFailW = hw;
+        d->shSunFailH = hh;
+        NSLog(@"Pure Metal: could not allocate the shaders sun targets (%lux%lu); the sun pass is skipped at this size", (unsigned long)hw, (unsigned long)hh);
+        return 0;
+    }
+    sun_release_textures(d);
+    d->shSunT0 = pm_retain(a); d->shSunT1 = pm_retain(b); d->shSunT2 = pm_retain(c); d->shSunF0 = pm_retain(e);
+    d->shSunW = hw; d->shSunH = hh;
+    d->shSunFailW = d->shSunFailH = 0;
+    return 1;
+}
+
+// The sun pipelines: [0] trace, [1] filter, [2] relight RGBA8, [3] relight RGBA16F. Built once from the voxel and sun shader sources; a failure is not retried.
+static id<MTLRenderPipelineState> ensure_sun_pipeline(PMDevice *d, int which) {
+    if (d->shSunPipe[which]) return PM_OBJ(id<MTLRenderPipelineState>, d->shSunPipe[which]);
+    if (d->shSunFailed[which]) return nil;
+    NSError *error = nil;
+    if (!d->shSunLibrary) {
+        if (d->shSunLibraryFailed) return nil;
+        id<MTLLibrary> lib = pm_new_library(d, [SHADERS_VOXEL_SHADER stringByAppendingString:SHADERS_SUN_SHADER], shaders_safe_options(), &error);
+        if (!lib) {
+            d->shSunLibraryFailed = 1;
+            NSLog(@"Pure Metal: the shaders sun shader failed to compile (%@); sun shadows are off", error.localizedDescription);
+            return nil;
+        }
+        d->shSunLibrary = pm_retain(lib);
+    }
+    id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shSunLibrary);
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.vertexFunction = [lib newFunctionWithName:@"pm_sh_sun_vs"];
+    if (which == 0) {
+        p.label = @"Pure Metal sun trace";
+        p.fragmentFunction = [lib newFunctionWithName:@"pm_sh_sun_trace_fs"];
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        p.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+        p.colorAttachments[2].pixelFormat = MTLPixelFormatRGBA8Snorm;
+    } else if (which == 1) {
+        p.label = @"Pure Metal sun filter";
+        p.fragmentFunction = [lib newFunctionWithName:@"pm_sh_sun_filter_fs"];
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    } else {
+        p.label = @"Pure Metal sun relight";
+        p.fragmentFunction = [lib newFunctionWithName:@"pm_sh_sun_relight_fs"];
+        p.colorAttachments[0].pixelFormat = which == 3 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+        p.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+    }
+    id<MTLRenderPipelineState> state = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error];
+    if (!state) {
+        d->shSunFailed[which] = 1;
+        NSLog(@"Pure Metal: the shaders sun pipeline %d failed to build (%@); sun shadows are off", which, error.localizedDescription);
+        return nil;
+    }
+    d->shSunPipe[which] = pm_retain(state);
+    return state;
+}
+
+// One fullscreen pass of the sun pass: descriptor with the given attachments, timed under `label`, viewport and state set. Returns the open encoder or nil
+// (nothing encoded then). `loadColor`: the first attachment is loaded (the world color), every other attachment is fully written.
+static id<MTLRenderCommandEncoder> sun_open_pass(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> a0, id<MTLTexture> a1, id<MTLTexture> a2, bool loadFirst,
+                                                  const char *label, id<MTLRenderPipelineState> pipe) {
+    MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
+    id<MTLTexture> targets[3] = { a0, a1, a2 };
+    for (int i = 0; i < 3; i++) {
+        if (!targets[i]) continue;
+        rp.colorAttachments[i].texture = targets[i];
+        rp.colorAttachments[i].loadAction = (i == 0 && loadFirst) ? MTLLoadActionLoad : MTLLoadActionDontCare;
+        rp.colorAttachments[i].storeAction = MTLStoreActionStore;
+    }
+    NSUInteger w = a0.width, h = a0.height;
+    bool timed = !d->m4 && d->passTiming && pass_time_begin(d, cb, rp, label, (int)w, (int)h, false);
+    int m4Key = d->m4 && d->passTiming ? pass_time_key(d, label, (int)w, (int)h, false) : -1;
+    id<MTLRenderCommandEncoder> e = new_render_encoder(d, cb, rp, label, m4Key);
+    if (!e && timed) pass_time_undo(d);
+    if (!e) return nil;
+    e.label = [NSString stringWithUTF8String:label];
+    d->stats[0]++;
+    PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+    d->stats[5] += a0.allocatedSize;
+    [e setRenderPipelineState:pipe];
+    [e setViewport:(MTLViewport){ 0.0, 0.0, (double)w, (double)h, 0.0, 1.0 }];
+    [e setScissorRect:(MTLScissorRect){ 0, 0, w, h }];
+    [e setCullMode:MTLCullModeNone];
+    return e;
+}
+
+static void sun_close_pass(PMDevice *d, id<MTLRenderCommandEncoder> e) {
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
+    [e endEncoding];
+}
+
+// Runs the sun pass (trace, two filter passes, relight) over the world. Same contract as pm_shaders_light_pass, and it must run right after it in the same gap:
+// it reads the private light texture that pass wrote. `colorView` is loaded and stored (rgb written, alpha kept), `depthView` is read as a texture,
+// `volume`/`coarse`/`height` are the voxel textures of MetalVoxels, `voxParams` a PMVoxDebugParams (camera frame, window, box table; dims.x/y must be the world size)
+// and `sunParams` a PMSunParams. Returns 1 when the passes were encoded, 0 when skipped (nothing was encoded then: a failure after the first pass cannot happen,
+// every refusal is decided before the first encoder opens).
+PM_EXPORT int pm_shaders_sun_pass(PMDevice *d, void *colorView, void *depthView, void *volume, void *coarse, void *height, const void *voxParams, int voxBytes,
+                                  const void *sunParams, int sunBytes) {
+    PM_ENC_SCOPE(PM_ENC_UPSCALE);
+    @autoreleasepool {
+        if (!d || !colorView || !depthView || !volume || !coarse || !height || !voxParams || !sunParams) return 0;
+        if (voxBytes != (int)sizeof(PMVoxDebugParams) || sunBytes != (int)sizeof(PMSunParams)) return 0;
+        id<MTLTexture> color = PM_OBJ(id<MTLTexture>, colorView);
+        id<MTLTexture> depth = PM_OBJ(id<MTLTexture>, depthView);
+        id<MTLTexture> vol = PM_OBJ(id<MTLTexture>, volume);
+        id<MTLTexture> crs = PM_OBJ(id<MTLTexture>, coarse);
+        id<MTLTexture> hgt = PM_OBJ(id<MTLTexture>, height);
+        if (!temporal_depth_ok(depth.pixelFormat) || !(depth.usage & MTLTextureUsageShaderRead) || depth.storageMode == MTLStorageModeMemoryless
+                || depth.sampleCount != 1 || depth.textureType != MTLTextureType2D) {
+            return 0;
+        }
+        if (color.sampleCount != 1 || color.textureType != MTLTextureType2D || color.width != depth.width || color.height != depth.height
+                || (color.pixelFormat != MTLPixelFormatRGBA8Unorm && color.pixelFormat != MTLPixelFormatRGBA16Float)
+                || !(color.usage & MTLTextureUsageRenderTarget) || color.storageMode == MTLStorageModeMemoryless) {
+            return 0;
+        }
+        if (vol.textureType != MTLTextureType3D || vol.pixelFormat != MTLPixelFormatR8Uint || vol.width != 256 || vol.height != 256 || vol.depth != 384
+                || crs.textureType != MTLTextureType3D || crs.pixelFormat != MTLPixelFormatR8Uint || crs.width != 32 || crs.height != 32 || crs.depth != 48
+                || hgt.textureType != MTLTextureType2D || hgt.pixelFormat != MTLPixelFormatR16Uint || hgt.width != 512 || hgt.height != 512) {
+            return 0;
+        }
+        const PMSunParams *sp = (const PMSunParams *)sunParams;
+        if (sp->dims[0] != depth.width || sp->dims[1] != depth.height || sp->dims[2] != (depth.width + 1) / 2 || sp->dims[3] != (depth.height + 1) / 2) return 0;
+        // The light texture of the light pass that just ran at this size.
+        if (!d->shLight || d->shLightW != depth.width || d->shLightH != depth.height) return 0;
+        id<MTLTexture> light = PM_OBJ(id<MTLTexture>, d->shLight);
+        id<MTLRenderPipelineState> trace = ensure_sun_pipeline(d, 0);
+        id<MTLRenderPipelineState> filter = ensure_sun_pipeline(d, 1);
+        id<MTLRenderPipelineState> relight = ensure_sun_pipeline(d, color.pixelFormat == MTLPixelFormatRGBA16Float ? 3 : 2);
+        if (!trace || !filter || !relight || !ensure_sun_targets(d, depth.width, depth.height)) return 0;
+        id<MTLTexture> t0 = PM_OBJ(id<MTLTexture>, d->shSunT0);
+        id<MTLTexture> t1 = PM_OBJ(id<MTLTexture>, d->shSunT1);
+        id<MTLTexture> t2 = PM_OBJ(id<MTLTexture>, d->shSunT2);
+        id<MTLTexture> f0 = PM_OBJ(id<MTLTexture>, d->shSunF0);
+        double begin = CACurrentMediaTime();
+        end_blit(d);
+        id<MTLCommandBuffer> cb = current_cb(d);
+        if (!cb) return 0;
+        // 1. trace (half resolution)
+        {
+            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, t0, t1, t2, false, "Pure Metal sun trace", trace);
+            if (!e) return 0;
+            bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, light, 1);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, vol, 2);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, crs, 3);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, hgt, 4);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, voxParams, sizeof(PMVoxDebugParams), 0);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 1);
+            sun_close_pass(d, e);
+        }
+        // 2. and 3. edge-stopping A-Trous, steps 1 and 2 (t0 -> f0 -> t0)
+        for (uint32_t pass = 0; pass < 2; pass++) {
+            id<MTLTexture> src = pass == 0 ? t0 : f0;
+            id<MTLTexture> dstT = pass == 0 ? f0 : t0;
+            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, dstT, nil, nil, false, "Pure Metal sun filter", filter);
+            if (!e) return 1; // the trace is encoded, the relight below would read a half filtered map: the first filter pass failing leaves t0 unfiltered, still valid
+            bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, t1, 1);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, t2, 2);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 0);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &pass, sizeof(pass), 1);
+            sun_close_pass(d, e);
+        }
+        // 4. relight (full resolution, rgb only)
+        {
+            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, color, nil, nil, true, "Pure Metal sun relight", relight);
+            if (!e) return 1;
+            bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, light, 1);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, t0, 2);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, t1, 3);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, t2, 4);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, vol, 5);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, hgt, 6);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, voxParams, sizeof(PMVoxDebugParams), 0);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 1);
+            sun_close_pass(d, e);
+        }
+        // Debug mode only (device labels on): one line per second, never per frame.
+        if (d->debugLabels) {
+            d->shSunPasses++;
+            d->shSunEncodeNs += (uint64_t)((CACurrentMediaTime() - begin) * 1e9);
+            uint64_t nowMs = (uint64_t)(CACurrentMediaTime() * 1000.0);
+            if (nowMs - d->shSunLoggedMs >= 1000) {
+                if (d->shSunLoggedMs) {
+                    NSLog(@"Pure Metal shaders sun: %llu sun passes, %.3f ms CPU encode each (%lux%lu, half %lux%lu)", (unsigned long long)d->shSunPasses,
+                          (double)d->shSunEncodeNs / 1e6 / (double)d->shSunPasses, (unsigned long)depth.width, (unsigned long)depth.height,
+                          (unsigned long)d->shSunW, (unsigned long)d->shSunH);
+                }
+                d->shSunLoggedMs = nowMs;
+                d->shSunPasses = 0;
+                d->shSunEncodeNs = 0;
+            }
+        }
         return 1;
     }
 }

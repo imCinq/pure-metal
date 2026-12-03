@@ -88,6 +88,17 @@ public final class Shaders {
         return p == Preset.MEDIUM || p == Preset.HIGH;
     }
 
+    private static final boolean SHADOWS_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersShadows"));
+
+    /**
+     * Voxel sun shadows, contact shadows and the relight (phase 4): Medium and High, unless -Dpuremetal.shadersShadows=false. Off and Low: false, so every
+     * caller is one volatile read.
+     */
+    public static boolean shadows() {
+        Preset p = preset;
+        return !SHADOWS_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH);
+    }
+
     public static boolean shafts() {
         return preset == Preset.HIGH;
     }

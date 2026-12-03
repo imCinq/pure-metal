@@ -25,10 +25,17 @@ public final class MetalShaders {
 
     /** As above; {@code voxelDebug}: after the light pass the voxel debug view runs in the same gap (it only paints the world color, so a failure of it changes nothing else). */
     public static boolean segmentLight(final RenderPassBackend backend, final int flags, final boolean voxelDebug) {
+        return segmentLight(backend, flags, voxelDebug, false);
+    }
+
+    /** As above; {@code sun}: after the light pass the sun pass (shadows and relight) runs in the same gap, its parameter blocks already filled for this frame. */
+    public static boolean segmentLight(final RenderPassBackend backend, final int flags, final boolean voxelDebug, final boolean sun) {
         return backend instanceof MetalRenderPass pass && pass.segment((device, color, depth) -> {
             boolean light = MetalNative.shadersLightPass(device, color, depth, flags) != 0;
             if (voxelDebug) {
                 MetalVoxels.debugPass(device, color, depth);
+            } else if (sun && light) {
+                MetalVoxels.sunPass(device, color, depth);
             }
             return light;
         });
@@ -45,6 +52,11 @@ public final class MetalShaders {
 
     /** As above with the voxel debug view run after the light pass. */
     public static long standaloneLight(final GpuTextureView color, final GpuTextureView depth, final int flags, final boolean voxelDebug) {
+        return standaloneLight(color, depth, flags, voxelDebug, false);
+    }
+
+    /** As above with the sun pass run after the light pass (parameter blocks filled for this frame). */
+    public static long standaloneLight(final GpuTextureView color, final GpuTextureView depth, final int flags, final boolean voxelDebug, final boolean sun) {
         if (!(color instanceof MetalTextureView c) || !(depth instanceof MetalTextureView d) || c.isClosed() || d.isClosed()) {
             return 0L;
         }
@@ -59,6 +71,8 @@ public final class MetalShaders {
         }
         if (voxelDebug) {
             MetalVoxels.debugPass(device.handle(), c.handle(), d.handle());
+        } else if (sun) {
+            MetalVoxels.sunPass(device.handle(), c.handle(), d.handle());
         }
         return ((long)d.getWidth(0) << 32) | (d.getHeight(0) & 0xFFFFFFFFL);
     }

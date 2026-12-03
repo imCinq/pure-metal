@@ -152,6 +152,7 @@ public abstract class GameRendererMixin {
         TemporalUpscaler.hookRan(TemporalUpscaler.HOOK_LEVEL);
         if (ShaderPasses.enabled()) {
             ShaderPasses.captureCamera(this.gameRenderState.levelRenderState.cameraRenderState);
+            ShaderPasses.captureFrame(this.gameRenderState);
         }
         if (!RenderScale.temporalFrame()) {
             if (ShaderPasses.enabled()) {

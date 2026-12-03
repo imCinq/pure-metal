@@ -173,6 +173,62 @@ nothing and run one volatile read per frame. Tests: tools/test_shaders_voxel.m (
 - Not verified without the game: debug view alignment (projection and view rotation sign conventions are derived from the backend's y flip), live
   toggle, worker behavior under real load, mixin application with Sodium and NeoForge.
 
+### Phase 4 as built (differences from the design above)
+
+Code: visual/SunModel.java (sun and moon direction, color, fades), visual/SunPass.java (native parameter block, 304 bytes), ShaderPasses.captureFrame /
+prepareSun (per frame inputs), backend/MetalShaders.segmentLight / standaloneLight (sun overloads), native pm_shaders_sun_pass in puremetal.m (four passes:
+half resolution trace, two filter passes, full resolution relight). Medium and High only: Shaders.shadows() is false at Off and Low, so there is no
+captureFrame, no prepareSun and no native call, only flag checks (-Dpuremetal.shadersShadows=false forces it off for A/B). Overworld only (OVERWORLD skybox,
+sky light, atmospheric or no fog); the Nether and the End keep today's image. Tests: tools/test_shaders_sun.m (Metal 3 and 4, debug layer, 16 million checks),
+tools/TestSunModel.java (a full day, tilt, fades, moon, weather, parameter layout).
+- Normal: from depth differences (the neighbor with the smaller view depth step on each axis, so edges do not smear), snapped to the axis when one component
+  exceeds 0.93 (voxel worlds are mostly axis aligned). Bias: 0.015 + 0.0006 w along the normal and 0.005 + 0.0003 w toward the sun (w = view depth), so the
+  receiver never starts inside its own voxel; the start voxel of a full cube is skipped by tMin (no acne at 2, 3, 6 and 15 degrees, tested), leaves start from
+  their own voxel exit so a leaf does not shade itself.
+- Trace: the shared vox_trace_ex (coarse grid, then the volume, shape boxes) up to the volume edge, then the heightmap (R16Uint, 112 steps of at least 1.5
+  blocks, blocked when the ray is more than 0.35 below the stored height; it only starts 2.5 + 0.02 w blocks out so the receiver's own column never shades
+  it). Unknown (unloaded) columns count as empty (they never block) and flag the pixel in the trace output. Leaves use a world-locked hash mask (hash of the
+  world voxel and a 4x4x4 sub-cell, 62 % of the sub-cells solid, sub-cells along the entry axis collapsed), so the dapple never crawls with the camera or the jitter.
+- Contact shadows: 8 depth steps over 2.6 blocks toward the sun, per world cell hash jitter (stable per position, not per screen pixel), only where the voxel
+  trace found the pixel lit (min() with the voxel result), strength 0.85. A blocker is accepted only when it is nearer than the receiver and the voxel at its
+  place is empty (the voxels already hold the rest), or the pixel is an entity (no light data).
+- Filter: the design said A-Trous 5x5; as built it is 3x3 at steps 1 and 2 (measured 4x cheaper than 5x5; the radius cap is 3.5 half resolution pixels,
+  so the reach is the same as before the clamp). Radius = blocker distance x 0.021 (effective sun tangent) x pixels per unit / distance x 0.25, at least 0.6
+  and at most 3.5 half pixels: sharp at the contact, softer far away. Weights: plane distance, normal^8, sky light, and a per tap radius gate. The upsample
+  is joint bilateral over the 4 nearest half resolution texels (plane, normal, sky light), with a plain bilinear fallback when every weight is 0.
+- Relight (ratio form, so the Brightness option and the vanilla lightmap stay exact): the pass evaluates vanilla's own lightmap function (ambient, sky, block,
+  night vision, darkness, boss, gamma curve) with the pixel's sky and block level, once as vanilla did (Lold) and once as the new light (Lamb + sun), and
+  multiplies the world color by R = (Lamb + sun x shadow x max(N.L, 0)) / Lold x face fix. The gamma curve is applied to the ambient part only, so the sun
+  term can exceed 1 (RGBA16F). Ambient: sky fill scaled by 0.10 + 0.10 (N.y 0.5 + 0.5) (hemisphere) and tinted (0.90, 0.97, 1.08) by dayness. Face shade
+  fix: 80 % of the axis shade undone times dayness, but only where block light does not dominate (weight wB = block luma / old light luma), so torches keep
+  their vanilla look. Gates: sky light smoothstep(4, 9) for the sun term, smoothstep(0, 6) for the whole relight (sky 0 is unchanged to the last bit, tested),
+  and (1 - vanilla fog factor from the same environmental and render distance fog the shader reproduces).
+- Foliage: leaf voxels (flag stored in the half resolution normal's w channel) get wrapped diffuse (ndl + 0.4) / 1.4 and forward scatter pow(dot(V, L), 4) x
+  0.6 with a yellow green tint.
+- No light data (entities, block entities, hand later): the shadow from the trace and the neutral relight, with the sky exposure estimated from the
+  heightmap column (open when the pixel is within 0.25 blocks of the stored height, unknown outside the heightmap means unchanged).
+- Soft shoulder: values above 0.92 compress with 0.08 (1 - exp(-over / 0.08)) in the relight pass itself (never darker than the input); the resolve stays
+  a clamp.
+- Constants (SunModel): tilt 30 degrees (-Dpuremetal.sunTilt), minimum trace elevation 2, fade -3..+5 degrees, sun intensity 1.05 (sunlit top face about 1.1
+  with the fill, about 4 to 5x the sky fill), moon 0.12 x phase brightness (0.25..1), moon shadow floor 0.75, cool moon color (0.55, 0.68, 1.0), sun color
+  from (1.0, 0.52, 0.24) near the horizon to (1.0, 0.94, 0.82) above 35 degrees, extinction 0.45..1 over 0..25 degrees, weather (1 - 0.85 rain)(1 - 0.4 thunder).
+- Known mismatch: the vanilla sun sprite stays on the untilted path until the analytic sky of phase 6, so the disc and the shadows disagree by up to 30
+  degrees at noon (nothing at sunrise and sunset). -Dpuremetal.sunTilt=0 removes the tilt.
+- Temporal stability: no temporal accumulation (not needed). The shadow depends on world position only (the leaf hash is world locked, contact
+  jitter is per world cell), so under projection jitter the edge stays put (tested offline with 4 sub-pixel jitters: edge spread 0.03 blocks).
+- Debug views: -Dpuremetal.shadersDebug=shadow (visibility, white lit), normals (rgb = n * 0.5 + 0.5), relight (R x 0.5).
+- GPU timing: each pass has its own label ("Pure Metal sun trace", "sun filter", "sun relight") in the pass timing path (-Dpuremetal.passTiming); a debug
+  only once per second line logs the encode cost.
+- Measured on an Apple M5 at 2560 x 1440 on a dense synthetic terrain with 400 trees, everything lit by the sun: trace 1.6 ms (voxel trace and contact),
+  filter 0.9 ms (two passes), relight 2.7 ms, together about 5.3 ms. The design target of about 2 ms is not met in this worst case: the half resolution
+  texture reads of the bilateral upsample (12 reads per full resolution pixel) cost about 1.5 ms of the relight; packing the half resolution targets into one
+  RGBA32Uint texture, or skipping the bilateral where the 3x3 neighborhood is flat, are the next levers. Real scenes with sky, caves and shaded sides should
+  cost less (pixels without sun or without light data return early), but this is not measured.
+- Memory at 1440p: four half resolution targets (RGBA16F x3, RGBA8Snorm) about 26 MB.
+- Not verified without the game: the look (constants are tuned by reasoning and the offline scenes only), MetalFX Temporal ghosting on shadow edges, behavior
+  with real chunks loading (flicker of the unknown flag), rain and thunder values from the real level, the cost on real scenes and on a base M-series GPU, the
+  OIT standalone path, Sodium and Distant Horizons together.
+
 ## Ambient occlusion
 
 GTAO at half resolution on Medium and High, coverage-aware (nearest depth per 2x2, depth + normal rejection, full-res fallback
@@ -256,7 +312,7 @@ approves each feature visually. Performance with pass timing and whole-frame GPU
 1. RGBA16F world target with Shaders on; P2b tone map and dither; frame data; debug views.
 2. P0 light packing patch (vanilla + Sodium, Fast Terrain proof) and the neutral relight.
 3. Voxel volume (3D textures, feed, uploads, coarse grid, heightmap). Built, offline tests pass; in-game check of the debug views pending.
-4. Sun shadows (trace, contact, filter) and full relight; moon; foliage.
+4. Sun shadows (trace, contact, filter) and full relight; moon; foliage. Built, offline tests pass; in-game check and the 2 ms target pending.
 5. GTAO. 6. Analytic sky and grading. 7. Volumetric clouds and cloud shadows. 8. Water (sideband, P1.5, SSR).
 9. Haze, shafts, bloom, dimension looks. 10. Presets, tooltip (rewritten from what ships and short enough to fit Sodium's
 tooltip box; the phase 0 text is cut off there and still says colors stay vanilla), tuning, performance, full review, owner sign-off.

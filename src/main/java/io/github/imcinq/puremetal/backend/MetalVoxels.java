@@ -55,6 +55,7 @@ public final class MetalVoxels {
     private static final int[][] pendingCount = new int[3][2];
     private static final long[][] touched = new long[3][];
     private static long debugParams;
+    private static long sunParams;
     private static long copiesIssued;
     private static long bytesStaged;
     private static long batches;
@@ -116,6 +117,7 @@ public final class MetalVoxels {
             touched[TARGET_COARSE] = new long[(256 * 24 + 63) / 64];
             touched[TARGET_HEIGHT] = new long[(1024 + 63) / 64];
             debugParams = MemoryUtil.nmemAlloc(DEBUG_PARAM_BYTES);
+            sunParams = MemoryUtil.nmemAlloc(io.github.imcinq.puremetal.visual.SunPass.PARAM_BYTES);
             java.util.Arrays.fill(slotTag, 0L);
             open = -1;
             used = 0;
@@ -161,6 +163,10 @@ public final class MetalVoxels {
         if (debugParams != 0L) {
             MemoryUtil.nmemFree(debugParams);
             debugParams = 0L;
+        }
+        if (sunParams != 0L) {
+            MemoryUtil.nmemFree(sunParams);
+            sunParams = 0L;
         }
         open = -1;
         used = 0;
@@ -336,6 +342,21 @@ public final class MetalVoxels {
     static boolean debugPass(final long deviceHandle, final long colorView, final long depthView) {
         return active() && debugParams != 0L
             && MetalNative.shadersVoxelDebug(deviceHandle, colorView, depthView, volume, coarse, debugParams, DEBUG_PARAM_BYTES) != 0;
+    }
+
+    /** A little endian view of the sun parameter block (SunPass.PARAM_BYTES bytes), valid until {@link #release}; null when inactive. */
+    public static @Nullable ByteBuffer sunParams() {
+        return sunParams == 0L ? null : MemoryUtil.memByteBuffer(sunParams, io.github.imcinq.puremetal.visual.SunPass.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    /**
+     * Runs the sun pass (phase 4) right after the light pass, in the same gap: the voxel block ({@link #debugParams()}) and the sun block ({@link #sunParams()}) must
+     * be filled for this frame. 1 = encoded.
+     */
+    static boolean sunPass(final long deviceHandle, final long colorView, final long depthView) {
+        return active() && debugParams != 0L && sunParams != 0L
+            && MetalNative.shadersSunPass(deviceHandle, colorView, depthView, volume, coarse, height, debugParams, DEBUG_PARAM_BYTES, sunParams,
+                io.github.imcinq.puremetal.visual.SunPass.PARAM_BYTES) != 0;
     }
 
     /** Standalone debug pass for the OIT path (no render pass open): the color is loaded and stored. */

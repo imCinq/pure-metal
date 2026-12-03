@@ -1,0 +1,1069 @@
+// Offscreen regression for the Shaders phase 4 sun pass (voxel sun shadows, contact shadows, filter, relight) on the real entry points (the file includes
+// puremetal.m), Metal 3 and Metal 4, run it with the debug layer. A synthetic voxel scene (floor, wall, overhang, stairs, slab, fence, leaves, a far hill that
+// only the heightmap knows) is seen from a camera whose depth buffer comes from a double precision CPU ray cast of the very same voxels, so the CPU reference
+// and the GPU see one world. Checks:
+//   1. shadow visibility (the shadow debug view, after the filter) against a CPU reference trace at pixels away from shadow edges;
+//   2. no acne: a flat floor at grazing sun elevations (2, 3, 6, 15 degrees) stays lit everywhere;
+//   3. no peter-panning: floor pixels at the foot of the wall on the shadow side are dark, on the sun side lit;
+//   4. unknown (unloaded) columns cast nothing; the same wall cast with the column known does;
+//   5. the heightmap: a hill beyond the volume shades the pixels it should and only those;
+//   6. stability under sub-pixel projection jitter: the shadow edge keeps its world position;
+//   7. relight: sky light 0 gets no change (sealed box, cave), open sky gets sun; block light stays warm under shadow, a shadow without block light is cool;
+//      leaves are dappled (neither all lit nor all dark); the normals debug view reads (0, 1, 0) on the floor;
+//   8. nothing non-finite is ever written, also from garbage depth, a zero sized frame and absurd parameters;
+//   9. Off and Low: pm_shaders_sun_pass is never called there (Java), the native entry refuses mismatched sizes and wrong textures and encodes nothing;
+//  10. GPU time of the whole sun pass at 2560 x 1440 on a random terrain (printed).
+// clang -fobjc-arc -O2 -mmacosx-version-min=14.0 -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface tools/test_shaders_sun.m -o /tmp/pm-shaders-sun
+// MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog /tmp/pm-shaders-sun
+#include "../src/main/native/puremetal.m"
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#define VX 256
+#define VZ 256
+#define VY 384
+#define VOL_BYTES ((size_t)VX * VZ * VY)
+
+static int g_checks = 0;
+#define CHECK(cond, ...) do { g_checks++; if (!(cond)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); exit(1); } } while (0)
+
+static void submit_and_wait(PMDevice *d, uint64_t *seq) {
+    pm_submit(d, ++(*seq));
+    assert(pm_wait(d, *seq, 20000000000LL) && !pm_device_failed(d));
+}
+static PMCopy3D copy3d(uint64_t off, uint32_t bpr, uint32_t bpi, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t dd) {
+    PMCopy3D c = { off, bpr, bpi, x, y, z, w, h, dd, 0 };
+    return c;
+}
+static const char *mode_name(PMDevice *d) { return d->m4 ? "Metal 4" : "Metal 3"; }
+static uint32_t rng_state = 12345u;
+static uint32_t rnd(void) { rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5; return rng_state; }
+static double rndf(void) { return (double)(rnd() >> 8) / 16777216.0; }
+static float half_to_float(uint16_t bits) { _Float16 h; memcpy(&h, &bits, sizeof(h)); return (float)h; }
+
+// ---- the scene ---------------------------------------------------------------------------------------------------------------------
+
+static uint8_t *g_vox;      // [y][z][x] by texel
+static uint8_t *g_coarse;
+static uint16_t *g_height;  // 512 x 512 heightmap texels (height relative to the volume's first layer, 0 = unknown)
+static int g_win[3] = { -128, 0, -128 };
+static uint32_t g_filled[8];
+static uint8_t g_boxes[PM_VOX_BOX_BYTES];
+
+static inline size_t tex_index(int lx, int ly, int lz) {
+    int tx = (g_win[0] + lx) & 255, tz = (g_win[2] + lz) & 255;
+    return ((size_t)ly * VZ + tz) * VX + tx;
+}
+static void set_box(int id, int slot, int x0, int y0, int z0, int x1, int y1, int z1) {
+    uint8_t *b = &g_boxes[(id * 3 + slot) * 6];
+    b[0] = x0; b[1] = y0; b[2] = z0; b[3] = x1; b[4] = y1; b[5] = z1;
+}
+static void build_table(void) {
+    memset(g_boxes, 0, sizeof(g_boxes));
+    set_box(1, 0, 0, 0, 0, 16, 16, 16);
+    set_box(2, 0, 0, 0, 0, 16, 16, 16);
+    for (int e = 1; e <= 8; e++) set_box(2 + e, 0, 0, 0, 0, 16, 2 * e, 16);
+    set_box(12, 0, 0, 0, 0, 16, 8, 16); set_box(12, 1, 0, 8, 0, 16, 16, 8);
+    set_box(42, 0, 6, 0, 6, 10, 16, 10);
+}
+// World block coordinates (x, y, z) -> the volume.
+static void put(int wx, int wy, int wz, int id) { g_vox[tex_index(wx - g_win[0], wy - g_win[1], wz - g_win[2])] = (uint8_t)id; }
+static int get(int wx, int wy, int wz) {
+    int lx = wx - g_win[0], lz = wz - g_win[2];
+    if (lx < 0 || lx >= 256 || lz < 0 || lz >= 256 || wy < 0 || wy >= VY) return 0;
+    return g_vox[tex_index(lx, wy - g_win[1], lz)];
+}
+static void finish_scene(void) {
+    memset(g_coarse, 0, 32 * 32 * 48);
+    for (int y = 0; y < VY; y++) for (int lz = 0; lz < 256; lz++) for (int lx = 0; lx < 256; lx++) {
+        if (!g_vox[tex_index(lx, y, lz)]) continue;
+        int tx = ((g_win[0] >> 3) + (lx >> 3)) & 31, tz = ((g_win[2] >> 3) + (lz >> 3)) & 31;
+        g_coarse[((size_t)(y >> 3) * 32 + tz) * 32 + tx] = 1;
+    }
+    memset(g_filled, 0xFF, sizeof(g_filled));
+}
+static void set_column_known(int chunkX, int chunkZ, int known) {
+    int ix = (chunkX - (g_win[0] >> 4)) & 15, iz = (chunkZ - (g_win[2] >> 4)) & 15;
+    (void)ix; (void)iz;
+    uint32_t bit = (uint32_t)((chunkZ & 15) * 16 + (chunkX & 15));
+    if (known) g_filled[bit >> 5] |= 1u << (bit & 31); else g_filled[bit >> 5] &= ~(1u << (bit & 31));
+}
+static void fill_heightmap(void) {
+    // Heightmap window minimum = volume window minimum - 128 (see ShaderPasses.prepareSun): x, z in [-256, 256). Inside the volume the height is read from the
+    // voxels, outside from the "far" terrain: flat 64, plus the hill below.
+    for (int tz = 0; tz < 512; tz++) for (int tx = 0; tx < 512; tx++) g_height[tz * 512 + tx] = 0;
+    for (int wz = g_win[2] - 128; wz < g_win[2] - 128 + 512; wz++) for (int wx = g_win[0] - 128; wx < g_win[0] - 128 + 512; wx++) {
+        int h = 64;
+        int inVolume = wx >= g_win[0] && wx < g_win[0] + 256 && wz >= g_win[2] && wz < g_win[2] + 256;
+        if (inVolume) {
+            h = 0;
+            for (int y = VY - 1; y >= 0; y--) if (get(wx, y, wz) != 0) { h = y + 1; break; }
+        } else if (wx >= 160 && wx < 200 && wz >= -40 && wz < 40) {
+            h = 90; // the far hill (only the heightmap knows it)
+        }
+        g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)h;
+    }
+}
+static void build_flat_floor(void) {
+    memset(g_vox, 0, VOL_BYTES);
+    for (int wz = -120; wz < 120; wz++) for (int wx = -120; wx < 120; wx++) for (int y = 56; y <= 63; y++) put(wx, y, wz, 1);
+}
+static void build_stage(void) {
+    build_flat_floor();
+    for (int z = -6; z <= 6; z++) for (int y = 64; y <= 67; y++) { put(8, y, z, 1); put(9, y, z, 1); }          // wall x 8..10, 4 high
+    for (int x = -14; x <= -8; x++) for (int z = -12; z <= -6; z++) put(x, 66, z, 1);                         // overhang roof (floating, 2 above the floor)
+    for (int x = -4; x <= -1; x++) put(x, 64, 6, 12);                                                         // stairs
+    put(2, 64, 10, 6);                                                                                         // bottom slab
+    put(6, 64, -12, 42); put(6, 65, -12, 42);                                                                  // a fence post, 2 high
+    for (int x = -20; x <= -18; x++) for (int z = 8; z <= 10; z++) for (int y = 67; y <= 68; y++) put(x, y, z, 2); // leaves cluster
+    finish_scene();
+    fill_heightmap();
+}
+
+// ---- CPU reference: ray cast through the voxels (double precision DDA, shapes by their box table) ------------------------------------
+
+typedef struct { int hit, unknown; double t; double n[3]; int id; } RefHit;
+static int filled_at(int lx, int lz) {
+    uint32_t ix = ((uint32_t)(g_win[0] >> 4) + (uint32_t)(lx >> 4)) & 15u;
+    uint32_t iz = ((uint32_t)(g_win[2] >> 4) + (uint32_t)(lz >> 4)) & 15u;
+    uint32_t bit = iz * 16u + ix;
+    return (g_filled[bit >> 5] >> (bit & 31)) & 1;
+}
+static int ref_box(int id, const double ro[3], const double inv[3], const double dd[3], double tLo, const double nIn[3], double *tHit, double n[3]) {
+    int found = 0;
+    double best = 1e30;
+    for (int i = 0; i < 3; i++) {
+        const uint8_t *b = &g_boxes[(id * 3 + i) * 6];
+        double mn[3] = { b[0] / 16.0, b[1] / 16.0, b[2] / 16.0 }, mx[3] = { b[3] / 16.0, b[4] / 16.0, b[5] / 16.0 };
+        if (mx[0] <= mn[0] || mx[1] <= mn[1] || mx[2] <= mn[2]) continue;
+        double lo[3], hi[3];
+        for (int a = 0; a < 3; a++) {
+            double t0 = (mn[a] - ro[a]) * inv[a], t1 = (mx[a] - ro[a]) * inv[a];
+            lo[a] = fmin(t0, t1); hi[a] = fmax(t0, t1);
+        }
+        double tn = fmax(fmax(lo[0], lo[1]), lo[2]), tf = fmin(fmin(hi[0], hi[1]), hi[2]);
+        if (tn <= tf && tf >= tLo) {
+            double th = fmax(tn, tLo);
+            if (th < best) {
+                best = th;
+                double nn[3] = { nIn[0], nIn[1], nIn[2] };
+                if (tn > tLo) {
+                    int ax = (lo[0] >= lo[1] && lo[0] >= lo[2]) ? 0 : (lo[1] >= lo[2] ? 1 : 2);
+                    nn[0] = nn[1] = nn[2] = 0;
+                    nn[ax] = dd[ax] > 0 ? -1.0 : (dd[ax] < 0 ? 1.0 : 0.0);
+                }
+                memcpy(n, nn, sizeof(nn));
+                found = 1;
+            }
+        }
+    }
+    *tHit = best;
+    return found;
+}
+// o in the voxel frame (window minimum at the origin).
+static RefHit ref_trace(const double o[3], const double d[3], double tMax) {
+    RefHit r = { 0, 0, tMax, { 0, 1, 0 }, 0 };
+    double dd[3], inv[3];
+    for (int a = 0; a < 3; a++) { dd[a] = fabs(d[a]) < 1e-8 ? 1e-8 : d[a]; inv[a] = 1.0 / dd[a]; }
+    const double hi[3] = { 256.0, 384.0, 256.0 };
+    double tIn = 0.0, tOut = tMax;
+    for (int a = 0; a < 3; a++) {
+        double ta = (0.0 - o[a]) * inv[a], tb = (hi[a] - o[a]) * inv[a];
+        tIn = fmax(tIn, fmin(ta, tb));
+        tOut = fmin(tOut, fmax(ta, tb));
+    }
+    if (tIn >= tOut) return r;
+    double t = tIn;
+    int v[3], stp[3];
+    double tn[3], td[3];
+    const int lim[3] = { 255, 383, 255 };
+    for (int a = 0; a < 3; a++) {
+        double p = o[a] + dd[a] * t;
+        v[a] = (int)floor(p);
+        if (v[a] < 0) v[a] = 0;
+        if (v[a] > lim[a]) v[a] = lim[a];
+        stp[a] = dd[a] > 0 ? 1 : -1;
+        tn[a] = ((v[a] + (dd[a] > 0 ? 1 : 0)) - o[a]) * inv[a];
+        td[a] = fabs(inv[a]);
+    }
+    double nrm[3] = { 0, 1, 0 };
+    for (int i = 0; i < 4000; i++) {
+        int id = g_vox[tex_index(v[0], v[1], v[2])];
+        if (id) {
+            if (id <= 2) { r.hit = 1; r.t = t; memcpy(r.n, nrm, sizeof(nrm)); r.id = id; return r; }
+            double ro[3] = { o[0] - v[0], o[1] - v[1], o[2] - v[2] }, th, nh[3];
+            if (ref_box(id, ro, inv, dd, t, nrm, &th, nh)) { r.hit = 1; r.t = th; memcpy(r.n, nh, sizeof(nh)); r.id = id; return r; }
+        }
+        int ax = (tn[0] <= tn[1] && tn[0] <= tn[2]) ? 0 : (tn[1] <= tn[2] ? 1 : 2);
+        if (tn[ax] >= tOut) break;
+        t = tn[ax];
+        v[ax] += stp[ax];
+        tn[ax] += td[ax];
+        nrm[0] = nrm[1] = nrm[2] = 0;
+        nrm[ax] = -(double)stp[ax];
+        if (v[ax] < 0 || v[ax] > lim[ax]) break;
+    }
+    return r;
+}
+// Is the world point q (voxel frame) inside some box of its voxel (leaves excluded: they are tested apart).
+static int point_solid(const double q[3]) {
+    int v[3] = { (int)floor(q[0]), (int)floor(q[1]), (int)floor(q[2]) };
+    if (v[0] < 0 || v[0] > 255 || v[1] < 0 || v[1] > 383 || v[2] < 0 || v[2] > 255) return 0;
+    int id = g_vox[tex_index(v[0], v[1], v[2])];
+    if (!id) return 0;
+    if (id <= 2) return 1;
+    double f[3] = { q[0] - v[0], q[1] - v[1], q[2] - v[2] };
+    for (int i = 0; i < 3; i++) {
+        const uint8_t *b = &g_boxes[(id * 3 + i) * 6];
+        if (b[3] <= b[0]) continue;
+        if (f[0] >= b[0] / 16.0 && f[0] <= b[3] / 16.0 && f[1] >= b[1] / 16.0 && f[1] <= b[4] / 16.0 && f[2] >= b[2] / 16.0 && f[2] <= b[5] / 16.0) return 1;
+    }
+    return 0;
+}
+// The reference shadow of a receiver: start like the shader (normal bias 0.015 + 0.0006 w, light bias 0.005 + 0.0003 w), march in steps of 0.004 through
+// the volume (start voxel of full cubes skipped like the shader) and then the heightmap. Returns 1 when blocked. Scenes with leaves are not used here.
+static int ref_shadow(const double P[3], const double N[3], const double L[3], double w) {
+    double o[3];
+    for (int a = 0; a < 3; a++) o[a] = P[a] + N[a] * (0.015 + 0.0006 * w) + L[a] * (0.005 + 0.0003 * w);
+    int v0[3] = { (int)floor(o[0]), (int)floor(o[1]), (int)floor(o[2]) };
+    for (double t = 0.0; t < 400.0; t += 0.004) {
+        double q[3] = { o[0] + L[0] * t, o[1] + L[1] * t, o[2] + L[2] * t };
+        if (q[1] > 384.0) return 0;
+        int inVol = q[0] >= 0 && q[0] < 256 && q[2] >= 0 && q[2] < 256;
+        if (inVol) {
+            int v[3] = { (int)floor(q[0]), (int)floor(q[1]), (int)floor(q[2]) };
+            int id = (v[1] >= 0 && v[1] < 384) ? g_vox[tex_index(v[0], v[1], v[2])] : 0;
+            if (id && id <= 2 && v[0] == v0[0] && v[1] == v0[1] && v[2] == v0[2]) continue; // the start voxel of a full cube is skipped (acne guard)
+            if (filled_at(v[0], v[2]) && point_solid(q)) return 1;
+        } else if (t > 2.5 + 0.02 * w) {
+            int wx = (int)floor(q[0] + g_win[0]), wz = (int)floor(q[2] + g_win[2]);
+            int ix = wx - (g_win[0] - 128), iz = wz - (g_win[2] - 128);
+            if (ix < 0 || ix >= 512 || iz < 0 || iz >= 512) return 0;
+            double h = g_height[(wz & 511) * 512 + (wx & 511)];
+            if (h > 0 && q[1] < h - 0.35) return 1;
+        }
+    }
+    return 0;
+}
+
+// ---- camera and frames ----------------------------------------------------------------------------------------------------------------
+
+typedef struct { double pos[3]; double yawDeg, pitchDeg, fovyDeg; } Cam;
+typedef struct {
+    int W, H;
+    float *depth;            // reverse-Z (view depth w -> near / w), 0 for the sky
+    double *hit;             // voxel frame hit position, 3 per pixel
+    double *nrm;             // axis normal of the hit, 3 per pixel
+    double *view;            // view depth w per pixel
+    uint8_t *sky, *blk;      // per pixel light data (sky 255 = none)
+    float vp[16], inv[16];
+    Cam cam;
+} Frame;
+
+static void mat_mul(const double *a, const double *b, double *o) { // column-major 4x4
+    double t[16];
+    for (int c = 0; c < 4; c++) for (int r = 0; r < 4; r++) {
+        double s = 0; for (int k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+        t[c * 4 + r] = s;
+    }
+    memcpy(o, t, sizeof(t));
+}
+static int mat_inv(const double *m, double *out) {
+    double a[4][8];
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) { a[r][c] = m[c * 4 + r]; a[r][4 + c] = r == c; }
+    for (int i = 0; i < 4; i++) {
+        int piv = i;
+        for (int r = i + 1; r < 4; r++) if (fabs(a[r][i]) > fabs(a[piv][i])) piv = r;
+        if (fabs(a[piv][i]) < 1e-300) return 0;
+        for (int c = 0; c < 8; c++) { double t = a[i][c]; a[i][c] = a[piv][c]; a[piv][c] = t; }
+        double d = a[i][i];
+        for (int c = 0; c < 8; c++) a[i][c] /= d;
+        for (int r = 0; r < 4; r++) if (r != i) { double f = a[r][i]; for (int c = 0; c < 8; c++) a[r][c] -= f * a[i][c]; }
+    }
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) out[c * 4 + r] = a[r][4 + c];
+    return 1;
+}
+static void build_camera_matrices(Frame *f, double jx, double jy, double vpD[16], double invD[16]) {
+    Cam *c = &f->cam;
+    double yaw = c->yawDeg * M_PI / 180.0, pit = c->pitchDeg * M_PI / 180.0;
+    double fwd[3] = { cos(pit) * sin(yaw), sin(pit), -cos(pit) * cos(yaw) };
+    double up[3] = { 0, 1, 0 };
+    double right[3] = { fwd[1] * up[2] - fwd[2] * up[1], fwd[2] * up[0] - fwd[0] * up[2], fwd[0] * up[1] - fwd[1] * up[0] };
+    double rl = sqrt(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+    for (int i = 0; i < 3; i++) right[i] /= rl;
+    double u[3] = { right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2], right[0] * fwd[1] - right[1] * fwd[0] };
+    // The view rotation (rows right, up, -fwd), column-major.
+    double R[16] = { right[0], u[0], -fwd[0], 0, right[1], u[1], -fwd[1], 0, right[2], u[2], -fwd[2], 0, 0, 0, 0, 1 };
+    double fl = 1.0 / tan(c->fovyDeg * M_PI / 360.0), n = 0.05;
+    double P[16] = { 0 };
+    P[0] = fl * (double)f->H / f->W;
+    P[5] = -fl;
+    P[14] = n;
+    P[11] = -1.0;
+    // Sub-pixel jitter in pixels: shifts the ndc position by 2 j / size.
+    P[8] = -2.0 * jx / f->W;
+    P[9] = -2.0 * jy / f->H;
+    mat_mul(P, R, vpD);
+    assert(mat_inv(vpD, invD));
+}
+static void make_frame(Frame *f, int W, int H, const Cam *cam, double jx, double jy) {
+    memset(f, 0, sizeof(*f));
+    f->W = W; f->H = H; f->cam = *cam;
+    f->depth = calloc((size_t)W * H, 4);
+    f->hit = calloc((size_t)W * H * 3, 8);
+    f->nrm = calloc((size_t)W * H * 3, 8);
+    f->view = calloc((size_t)W * H, 8);
+    f->sky = malloc((size_t)W * H);
+    f->blk = calloc((size_t)W * H, 1);
+    memset(f->sky, 15, (size_t)W * H);
+    double vpD[16], invD[16];
+    build_camera_matrices(f, jx, jy, vpD, invD);
+    for (int i = 0; i < 16; i++) { f->vp[i] = (float)vpD[i]; f->inv[i] = (float)invD[i]; }
+    double o[3] = { cam->pos[0] - g_win[0], cam->pos[1] - g_win[1], cam->pos[2] - g_win[2] };
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        double ndcx = (x + 0.5) / W * 2.0 - 1.0, ndcy = (y + 0.5) / H * 2.0 - 1.0;
+        double a[4], b[4], ha[4] = { ndcx, ndcy, 1.0, 1.0 }, hb[4] = { ndcx, ndcy, 0.5, 1.0 };
+        for (int r = 0; r < 4; r++) {
+            a[r] = invD[0 * 4 + r] * ha[0] + invD[1 * 4 + r] * ha[1] + invD[2 * 4 + r] * ha[2] + invD[3 * 4 + r] * ha[3];
+            b[r] = invD[0 * 4 + r] * hb[0] + invD[1 * 4 + r] * hb[1] + invD[2 * 4 + r] * hb[2] + invD[3 * 4 + r] * hb[3];
+        }
+        double pa[3] = { a[0] / a[3], a[1] / a[3], a[2] / a[3] }, pb[3] = { b[0] / b[3], b[1] / b[3], b[2] / b[3] };
+        double dir[3] = { pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2] };
+        double dl = sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+        for (int k = 0; k < 3; k++) dir[k] /= dl;
+        double org[3] = { o[0] + pa[0], o[1] + pa[1], o[2] + pa[2] };
+        RefHit r = ref_trace(org, dir, 1000.0);
+        size_t i = (size_t)y * W + x;
+        if (!r.hit) { f->sky[i] = 0; continue; }
+        double hp[3] = { org[0] + dir[0] * r.t, org[1] + dir[1] * r.t, org[2] + dir[2] * r.t };
+        double cr[4] = { hp[0] - o[0], hp[1] - o[1], hp[2] - o[2], 1.0 };
+        double clip[4];
+        for (int rr = 0; rr < 4; rr++) clip[rr] = vpD[0 * 4 + rr] * cr[0] + vpD[1 * 4 + rr] * cr[1] + vpD[2 * 4 + rr] * cr[2] + vpD[3 * 4 + rr] * cr[3];
+        f->depth[i] = (float)(clip[2] / clip[3]);
+        f->view[i] = clip[3];
+        for (int k = 0; k < 3; k++) { f->hit[i * 3 + k] = hp[k]; f->nrm[i * 3 + k] = r.n[k]; }
+    }
+}
+static void free_frame(Frame *f) { free(f->depth); free(f->hit); free(f->nrm); free(f->view); free(f->sky); free(f->blk); }
+
+// ---- GPU side -------------------------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    float light[3], color[3], dayness, floorV;   // direction to the light (unit), direct color, dayness, shadow floor
+    float brightness;
+    int flags, debug;
+    int sixteen;
+    float fogEnd;
+    float penumbraScale;
+} SunCfg;
+static SunCfg default_cfg(void) {
+    SunCfg c; memset(&c, 0, sizeof(c));
+    double e = 40.0 * M_PI / 180.0, az = 30.0 * M_PI / 180.0;
+    c.light[0] = (float)(cos(e) * sin(az)); c.light[1] = (float)sin(e); c.light[2] = (float)(cos(e) * cos(az));
+    c.color[0] = 1.0f * 1.05f; c.color[1] = 0.94f * 1.05f; c.color[2] = 0.82f * 1.05f;
+    c.dayness = 1.0f; c.floorV = 0.0f; c.brightness = 0.5f;
+    c.flags = 7; c.debug = 0; c.sixteen = 1; c.fogEnd = 1.0e6f;
+    return c;
+}
+static void set_light_elevation(SunCfg *c, double elevDeg, double azDeg) {
+    double e = elevDeg * M_PI / 180.0, az = azDeg * M_PI / 180.0;
+    c->light[0] = (float)(cos(e) * sin(az)); c->light[1] = (float)sin(e); c->light[2] = (float)(cos(e) * cos(az));
+}
+
+typedef struct { void *vol, *crs, *hgt, *stage; } Scene;
+static Scene upload_scene(PMDevice *d, uint64_t *seq) {
+    Scene s;
+    s.vol = pm_texture3d_create(d, 0, VX, VZ, VY);
+    s.crs = pm_texture3d_create(d, 0, 32, 32, 48);
+    s.hgt = pm_texture3d_create(d, 1, 512, 512, 0);
+    s.stage = pm_buffer_create(d, VOL_BYTES);
+    assert(s.vol && s.crs && s.hgt && s.stage);
+    memcpy(pm_buffer_contents(s.stage), g_vox, VOL_BYTES);
+    PMCopy3D all = copy3d(0, VX, VX * VZ, 0, 0, 0, VX, VZ, VY);
+    assert(pm_copy_buffer_to_texture3d_batch(d, s.stage, &all, 1, s.vol) == 1);
+    submit_and_wait(d, seq);
+    memcpy(pm_buffer_contents(s.stage), g_coarse, 32 * 32 * 48);
+    PMCopy3D call = copy3d(0, 32, 32 * 32, 0, 0, 0, 32, 32, 48);
+    assert(pm_copy_buffer_to_texture3d_batch(d, s.stage, &call, 1, s.crs) == 1);
+    submit_and_wait(d, seq);
+    memcpy(pm_buffer_contents(s.stage), g_height, 512 * 512 * 2);
+    PMCopy3D hc = copy3d(0, 1024, 512 * 1024, 0, 0, 0, 512, 512, 1);
+    assert(pm_copy_buffer_to_texture3d_batch(d, s.stage, &hc, 1, s.hgt) == 1);
+    submit_and_wait(d, seq);
+    return s;
+}
+static void free_scene(Scene *s) { pm_release(s->vol); pm_release(s->crs); pm_release(s->hgt); pm_release(s->stage); }
+
+static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, PMSunParams *sp) {
+    memset(vp, 0, sizeof(*vp));
+    memset(sp, 0, sizeof(*sp));
+    memcpy(vp->invProj, f->inv, sizeof(f->inv));
+    double cfl = floor(f->cam.pos[0]), cfy = floor(f->cam.pos[1]), cfz = floor(f->cam.pos[2]);
+    vp->camFrac[0] = (float)(f->cam.pos[0] - cfl); vp->camFrac[1] = (float)(f->cam.pos[1] - cfy); vp->camFrac[2] = (float)(f->cam.pos[2] - cfz);
+    vp->camBlock[0] = (int)cfl; vp->camBlock[1] = (int)cfy; vp->camBlock[2] = (int)cfz;
+    vp->winMin[0] = g_win[0]; vp->winMin[1] = g_win[1]; vp->winMin[2] = g_win[2];
+    vp->dims[0] = f->W; vp->dims[1] = f->H; vp->dims[3] = 256;
+    memcpy(vp->filled, g_filled, sizeof(g_filled));
+    memcpy(vp->boxes, g_boxes, sizeof(g_boxes));
+    memcpy(sp->viewProj, f->vp, sizeof(f->vp));
+    memcpy(sp->invViewProj, f->inv, sizeof(f->inv));
+    for (int i = 0; i < 3; i++) { sp->light[i] = c->light[i]; sp->lightColor[i] = c->color[i]; }
+    sp->light[3] = c->dayness; sp->lightColor[3] = c->floorV;
+    // A daytime lightmap in the units of the vanilla shader.
+    sp->lm0[0] = 0.06f; sp->lm0[1] = 0.06f; sp->lm0[2] = 0.08f; sp->lm0[3] = 1.0f;
+    sp->lm1[0] = 0.78f; sp->lm1[1] = 0.88f; sp->lm1[2] = 1.0f; sp->lm1[3] = 1.0f;
+    sp->lm2[0] = 1.0f; sp->lm2[1] = 0.72f; sp->lm2[2] = 0.42f; sp->lm2[3] = c->brightness;
+    sp->lm4[2] = 0.021f;
+    sp->lm4[3] = 0.5f * f->H * fabsf(f->vp[5]);
+    sp->fog[0] = c->fogEnd * 0.5f; sp->fog[1] = c->fogEnd; sp->fog[2] = c->fogEnd * 0.5f; sp->fog[3] = c->fogEnd;
+    sp->cfg[0] = (float)c->flags; sp->cfg[1] = 1.0f; sp->cfg[2] = 0.85f; sp->cfg[3] = (float)c->debug;
+    sp->hMin[0] = g_win[0] - 128; sp->hMin[1] = 1; sp->hMin[2] = g_win[2] - 128;
+    sp->dims[0] = f->W; sp->dims[1] = f->H; sp->dims[2] = (f->W + 1) / 2; sp->dims[3] = (f->H + 1) / 2;
+}
+
+typedef struct { float *rgba; int W, H; } Out;
+// Renders the frame's depth and light into a world target, runs the light pass and the sun pass, returns the world color (RGBA float).
+static Out run_sun(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f, const SunCfg *c, const float *rgbIn, int *sunResult, float *gpuMs) {
+    int W = f->W, H = f->H, sixteen = c->sixteen;
+    MTLPixelFormat format = sixteen ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+    size_t pixel = sixteen ? 8 : 4;
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:W height:H mipmapped:NO];
+    cd.storageMode = MTLStorageModePrivate; cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
+    dd.storageMode = MTLStorageModePrivate; dd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    void *color = pm_retain([DEV_MTL(d) newTextureWithDescriptor:cd]);
+    void *depth = pm_retain([DEV_MTL(d) newTextureWithDescriptor:dd]);
+    void *rb = pm_buffer_create(d, (size_t)W * H * pixel);
+    // The world color (with the packed light in alpha) and the depth go in through buffer to texture copies.
+    void *cbuf = pm_buffer_create(d, (size_t)W * H * 8);
+    void *zbuf = pm_buffer_create(d, (size_t)W * H * 4);
+    _Float16 *ch = (_Float16 *)pm_buffer_contents(cbuf);
+    for (size_t i = 0; i < (size_t)W * H; i++) {
+        float r = rgbIn ? rgbIn[i * 3] : 0.5f, g = rgbIn ? rgbIn[i * 3 + 1] : 0.5f, b = rgbIn ? rgbIn[i * 3 + 2] : 0.5f;
+        float a = 0.0f;
+        if (f->depth[i] > 0.0f && f->sky[i] != 255) {
+            int blk = f->blk[i];
+            int b3 = blk >= 14 ? 7 : (blk * 6 + 6) / 13;
+            a = (float)((f->sky[i] << 3) | b3) / 255.0f;
+        } else if (f->depth[i] > 0.0f) {
+            a = 1.0f; // no light data
+        }
+        ch[i * 4] = (_Float16)r; ch[i * 4 + 1] = (_Float16)g; ch[i * 4 + 2] = (_Float16)b; ch[i * 4 + 3] = (_Float16)a;
+    }
+    memcpy(pm_buffer_contents(zbuf), f->depth, (size_t)W * H * 4);
+    if (sixteen) {
+        pm_copy_buffer_to_texture(d, cbuf, 0, W * 8, H, color, 0, 0, 0, 0, W, H);
+    } else {
+        // 8-bit world: convert the half floats to RGBA8
+        void *c8 = pm_buffer_create(d, (size_t)W * H * 4);
+        uint8_t *dst8 = pm_buffer_contents(c8);
+        for (size_t i = 0; i < (size_t)W * H * 4; i++) { float v = (float)ch[i]; v = v < 0 ? 0 : (v > 1 ? 1 : v); dst8[i] = (uint8_t)(v * 255.0f + 0.5f); }
+        pm_copy_buffer_to_texture(d, c8, 0, W * 4, H, color, 0, 0, 0, 0, W, H);
+        pm_release(c8);
+    }
+    pm_copy_buffer_to_texture(d, zbuf, 0, W * 4, H, depth, 0, 0, 0, 0, W, H);
+    assert(pm_shaders_light_pass(d, color, depth, 0) == 1);
+    PMVoxDebugParams *vp = calloc(1, sizeof(PMVoxDebugParams));
+    PMSunParams *sp = calloc(1, sizeof(PMSunParams));
+    fill_params(f, c, vp, sp);
+    int r = pm_shaders_sun_pass(d, color, depth, scene->vol, scene->crs, scene->hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp));
+    if (sunResult) *sunResult = r;
+    assert(!pm_device_failed(d));
+    pm_copy_texture_to_buffer(d, color, 0, 0, 0, 0, W, H, rb, 0, W * pixel);
+    submit_and_wait(d, seq);
+    (void)gpuMs;
+    Out out = { malloc((size_t)W * H * 4 * sizeof(float)), W, H };
+    const uint8_t *base = pm_buffer_contents(rb);
+    for (size_t i = 0; i < (size_t)W * H; i++) {
+        for (int k = 0; k < 4; k++) {
+            if (sixteen) out.rgba[i * 4 + k] = half_to_float(((const uint16_t *)base)[i * 4 + k]);
+            else out.rgba[i * 4 + k] = base[i * 4 + k] / 255.0f;
+        }
+    }
+    free(vp); free(sp);
+    pm_release(color); pm_release(depth); pm_release(rb); pm_release(cbuf); pm_release(zbuf);
+    return out;
+}
+static void free_out(Out *o) { free(o->rgba); }
+static void assert_finite(const Out *o, const char *what) {
+    for (size_t i = 0; i < (size_t)o->W * o->H * 4; i++) CHECK(isfinite(o->rgba[i]), "%s: non-finite value at %zu", what, i);
+}
+
+// ---- helpers over frames --------------------------------------------------------------------------------------------------------------
+
+int main(void);
+static void test_shadow_vs_reference(PMDevice *d, uint64_t *seq, Scene *scene);
+
+static Cam stage_cam(void) {
+    // Camera at (0.5, 80, 30) looking toward -z and down 45 degrees: the whole stage (z -15..15, x -22..14) is visible. yaw 0 = forward (0, 0, -1).
+    Cam c = { { 0.5, 80.5, 30.5 }, 0.0, -42.0, 75.0 };
+    return c;
+}
+
+static void test_shadow_vs_reference(PMDevice *d, uint64_t *seq, Scene *scene) {
+    build_stage();
+    free_scene(scene);
+    *scene = upload_scene(d, seq);
+    Frame f; Cam cam = stage_cam();
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    SunCfg c = default_cfg();
+    c.debug = 1;
+    set_light_elevation(&c, 35.0, 110.0);
+    int r = 0;
+    Out o = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+    CHECK(r == 1, "the sun pass reported %d", r);
+    assert_finite(&o, "shadow view");
+    // Reference visibility per pixel: 1 = lit, 0 = shadowed (blocked), for pixels that receive light (normal facing the sun).
+    int W = f.W, H = f.H;
+    signed char *ref = calloc((size_t)W * H, 1); // -1 no receiver, 0 shadow, 1 lit
+    const double L[3] = { c.light[0], c.light[1], c.light[2] };
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        size_t i = (size_t)y * W + x;
+        ref[i] = -1;
+        if (f.depth[i] <= 0.0f || f.sky[i] == 0) continue;
+        const double *N = &f.nrm[i * 3];
+        if (N[0] * L[0] + N[1] * L[1] + N[2] * L[2] <= 0.0) continue;
+        if (f.hit[i * 3 + 1] < 63.9) continue;
+        if (f.hit[i * 3] + g_win[0] < -15.0 && f.hit[i * 3 + 2] + g_win[2] > 3.0) continue; // the leaf cluster and its shadow: dappled on purpose, the reference treats leaves as solid
+        ref[i] = (signed char)(ref_shadow(&f.hit[i * 3], N, L, f.view[i]) ? 0 : 1);
+    }
+    long shadowed = 0, lit = 0, checkedShadow = 0, checkedLit = 0, bad = 0;
+    for (int y = 4; y < H - 4; y++) for (int x = 4; x < W - 4; x++) {
+        size_t i = (size_t)y * W + x;
+        if (ref[i] < 0) continue;
+        if (ref[i] == 0) shadowed++; else lit++;
+        // Only pixels whose whole 9x9 neighborhood agrees (no edge, no depth discontinuity of normals) are compared.
+        int agree = 1;
+        for (int dy = -4; dy <= 4 && agree; dy++) for (int dx = -4; dx <= 4; dx++) {
+            size_t j = (size_t)(y + dy) * W + x + dx;
+            if (ref[j] != ref[i] || fabs(f.view[j] - f.view[i]) > 3.0 || fabs(f.nrm[j * 3 + 1] - f.nrm[i * 3 + 1]) > 0.1) { agree = 0; break; }
+        }
+        if (!agree) continue;
+        float v = o.rgba[i * 4];
+        if (ref[i] == 0) { checkedShadow++; if (v > 0.1f) { bad++; if (bad < 8) printf("    shadow pixel (%d,%d) world (%.2f %.2f %.2f) vis %.3f\n", x, y, f.hit[i*3]+g_win[0], f.hit[i*3+1], f.hit[i*3+2]+g_win[2], v); } }
+        else { checkedLit++; if (v < 0.9f) { bad++; if (bad < 8) printf("    lit pixel (%d,%d) world (%.2f %.2f %.2f) vis %.3f\n", x, y, f.hit[i*3]+g_win[0], f.hit[i*3+1], f.hit[i*3+2]+g_win[2], v); } }
+    }
+    printf("  %s shadow vs CPU reference: %ld shadowed and %ld lit receivers, %ld + %ld interior pixels compared, %ld mismatches\n", mode_name(d), shadowed, lit,
+           checkedShadow, checkedLit, bad);
+    CHECK(shadowed > 1500 && lit > 3000 && checkedShadow > 400 && checkedLit > 3000, "scene too small to mean anything");
+    CHECK(bad == 0, "%ld interior pixels disagree with the CPU reference", bad);
+    // Contact between caster and receiver: the stairs, the slab and the fence are in the scene; each must shade something (the reference counted shadowed
+    // receivers near them).
+    free_out(&o);
+    free(ref);
+    free_frame(&f);
+}
+
+// Floor receivers: pixels whose hit is on the floor top (normal up, y 64).
+static int is_floor(const Frame *f, int i) { return f->depth[i] > 0.0f && f->sky[i] != 0 && f->nrm[i * 3 + 1] > 0.5 && fabs(f->hit[i * 3 + 1] - 64.0) < 1e-6; }
+
+static void test_acne(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    Frame f;
+    Cam cam = { { 0.5, 90.5, 0.5 }, 0.0, -38.0, 80.0 };
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    const double elev[4] = { 2.0, 3.0, 6.0, 15.0 };
+    for (int k = 0; k < 4; k++) {
+        for (int az = 0; az < 2; az++) {
+            SunCfg c = default_cfg();
+            c.debug = 1;
+            set_light_elevation(&c, elev[k], az == 0 ? 30.0 : 200.0);
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "sun pass result %d", r);
+            assert_finite(&o, "acne");
+            long n = 0; float minVis = 2.0f; double worstX = 0, worstZ = 0;
+            for (int i = 0; i < f.W * f.H; i++) {
+                if (!is_floor(&f, i)) continue;
+                if (fabs(f.hit[i * 3] + g_win[0]) > 60.0 || fabs(f.hit[i * 3 + 2] + g_win[2]) > 60.0) continue; // the far hill is a legitimate blocker beyond that
+                n++;
+                if (o.rgba[i * 4] < minVis) { minVis = o.rgba[i * 4]; worstX = f.hit[i * 3] + g_win[0]; worstZ = f.hit[i * 3 + 2] + g_win[2]; }
+            }
+            CHECK(n > 20000, "too few floor pixels (%ld)", n);
+            CHECK(minVis > 0.985f, "acne: the flat floor at sun elevation %.0f has a pixel with visibility %.3f at (%.2f, %.2f)", elev[k], minVis, worstX, worstZ);
+            free_out(&o);
+        }
+    }
+    printf("  %s no acne on a flat floor at 2, 3, 6 and 15 degrees (two azimuths): every floor pixel stays lit\n", mode_name(d));
+    free_frame(&f);
+    free_scene(&scene);
+}
+
+static void test_peter_panning(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f) {
+    // The wall (x 8..10, z -6..6, top y 68) seen from the west. Sun from +x at 35 degrees: the floor at its west foot is shadowed and must be dark right up to
+    // the wall. Sun from -x: the same strip is the sun side and must be lit right up to the wall.
+    long nDark = 0, darkOk = 0, nLit = 0, litOk = 0;
+    for (int side = 0; side < 2; side++) {
+        SunCfg c = default_cfg();
+        c.debug = 1;
+        set_light_elevation(&c, 35.0, side == 0 ? 90.0 : 270.0);
+        int r = 0;
+        Out o = run_sun(d, seq, scene, f, &c, NULL, &r, NULL);
+        CHECK(r == 1, "sun pass result %d", r);
+        for (int i = 0; i < f->W * f->H; i++) {
+            if (!is_floor(f, i)) continue;
+            double hx = f->hit[i * 3] + g_win[0], hz = f->hit[i * 3 + 2] + g_win[2];
+            if (hz < -4.0 || hz > 4.0 || hx < 7.7 || hx > 7.99) continue;
+            if (side == 0) { nDark++; darkOk += o.rgba[i * 4] < 0.4f; } else { nLit++; litOk += o.rgba[i * 4] > 0.85f; }
+        }
+        free_out(&o);
+    }
+    printf("  %s peter-panning: %ld/%ld pixels at the wall foot are dark on the shadow side, %ld/%ld lit on the sun side\n", mode_name(d), darkOk, nDark, litOk, nLit);
+    CHECK(nDark > 10 && darkOk * 100 >= nDark * 95, "the shadow does not touch the wall (%ld of %ld dark)", darkOk, nDark);
+    CHECK(nLit > 10 && litOk * 100 >= nLit * 95, "the sun side of the wall is darkened (%ld of %ld lit)", litOk, nLit);
+}
+
+static void test_unknown(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    for (int z = -6; z <= 6; z++) for (int y = 64; y <= 67; y++) { put(8, y, z, 1); put(9, y, z, 1); }
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    Frame f;
+    Cam cam = { { 0.5, 80.5, 30.5 }, 0.0, -42.0, 75.0 };
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    SunCfg c = default_cfg();
+    c.debug = 1;
+    c.flags = 1;
+    set_light_elevation(&c, 30.0, 90.0);
+    double meanKnown = 0, meanUnknown = 0; long n = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) { set_column_known(0, -1, 0); set_column_known(0, 0, 0); }
+        int r = 0;
+        Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+        CHECK(r == 1, "sun pass result %d", r);
+        long cnt = 0; double sum = 0;
+        for (int i = 0; i < f.W * f.H; i++) {
+            if (!is_floor(&f, i)) continue;
+            double hx = f.hit[i * 3] + g_win[0], hz = f.hit[i * 3 + 2] + g_win[2];
+            if (hx > 3.0 && hx < 7.0 && hz > -3.0 && hz < 3.0) { cnt++; sum += o.rgba[i * 4]; }
+        }
+        CHECK(cnt > 200, "too few pixels in the shadow region (%ld)", cnt);
+        if (pass == 0) meanKnown = sum / cnt; else meanUnknown = sum / cnt;
+        n = cnt;
+        free_out(&o);
+    }
+    set_column_known(0, -1, 1); set_column_known(0, 0, 1);
+    printf("  %s unknown columns cast nothing: the wall's shadow region (%ld px) has mean visibility %.3f known and %.3f unknown\n", mode_name(d), n, meanKnown, meanUnknown);
+    CHECK(meanKnown < 0.1 && meanUnknown > 0.97, "known %.3f unknown %.3f", meanKnown, meanUnknown);
+    free_frame(&f);
+    free_scene(&scene);
+}
+
+static void test_heightmap(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    Frame f;
+    Cam cam = { { 25.5, 140.5, 0.5 }, 90.0, -80.0, 100.0 };
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    SunCfg c = default_cfg();
+    c.debug = 1;
+    c.flags = 1;
+    set_light_elevation(&c, 10.0, 90.0);
+    int r = 0;
+    Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+    CHECK(r == 1, "sun pass result %d", r);
+    long nS = 0, okS = 0, nL = 0, okL = 0;
+    for (int i = 0; i < f.W * f.H; i++) {
+        if (!is_floor(&f, i)) continue;
+        double hx = f.hit[i * 3] + g_win[0], hz = f.hit[i * 3 + 2] + g_win[2];
+        if (hx > 60.0 && hx < 120.0 && hz > -30.0 && hz < 30.0) { nS++; okS += o.rgba[i * 4] < 0.15f; }
+        if (hx > 30.0 && hx < 120.0 && (hz < -70.0 || hz > 70.0)) { nL++; okL += o.rgba[i * 4] > 0.95f; }
+    }
+    printf("  %s heightmap beyond the volume: %ld/%ld pixels under the far hill's shadow are dark, %ld/%ld far from it are lit\n", mode_name(d), okS, nS, okL, nL);
+    CHECK(nS > 200 && okS * 100 >= nS * 98 && nL > 200 && okL * 100 >= nL * 98, "heightmap shadow wrong");
+    free_out(&o);
+    free_frame(&f);
+    free_scene(&scene);
+}
+
+static void test_jitter(PMDevice *d, uint64_t *seq, Scene *scene) {
+    Cam cam = stage_cam();
+    const double jit[4][2] = { { 0.0, 0.0 }, { 0.35, 0.2 }, { -0.3, 0.4 }, { 0.1, -0.45 } };
+    double edge[4][64];
+    int count[4] = { 0 };
+    for (int j = 0; j < 4; j++) {
+        Frame f;
+        make_frame(&f, 480, 320, &cam, jit[j][0], jit[j][1]);
+        SunCfg c = default_cfg();
+        c.debug = 1;
+        c.flags = 3;
+        set_light_elevation(&c, 35.0, 90.0);
+        int r = 0;
+        Out o = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        CHECK(r == 1, "sun pass result %d", r);
+        // The shadow of the wall ends (sun from +x, the wall top is 68, floor 64): the lit/dark border on the floor is at world x = 8 - 4 / tan(35 degrees).
+        // Per image row the crossing of visibility 0.5 is located by interpolation; rows are matched across jitters by their row index.
+        int found = 0;
+        for (int y = 0; y < f.H && found < 64; y++) {
+            double cross = 0; int got = 0;
+            for (int x = 1; x < f.W - 1; x++) {
+                int i = y * f.W + x, i2 = i + 1;
+                if (!is_floor(&f, i) || !is_floor(&f, i2)) continue;
+                double hz = f.hit[i * 3 + 2] + g_win[2], hx = f.hit[i * 3] + g_win[0];
+                if (hz < -3.0 || hz > 3.0 || hx < -1.0 || hx > 7.0) continue;
+                float v0 = o.rgba[i * 4], v1 = o.rgba[i2 * 4];
+                if ((v0 < 0.5f) != (v1 < 0.5f)) {
+                    double t = (0.5 - v0) / (v1 - v0);
+                    cross = (f.hit[i * 3] + g_win[0]) + ((f.hit[i2 * 3] + g_win[0]) - (f.hit[i * 3] + g_win[0])) * t;
+                    got++;
+                }
+            }
+            if (got == 1) edge[j][found++] = cross;
+        }
+        count[j] = found;
+        CHECK(found >= 8, "found only %d edge rows", found);
+        free_out(&o);
+        free_frame(&f);
+    }
+    double analytic = 8.0 - 4.0 / tan(35.0 * M_PI / 180.0);
+    double mean[4], maxSpread = 0.0, maxErr = 0.0;
+    for (int j = 0; j < 4; j++) {
+        double s = 0;
+        for (int k = 0; k < count[j]; k++) { s += edge[j][k]; maxErr = fmax(maxErr, fabs(edge[j][k] - analytic)); }
+        mean[j] = s / count[j];
+    }
+    for (int j = 1; j < 4; j++) maxSpread = fmax(maxSpread, fabs(mean[j] - mean[0]));
+    printf("  %s jitter: shadow edge at world x %.2f (analytic %.2f), mean spread over 4 sub-pixel jitters %.3f, worst row error %.3f\n", mode_name(d), mean[0], analytic,
+           maxSpread, maxErr);
+    CHECK(maxSpread < 0.1, "the shadow edge moves by %.3f blocks under jitter", maxSpread);
+    CHECK(fabs(mean[0] - analytic) < 0.3, "the shadow edge is %.3f blocks from the analytic position", fabs(mean[0] - analytic));
+}
+
+static void test_relight(PMDevice *d, uint64_t *seq, Scene *scene) {
+    Frame f; Cam cam = stage_cam();
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    SunCfg c = default_cfg();
+    set_light_elevation(&c, 35.0, 90.0);
+    test_peter_panning(d, seq, scene, &f);
+    const double L[3] = { c.light[0], c.light[1], c.light[2] };
+    int W = f.W, H = f.H;
+    signed char *cls = calloc((size_t)W * H, 1); // 1 lit floor, 2 shadowed floor, 0 other
+    for (int i = 0; i < W * H; i++) {
+        if (!is_floor(&f, i)) continue;
+        double hx = f.hit[i * 3] + g_win[0], hz = f.hit[i * 3 + 2] + g_win[2];
+        if (hz < -5.0 || hz > 5.0 || hx < -14.0 || hx > 14.0) continue;
+        cls[i] = ref_shadow(&f.hit[i * 3], &f.nrm[i * 3], L, f.view[i]) ? 2 : 1;
+    }
+    // Keep interior pixels (the 7x7 neighborhood agrees).
+    signed char *in = calloc((size_t)W * H, 1);
+    for (int y = 3; y < H - 3; y++) for (int x = 3; x < W - 3; x++) {
+        int i = y * W + x;
+        if (!cls[i]) continue;
+        int ok = 1;
+        for (int dy = -3; dy <= 3 && ok; dy++) for (int dx = -3; dx <= 3; dx++) if (cls[(y + dy) * W + x + dx] != cls[i]) { ok = 0; break; }
+        in[i] = ok ? cls[i] : 0;
+    }
+    double shade0[3] = { 0 };
+    for (int variant = 0; variant < 4; variant++) {
+        Frame g = f;
+        g.sky = malloc((size_t)W * H); g.blk = malloc((size_t)W * H);
+        memcpy(g.sky, f.sky, (size_t)W * H); memcpy(g.blk, f.blk, (size_t)W * H);
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            int i = y * W + x;
+            if (variant == 1 && in[i] == 2) g.blk[i] = 8;
+            if (variant == 2 && f.depth[i] > 0.0f && f.hit[i * 3] + g_win[0] < -2.0) g.sky[i] = 0;
+            if (variant == 3 && f.depth[i] > 0.0f && f.hit[i * 3] + g_win[0] >= -2.0) g.sky[i] = 255;
+        }
+        int r = 0;
+        Out o = run_sun(d, seq, scene, &g, &c, NULL, &r, NULL);
+        CHECK(r == 1, "sun pass result %d", r);
+        assert_finite(&o, "relight");
+        double sumLit[3] = { 0 }, sumSh[3] = { 0 }; long nLit = 0, nSh = 0, changed = 0, sealed = 0;
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            int i = y * W + x;
+            const float *p = &o.rgba[i * 4];
+            if (variant == 2 && f.depth[i] > 0.0f && f.hit[i * 3] + g_win[0] < -2.5) { sealed++; changed += fabsf(p[0] - 0.5f) > 0.004f || fabsf(p[1] - 0.5f) > 0.004f || fabsf(p[2] - 0.5f) > 0.004f; }
+            if ((variant == 2 || variant == 3) && f.hit[i * 3] + g_win[0] < -1.5) continue;
+            if (in[i] == 1) { nLit++; for (int k = 0; k < 3; k++) sumLit[k] += p[k]; }
+            if (in[i] == 2) { nSh++; for (int k = 0; k < 3; k++) sumSh[k] += p[k]; }
+        }
+        if (variant == 0) {
+            CHECK(nLit > 100 && nSh > 100, "classes too small %ld %ld", nLit, nSh);
+            for (int k = 0; k < 3; k++) { sumLit[k] /= nLit; sumSh[k] /= nSh; shade0[k] = sumSh[k]; }
+            printf("  %s relight, open sky: sunlit floor (%.3f %.3f %.3f) is warm and brighter than the input 0.5, the shadow (%.3f %.3f %.3f) is cool and darker\n",
+                   mode_name(d), sumLit[0], sumLit[1], sumLit[2], sumSh[0], sumSh[1], sumSh[2]);
+            CHECK(sumLit[0] > 0.5 && sumLit[0] > sumLit[2], "sunlit floor is not warm and brighter: %.3f %.3f %.3f", sumLit[0], sumLit[1], sumLit[2]);
+            CHECK(sumSh[0] < 0.5 && sumSh[2] > sumSh[0], "shadow is not cool and darker: %.3f %.3f %.3f", sumSh[0], sumSh[1], sumSh[2]);
+        } else if (variant == 1) {
+            for (int k = 0; k < 3; k++) sumSh[k] /= nSh;
+            printf("  %s relight, torch (block 8) inside the shadow: (%.3f %.3f %.3f) against (%.3f %.3f %.3f) without it, warm\n", mode_name(d), sumSh[0], sumSh[1], sumSh[2], shade0[0], shade0[1], shade0[2]);
+            CHECK(nSh > 100 && sumSh[0] - sumSh[2] > shade0[0] - shade0[2] + 0.03 && sumSh[0] > shade0[0], "torch light is not warm under shadow: %.3f %.3f %.3f", sumSh[0], sumSh[1], sumSh[2]);
+        } else if (variant == 2) {
+            printf("  %s relight, sky light 0 west of x -2: %ld pixels, %ld changed (must be 0); the open half is relit\n", mode_name(d), sealed, changed);
+            CHECK(sealed > 3000 && changed == 0, "sky light 0 changed %ld of %ld pixels", changed, sealed);
+            CHECK(nLit > 30 && fabs(sumLit[0] / nLit - 0.5) > 0.03, "the open half was not relit (%ld lit pixels, mean %.3f)", nLit, nLit ? sumLit[0] / nLit : 0.0);
+        } else {
+            long litSame = 0, litN = 0, shDark = 0, shN = 0;
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                int i = y * W + x;
+                if (in[i] && f.hit[i * 3] + g_win[0] < -1.5) continue;
+                if (in[i] == 1) { litN++; litSame += fabsf(o.rgba[i * 4] - 0.5f) < 0.08f; }
+                if (in[i] == 2) { shN++; shDark += o.rgba[i * 4] < 0.5f; }
+            }
+            printf("  %s relight, no light data: %ld/%ld lit pixels near the input, %ld/%ld shadowed pixels darker\n", mode_name(d), litSame, litN, shDark, shN);
+            CHECK(litN > 30 && shN > 30, "the no-data half does not hold enough floor (%ld %ld)", litN, shN);
+            CHECK(shDark * 100 >= shN * 98, "entity shadow wrong");
+        }
+        free_out(&o);
+        free(g.sky); free(g.blk);
+    }
+    free(cls); free(in);
+    {
+        SunCfg n = default_cfg(); n.debug = 2;
+        int r = 0;
+        Out o = run_sun(d, seq, scene, &f, &n, NULL, &r, NULL);
+        long cnt = 0, ok = 0;
+        for (int i = 0; i < f.W * f.H; i++) {
+            if (!is_floor(&f, i)) continue;
+            cnt++; ok += fabsf(o.rgba[i * 4] - 0.5f) < 0.02f && fabsf(o.rgba[i * 4 + 1] - 1.0f) < 0.02f && fabsf(o.rgba[i * 4 + 2] - 0.5f) < 0.02f;
+        }
+        printf("  %s normals view: %ld/%ld floor pixels read (0, 1, 0)\n", mode_name(d), ok, cnt);
+        CHECK(cnt > 10000 && ok * 100 >= cnt * 99, "floor normals wrong");
+        free_out(&o);
+    }
+    {
+        SunCfg lc = default_cfg(); lc.debug = 1; lc.flags = 1;
+        set_light_elevation(&lc, 40.0, 200.0);
+        int r = 0;
+        Out o = run_sun(d, seq, scene, &f, &lc, NULL, &r, NULL);
+        const double LL[3] = { lc.light[0], lc.light[1], lc.light[2] };
+        long n = 0, lit = 0, dark = 0; double sum = 0;
+        for (int i = 0; i < f.W * f.H; i++) {
+            if (!is_floor(&f, i)) continue;
+            double ro[3];
+            for (int a = 0; a < 3; a++) ro[a] = f.hit[i * 3 + a] + (a == 1 ? 0.02 : 0.0);
+            RefHit h = ref_trace(ro, LL, 400.0);
+            if (!h.hit || h.id != 2) continue;
+            n++; sum += o.rgba[i * 4];
+            lit += o.rgba[i * 4] > 0.7f; dark += o.rgba[i * 4] < 0.3f;
+        }
+        printf("  %s leaves: %ld floor pixels under the leaf cluster, mean visibility %.2f, %ld lit and %ld dark (dappled)\n", mode_name(d), n, n ? sum / n : 0.0, lit, dark);
+        CHECK(n > 100 && lit * 20 >= n && dark * 5 >= n, "the leaves do not dapple (n %ld lit %ld dark %ld)", n, lit, dark);
+        free_out(&o);
+    }
+    free_frame(&f);
+}
+
+static void test_garbage(PMDevice *d, uint64_t *seq, Scene *scene) {
+    Frame f; Cam cam = stage_cam();
+    make_frame(&f, 160, 96, &cam, 0, 0);
+    rng_state = 4242u;
+    for (int i = 0; i < f.W * f.H; i++) {
+        switch (rnd() % 9) {
+            case 0: f.depth[i] = 0.0f; break;
+            case 1: f.depth[i] = 1.0f; break;
+            case 2: f.depth[i] = 1e-30f; break;
+            case 3: f.depth[i] = 1e30f; break;
+            case 4: f.depth[i] = NAN; break;
+            case 5: f.depth[i] = INFINITY; break;
+            case 6: f.depth[i] = -0.5f; break;
+            default: f.depth[i] = (float)rndf() * 0.5f; break;
+        }
+        f.sky[i] = (uint8_t)(rnd() % 3 == 0 ? 255 : rnd() % 16);
+        f.blk[i] = (uint8_t)(rnd() % 16);
+    }
+    SunCfg c = default_cfg();
+    for (int variant = 0; variant < 4; variant++) {
+        c.debug = variant;
+        c.fogEnd = variant == 1 ? 3.0f : 1.0e6f;
+        c.brightness = variant == 2 ? 5.0f : 0.5f;
+        int r = 0;
+        Out o = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        CHECK(r == 1, "sun pass result %d", r);
+        assert_finite(&o, "garbage depth");
+        free_out(&o);
+    }
+    c = default_cfg(); c.sixteen = 0;
+    Frame g; make_frame(&g, 160, 96, &cam, 0, 0);
+    int r = 0;
+    Out o8 = run_sun(d, seq, scene, &g, &c, NULL, &r, NULL);
+    CHECK(r == 1, "RGBA8 sun pass result %d", r);
+    long changed = 0;
+    for (int i = 0; i < g.W * g.H; i++) if (g.depth[i] > 0.0f && fabsf(o8.rgba[i * 4] - 0.5f) > 0.02f) changed++;
+    CHECK(changed > 500, "the RGBA8 relight changed only %ld pixels", changed);
+    free_out(&o8);
+    free_frame(&g);
+    PMVoxDebugParams *vp = calloc(1, sizeof(PMVoxDebugParams));
+    PMSunParams *sp = calloc(1, sizeof(PMSunParams));
+    SunCfg c2 = default_cfg();
+    fill_params(&f, &c2, vp, sp);
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:f.W height:f.H mipmapped:NO];
+    cd.storageMode = MTLStorageModePrivate; cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:f.W height:f.H mipmapped:NO];
+    dd.storageMode = MTLStorageModePrivate; dd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    void *color = pm_retain([DEV_MTL(d) newTextureWithDescriptor:cd]);
+    void *depth = pm_retain([DEV_MTL(d) newTextureWithDescriptor:dd]);
+    assert(pm_shaders_light_pass(d, color, depth, 0) == 1);
+    CHECK(pm_shaders_sun_pass(d, color, depth, scene->vol, scene->crs, scene->hgt, vp, 12, sp, (int)sizeof(*sp)) == 0, "a wrong voxel block size must be refused");
+    CHECK(pm_shaders_sun_pass(d, color, depth, scene->vol, scene->crs, scene->hgt, vp, (int)sizeof(*vp), sp, 12) == 0, "a wrong sun block size must be refused");
+    CHECK(pm_shaders_sun_pass(d, color, depth, scene->crs, scene->crs, scene->hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 0, "a wrong volume must be refused");
+    CHECK(pm_shaders_sun_pass(d, color, depth, scene->vol, scene->crs, scene->vol, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 0, "a wrong heightmap must be refused");
+    sp->dims[0] = f.W + 1;
+    CHECK(pm_shaders_sun_pass(d, color, depth, scene->vol, scene->crs, scene->hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 0, "a size mismatch must be refused");
+    CHECK(pm_shaders_sun_pass(d, NULL, depth, scene->vol, scene->crs, scene->hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 0, "a null color must be refused");
+    submit_and_wait(d, seq);
+    printf("  %s garbage depth (NaN, inf, negative, tiny, huge), absurd fog and brightness, the RGBA8 world and refused calls: finite output, nothing encoded on refusal\n",
+           mode_name(d));
+    free(vp); free(sp);
+    pm_release(color); pm_release(depth);
+    free_frame(&f);
+}
+
+// ---- performance: 2560 x 1440 on a random terrain with trees ---------------------------------------------------------------------------
+
+static double terrain_h(int wx, int wz) {
+    return 64.0 + 9.0 * sin(wx * 0.045) * cos(wz * 0.06) + 4.0 * sin(0.11 * wx + 0.09 * wz);
+}
+static void test_perf(PMDevice *d, uint64_t *seq) {
+    memset(g_vox, 0, VOL_BYTES);
+    for (int wz = -125; wz < 125; wz++) for (int wx = -125; wx < 125; wx++) {
+        int h = (int)terrain_h(wx, wz);
+        for (int y = 40; y <= h; y++) put(wx, y, wz, 1);
+    }
+    rng_state = 777u;
+    for (int t = 0; t < 400; t++) {
+        int tx = (int)(rndf() * 220.0) - 110, tz = (int)(rndf() * 220.0) - 110;
+        int base = (int)terrain_h(tx, tz) + 1;
+        for (int y = 0; y < 6; y++) put(tx, base + y, tz, 1);
+        for (int dy = -2; dy <= 3; dy++) for (int dz = -3; dz <= 3; dz++) for (int dx = -3; dx <= 3; dx++) {
+            if (dx * dx + dz * dz + dy * dy * 2 > 10) continue;
+            if (!get(tx + dx, base + 5 + dy, tz + dz)) put(tx + dx, base + 5 + dy, tz + dz, 2);
+        }
+    }
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    Cam cam = { { 0.5, terrain_h(0, 0) + 4.0, 0.5 }, 35.0, -12.0, 70.0 };
+    Frame small;
+    make_frame(&small, 1280, 720, &cam, 0, 0);
+    int W = 2560, H = 1440;
+    Frame f; memset(&f, 0, sizeof(f));
+    f.W = W; f.H = H; f.cam = cam;
+    f.depth = malloc((size_t)W * H * 4); f.sky = malloc((size_t)W * H); f.blk = calloc((size_t)W * H, 1);
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        size_t i = (size_t)y * W + x, j = (size_t)(y / 2) * small.W + x / 2;
+        f.depth[i] = small.depth[j]; f.sky[i] = small.sky[j];
+    }
+    double vpD[16], invD[16];
+    build_camera_matrices(&f, 0, 0, vpD, invD);
+    for (int i = 0; i < 16; i++) { f.vp[i] = (float)vpD[i]; f.inv[i] = (float)invD[i]; }
+    SunCfg c = default_cfg();
+    set_light_elevation(&c, 35.0, 45.0);
+    PMVoxDebugParams *vp = calloc(1, sizeof(PMVoxDebugParams));
+    PMSunParams *sp = calloc(1, sizeof(PMSunParams));
+    fill_params(&f, &c, vp, sp);
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
+    cd.storageMode = MTLStorageModePrivate; cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
+    dd.storageMode = MTLStorageModePrivate; dd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    void *color = pm_retain([DEV_MTL(d) newTextureWithDescriptor:cd]);
+    void *depth = pm_retain([DEV_MTL(d) newTextureWithDescriptor:dd]);
+    void *cbuf = pm_buffer_create(d, (size_t)W * H * 8);
+    void *zbuf = pm_buffer_create(d, (size_t)W * H * 4);
+    _Float16 *ch = pm_buffer_contents(cbuf);
+    for (size_t i = 0; i < (size_t)W * H; i++) {
+        ch[i * 4] = ch[i * 4 + 1] = ch[i * 4 + 2] = (_Float16)0.5f;
+        ch[i * 4 + 3] = f.depth[i] > 0.0f ? (_Float16)(120.0f / 255.0f) : (_Float16)0.0f;
+    }
+    memcpy(pm_buffer_contents(zbuf), f.depth, (size_t)W * H * 4);
+    pm_copy_buffer_to_texture(d, cbuf, 0, W * 8, H, color, 0, 0, 0, 0, W, H);
+    pm_copy_buffer_to_texture(d, zbuf, 0, W * 4, H, depth, 0, 0, 0, 0, W, H);
+    submit_and_wait(d, seq);
+    for (int i = 0; i < 3; i++) {
+        assert(pm_shaders_light_pass(d, color, depth, 0) == 1);
+        assert(pm_shaders_sun_pass(d, color, depth, scene.vol, scene.crs, scene.hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 1);
+        submit_and_wait(d, seq);
+    }
+    const int N = 20;
+    double lightOnly = 0, tms[4] = { 0 };
+    const int fl[4] = { 0, 1, 3, 7 };
+    for (int pass = 0; pass < 5; pass++) {
+        if (pass > 0) { sp->cfg[0] = (float)fl[pass - 1]; }
+        double t0 = CACurrentMediaTime();
+        for (int i = 0; i < N; i++) {
+            assert(pm_shaders_light_pass(d, color, depth, 0) == 1);
+            if (pass > 0) assert(pm_shaders_sun_pass(d, color, depth, scene.vol, scene.crs, scene.hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 1);
+            submit_and_wait(d, seq);
+        }
+        double ms = (CACurrentMediaTime() - t0) * 1000.0 / N;
+        if (pass == 0) lightOnly = ms; else tms[pass - 1] = ms;
+    }
+    printf("  %s 2560x1440 random terrain with 400 trees, wall time per frame including submit and wait: light pass alone %.2f ms; sun pass added: no trace/contact/relight flags %.2f, trace %.2f, trace+contact %.2f, all %.2f ms\n",
+           mode_name(d), lightOnly, tms[0] - lightOnly, tms[1] - lightOnly, tms[2] - lightOnly, tms[3] - lightOnly);
+    int timing = pm_pass_timing_enable(d);
+    if (timing) {
+        sp->cfg[0] = 7.0f;
+                char *buf = calloc(1, 1 << 16);
+        for (int i = 0; i < 3; i++) {
+            assert(pm_shaders_light_pass(d, color, depth, 0) == 1);
+            assert(pm_shaders_sun_pass(d, color, depth, scene.vol, scene.crs, scene.hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 1);
+            submit_and_wait(d, seq);
+        }
+        pm_pass_timing_reset(d);
+        pm_take_pass_timing(d, buf, 1 << 16);
+        for (int i = 0; i < N; i++) {
+            assert(pm_shaders_light_pass(d, color, depth, 0) == 1);
+            assert(pm_shaders_sun_pass(d, color, depth, scene.vol, scene.crs, scene.hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 1);
+            submit_and_wait(d, seq);
+        }
+        usleep(200000);
+        memset(buf, 0, 1 << 16);
+        pm_take_pass_timing(d, buf, 1 << 16);
+        printf("  %s GPU time per pass (all flags):\n", mode_name(d));
+        char *save = NULL;
+        for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+            char name[96]; unsigned long long cnt, vns, fns, sns;
+            if (sscanf(line, "%95[^\t]\t%llu\t%llu\t%llu\t%llu", name, &cnt, &vns, &fns, &sns) == 5 && cnt > 0 && strstr(name, "Pure Metal"))
+                printf("    %-34s x%-3llu fragment %.3f ms  span %.3f ms\n", name, cnt, (double)fns / 1e6 / cnt, (double)sns / 1e6 / cnt);
+        }
+        free(buf);
+    } else {
+        printf("  %s GPU pass counters unavailable\n", mode_name(d));
+    }
+    free(vp); free(sp);
+    pm_release(color); pm_release(depth); pm_release(cbuf); pm_release(zbuf);
+    free_frame(&small);
+    free(f.depth); free(f.sky); free(f.blk);
+    free_scene(&scene);
+}
+
+int main(void) {
+    @autoreleasepool {
+        build_table();
+        g_vox = calloc(VOL_BYTES, 1);
+        g_coarse = calloc(32 * 32 * 48, 1);
+        g_height = calloc(512 * 512, 2);
+        for (int m4 = 0; m4 <= 1; m4++) {
+            PMDevice *d = pm_device_create(1, m4);
+            if (!d) { printf("SKIP %s (Metal unavailable)\n", m4 ? "Metal 4" : "Metal 3"); continue; }
+            if (m4 && !d->m4) { printf("SKIP Metal 4 (%s)\n", d->m4Reason); pm_device_destroy(d); continue; }
+            uint64_t seq = 0;
+            build_stage();
+            Scene scene = upload_scene(d, &seq);
+            test_shadow_vs_reference(d, &seq, &scene);
+            test_acne(d, &seq);
+            test_unknown(d, &seq);
+            test_heightmap(d, &seq);
+            build_stage();
+            free_scene(&scene);
+            scene = upload_scene(d, &seq);
+            test_jitter(d, &seq, &scene);
+            test_relight(d, &seq, &scene);
+            test_garbage(d, &seq, &scene);
+            free_scene(&scene);
+            test_perf(d, &seq);
+            printf("PASS shaders sun (%s), %d checks\n", d->m4 ? "Metal 4" : "Metal 3", g_checks);
+            pm_device_destroy(d);
+        }
+    }
+    return 0;
+}

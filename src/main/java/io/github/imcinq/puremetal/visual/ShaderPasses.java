@@ -8,7 +8,14 @@ import io.github.imcinq.puremetal.backend.MetalVoxels;
 import io.github.imcinq.puremetal.visual.voxel.VoxelDebug;
 import io.github.imcinq.puremetal.visual.voxel.VoxelFeed;
 import io.github.imcinq.puremetal.visual.voxel.VoxelShapes;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.state.GameRenderState;
+import net.minecraft.client.renderer.state.LightmapRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.state.level.SkyRenderState;
+import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.material.FogType;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.jspecify.annotations.Nullable;
@@ -53,6 +60,16 @@ public final class ShaderPasses {
      */
     private static final int VOXEL_DEBUG_MODE = "voxels".equals(System.getProperty("puremetal.shadersDebug")) ? VoxelDebug.MODE_VOXELS
         : "voxeldiff".equals(System.getProperty("puremetal.shadersDebug")) ? VoxelDebug.MODE_DIFF : 0;
+    /**
+     * Phase 4 debug views of the sun pass: -Dpuremetal.shadersDebug=shadow (visibility, white = lit), =normals (the reconstructed geometric normal), =relight (the relight
+     * factor only, 0.5 = unchanged). Medium and High only, and only where the sun is active.
+     */
+    private static final int SUN_DEBUG = switch (String.valueOf(System.getProperty("puremetal.shadersDebug"))) {
+        case "shadow" -> SunPass.DEBUG_SHADOW;
+        case "normals" -> SunPass.DEBUG_NORMALS;
+        case "relight" -> SunPass.DEBUG_RELIGHT;
+        default -> SunPass.DEBUG_NONE;
+    };
     /** The voxel debug data (camera, window, box table): a holder class, so nothing is allocated unless the debug view is asked for at Medium or High. */
     private static final class VoxelDebugData {
         static final float[] VIEW_PROJECTION = new float[16];
@@ -65,6 +82,13 @@ public final class ShaderPasses {
     private static double cameraY;
     private static double cameraZ;
     private static boolean haveCamera;
+    // Phase 4: the sun of this frame (SunModel) and the frame data of the sun pass (SunPass), captured once per level frame by captureFrame.
+    private static final SunModel SUN_LIGHT = new SunModel();
+    private static final SunPass SUN_PASS = new SunPass();
+    private static final double[] SUN_CAMERA = new double[3];
+    private static final float[] SUN_VIEW_PROJECTION = new float[16];
+    private static boolean sunFrameReady;
+    private static boolean loggedSun;
     /** The packing window (render thread only): open between the head of executeSolid and the P1 hook, for passes that draw into {@link #packWorldColor}. */
     private static boolean packOpen;
     /** A light pass ran since the last release (its private light texture may exist). */
@@ -114,7 +138,12 @@ public final class ShaderPasses {
             long passSize = pass instanceof FrontendRenderPassAccessor sized ? MetalShaders.passSize(sized.puremetal$backend()) : 0L;
             voxelDebug = passSize != 0L && prepareVoxelDebug((int)(passSize >>> 32), (int)(passSize & 0xFFFFFFFFL));
         }
-        boolean done = pass instanceof FrontendRenderPassAccessor accessor && MetalShaders.segmentLight(accessor.puremetal$backend(), lightFlags(), voxelDebug);
+        boolean sun = false;
+        if (!voxelDebug && sunWanted()) {
+            long passSize = pass instanceof FrontendRenderPassAccessor sized ? MetalShaders.passSize(sized.puremetal$backend()) : 0L;
+            sun = passSize != 0L && prepareSun((int)(passSize >>> 32), (int)(passSize & 0xFFFFFFFFL));
+        }
+        boolean done = pass instanceof FrontendRenderPassAccessor accessor && MetalShaders.segmentLight(accessor.puremetal$backend(), lightFlags(), voxelDebug, sun);
         if (done && !loggedSegment) {
             loggedSegment = true;
             long size = MetalShaders.passSize(((FrontendRenderPassAccessor)pass).puremetal$backend());
@@ -144,7 +173,8 @@ public final class ShaderPasses {
         }
         lightAllocated = true;
         boolean voxelDebug = voxelDebugWanted() && prepareVoxelDebug(depth.getWidth(0), depth.getHeight(0));
-        long size = MetalShaders.standaloneLight(color, depth, lightFlags(), voxelDebug);
+        boolean sun = !voxelDebug && sunWanted() && prepareSun(depth.getWidth(0), depth.getHeight(0));
+        long size = MetalShaders.standaloneLight(color, depth, lightFlags(), voxelDebug, sun);
         if (size != 0 && !loggedSegmentOit) {
             loggedSegmentOit = true;
             LOGGER.info("Pure Metal: shaders segment active ({}x{}) (OIT)", size >>> 32, size & 0xFFFFFFFFL);
@@ -214,7 +244,105 @@ public final class ShaderPasses {
     }
 
     private static boolean forceLightPass() {
-        return SEGMENT_TEST || DEBUG_LIGHT || voxelDebugWanted();
+        return SEGMENT_TEST || DEBUG_LIGHT || voxelDebugWanted() || (SUN_DEBUG != SunPass.DEBUG_NONE && sunWanted());
+    }
+
+    /** The sun pass has something to do this frame: Medium or High, a captured frame with a usable overworld light (or a sun debug view asked for). Flag checks only. */
+    private static boolean sunWanted() {
+        return sunFrameReady && Shaders.shadows() && VoxelFeed.wanted();
+    }
+
+    /**
+     * Once per level frame (the level projection hook): captures the sky, weather, vanilla lightmap and fog values the sun pass needs and computes the light of this frame
+     * ({@link SunModel}). Medium and High only, in dimensions with an overworld sky and sky light, and not while the camera is in a fluid (vanilla bakes that fog
+     * into the colors); everything else leaves {@link #sunWanted} false so the image stays what vanilla draws.
+     */
+    public static void captureFrame(final GameRenderState state) {
+        sunFrameReady = false;
+        if (!enabled() || !Shaders.shadows()) {
+            return;
+        }
+        ClientLevel level = Minecraft.getInstance().level;
+        CameraRenderState camera = state.levelRenderState.cameraRenderState;
+        SkyRenderState sky = state.levelRenderState.skyRenderState;
+        LightmapRenderState lm = state.lightmapRenderState;
+        if (level == null || camera == null || sky == null || lm == null || camera.fogData == null || camera.fogType != FogType.ATMOSPHERIC && camera.fogType != FogType.NONE) {
+            return;
+        }
+        DimensionType dimension = level.dimensionType();
+        if (dimension.skybox() != DimensionType.Skybox.OVERWORLD || !dimension.hasSkyLight() || lm.blockLightTint == null || lm.skyLightColor == null
+            || lm.ambientColor == null || lm.nightVisionColor == null) {
+            return;
+        }
+        float partial = state.levelRenderState.worldPartialTicks;
+        SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), level.getRainLevel(partial), level.getThunderLevel(partial));
+        if (!SUN_LIGHT.active && SUN_DEBUG == SunPass.DEBUG_NONE) {
+            return;
+        }
+        SunPass p = SUN_PASS;
+        for (int i = 0; i < 3; i++) {
+            p.lightDir[i] = (float)SUN_LIGHT.dir[i];
+            p.lightColor[i] = (float)SUN_LIGHT.color[i];
+        }
+        p.dayness = (float)SUN_LIGHT.dayness;
+        p.shadowFloor = (float)SUN_LIGHT.shadowFloor;
+        set3(p.ambientColor, lm.ambientColor);
+        p.skyFactor = lm.skyFactor;
+        set3(p.skyLightColor, lm.skyLightColor);
+        p.blockFactor = lm.blockFactor;
+        set3(p.blockLightTint, lm.blockLightTint);
+        p.brightness = lm.brightness;
+        set3(p.nightVisionColor, lm.nightVisionColor);
+        p.nightVisionFactor = lm.nightVisionEffectIntensity;
+        p.darknessScale = lm.darknessEffectScale;
+        p.bossDarkening = lm.bossOverlayWorldDarkening;
+        p.fog[0] = camera.fogData.environmentalStart;
+        p.fog[1] = camera.fogData.environmentalEnd;
+        p.fog[2] = camera.fogData.renderDistanceStart;
+        p.fog[3] = camera.fogData.renderDistanceEnd;
+        p.fogAlpha = camera.fogData.color == null ? 1.0F : camera.fogData.color.w();
+        p.flags = SunPass.FLAG_TRACE | SunPass.FLAG_CONTACT | SunPass.FLAG_RELIGHT;
+        p.debugMode = SUN_DEBUG;
+        sunFrameReady = true;
+    }
+
+    private static void set3(final float[] out, final org.joml.Vector3fc v) {
+        out[0] = v.x();
+        out[1] = v.y();
+        out[2] = v.z();
+    }
+
+    /**
+     * Fills the voxel block and the sun block for a world of the given size (camera rule: only the effective view-projection and the camera position); false when
+     * something is missing (volume not ready, no camera, singular matrix): the frame then keeps vanilla's image.
+     */
+    private static boolean prepareSun(final int width, final int height) {
+        if (!VoxelFeed.debugReady() || !VoxelFeed.debugWindow(VoxelDebugData.WINDOW) || !cameraPosition(SUN_CAMERA) || !effectiveViewProjection(SUN_VIEW_PROJECTION)) {
+            return false;
+        }
+        java.nio.ByteBuffer vox = MetalVoxels.debugParams();
+        java.nio.ByteBuffer sunBlock = MetalVoxels.sunParams();
+        if (vox == null || sunBlock == null
+            || !VoxelDebug.fill(vox, SUN_VIEW_PROJECTION, SUN_CAMERA[0], SUN_CAMERA[1], SUN_CAMERA[2], width, height, 0, VoxelDebugData.WINDOW, VoxelDebugData.BOX_TABLE)) {
+            return false;
+        }
+        SunPass p = SUN_PASS;
+        System.arraycopy(SUN_VIEW_PROJECTION, 0, p.viewProjection, 0, 16);
+        if (!EffectiveCamera.inverse(SUN_VIEW_PROJECTION, p.inverseViewProjection)) {
+            return false;
+        }
+        p.width = width;
+        p.height = height;
+        p.pixelsPerUnit = 0.5F * height * Math.abs(LEVEL_PROJECTION[5]);
+        p.heightMinX = VoxelDebugData.WINDOW[0] - 128;
+        p.heightMinZ = VoxelDebugData.WINDOW[2] - 128;
+        p.heightValid = true;
+        boolean ok = p.fill(sunBlock);
+        if (ok && !loggedSun) {
+            loggedSun = true;
+            LOGGER.info("Pure Metal: shaders sun pass active ({}x{}, {})", width, height, SUN_LIGHT.moon ? "moon" : "sun");
+        }
+        return ok;
     }
 
     /**
