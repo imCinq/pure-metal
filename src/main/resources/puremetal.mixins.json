@@ -16,6 +16,7 @@
     "DebugScreenEntryListMixin",
     "LevelRendererAccessor",
     "FrontendRenderPassAccessor",
+    "FrontendRenderPassFormatMixin",
     "LevelRendererReactiveMixin"
   ],
   "injectors": {
