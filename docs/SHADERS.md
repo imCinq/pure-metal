@@ -1,31 +1,94 @@
-# Shaders (Layer 1): design
+# Shaders: design
 
-Status: design revised after review 1, not implemented. Target release 1.0.0. Setting lives in the new Visuals section.
+Status: design v2 (scope expanded by the owner on 2026-12-03), not implemented. Target release 1.0.0. Setting lives in the
+Visuals section (Off/Low/Medium/High, default Off).
 
 ## Goal and bar
 
-Add depth to the vanilla look without changing textures or colors: soft corner shadows, glowing lights, distance haze with a
-richer sky, light shafts. The approved tooltip is the contract:
+The owner's target is the look of full shader packs (Complementary/BSL class): real sun shadows, water reflections,
+volumetric clouds, color grading with warm sunlight, plus atmosphere (AO, glow, haze, sky glow, light shafts), and more
+where we can. Quality bar: "must be perfect". No shimmer, crawling noise, halos, banding, ghosting, light leaks, shadow acne
+or peter-panning; correct in every dimension, weather and time of day; stable at every Render Scale and with MetalFX
+Temporal; Off is byte-identical to today with zero cost.
 
-> Experimental. Adds depth to the vanilla look: soft shadows in corners and under leaves, glowing lights (brighter on HDR
-> screens), distance haze and a richer sky. Textures and colors stay vanilla.
-> Low: corner shadows and glow. Medium: adds haze and sky. High: adds light shafts.
-> Off costs nothing and looks exactly like vanilla.
+The approved tooltip promised "textures and colors stay vanilla"; that promise is dropped. New tooltip text is written in
+phase 9 from what actually ships.
 
-Quality bar ("must be perfect"): no shimmer or crawling noise in motion, no halos around edges, no banding in gradients,
-no darkening of light sources or the sky, no effect where it makes no physical sense (underwater, Nether sky, blindness),
-stable at every Render Scale and with MetalFX Temporal, and Off is byte-identical to today (no pass split, no allocation).
+## Features
 
-| Preset | Ambient occlusion | Glow (bloom) | Haze + sky glow | Light shafts | Budget at 2560x1440, base M-series GPU |
-|---|---|---|---|---|---|
-| Off | - | - | - | - | 0 ms, identical frames |
-| Low | half res, 2 slices x 3 steps | yes | - | - | <= 0.6 ms |
-| Medium | half res, 3 slices x 4 steps | yes | yes | - | <= 1.0 ms |
-| High | full res, 4 slices x 6 steps | yes | yes | yes | <= 1.8 ms |
+| Feature | Approach (decision) | Where |
+|---|---|---|
+| Sun shadows | Voxel ray-traced shadows (block-exact), see below | P1 (deferred, on opaque) |
+| Warm sunlight and sky ambient | Relight opaque pixels: sunlit gets sun color, shadow gets sky ambient | P1 |
+| Ambient occlusion | GTAO (Layer 1 section) | P1 |
+| Water reflections | Water surfaces flagged by our own pipeline patch; SSR + sky/cloud fallback, Fresnel, wave normals, sun glint | P2 |
+| Volumetric clouds | Ray-marched cloud layer replacing vanilla clouds, temporally accumulated at reduced res | P2 |
+| Haze, sky glow | Layer 1 sections | P2 |
+| Light shafts | Layer 1 section (shadowed by the voxel shadow term too) | P2 |
+| Glow (bloom) | Layer 1 section | P2 |
+| Color grading | Filmic tone curve, time-of-day white balance, gentle saturation, applied last | P2 end |
 
-Budgets are measured at render resolution (after Render Scale), with -PpassTiming at the fixed bench spot (tp 0 140 0 0 40).
+Presets (to be finalized from measured cost): Low = AO, grading, glow, warm light without shadows. Medium = adds shadows,
+haze, sky glow, water reflections (sky/cloud only). High = adds SSR on water, volumetric clouds, light shafts, full-res AO.
+Expected cost of High is several ms at 1440p; budgets are set after phase 0 measurements, and every feature has its own
+measured cost line in docs/BENCHMARKING.md.
+
+## Sun shadows: voxel ray tracing
+
+Why not shadow maps: a shadow map needs the world drawn again from the sun, including chunks the camera culled (a tree behind
+the player shadows the ground in front). With Sodium that needs deep integration into its render lists (what Iris does), and
+shadow maps bring acne, peter-panning, aliasing and cascade seams. The world is made of blocks, so tracing the sun ray
+through an occupancy grid of the nearby world gives block-exact, stable shadows, independent of vanilla vs Sodium, culling,
+or Render Scale.
+
+- Occupancy volume: a GPU 3D texture of the world around the camera (initial target 256 x 192 x 256 blocks, 1 byte per
+  block; up to 2 bits per sub-block for slabs, stairs and similar partial shapes in a later refinement), camera-centered
+  and toroidally addressed so moving only uploads the new slices. Fed from client chunk data (the LOD code already reads
+  block states, lod/CoarseMesher.java) on chunk load and on block updates; uploads are incremental and budgeted per frame.
+- Per-block classes: empty, full opaque, partial (shape approximated by its collision/occlusion shape), leaves (cutout:
+  partial transmittance so sunlight dapples through canopies), glass and other transparent (no shadow), water (no opaque
+  shadow; caustics later).
+- Tracing: per opaque pixel, reconstruct world position and normal from depth, offset along the normal, march toward the sun
+  with a 3D DDA (max 96 blocks), early out on hit. Leaves accumulate transmittance. Beyond the volume: fade to unshadowed
+  (or a coarse heightmap shadow for far terrain).
+- Soft edges: sun angular size via jittered sun direction (IGN), with a small spatial denoise; contact-hardening comes for
+  free from distance.
+- Entities and the player do not exist in the volume: screen-space contact shadows (short ray-march in the depth buffer
+  toward the sun) cover them and fine detail.
+- Lighting response: vanilla colors already include sky light and block light from the lightmap. The relight multiplies
+  shadowed pixels toward a cool sky ambient and sunlit pixels toward a warm sun color, weighted by the pixel's sky exposure
+  (so caves and interiors lit by torches are untouched) and by N dot L from the reconstructed normal. Exact model and how to
+  estimate sky exposure per pixel (lightmap coordinate from a pipeline patch, as for emissive) is a design-review question.
+
+## Water reflections
+
+- Water pixels are flagged by Pure Metal's own pipeline translation: the translucent terrain fragment shader (vanilla and
+  Sodium, identified like Fast Terrain identifies terrain) gets an extra output with a water flag and the surface height,
+  water identified by its atlas sprite region (water still/flow), known at runtime from the block atlas.
+- Normals: procedural animated waves (summed Gerstner-like octaves in world space, scaled down near shores and with
+  distance); vanilla water is flat.
+- Reflection: screen-space ray march against the opaque color and depth captured at P1 (before translucents), hierarchical,
+  with edge fade; misses fall back to the sky (analytic sky matching vanilla sky color and our clouds). Fresnel (Schlick),
+  sun glint (GGX), underwater view disables it. Rain adds ripples.
+
+## Volumetric clouds
+
+- Replace vanilla clouds when enabled (vanilla cloud setting Off still means no clouds). Cloud layer at the vanilla cloud
+  height, shaped by tiling 3D noise (Perlin-Worley base, Worley detail), coverage from weather (more and darker in rain).
+- Ray-marched at quarter res with blue-noise offsets, temporally accumulated with reprojection from the camera motion
+  (history rejected on disocclusion), then depth-aware upsampled. Lit with a sun-direction light march (Beer + powder,
+  Henyey-Greenstein dual lobe), ambient from sky color, sunrise/sunset tint.
+- Composited behind terrain using depth; shadows from clouds onto terrain (optional, from the same noise).
+
+## Color grading and warm lighting
+
+- Applied last, in linear: exposure-neutral filmic curve (shoulder only, toe preserved so vanilla darks stay readable), white
+  balance by time of day (warm at sunrise/sunset, neutral at noon, cool blue at night), mild saturation boost, vignette off.
+- Must never clip the HUD (HUD is drawn later) and must keep the HDR highlights path working.
 
 ## Where the passes run
+
+Layer 1 notes below (AO, glow, haze, shafts) remain valid and are part of v2.
 
 Everything works in render-resolution space (the scaled world target when Render Scale is on), before any upscale.
 Design review 1 (GPT-6.2 Sol, 2026-12-03) found five blockers in the first draft; the decisions below resolve them.
@@ -147,8 +210,11 @@ Sodium; Distant Horizons (haze over LODs, AO on LOD terrain or clean skip); Meta
 
 ## Implementation phases
 
-0. Setting (Visuals section, Off/Low/Medium/High, default Off, live toggle), config key, plumbing; the pass segment with an
-   identity compute; effective projection capture; Sodium projection check; emissive research. Prove: Off identical,
-   segment identical, split cost measured.
-1. AO. 2. Bloom. 3. Haze and sky glow. 4. Light shafts. 5. Tuning, performance, review.
-Each phase: implement, offline test, in-game owner check, review, local commit.
+0. Settings (done, c1d13d5); pass segment with identity compute; effective projection capture; Sodium projection check;
+   research: block-light/sky-light coordinates and a water flag reachable through our pipeline translation.
+1. Shared frame data, depth reconstruction, dither and float intermediates; debug views (F3 toggle) for each buffer.
+2. AO. 3. Voxel occupancy volume (CPU feed, toroidal upload). 4. Sun shadows and warm relight. 5. Color grading.
+6. Volumetric clouds. 7. Water reflections. 8. Haze, sky glow, light shafts, glow. 9. Presets, tooltip, tuning, performance,
+   full review, owner sign-off.
+Each phase: implement, offline test, in-game owner check (screenshots at fixed spots: noon, sunset, night, rain, forest,
+cave, ocean, Nether), review, local commit.
