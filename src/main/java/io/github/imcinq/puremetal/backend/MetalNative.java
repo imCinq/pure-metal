@@ -56,7 +56,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersSegmentProbe;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersSegmentProbe, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve;
 
     private MetalNative() {
     }
@@ -220,6 +220,9 @@ public final class MetalNative {
         H_temporalUpscale = fn("pm_temporal_upscale", false, I, L, L, L, L, F, F, I);
         H_temporalInfo = fn("pm_temporal_info", false, I, L, L, I);
         H_shadersSegmentProbe = fn("pm_shaders_segment_probe", false, I, L, L, L);
+        H_temporalPrepareSpec = fn("pm_temporal_prepare_spec", false, I, L, L, L, L, L, L, I);
+        H_shadersResolvePrepare = fn("pm_shaders_resolve_prepare", false, I, L);
+        H_shadersResolve = fn("pm_shaders_resolve", false, I, L, L, L, L, I, F);
     }
 
     /**
@@ -884,6 +887,36 @@ public final class MetalNative {
     static int temporalPrepare(final long a0, final long a1, final long a2, final long a3, final long a4, final int flags) {
         try {
             return (int) H_temporalPrepare.invokeExact(a0, a1, a2, a3, a4, flags);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Like {@link #temporalPrepare} with the texture the scaler is built against given separately (the HDR world target case). */
+    static int temporalPrepareSpec(final long device, final long depth, final long source, final long spec, final long destination, final long params, final int flags) {
+        try {
+            return (int) H_temporalPrepareSpec.invokeExact(device, depth, source, spec, destination, params, flags);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Builds the Shaders P2b resolve pipeline for the 8-bit main target format. 1 = ready. */
+    static int shadersResolvePrepare(final long device) {
+        try {
+            return (int) H_shadersResolvePrepare.invokeExact(device);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * The Shaders P2b resolve: the RGBA16F {@code source} into the 8-bit {@code destination} as one render pass. {@code frame} is the
+     * address of 40 floats of frame data (or 0), {@code frameIndex} seeds the dither, {@code dither} is its amplitude. 1 = encoded.
+     */
+    static int shadersResolve(final long device, final long source, final long destination, final long frame, final int frameIndex, final float dither) {
+        try {
+            return (int) H_shadersResolve.invokeExact(device, source, destination, frame, frameIndex, dither);
         } catch (Throwable t) {
             throw rethrow(t);
         }

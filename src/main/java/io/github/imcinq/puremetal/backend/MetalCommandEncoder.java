@@ -33,6 +33,7 @@ import org.slf4j.Logger;
  */
 final class MetalCommandEncoder implements CommandEncoderBackend {
     private static final Logger LOGGER = LogUtils.getLogger();
+    private static boolean warnedHdrCopy;
     /**
      * Like vanilla Vulkan. Each extra submit adds a full GPU frame of input latency when GPU-bound (3 measured
      * ~70 ms present-to-screen at 45 FPS); presenting no longer stalls the queue, so 2 keeps the GPU fed.
@@ -304,7 +305,9 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
                     depth != null ? (MetalTextureView)depth.textureView() : null, area, width, height, labelText
                 );
             }
-            this.currentRenderPass = new MetalRenderPass(this, area, width, height, depthFormat, segmentTargets);
+            // Only the Shaders HDR world target has an RGBA16F color attachment; every other pass keeps its pipelines' own color format.
+            boolean colorHdr = n > 0 && colors.get(0) != null && ((MetalTextureView)colors.get(0).textureView()).texture().getFormat() == GpuFormat.RGBA16_FLOAT;
+            this.currentRenderPass = new MetalRenderPass(this, area, width, height, depthFormat, colorHdr, segmentTargets);
             Debug.passes++;
         }
         return this.currentRenderPass;
@@ -575,6 +578,17 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         final int sourceX, final int sourceY, final int width, final int height
     ) {
         this.checkNotInRenderPass("copy a texture");
+        // A blit needs equal formats. Only the Shaders HDR world target (RGBA16F while the world renders) can meet a different one
+        // here, from a mod that copies the world color: skipped (logged once) instead of recording an invalid blit.
+        GpuFormat sourceFormat = source.getFormat();
+        GpuFormat destinationFormat = destination.getFormat();
+        if (sourceFormat != destinationFormat && (sourceFormat == GpuFormat.RGBA16_FLOAT || destinationFormat == GpuFormat.RGBA16_FLOAT)) {
+            if (!warnedHdrCopy) {
+                warnedHdrCopy = true;
+                LOGGER.warn("Pure Metal: a texture copy between {} and {} was skipped (the Shaders HDR world target is RGBA16F while the world renders); logged once", sourceFormat, destinationFormat);
+            }
+            return;
+        }
         ((MetalTexture)destination).beforeWrite(false);
         MetalNative.copyTextureToTexture(
             this.handle(), ((MetalTexture)source).handle(), ((MetalTexture)destination).handle(), mipLevel, sourceX, sourceY, destX, destY, width, height

@@ -390,8 +390,12 @@ public final class TemporalUpscaler {
         return into.set(projection).translateLocal(2.0F * jitterX / inputWidth, 2.0F * jitterY / inputHeight, 0.0F);
     }
 
-    /** Before the hand: has MetalFX derive motion vectors and a depth copy from the world's depth. */
-    public static boolean prepare(final GpuTextureView depth, final GpuTextureView source, final GpuTextureView destination) {
+    /**
+     * Before the hand: has MetalFX derive motion vectors and a depth copy from the world's depth. {@code spec}: with the Shaders HDR
+     * world target the world is drawn into a 16F {@code source} but resolved into an 8-bit texture before the scaler runs, which is
+     * the texture the scaler must be built for; null means {@code source} is that texture (always the case with Shaders off).
+     */
+    public static boolean prepare(final GpuTextureView depth, final GpuTextureView source, final @Nullable GpuTextureView spec, final GpuTextureView destination) {
         Vec3 camera = currentCamera;
         if (!active || !sawCurrent || camera == null) {
             return false;
@@ -427,7 +431,7 @@ public final class TemporalUpscaler {
             previousLevel = new WeakReference<>(level);
         }
         int flags = (ScaleConfig.keepTemporalWarm() ? 1 : 0) | (wantReactive ? 2 : 0) | (marked ? 4 : 0);
-        prepared = MetalUpscaler.temporalPrepare(depth, source, destination, params, flags);
+        prepared = MetalUpscaler.temporalPrepare(depth, source, spec, destination, params, flags);
         return prepared;
     }
 

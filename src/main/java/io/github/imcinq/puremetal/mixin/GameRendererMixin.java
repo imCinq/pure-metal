@@ -10,6 +10,7 @@ import com.mojang.renderpearl.api.textures.GpuTexture;
 import io.github.imcinq.puremetal.scale.RenderScale;
 import io.github.imcinq.puremetal.scale.TemporalUpscaler;
 import io.github.imcinq.puremetal.visual.ShaderPasses;
+import io.github.imcinq.puremetal.visual.WorldHdr;
 import java.util.List;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.GameRenderer;
@@ -109,6 +110,16 @@ public abstract class GameRendererMixin {
     @Inject(method = "render", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GameRenderer;renderLevel()V"))
     private void puremetal$beginScaledWorld(final CallbackInfo ci) {
         RenderScale.begin(this.mainRenderTarget, this.gameRenderState.guiRenderState.clearColorOverride);
+    }
+
+    // Shaders P2b: right after the level and the hand, before the screenshot check, the entity outline blit and the vanilla post
+    // effects, the RGBA16F world is resolved into the 8-bit texture (see WorldHdr). Optional: if it does not apply or does not run,
+    // RenderScale.end resolves at the end of the world instead.
+    @Inject(method = "render", require = 0, at = @At(value = "INVOKE", shift = At.Shift.AFTER, target = "Lnet/minecraft/client/renderer/GameRenderer;renderLevel()V"))
+    private void puremetal$resolveWorld(final CallbackInfo ci) {
+        if (WorldHdr.active()) {
+            WorldHdr.resolve(this.mainRenderTarget, this.gameRenderState.levelRenderState.cameraRenderState.pos);
+        }
     }
 
     @Inject(method = "render", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/fog/FogRenderer;endFrame()V"))

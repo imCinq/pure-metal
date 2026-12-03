@@ -452,6 +452,19 @@ typedef struct PMPassTrace {
 #define PM_TRACE_ENTRIES 128
 typedef struct PMTraceEntry { char key[768]; uint64_t count; } PMTraceEntry;
 
+// Shaders per-frame data (phase 1): filled once per enabled frame by pm_shaders_resolve for the passes of later phases. Floats from
+// Java (layout in ShaderPasses.frameData): time, unused, render size, camera position fraction, level projection and its inverse
+// (column-major); the frame index travels as its own integer so it never loses bits to a float.
+typedef struct {
+    float time;            // seconds on a real-time clock, wrapped to [0, 4096)
+    uint32_t frameIndex;   // counts enabled frames, wraps at 2^32
+    float renderSize[2];   // the size the world was drawn at, in pixels
+    float cameraFrac[3];   // fractional part of the camera position in blocks (precision for camera-relative math)
+    float pad;
+    float projection[16];
+    float inverseProjection[16];
+} PMShFrame;
+
 typedef struct PMDevice {
     void *device;            // id<MTLDevice>
     void *queue;             // id<MTLCommandQueue>
@@ -520,6 +533,12 @@ typedef struct PMDevice {
     NSUInteger shFailW, shFailH;   // sizes whose scratch allocation failed (retried when the size changes)
     int shPipelineFailed, shSkipLogged;
     uint64_t shProbes, shEncodeNs, shLoggedMs;
+    // Shaders P2b (pm_shaders_resolve): the fullscreen resolve of the RGBA16F world into the 8-bit target, and the frame data.
+    // Render thread only. The pipeline is keyed to the 8-bit target's format; a failed build is not retried for that format.
+    void *shResolveLibrary, *shResolvePipeline;
+    MTLPixelFormat shResolveFormat, shResolveFailedFormat;
+    int shResolveSkipLogged;
+    PMShFrame shFrame;
     uint64_t txScalerGen;   // incremented each time a temporal scaler is created (detects recreations without pointer comparison)
     NSUInteger txInW, txInH, txDstW, txDstH; // txDst* is the full-size target
     NSUInteger txCapW, txCapH, txOutW, txOutH;
@@ -3916,6 +3935,9 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->shProbePipeline);
         pm_release(d->shLibrary);
         d->shScratch = d->shProbePipeline = d->shLibrary = NULL;
+        pm_release(d->shResolvePipeline);
+        pm_release(d->shResolveLibrary);
+        d->shResolvePipeline = d->shResolveLibrary = NULL;
         pm_release(d->profileCounterSet);
         if (d->passSamples) {
             pm_release(d->passSamples->buffer);
@@ -6908,6 +6930,166 @@ PM_EXPORT int pm_shaders_segment_probe(PMDevice *d, void *colorView, void *depth
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Shaders phase 1, P2b: resolves the RGBA16F world into the 8-bit target (one fullscreen pass, frame-local). With Shaders on the
+// level and the hand are drawn into a 16F texture holding the very same quantity the 8-bit main target holds (RGBA8Unorm, no
+// transfer function: vanilla shaders write display-referred values and the hardware does not encode), so the neutral operator
+// here is: clamp to [0, 1] and add triangular dither of one 8-bit step, once. Bloom, the filmic curve, white balance and grading
+// of later phases go between the read and the dither. Alpha is carried through unchanged (it holds the temporal reactive mask
+// marks and, later, the HDR Highlights weight), only sanitized.
+// Safe math is used for this library; NaN and infinity are removed with integer tests on the bits anyway, so they never depend on
+// the compiler's floating point flags: NaN -> 0 (alpha 1), +inf -> 1, -inf -> 0.
+static NSString *const SHADERS_RESOLVE_SHADER =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct V { float4 pos [[position]]; };\n"
+     "struct R { float amp; uint frame; uint pad0; uint pad1; };\n"
+     "vertex V pm_sh_resolve_vs(uint vid [[vertex_id]]) {\n"
+     "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
+     "  V o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;\n"
+     "}\n"
+     "uint pm_pcg(uint v) {\n"
+     "  uint s = v * 747796405u + 2891336289u;\n"
+     "  uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;\n"
+     "  return (w >> 22u) ^ w;\n"
+     "}\n"
+     "float4 pm_sh_sanitize(float4 s) {\n"
+     "  uint4 bits = as_type<uint4>(s);\n"
+     "  uint4 mag = bits & 0x7fffffffu;\n"
+     "  bool4 isNan = mag > 0x7f800000u;\n"
+     "  bool4 isInf = mag == 0x7f800000u;\n"
+     "  bool4 neg = (bits & 0x80000000u) != 0u;\n"
+     "  float4 v = select(s, float4(0.0, 0.0, 0.0, 1.0), isNan);\n"
+     "  return select(v, select(float4(1.0), float4(0.0), neg), isInf);\n"
+     "}\n"
+     "fragment float4 pm_sh_resolve_fs(V in [[stage_in]], texture2d<float, access::read> src [[texture(0)]], constant R &r [[buffer(0)]]) {\n"
+     "  uint2 c = uint2(in.pos.xy);\n"
+     "  float4 s = pm_sh_sanitize(src.read(c));\n"
+     "  float3 rgb = clamp(s.rgb, 0.0, 1.0);\n"
+     "  float a = clamp(s.a, 0.0, 1.0);\n"
+     // One triangular value in (-amp, amp) per pixel and frame, shared by the three channels (no color speckle). Values already at
+     // the ends of the range stay exactly there so black and white are never speckled.
+     "  uint h = pm_pcg(c.x + pm_pcg(c.y + pm_pcg(r.frame)));\n"
+     "  uint h2 = pm_pcg(h ^ 0x9e3779b9u);\n"
+     "  float u1 = float(h >> 8) * (1.0 / 16777216.0), u2 = float(h2 >> 8) * (1.0 / 16777216.0);\n"
+     "  float n = (u1 + u2 - 1.0) * r.amp;\n"
+     "  float3 inner = float3(rgb.r > 0.0 && rgb.r < 1.0, rgb.g > 0.0 && rgb.g < 1.0, rgb.b > 0.0 && rgb.b < 1.0);\n"
+     "  rgb = clamp(rgb + n * inner, 0.0, 1.0);\n"
+     "  return float4(rgb, a);\n"
+     "}\n";
+
+static MTLCompileOptions *shaders_safe_options(void) {
+    MTLCompileOptions *opts = [MTLCompileOptions new];
+    opts.languageVersion = MTLLanguageVersion3_0;
+    if (@available(macOS 15.0, *)) {
+        opts.mathMode = MTLMathModeSafe;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    }
+    return opts;
+}
+
+static int ensure_shaders_resolve_pipeline(PMDevice *d, MTLPixelFormat format) {
+    if (d->shResolvePipeline && d->shResolveFormat == format) return 1;
+    if (d->shResolveFailedFormat == format) return 0;
+    NSError *error = nil;
+    if (!d->shResolveLibrary) {
+        id<MTLLibrary> lib = pm_new_library(d, SHADERS_RESOLVE_SHADER, shaders_safe_options(), &error);
+        if (!lib) {
+            d->shResolveFailedFormat = format;
+            NSLog(@"Pure Metal: the shaders resolve shader failed to compile (%@); the HDR world target stays off", error.localizedDescription);
+            return 0;
+        }
+        d->shResolveLibrary = pm_retain(lib);
+    }
+    id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shResolveLibrary);
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.label = @"Pure Metal shaders resolve";
+    p.vertexFunction = [lib newFunctionWithName:@"pm_sh_resolve_vs"];
+    p.fragmentFunction = [lib newFunctionWithName:@"pm_sh_resolve_fs"];
+    p.colorAttachments[0].pixelFormat = format;
+    id<MTLRenderPipelineState> state = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error];
+    if (!state) {
+        d->shResolveFailedFormat = format;
+        NSLog(@"Pure Metal: the shaders resolve pipeline failed to build (%@); the HDR world target stays off", error.localizedDescription);
+        return 0;
+    }
+    pm_release(d->shResolvePipeline);
+    d->shResolvePipeline = pm_retain(state);
+    d->shResolveFormat = format;
+    return 1;
+}
+
+// Builds the resolve pipeline for the 8-bit main target format (RGBA8Unorm) ahead of the first HDR frame, so a failure turns the HDR
+// target off before anything is drawn into it. Returns 1 when ready.
+PM_EXPORT int pm_shaders_resolve_prepare(PMDevice *d) {
+    @autoreleasepool {
+        return d && ensure_shaders_resolve_pipeline(d, MTLPixelFormatRGBA8Unorm) ? 1 : 0;
+    }
+}
+
+// Resolves `srcView` (RGBA16Float world, not written) into `dstView` (same size, render target, a format the pipeline exists for) as
+// its own render pass, after the world pass is ended with its normal store actions. `frame` (40 floats, see PMShFrame) is copied to
+// the device for later phases; `frameIndex` seeds the dither; `ditherAmp` is its amplitude in color units (1/255 normally, 0 for
+// tests). Returns 1 when encoded, 0 when refused (nothing was encoded: the caller must not use the 8-bit target's contents).
+PM_EXPORT int pm_shaders_resolve(PMDevice *d, void *srcView, void *dstView, const float *frame, uint32_t frameIndex, float ditherAmp) {
+    PM_ENC_SCOPE(PM_ENC_UPSCALE);
+    @autoreleasepool {
+        if (!d || !srcView || !dstView) return 0;
+        id<MTLTexture> src = PM_OBJ(id<MTLTexture>, srcView);
+        id<MTLTexture> dst = PM_OBJ(id<MTLTexture>, dstView);
+        if (src.pixelFormat != MTLPixelFormatRGBA16Float || src.sampleCount != 1 || src.textureType != MTLTextureType2D
+                || !(src.usage & MTLTextureUsageShaderRead) || src.storageMode == MTLStorageModeMemoryless
+                || dst.sampleCount != 1 || dst.textureType != MTLTextureType2D || !(dst.usage & MTLTextureUsageRenderTarget)
+                || src.width != dst.width || src.height != dst.height) {
+            if (!d->shResolveSkipLogged) {
+                d->shResolveSkipLogged = 1;
+                NSLog(@"Pure Metal: the shaders resolve was refused (%lux%lu %s into %lux%lu %s); logged once",
+                      (unsigned long)src.width, (unsigned long)src.height, pf_name(src.pixelFormat),
+                      (unsigned long)dst.width, (unsigned long)dst.height, pf_name(dst.pixelFormat));
+            }
+            return 0;
+        }
+        if (!ensure_shaders_resolve_pipeline(d, dst.pixelFormat)) return 0;
+        if (frame) {
+            memcpy(&d->shFrame, frame, sizeof(PMShFrame));
+        }
+        d->shFrame.frameIndex = frameIndex;
+        end_blit(d);
+        id<MTLCommandBuffer> cb = current_cb(d);
+        if (!cb) return 0;
+        MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
+        rp.colorAttachments[0].texture = dst;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        bool timed = !d->m4 && d->passTiming && pass_time_begin(d, cb, rp, "Pure Metal shaders resolve", (int)dst.width, (int)dst.height, false);
+        int m4Key = d->m4 && d->passTiming ? pass_time_key(d, "Pure Metal shaders resolve", (int)dst.width, (int)dst.height, false) : -1;
+        id<MTLRenderCommandEncoder> e = new_render_encoder(d, cb, rp, "Pure Metal shaders resolve", m4Key);
+        if (!e && timed) pass_time_undo(d);
+        if (!e) { set_error(d, @"could not create the shaders resolve encoder"); return 0; }
+        e.label = @"Pure Metal shaders resolve";
+        d->stats[0]++;
+        PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+        d->stats[5] += dst.allocatedSize;
+        [e setViewport:(MTLViewport){ 0.0, 0.0, (double)dst.width, (double)dst.height, 0.0, 1.0 }];
+        [e setRenderPipelineState:PM_OBJ(id<MTLRenderPipelineState>, d->shResolvePipeline)];
+        bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
+        uint32_t params[4];
+        float amp = isfinite(ditherAmp) && ditherAmp > 0.0f ? fminf(ditherAmp, 4.0f / 255.0f) : 0.0f;
+        memcpy(&params[0], &amp, sizeof(float));
+        params[1] = frameIndex;
+        params[2] = params[3] = 0;
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, params, sizeof(params), 0);
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
+        [e endEncoding];
+        return 1;
+    }
+}
+
 // Once a second, from a completion handler: logs the hand-pass breakdown (ms per span, command buffers per span) and resets it.
 static void diag_report_pieces(PMDevice *d) {
     uint64_t nowMs = (uint64_t)(CACurrentMediaTime() * 1000.0);
@@ -6997,14 +7179,19 @@ static BOOL temporal_depth_ok(MTLPixelFormat f) {
 // size as a fraction of the target (1 = full) and the diagnostics flag. `flags`: bit 0 = allow dynamic scaler, bit 1 = allow reactive mask,
 // bit 2 = world alpha was marked after opaque draws. `srcView` is the world color and `dstView` the full-size target (their sizes and
 // formats shape the scaler). Returns 1 when motion and depth are ready, 0 when temporal is unavailable, -1 on failure (device error set).
-PM_EXPORT int pm_temporal_prepare(PMDevice *d, void *depthView, void *srcView, void *dstView, const float *params, int flags) {
+static int temporal_prepare_impl(PMDevice *d, void *depthView, void *srcView, void *specView, void *dstView, const float *params, int flags) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
         id<MTLTexture> depth = PM_OBJ(id<MTLTexture>, depthView);
         id<MTLTexture> src = PM_OBJ(id<MTLTexture>, srcView);
         id<MTLTexture> dst = PM_OBJ(id<MTLTexture>, dstView);
+        // `spec` is what the scaler is built against: normally the world color (src). With the Shaders HDR world target the world
+        // is drawn into RGBA16F but resolved into an 8-bit texture before the scaler runs, so the scaler must be built for that
+        // texture (same size, storage and usage) while the reactive mask is still read from the 16F source here.
+        id<MTLTexture> spec = specView ? PM_OBJ(id<MTLTexture>, specView) : src;
         d->txPrepared = 0;
         d->txSpan = 0;
+        if (spec.width != src.width || spec.height != src.height) return 0;
         if (d->txUnsupported || !temporal_depth_ok(depth.pixelFormat) || !(depth.usage & MTLTextureUsageShaderRead)
                 || depth.storageMode == MTLStorageModeMemoryless || depth.width != src.width || depth.height != src.height) return 0;
         end_blit(d);
@@ -7018,8 +7205,8 @@ PM_EXPORT int pm_temporal_prepare(PMDevice *d, void *depthView, void *srcView, v
         int allowDynamic = (flags & 1) != 0;
         int allowReactive = (flags & 2) != 0;
         int reactiveMarked = (flags & 4) != 0;
-        if (!ensure_temporal(d, src, dst, outScale, allowDynamic, allowReactive)) return 0;
-        // Builds the in-pass opaque mark pipeline here (with the scaler) so the first marked world pass does not compile it.
+        if (!ensure_temporal(d, spec, dst, outScale, allowDynamic, allowReactive)) return 0;
+        // Builds the in-pass opaque mark pipeline here (for the format the world pass really draws into: src) (with the scaler) so the first marked world pass does not compile it.
         if (d->txReactiveEnabled) (void)ensure_tx_alpha_clear_pipeline(d, src.pixelFormat, depth.pixelFormat);
         d->txDiag = params[37] != 0.0f && !d->m4; // the stage timing commits command buffers mid-frame: Metal 3 only
         if (d->txDiag) {
@@ -7059,6 +7246,15 @@ PM_EXPORT int pm_temporal_prepare(PMDevice *d, void *depthView, void *srcView, v
         d->txPrepared = 1;
         return 1;
     }
+}
+
+PM_EXPORT int pm_temporal_prepare(PMDevice *d, void *depthView, void *srcView, void *dstView, const float *params, int flags) {
+    return temporal_prepare_impl(d, depthView, srcView, NULL, dstView, params, flags);
+}
+
+// Same as pm_temporal_prepare with the texture the scaler is built against given separately (see temporal_prepare_impl).
+PM_EXPORT int pm_temporal_prepare_spec(PMDevice *d, void *depthView, void *srcView, void *specView, void *dstView, const float *params, int flags) {
+    return temporal_prepare_impl(d, depthView, srcView, specView, dstView, params, flags);
 }
 
 // At the end of the world: scales `srcView` into `dstView` with the motion and depth from pm_temporal_prepare.

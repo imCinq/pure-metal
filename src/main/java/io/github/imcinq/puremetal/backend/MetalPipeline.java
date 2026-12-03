@@ -29,6 +29,8 @@ final class MetalPipeline implements BackendRenderPipeline {
     static final int MAX_SAMPLERS = 16;
     static final int MAX_TEXTURES = 31;
     private static final int NO_DEPTH = -1;
+    /** Added to a depth format code to name the RGBA16F color variant; every plain key is below it ({@code HDR_KEY - 1} is the no-depth HDR key). */
+    private static final int HDR_KEY = MetalConst.FORMAT_NAMES.size() + 1;
 
     private final MetalDevice device;
     private final String name;
@@ -91,13 +93,17 @@ final class MetalPipeline implements BackendRenderPipeline {
     /** Stencil reference value (0..255) when the pipeline defines a stencil test, or -1 otherwise. */
     final int stencilRef;
     private final int[] descriptor;
-    /** Pipeline state per depth format code + 1 (index 0 = no depth attachment); 0 = not built yet. */
-    private final long[][] states = new long[3][MetalConst.FORMAT_NAMES.size() + 1];
-    private final boolean[][] failedStates = new boolean[3][MetalConst.FORMAT_NAMES.size() + 1];
-    /** Strict fallback states per depth slot, built only by the strict workers: 0 = not built, {@link #STATE_FAILED} = failed. */
-    private final java.util.concurrent.atomic.AtomicLongArray strictStates = new java.util.concurrent.atomic.AtomicLongArray(MetalConst.FORMAT_NAMES.size() + 1);
+    /**
+     * Pipeline state per state key + 1 (index 0 = no depth attachment); 0 = not built yet. A state key is the depth format code
+     * (-1 = none) for the pipeline's own color format, or {@code depth + HDR_KEY} for the variant whose first color attachment is
+     * RGBA16F (the Shaders HDR world target), so the arrays hold two ranges.
+     */
+    private final long[][] states = new long[3][2 * (MetalConst.FORMAT_NAMES.size() + 1)];
+    private final boolean[][] failedStates = new boolean[3][2 * (MetalConst.FORMAT_NAMES.size() + 1)];
+    /** Strict fallback states per state key slot, built only by the strict workers: 0 = not built, {@link #STATE_FAILED} = failed. */
+    private final java.util.concurrent.atomic.AtomicLongArray strictStates = new java.util.concurrent.atomic.AtomicLongArray(2 * (MetalConst.FORMAT_NAMES.size() + 1));
     /** Render thread only: strict states already queued for a background build. */
-    private final boolean[] strictStateQueued = new boolean[MetalConst.FORMAT_NAMES.size() + 1];
+    private final boolean[] strictStateQueued = new boolean[2 * (MetalConst.FORMAT_NAMES.size() + 1)];
     private static final long STATE_FAILED = -1L;
     /** Strict worker jobs running on this pipeline; guarded by strictLock. The last one releases a pipeline closed meanwhile. */
     private int strictJobs;
@@ -359,6 +365,19 @@ final class MetalPipeline implements BackendRenderPipeline {
 
     /** The pipeline state for a pass whose depth attachment has this format code (-1 = none); 0 if it can't be built or must not draw yet. */
     long state(final int depthFormat) {
+        return this.stateForKey(depthFormat);
+    }
+
+    /**
+     * Like {@link #state(int)}; with {@code hdrColor} the state whose first color attachment is RGBA16F instead of the pipeline's own
+     * RGBA8 (the Shaders HDR world target; everything else in the state is identical, blending included). Built on first use, and 0
+     * (draw skipped, logged once) for a pipeline whose first color attachment is not RGBA8, which cannot be drawn into that target.
+     */
+    long state(final int depthFormat, final boolean hdrColor) {
+        return this.stateForKey(hdrColor ? depthFormat + HDR_KEY : depthFormat);
+    }
+
+    private long stateForKey(final int depthFormat) {
         // The family mode only changes at a frame boundary, so every pass of a frame sees the same value. A refused (strict) terrain pipeline waits for
         // the switch so it never draws strict next to relaxed siblings.
         if (this.waitFamily != null && !this.waitFamily.strict()) {
@@ -508,12 +527,23 @@ final class MetalPipeline implements BackendRenderPipeline {
     }
 
     /** Builds one pipeline state (0 on failure, logged); stores nothing. */
-    private long createState(final int depthFormat, final long vertex, final long fragment) {
+    private long createState(final int stateKey, final long vertex, final long fragment) {
         long state;
+        boolean hdrColor = stateKey >= HDR_KEY - 1;
+        int depthFormat = hdrColor ? stateKey - HDR_KEY : stateKey;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             IntBuffer desc = stack.mallocInt(this.descriptor.length);
             desc.put(0, this.descriptor);
             desc.put(1, depthFormat);
+            if (hdrColor) {
+                // The first color attachment: after the five header ints, the vertex buffers (3 ints each) and the attributes (4 each).
+                int color0 = 5 + this.descriptor[2] * 3 + this.descriptor[3] * 4;
+                if (this.descriptor[4] < 1 || this.descriptor[color0] != MetalConst.format(com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM)) {
+                    LOGGER.error("Pure Metal: pipeline {} cannot draw into the RGBA16F world target (its first color format is not RGBA8); its draws are skipped", this.name);
+                    return 0L;
+                }
+                desc.put(color0, MetalConst.format(com.mojang.renderpearl.api.GpuFormat.RGBA16_FLOAT));
+            }
             ByteBuffer label = stack.UTF8(this.name);
             ByteBuffer err = stack.calloc(1024);
             state = MetalNative.pipelineCreate(

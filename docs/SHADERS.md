@@ -35,6 +35,16 @@ With Shaders on, the world renders into an RGBA16F target (Render Scale's target
 sun can exceed 1.0 without clipping and gradients do not band. P2b tone-maps into the 8-bit main target with triangular
 dither, once. Phase 1 verifies the swap path works at 100 % scale with Temporal, Spatial, Native AA and HDR Highlights.
 
+Phase 1 as built (off by default; nothing exists or runs with the switch off): the main target is RGBA8_UNORM (not sRGB, no encoding
+anywhere: vanilla shaders write display-referred values), so the RGBA16F texture holds the same quantity and P2b only clamps and dithers.
+WorldHdr exchanges only the main target's color texture for a color-only RGBA16F one (on top of Render Scale's size swap when that is
+active, and alone at 100 %), pipelines draw into it through an RGBA16F state variant built on first use, and one resolve pass right
+after the hand (GameRenderer.render, after renderLevel and before the screenshot check, the outline blit and the vanilla post effects)
+writes the 8-bit texture back, so everything after it (post effects, Render Scale upscale, MetalFX Spatial and Temporal, HDR Highlights,
+the HUD) sees the same textures as with Shaders Off. MetalFX Temporal is built against the 8-bit texture (pm_temporal_prepare_spec) while
+its reactive mask is still read from the 16F alpha. Where something cannot take 16F the target turns itself off with one log line.
+Known difference: blending is unclamped in 16F, so overbright pixels blend from their true value instead of from 1.0.
+
 ## Pass segment (P1, classic transparency)
 
 Built in phase 0 (commits e1e78d5 + 166cfbf): MetalRenderPass ends the native encoder through the normal close path, runs

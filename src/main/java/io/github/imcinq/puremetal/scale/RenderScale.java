@@ -9,6 +9,7 @@ import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import io.github.imcinq.puremetal.backend.MetalUpscaler;
 import io.github.imcinq.puremetal.mixin.LevelRendererAccessor;
+import io.github.imcinq.puremetal.visual.WorldHdr;
 import net.minecraft.client.renderer.LevelRenderer;
 import org.joml.Vector4fc;
 import org.jspecify.annotations.Nullable;
@@ -96,6 +97,7 @@ public final class RenderScale {
         temporalPrewarmBlocked = false;
         nativeAaFailedW = 0;
         nativeAaFailedH = 0;
+        WorldHdr.abort(main); // the color swap sits on top of the size swap, so it is undone first
         if (swapped && world != null) {
             ((TargetSwap)main).puremetal$swapWith(world);
             swapped = false;
@@ -140,6 +142,7 @@ public final class RenderScale {
             dirty = true;
             return;
         }
+        WorldHdr.abort(main);
         if (swapped && world != null) {
             ((TargetSwap)main).puremetal$swapWith(world);
             swapped = false;
@@ -193,6 +196,7 @@ public final class RenderScale {
     /** Render-thread lifecycle: menus do not need scaled world targets or an upscale pipeline. */
     public static void prepareFrame(final RenderTarget main, final boolean hasLevel) {
         deferredResize = false;
+        WorldHdr.prepareFrame(main, hasLevel);
         if (ScaleConfig.refreshEffective()) {
             dirty = true; // the upscaler that really runs (or the Temporal output size) changed under the same settings
             temporalPrewarmBlocked = false;
@@ -257,6 +261,7 @@ public final class RenderScale {
         lastUsedNativeAa = false;
         handTarget = null;
         TemporalUpscaler.cancel();
+        WorldHdr.abort(main);
         if (world != null) {
             if (swapped) {
                 ((TargetSwap)main).puremetal$swapWith(world);
@@ -303,11 +308,16 @@ public final class RenderScale {
 
     /** Before the world renders: point the main target at the smaller textures and clear them. */
     public static void begin(final RenderTarget main, final Vector4fc clearColor) {
-        if (swapped) {
+        if (swapped || WorldHdr.active()) {
             return;
         }
         if (!ready(main)) {
             TemporalUpscaler.cancel();
+            // Not scaled: with Shaders on the world still draws into the RGBA16F texture, at the main target's own size. Its depth was
+            // cleared with the frame's own clear; only the swapped-in color needs one.
+            if (WorldHdr.swapIn(main)) {
+                RenderSystem.getDevice().createCommandEncoder().clearColorTexture(main.getColorTexture(), clearColor);
+            }
             return;
         }
         // Decide while main is still full-size and world is input-size; the swap exchanges their sizes.
@@ -324,6 +334,8 @@ public final class RenderScale {
         } else {
             TemporalUpscaler.cancel();
         }
+        // With Shaders on, the smaller world textures' 8-bit color is exchanged for the RGBA16F one (cleared here instead).
+        WorldHdr.swapIn(main);
         RenderSystem.getDevice().createCommandEncoder().clearColorAndDepthTextures(main.getColorTexture(), clearColor, main.getDepthTexture(), 0.0);
     }
 
@@ -377,7 +389,7 @@ public final class RenderScale {
     public static void prepareTemporal(final RenderTarget main, final RenderTarget hud3d, final boolean postEffects) {
         if (swapped && temporal) {
             handTarget = postEffects ? hud3d : null;
-            if (!TemporalUpscaler.prepare(main.getDepthTextureView(), main.getColorTextureView(), world.getColorTextureView())) {
+            if (!TemporalUpscaler.prepare(main.getDepthTextureView(), main.getColorTextureView(), WorldHdr.sdrView(), world.getColorTextureView())) {
                 temporal = false;
             }
         }
@@ -385,6 +397,10 @@ public final class RenderScale {
 
     /** After the world and its post effects: restore the full-size textures and upscale the world into them. */
     public static boolean end(final RenderTarget main) {
+        if (WorldHdr.active()) {
+            // The resolve hook did not run (another mod changed the frame): resolve now so what follows sees the 8-bit world.
+            WorldHdr.resolve(main, null);
+        }
         if (!swapped) {
             return false;
         }

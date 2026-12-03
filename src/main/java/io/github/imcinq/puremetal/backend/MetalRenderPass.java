@@ -43,6 +43,8 @@ final class MetalRenderPass implements RenderPassBackend {
     private final int width;
     private final int height;
     private final int depthFormat;
+    /** The first color attachment is RGBA16F (the Shaders HDR world target): pipelines draw through their RGBA16F state variant. */
+    private final boolean colorHdr;
     private @Nullable MetalPipeline pipeline;
     private final List<@Nullable Object> uniforms = new ArrayList<>();
     private boolean bindingsDirty;
@@ -89,7 +91,7 @@ final class MetalRenderPass implements RenderPassBackend {
 
     MetalRenderPass(
         final MetalCommandEncoder encoder, final RenderPass.RenderArea renderArea, final int width, final int height, final int depthFormat,
-        final @Nullable SegmentTargets segmentTargets
+        final boolean colorHdr, final @Nullable SegmentTargets segmentTargets
     ) {
         this.segmentTargets = segmentTargets;
         this.vertexBuffers = segmentTargets == null ? null : new MetalBuffer[MAX_VERTEX_SLOTS];
@@ -101,6 +103,15 @@ final class MetalRenderPass implements RenderPassBackend {
         this.width = width;
         this.height = height;
         this.depthFormat = depthFormat;
+        this.colorHdr = colorHdr;
+    }
+
+    int passWidth() {
+        return this.width;
+    }
+
+    int passHeight() {
+        return this.height;
     }
 
     void end() {
@@ -303,7 +314,7 @@ final class MetalRenderPass implements RenderPassBackend {
      * is the one that was set before the segment, so its uniform values (and the push-constant region the probe reads) are kept.
      */
     private void applyPipeline(final MetalPipeline metalPipeline, final boolean replay) {
-        long state = metalPipeline.state(this.depthFormat);
+        long state = metalPipeline.state(this.depthFormat, this.colorHdr);
         if (state == 0L) {
             // Logged once by the pipeline; skip its draws rather than crash.
             this.pipeline = null;

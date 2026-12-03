@@ -134,6 +134,18 @@ public final class MetalUpscaler {
     public static boolean temporalPrepare(
         final GpuTextureView depth, final GpuTextureView source, final GpuTextureView destination, final float[] params, final int flags
     ) {
+        return temporalPrepare(depth, source, null, destination, params, flags);
+    }
+
+    /**
+     * As {@link #temporalPrepare(GpuTextureView, GpuTextureView, GpuTextureView, float[], int)}, with {@code spec}: the texture the
+     * scaler is built against when it differs from {@code source} (the Shaders HDR world is drawn into a 16F {@code source} but
+     * resolved into an 8-bit texture of the same size before the scaler runs; the scaler must match that one). Null means {@code source}.
+     */
+    public static boolean temporalPrepare(
+        final GpuTextureView depth, final GpuTextureView source, final @org.jspecify.annotations.Nullable GpuTextureView spec,
+        final GpuTextureView destination, final float[] params, final int flags
+    ) {
         MetalDevice device = MetalDevice.current;
         if (device == null) {
             return false;
@@ -141,10 +153,13 @@ public final class MetalUpscaler {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             java.nio.FloatBuffer buffer = stack.mallocFloat(params.length);
             buffer.put(params).flip();
-            int result = MetalNative.temporalPrepare(
-                device.handle(), ((MetalTextureView)depth).handle(), ((MetalTextureView)source).handle(),
-                ((MetalTextureView)destination).handle(), MemoryUtil.memAddress(buffer), flags
-            );
+            int result = spec == null
+                ? MetalNative.temporalPrepare(
+                    device.handle(), ((MetalTextureView)depth).handle(), ((MetalTextureView)source).handle(),
+                    ((MetalTextureView)destination).handle(), MemoryUtil.memAddress(buffer), flags)
+                : MetalNative.temporalPrepareSpec(
+                    device.handle(), ((MetalTextureView)depth).handle(), ((MetalTextureView)source).handle(),
+                    ((MetalTextureView)spec).handle(), ((MetalTextureView)destination).handle(), MemoryUtil.memAddress(buffer), flags);
             return temporalResult(result, "prepare the temporal upscale");
         }
     }

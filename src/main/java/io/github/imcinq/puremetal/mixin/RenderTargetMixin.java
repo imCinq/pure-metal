@@ -46,4 +46,15 @@ public abstract class RenderTargetMixin implements TargetSwap {
         this.depthTextureView = o.depthTextureView;
         o.depthTextureView = dv;
     }
+
+    @Override
+    public void puremetal$swapColorWith(final RenderTarget other) {
+        RenderTargetMixin o = (RenderTargetMixin)(Object)other;
+        GpuTexture ct = this.colorTexture;
+        this.colorTexture = o.colorTexture;
+        o.colorTexture = ct;
+        GpuTextureView cv = this.colorTextureView;
+        this.colorTextureView = o.colorTextureView;
+        o.colorTextureView = cv;
+    }
 }
