@@ -1310,6 +1310,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
             f.sky[i] = (h % 100) < 25 ? (uint8_t)(4 + (h >> 8) % 11) : 15;
             f.blk[i] = (h >> 16) % 100 < 6 ? (uint8_t)(1 + (h >> 20) % 14) : 0;
             if (((x / 64) + (y / 96)) % 17 == 0) f.sky[i] = 255;
+            else if (getenv("PM_SUN_CAVE")) f.sky[i] = (uint8_t)((h >> 4) % 5); // a cave: sky light 0..4 everywhere (torch light and entities as above)
         }
     } else {
         make_frame(&small, BIG ? 1470 : 1280, BIG ? 923 : 720, &cam, 0, 0);

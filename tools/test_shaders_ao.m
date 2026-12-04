@@ -9,8 +9,12 @@
 //   4. stability: four sub-pixel projection jitters give the same AO profile at the foot of the wall;
 //   5. emissive pixels (block light 15), pixels without light data (entities) and sky pixels are untouched;
 //   6. nothing non-finite is ever written (the garbage frames of the sun test with AO on, also in the AO debug view);
-//   7. Off: AO mode 0 allocates no AO target and frees them after AO was on; the relight with AO off equals the one with AO on wherever AO is 1;
+//   7. Off: AO mode 0 allocates no AO target, frees them after AO was on and forgets an allocation failure (also on the explicit release); the relight with AO off equals the one with AO on wherever AO is 1;
 //   8. GPU time per pass on the realistic 2940 x 1846 scene of the sun test, Medium and High (printed).
+//   9. moving thin silhouettes: fence posts 45 blocks away, seen with the pixel size of 2940 x 1846 at fovy 70, under eight quarter pixel camera offsets: the AO
+//      of the post faces and of the floor around their feet must not flicker;
+//  10. torch light protected: sky 8 / block 13 in the corner keeps its block light share (AO darkening scaled by 1 - wB), and caves (sky light 4 or less) get AO on
+//      vanilla's own light, strong torch light in caves almost none;
 // clang -fobjc-arc -O2 -mmacosx-version-min=14.0 -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface tools/test_shaders_ao.m -o /tmp/pm-shaders-ao
 // MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog /tmp/pm-shaders-ao        (PM_AO_SKIP_PERF=1 skips the benchmark)
 #define main pm_sun_test_main
@@ -28,6 +32,7 @@ static void build_ao_scene(void) {
     for (int x = -8; x <= 10; x++) for (int y = 64; y <= 69; y++) { put(x, y, -23, 1); put(x, y, -24, 1); }        // back wall, face at z -22 toward +z
     for (int y = 64; y <= 68; y++) put(0, y, -19, 1);                                                         // far pole: back face z -19, 3 blocks before the wall
     for (int y = 64; y <= 68; y++) put(5, y, -21, 1);                                                         // near pole: back face z -21, 1 block before the wall
+    for (int k = 0; k < 3; k++) { put(-32 + 2 * k, 64, 0, 42); put(-32 + 2 * k, 65, 0, 42); }                 // three fence posts (2 high, 1/4 wide) far from the camera
     finish_scene();
     fill_heightmap();
 }
@@ -221,6 +226,98 @@ static void test_ao_jitter(PMDevice *d, uint64_t *seq, Scene *scene, int mode) {
     CHECK(worst < 0.02, "%s: AO changes by %.4f under sub-pixel jitter", pn, worst);
 }
 
+// Sub-pixel camera motion past thin fence posts: the AO at fixed world points (cells of 1/16 block on the floor around the posts and on their front faces) stays put,
+// so no thin feature drops in and out of the downsample.
+static void test_silhouette(PMDevice *d, uint64_t *seq, Scene *scene, int mode) {
+    const char *pn = mode == 2 ? "High" : "Medium";
+    enum { NOFF = 8, FX = 112, FZ = 48, PX = 4, PY = 32, NC = FX * FZ + 3 * PX * PY };
+    static double cs[NOFF][NC];
+    static int cn[NOFF][NC];
+    memset(cs, 0, sizeof(cs)); memset(cn, 0, sizeof(cn));
+    double band = 0.0; int nb = 0;
+    for (int k = 0; k < NOFF; k++) {
+        Cam c = { { -29.8 + 0.009 * k, 66.6, 45.0 }, 0.0, -2.5, 25.6 }; // fovy 25.6 at 600 rows: the pixel size of fovy 70 at 1846 rows
+        Frame f;
+        make_frame(&f, AW, AH, &c, 0, 0);
+        Out o = run_ao(d, seq, scene, &f, mode, 4);
+        for (int i = 0; i < f.W * f.H; i++) {
+            if (f.depth[i] <= 0.0f) continue;
+            double x = wx_of(&f, i), y = wy_of(&f, i), z = wz_of(&f, i);
+            float v = o.rgba[i * 4];
+            int cell = -1;
+            if (is_floor(&f, i)) {
+                int cx = (int)floor((x + 33.0) * 16.0), cz = (int)floor((z + 1.0) * 16.0);
+                if (cx >= 0 && cx < FX && cz >= 0 && cz < FZ) cell = cz * FX + cx;
+                if (k == 0 && cell >= 0) {
+                    double dmin = 9.0;
+                    for (int pz = 0; pz < 3; pz++) {
+                        double x0 = -32 + 2 * pz + 0.375, x1 = x0 + 0.25, dx = x < x0 ? x0 - x : (x > x1 ? x - x1 : 0.0), dz = z < 0.375 ? 0.375 - z : (z > 0.625 ? z - 0.625 : 0.0);
+                        dmin = fmin(dmin, sqrt(dx * dx + dz * dz));
+                    }
+                    if (dmin < 0.3) { band += v; nb++; }
+                }
+            } else if (f.nrm[i * 3 + 2] > 0.5 && fabs(z - 0.625) < 1e-6 && y >= 64.0 && y < 66.0) {
+                for (int pz = 0; pz < 3; pz++) {
+                    double x0 = -32 + 2 * pz + 0.375;
+                    if (x > x0 && x < x0 + 0.25) cell = FX * FZ + pz * PX * PY + (int)fmin(31.0, (y - 64.0) * 16.0) * PX + (int)fmin(3.0, (x - x0) * 16.0);
+                }
+            }
+            if (cell >= 0) { cs[k][cell] += v; cn[k][cell]++; }
+        }
+        free_out(&o);
+        free_frame(&f);
+    }
+    double sumF = 0, sumP = 0, maxF = 0, maxP = 0; long nF = 0, nP = 0, bigF = 0, bigP = 0;
+    for (int k = 1; k < NOFF; k++) for (int c = 0; c < NC; c++) {
+        if (!cn[0][c] || !cn[k][c]) continue;
+        double dv = fabs(cs[k][c] / cn[k][c] - cs[0][c] / cn[0][c]);
+        if (c < FX * FZ) { sumF += dv; nF++; maxF = fmax(maxF, dv); bigF += dv > 0.05; } else { sumP += dv; nP++; maxP = fmax(maxP, dv); bigP += dv > 0.05; }
+    }
+    printf("  %s %s moving thin silhouettes at 45 blocks (8 quarter pixel camera offsets): floor at the posts' feet AO %.3f (%d px); change at fixed world points: floor mean %.4f, "
+           "max %.3f, over 0.05 in %.2f %% of %ld; post faces mean %.4f, max %.3f, over 0.05 in %.2f %% of %ld\n", mode_name(d), pn, nb ? band / nb : -1.0, nb,
+           sumF / fmax(nF, 1), maxF, 100.0 * bigF / fmax(nF, 1), nF, sumP / fmax(nP, 1), maxP, 100.0 * bigP / fmax(nP, 1), nP);
+    CHECK(nb > 20 && nF > 1000 && nP > 500, "too few silhouette samples (%d %ld %ld)", nb, nF, nP);
+    CHECK(sumF / nF < 0.01 && sumP / nP < 0.01, "%s: AO around thin posts flickers (mean change %.4f floor, %.4f posts)", pn, sumF / nF, sumP / nP);
+    CHECK(bigF < nF / 20 && bigP < nP / 20, "%s: AO around thin posts pops (%ld of %ld floor points, %ld of %ld post points change by more than 0.05)", pn, bigF, nF, bigP, nP);
+}
+
+// Torch light keeps its share and caves get AO: the relit color with AO on over AO off on the corner floor (sky 8 / block 13 against sky 8 / block 0; cave sky 2
+// with block 0 and block 13).
+static double corner_ratio(PMDevice *d, uint64_t *seq, Scene *scene, int mode, int sky, int blk) {
+    Frame f; Cam cam = corner_cam();
+    make_frame(&f, AW, AH, &cam, 0, 0);
+    for (int i = 0; i < f.W * f.H; i++) if (f.depth[i] > 0.0f) { f.sky[i] = (uint8_t)sky; f.blk[i] = (uint8_t)blk; }
+    Out on = run_ao(d, seq, scene, &f, mode, 0);
+    Out off = run_ao_on(d, seq, scene, &f, 0, mode, 0);
+    double worst = 1.0, openWorst = 1.0;
+    for (int i = 0; i < f.W * f.H; i++) {
+        if (!is_floor(&f, i)) continue;
+        double x = wx_of(&f, i), z = wz_of(&f, i);
+        if (z < -4.0 || z > 4.0) continue;
+        double r = on.rgba[i * 4 + 1] / fmax(off.rgba[i * 4 + 1], 1e-6);
+        if (x >= 7.0) worst = fmin(worst, r);
+        if (x < 5.0) openWorst = fmin(openWorst, r);
+    }
+    CHECK(openWorst > 0.995, "open floor darkened at sky %d block %d (%.4f)", sky, blk, openWorst);
+    free_out(&on); free_out(&off);
+    free_frame(&f);
+    return worst;
+}
+static void test_torch_and_cave(PMDevice *d, uint64_t *seq, Scene *scene, int mode) {
+    const char *pn = mode == 2 ? "High" : "Medium";
+    uint32_t lut[256];
+    build_lut(0.5f, lut);
+    double wB = (lut[8 * 16 + 13] & 255u) / 255.0, wC = (lut[2 * 16 + 13] & 255u) / 255.0;
+    double plain = 1.0 - corner_ratio(d, seq, scene, mode, 8, 0), torch = 1.0 - corner_ratio(d, seq, scene, mode, 8, 13);
+    double cave = 1.0 - corner_ratio(d, seq, scene, mode, 2, 0), caveTorch = 1.0 - corner_ratio(d, seq, scene, mode, 2, 13);
+    printf("  %s %s darkening of the corner floor by AO: sky 8 %.3f, sky 8 + torch 13 %.3f (block share %.2f); cave sky 2 %.3f, cave + torch 13 %.3f (block share %.2f)\n",
+           mode_name(d), pn, plain, torch, wB, cave, caveTorch, wC);
+    CHECK(plain > 0.05 && plain <= 0.4 + 1e-3, "%s: corner darkening at sky 8 is %.3f", pn, plain);
+    CHECK(torch <= (1.0 - wB) * plain * 1.6 + 0.005, "%s: torch light is darkened (%.3f against %.3f at block share %.2f)", pn, torch, plain, wB);
+    CHECK(cave > 0.05 && cave <= 0.4 + 1e-3, "%s: caves get no AO (%.3f)", pn, cave);
+    CHECK(caveTorch <= (1.0 - wC) * cave + 0.005, "%s: torch light in a cave is darkened (%.3f against %.3f at block share %.2f)", pn, caveTorch, cave, wC);
+}
+
 static void test_untouched(PMDevice *d, uint64_t *seq, Scene *scene, int mode) {
     const char *pn = mode == 2 ? "High" : "Medium";
     Frame f; Cam cam = corner_cam();
@@ -277,8 +374,10 @@ static void test_off(PMDevice *d, uint64_t *seq, Scene *scene) {
         for (int k = 0; k < 3; k++) worst = fmax(worst, fabs(on.rgba[i * 4 + k] - off.rgba[i * 4 + k]));
         n++;
     }
+    d->shAoFailW = 123; d->shAoFailH = 45; // a remembered allocation failure must not outlive AO turned off (a preset toggle retries)
     Out off2 = run_ao(d, seq, scene, &f, 0, 0);
     CHECK(d->shAoZ == NULL && d->shAoA == NULL, "AO targets kept after AO turned off");
+    CHECK(d->shAoFailW == 0 && d->shAoFailH == 0, "AO allocation failure kept after AO turned off");
     double same = 0;
     for (int i = 0; i < f.W * f.H * 4; i++) same = fmax(same, fabs(off2.rgba[i] - off.rgba[i]));
     printf("  %s AO off: no targets, freed after AO was on; open floor (%ld px) relit identically with AO on (largest difference %.6f); AO off twice identical (%.6f); "
@@ -287,6 +386,22 @@ static void test_off(PMDevice *d, uint64_t *seq, Scene *scene) {
     CHECK(worst < 1.0e-3, "AO on changes open floor by %.6f", worst);
     CHECK(same == 0.0, "AO off is not deterministic");
     free_out(&off); free_out(&on); free_out(&off2);
+    free_frame(&f);
+}
+
+// The explicit release (shadows turned off) forgets an AO allocation failure too, and the next AO frame allocates and runs again.
+static void test_release(PMDevice *d, uint64_t *seq, Scene *scene) {
+    d->shAoFailW = 123; d->shAoFailH = 45;
+    pm_shaders_sun_release(d);
+    CHECK(d->shAoFailW == 0 && d->shAoFailH == 0 && d->shAoZ == NULL, "AO allocation failure or targets kept after the explicit release");
+    Frame f; Cam cam = corner_cam();
+    make_frame(&f, AW, AH, &cam, 0, 0);
+    Out o = run_ao(d, seq, scene, &f, 1, 4);
+    int n = 0;
+    double a0 = corner_band(&f, &o, 0.0, 0.25, &n);
+    CHECK(d->shAoZ != NULL && n > 50 && a0 < 0.85, "no AO after the explicit release (%.3f)", a0);
+    printf("  %s explicit release: allocation failure forgotten, AO back on the next frame (corner %.3f)\n", mode_name(d), a0);
+    free_out(&o);
     free_frame(&f);
 }
 
@@ -339,9 +454,12 @@ int main(void) {
                 test_grazing(d, &seq, &scene, mode);
                 test_poles(d, &seq, &scene, mode);
                 test_ao_jitter(d, &seq, &scene, mode);
+                test_silhouette(d, &seq, &scene, mode);
+                test_torch_and_cave(d, &seq, &scene, mode);
                 test_untouched(d, &seq, &scene, mode);
             }
             test_off(d, &seq, &scene);
+            test_release(d, &seq, &scene);
             free_scene(&scene);
             build_stage();
             scene = upload_scene(d, &seq);

@@ -7989,7 +7989,7 @@ float ao_key(float3 P, float w, uint fl) {
 // The AO downsample runs inside the sun trace (same grid: half resolution at High, quarter at Medium; the depth reads and the classification of the traced pixel are
 // shared): of the four pixels h x D + {0, D/2}^2 the nearest is kept (thin foreground occluders survive), classified like the trace (axis face from the stable depth
 // normal, plant and leaf from the voxel behind the surface; the trace's own class is reused when the nearest is the traced pixel). Receivers: terrain with light data,
-// sky light above 4 (the relight never uses AO below), not emissive (block light 15).
+// not emissive (block light 15); caves included.
 struct SunTraceAoOut { uint4 a [[color(0)]]; float2 d [[color(1)]]; float z [[color(2)]]; uint f [[color(3)]]; };
 fragment SunTraceAoOut pm_sh_sun_trace_ao_fs(SunV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
                                   texture3d<uint, access::read> vol [[texture(2)]], texture3d<uint, access::read> coarse [[texture(3)]],
@@ -8003,10 +8003,12 @@ fragment SunTraceAoOut pm_sh_sun_trace_ao_fs(SunV in [[stage_in]], texture2d<flo
     int hs = D >> 1;
     float bw = 3.0e38;
     uint bi = 4u;
+    float3 bq = float3(0.0); // ndc xy and depth of the nearest
     for (uint k = 0u; k < 4u; k++) {
         int2 c = h * D + int2(int(k & 1u), int(k >> 1)) * hs;
         if (c.x >= int(s.dims.x) || c.y >= int(s.dims.y)) continue;
         float w;
+        float3 q = float3(0.0);
         if (k == 0u) {
             if (!c0.ok) continue;
             w = c0.w;
@@ -8017,12 +8019,19 @@ fragment SunTraceAoOut pm_sh_sun_trace_ao_fs(SunV in [[stage_in]], texture2d<flo
             float hw = s.invViewProj[0][3] * pn.x + s.invViewProj[1][3] * pn.y + s.invViewProj[2][3] * z + s.invViewProj[3][3];
             if (!sun_above(hw, 0x33d6bf95u)) continue;
             w = 1.0 / hw;
+            q = float3(pn, z);
         }
-        if (w < bw) { bw = w; bi = k; }
+        if (w < bw) { bw = w; bi = k; bq = q; }
     }
     if (bi == 4u) return o;
-    // The traced pixel stays the representative unless another is clearly nearer (a foreground silhouette, not the depth slope of one plane): its class is reused.
-    if (bi != 0u && c0.ok && bw > c0.w * 0.97 - 0.02) bi = 0u;
+    float3 bp = (s.invViewProj * float4(bq, 1.0)).xyz * bw;
+    // The traced pixel stays the representative (its class is reused) when the nearest of the four lies on the traced pixel's own face plane (the depth slope of one
+    // plane, however steep at grazing angles) or is nearer by less than a small world margin (capped: a fence or leaf edge one block in front of a far floor always
+    // wins, so thin foreground occluders never drop out of the horizon samples as they cross the grid).
+    if (bi != 0u && c0.ok) {
+        bool samePlane = cl.face < 6u && !cl.leaf && abs(dot(bp - c0.p, sun_face_n(cl.face))) <= 0.02 + 0.002 * c0.w;
+        if (samePlane || bw > c0.w - min(0.02 + 0.03 * c0.w, 0.25)) bi = 0u;
+    }
     if (bi != 0u) {
         int2 f = h * D + int2(int(bi & 1u), int(bi >> 1)) * hs;
         c0 = sun_surf(s, depth, f);
@@ -8033,7 +8042,7 @@ fragment SunTraceAoOut pm_sh_sun_trace_ao_fs(SunV in [[stage_in]], texture2d<flo
     }
     bool has = ld.x != 255u;
     bool plant = has && cl.face == 6u;
-    bool recv = has && ld.y < 15u && ld.x > 4u;
+    bool recv = has && ld.y < 15u; // caves (sky light 4 or less) included: the relight applies AO to vanilla's own non-block light there
     o.z = as_type<float>((as_type<uint>(max(c0.w, 1.0e-3)) & ~7u) | bi | (plant ? 4u : 0u));
     o.f = cl.face | (cl.leaf ? 8u : 0u) | (recv ? 16u : 0u) | 32u;
     return o;
@@ -8053,11 +8062,13 @@ fragment uint pm_sh_ao_fs(SunV in [[stage_in]], texture2d<float, access::read> a
     float key = ao_key(P, w, fl);
     float3 N = sun_face_n(fl & 7u);
     float rUn = a.c.w * a.k.x / w;
-    float fade = smoothstep(4.0, 8.0, rUn);
+    float3 V = normalize(-P);
+    // Fade out where the AO radius covers too few texels: far away, and on surfaces seen at a grazing angle, where the radius foreshortened along the view spans
+    // less than about two texels (a far floor: one pixel row is more than half a block deep there, and its AO would crawl with sub-pixel camera motion).
+    float fade = smoothstep(4.0, 8.0, rUn) * smoothstep(1.0, 2.0, rUn * abs(dot(N, V)));
     if (fade <= 0.0) return ao_pack(1.0, fl, key);
     float rPx = min(rUn, a.k.y);
     float rW = a.c.w * (rPx / rUn);
-    float3 V = normalize(-P);
     float rot = float(uint(h.x) % 3u) * (1.0 / 3.0);
     float off = (float(uint(h.y) % 3u) + 0.5) * (1.0 / 3.0);
     int slices = int(a.q.z + 0.5);
@@ -8143,15 +8154,9 @@ fragment uint pm_sh_ao_blur_fs(SunV in [[stage_in]], texture2d<uint, access::rea
     return (c & 0xfffffc00u) | uint(saturate(sum / sw * (1.0 / 1023.0)) * 1023.0 + 0.5);
 }
 // Joint bilateral upsample for one full resolution pixel: the 4 nearest AO texels weighted bilinearly and by surface match (same face on the same plane; plants and
-// leaves: same class at the same depth); when none matches (a gap between grass blades, a thin silhouette) the 12 texels around, unweighted by distance; then 1 (no AO).
+// leaves: same class at the same depth). As that match weakens (a gap between grass blades, a thin silhouette, the edge of a moving mob) the 12 texels around join in
+// continuously, weighted by screen distance and a tighter surface test, and the result fades continuously to 1 (no AO) as the total match vanishes: no switch, no pop.
 // AO is never taken from another surface.
-float ao_match(uint u, uint cls, float key, float tol) {
-    uint uf = (u >> 10) & 31u;
-    if ((uf & 16u) == 0u) return 0.0;
-    if (cls < 6u ? (uf & 15u) != cls : (cls == 8u ? (uf & 8u) == 0u : (uf & 15u) != 6u)) return 0.0;
-    float q = (ao_key_of(u) - key) / tol;
-    return exp(-q * q);
-}
 float ao_upsample(constant AoP &a, texture2d<uint> ap, texture2d<float> az, int2 f, Surf c0, uint face, bool leaf) {
     float2 hp = (float2(f) + 0.5) / a.e.w - 0.5;
     int2 h0 = int2(floor(hp));
@@ -8176,19 +8181,30 @@ float ao_upsample(constant AoP &a, texture2d<uint> ap, texture2d<float> az, int2
     float4 wt = select(float4(0.0), bw * exp(-(qd * qd + qw * qw)), ok);
     sum = dot(float4(q4 & 1023u), wt);
     sw = wt.x + wt.y + wt.z + wt.w;
-    if (sw > 1.0e-4) return sum / sw * (1.0 / 1023.0);
-    for (int k = 0; k < 16; k++) {
-        int2 o = int2(k & 3, k >> 2) - 1;
-        if (o.x >= 0 && o.x <= 1 && o.y >= 0 && o.y <= 1) continue;
-        int2 t = h0 + o;
-        if (t.x < 0 || t.y < 0 || t.x >= lim.x || t.y >= lim.y) continue;
-        uint u = ap.read(uint2(t)).x;
-        float qw = (ao_w(az.read(uint2(t)).x) - c0.w) / ao_tol_w(c0.w);
-        float wt = ao_match(u, cls, key, tol) * exp(-qw * qw);
-        sum += float(u & 1023u) * wt;
-        sw += wt;
+    float ring = saturate(1.0 - sw * (1.0 / 0.35)); // 0 while the 2x2 match is good: the ring's weight starts from 0, so its onset is continuous
+    if (ring > 0.0) {
+        // The 4x4 texels around in four gathers (2x2 blocks at -1 and +1 around h0); the component of each block that lies in the 2x2 above is skipped.
+        float tolR = 0.5 * tol;
+        float tolWR = 0.5 * ao_tol_w(c0.w);
+        for (int b = 0; b < 4; b++) {
+            int2 org = h0 + int2((b & 1) != 0 ? 1 : -1, (b & 2) != 0 ? 1 : -1);
+            float2 gb = (float2(org) + 1.0) / float2(lim);
+            uint4 qb = ap.gather(g, gb);
+            float4 zb = az.gather(g, gb);
+            float4 dx = float(org.x) - hp.x + float4(0.0, 1.0, 1.0, 0.0);
+            float4 dy = float(org.y) - hp.y + float4(1.0, 1.0, 0.0, 0.0);
+            uint4 ub = (qb >> 10) & 31u;
+            bool4 okb = (ub & 16u) != 0u && (cls < 6u ? (ub & 15u) == cls : (cls == 8u ? (ub & 8u) != 0u : (ub & 15u) == 6u));
+            float4 qdb = (float4(as_type<half4>(ushort4(qb >> 16))) - key) / tolR;
+            float4 qwb = (as_type<float4>(as_type<uint4>(zb) & ~7u) - c0.w) / tolWR;
+            float4 wb = select(float4(0.0), ring * exp(-0.5 * (dx * dx + dy * dy) - (qdb * qdb + qwb * qwb)), okb);
+            wb[b == 0 ? 1 : (b == 1 ? 0 : (b == 2 ? 2 : 3))] = 0.0; // the texel shared with the 2x2 above
+            sum += dot(float4(qb & 1023u), wb);
+            sw += wb.x + wb.y + wb.z + wb.w;
+        }
     }
-    return sw > 1.0e-4 ? sum / sw * (1.0 / 1023.0) : 1.0;
+    if (!(sw > 1.0e-8)) return 1.0;
+    return mix(1.0, sum / sw * (1.0 / 1023.0), saturate(sw * (1.0 / 0.15)));
 }
 uint sun_lut(constant SunP &s, uint sky, uint blk) {
     uint i = sky * 16u + blk;
@@ -8231,7 +8247,8 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     bool has = ld.x != 255u;
     uint mode = uint(s.cfg.w + 0.5);
     uint flags = uint(s.cfg.x + 0.5);
-    if (mode == 0u && ((flags & 4u) == 0u || (has && ld.x <= 4u))) { return dst; }
+    bool aoCave = a.e.x > 0.5 && has && ld.x <= 4u && ld.y < 15u; // Phase 5: AO in caves (vanilla light only, no sun work beyond finding the face)
+    if (mode == 0u && ((flags & 4u) == 0u || (has && ld.x <= 4u && !aoCave))) { return dst; }
     float3 vb = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + c0.p;
     float sphD = length(c0.p);
     float cylD = max(length(c0.p.xz), abs(c0.p.y));
@@ -8244,6 +8261,16 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
             if (!(se > 0.5)) return dst;
         }
     }
+    float vis = 1.0;
+    uint face = 7u;
+    bool leafPix = false;
+    if (aoCave) {
+        // A cave pixel (AO only, no sun): the surface class of the nearest shadow texel and nothing else (no visibility, no sun term below).
+        int2 tn = min(int2(floor(float2(f) / s.res.x + 0.5)), int2(int(s.dims.z), int(s.dims.w)) - 1);
+        uint4 un = pk.read(uint2(tn));
+        face = (un.z & 64u) != 0u ? un.z & 7u : 7u;
+        leafPix = (un.z & 8u) != 0u;
+    } else {
     float2 hp = float2(f) / s.res.x;
     int2 h0 = int2(floor(hp));
     float2 fr = hp - float2(h0);
@@ -8254,9 +8281,6 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     if (h0.x + 1 >= 0 && h0.y >= 0 && h0.x + 1 < lim.x && h0.y < lim.y) u1 = pk.read(uint2(h0 + int2(1, 0)));
     if (h0.x >= 0 && h0.y + 1 >= 0 && h0.x < lim.x && h0.y + 1 < lim.y) u2 = pk.read(uint2(h0 + int2(0, 1)));
     if (h0.x + 1 >= 0 && h0.y + 1 >= 0 && h0.x + 1 < lim.x && h0.y + 1 < lim.y) u3 = pk.read(uint2(h0 + int2(1, 1)));
-    float vis = 1.0;
-    uint face = 7u;
-    bool leafPix = false;
     // A plant texel nearest to a plant pixel on the same depth: its one visibility per block is used as it is (no 4 texel blend, no slow loop).
     // Plant identity: texels of a tuft carry their block in td.x; a pixel with an axis aligned normal is a solid face and never takes plant lighting.
     float pid = sun_pid(vb);
@@ -8362,10 +8386,11 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
             }
         }
     }
+    }
     float3 N = face == 7u ? sun_normal_raw(s, depth, f, c0) : sun_face_n(face);
     // Phase 5: the AO of this pixel's own surface (1 for entities and other pixels without light data, emissive blocks, caves, far and fogged pixels).
     float aoV = 1.0;
-    if (a.e.x > 0.5 && has && face != 7u && ld.y < 15u && ld.x > 4u) aoV = ao_upsample(a, aoT, aoZt, f, c0, face, leafPix);
+    if (a.e.x > 0.5 && has && face != 7u && ld.y < 15u) aoV = ao_upsample(a, aoT, aoZt, f, c0, face, leafPix);
     if (mode == 4u) return float4(float3(aoV), dst.a);
     if (mode == 1u) return float4(float3(vis), dst.a);
     if (mode == 2u) return float4(N * 0.5 + 0.5, dst.a);
@@ -8379,7 +8404,11 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     float bwt = ny >= 0.0 ? 0.6 * (1.0 - ny) : 0.6 - 0.4 * ny;
     float3 bounce = float3(1.0, 0.9, 0.7) * (s.amb.w * bwt);
     float3 R = float3(1.0);
-    if (!has) {
+    if (aoCave) {
+        // AO on vanilla's own non-block light (minimum ambient and the little sky light); the block light share wB (torches) stays untouched.
+        float wBc = float(sun_lut(s, ld.x, min(ld.y, 15u)) & 255u) * (1.0 / 255.0);
+        R = float3(1.0 - (1.0 - max(1.0 - a.k.z * (foliage ? a.e.y : 1.0) * (1.0 - aoV), a.k.w)) * (1.0 - wBc));
+    } else if (!has) {
         if (se < 0.0) se = sun_sky_estimate(p, s, hmap, vb);
         if (se > 0.5 && (flags & 4u) != 0u) {
             float3 a = mix(float3(1.0), ambC + bounce, day);
@@ -8391,16 +8420,21 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         uint lv = sun_lut(s, min(ld.x, 15u), min(ld.y, 15u));
         float wB = float(lv & 255u) * (1.0 / 255.0);
         float lold = max(float((lv >> 8) & 255u) * 0.01, 0.12);
-        // AO scales the ambient (sky fill and bounce, or vanilla's own light at night) only: never the direct light, and block light keeps its share through wB below.
-        float aoA = max(1.0 - a.k.z * (foliage ? a.e.y : 1.0) * (1.0 - aoV), a.k.w);
-        float3 amb = mix(float3(1.0), (ambC + bounce) * pow(max(lold, 0.2), -s.fogColor.w), day) * aoA;
+        float3 amb = mix(float3(1.0), (ambC + bounce) * pow(max(lold, 0.2), -s.fogColor.w), day);
         float3 sunR = sun_term(s, N, v, vis, foliage) / lold;
         float fsh = mix(1.0, sun_face_shade(face), day);
         float3 xs = amb + sunR;
-        xs = select(xs, 1.0 + (xs - 1.0) / (1.0 + (xs - 1.0)), xs > 1.0);
-        float3 rFull = xs / fsh;
+        // Soft knee above 1, as a per channel scale kf of ambient plus sun; AO below never changes kf, so the sun's contribution does not depend on AO.
+        float3 xk = select(xs, 1.0 + (xs - 1.0) / (1.0 + (xs - 1.0)), xs > 1.0);
+        float3 kf = select(float3(1.0), xk / xs, xs > 1.0);
+        float3 rFull = xk / fsh;
+        // AO scales the ambient share only (sky fill and bounce by day, vanilla's own light at night or in caves), after the knee: the sun term and the block light
+        // share wB stay untouched, so torch light is protected continuously (the darkening is proportional to 1 - wB).
+        float aoD = 1.0 - max(1.0 - a.k.z * (foliage ? a.e.y : 1.0) * (1.0 - aoV), a.k.w);
         float skyGate = smoothstep(4.0, 9.0, float(ld.x));
-        R = mix(float3(1.0), mix(rFull, float3(1.0), wB), skyGate);
+        float3 rSky = mix(rFull - aoD * amb * kf / fsh, float3(1.0), wB);
+        float3 rCave = float3(1.0 - aoD * (1.0 - wB)); // caves and the twilight band below sky light 9: vanilla's own non-block light
+        R = mix(rCave, rSky, skyGate);
     }
     R = clamp(R, 0.05, 4.0);
     if (mode == 3u) return float4(R * 0.5, dst.a);
@@ -8493,10 +8527,12 @@ static int ao_params(const PMSunParams *sp, int mode, NSUInteger aw, NSUInteger 
     return 1;
 }
 
+// Also forgets an allocation failure (like the sun path's explicit release): turning AO off and on again, or a preset toggle, retries the allocation.
 static void ao_release_textures(PMDevice *d) {
     pm_release(d->shAoZ); pm_release(d->shAoF); pm_release(d->shAoA); pm_release(d->shAoB);
     d->shAoZ = d->shAoF = d->shAoA = d->shAoB = NULL;
     d->shAoW = d->shAoH = 0;
+    d->shAoFailW = d->shAoFailH = 0;
 }
 
 static void sun_release_textures(PMDevice *d) {
@@ -8713,7 +8749,7 @@ PM_EXPORT int pm_shaders_sun_pass(PMDevice *d, void *colorView, void *depthView,
             aoBlur = ensure_sun_pipeline(d, 6);
             aoOn = aoTrace && aoPipe && aoBlur && ensure_ao_targets(d, depth.width, depth.height, div)
                 && ao_params(sp, aoMode, (depth.width + div - 1) / div, (depth.height + div - 1) / div, &ap);
-        } else if (aoMode == 0 && d->shAoZ) {
+        } else if (aoMode == 0 && (d->shAoZ || d->shAoFailW)) {
             ao_release_textures(d); // AO turned off while the sun stays on
         }
         double begin = CACurrentMediaTime();

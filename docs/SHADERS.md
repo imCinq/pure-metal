@@ -249,11 +249,13 @@ forces it off (A/B). Off and Low never reach the sun pass, so nothing changes or
 Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun test's scene and runner), tools/TestSunModel.java (res.w).
 - Grid: the sun texel grid (Medium quarter resolution, High half), not half resolution on Medium: the brief's 0.6 ms Medium budget is not reachable at half resolution
   (GTAO alone measured 0.9 ms there). The downsample runs inside the sun trace (one MRT pass with two more targets: R32Float depth, R8Uint flags): of the four pixels
-  h x D + {0, D/2}^2 the nearest is kept unless the traced pixel is within 3 % of it (same plane), in which case the trace's own classification is reused. The depth
+  h x D + {0, D/2}^2 the nearest is kept unless it lies on the traced pixel's own face plane (within 0.02 + 0.002 w, however steep the depth slope at grazing angles)
+  or is nearer by less than min(0.02 + 0.03 w, 0.25) blocks (a world cap: a fence or leaf edge one block before a far floor always wins); then the trace's own
+  classification is reused. The depth
   texel stores the view depth w with its low 3 mantissa bits replaced by the pixel index and a "not an occluder" bit, so positions are rebuilt exactly with the camera rule
   (the x, y, w rows of ShaderPasses.effectiveViewProjection solved for the position; no other camera data).
 - Normals: the sun trace's stable classification (axis face from the smaller-step depth normal, voxel behind the surface: plant id 26 or empty = plant with an up normal,
-  27 = ground cover, leaf ids = leaf). Receivers: terrain with light data, sky light above 4 (the relight applies no AO below), block light below 15 (emissive untouched).
+  27 = ground cover, leaf ids = leaf). Receivers: terrain with light data and block light below 15 (emissive untouched), caves included.
   Entities, block entities and anything else without light data get no AO of their own (their depth normals are noise and vanilla shades them) but do occlude terrain
   (contact AO under mobs). Plants do not occlude (grass fields would otherwise flicker); plants and leaves receive at half strength. The hand is drawn after P1.
 - GTAO: horizon based, cosine weighted (the GTAO slice integral), normalized by the unoccluded integral per slice so open ground is exactly 1. 2 slices, 4 steps per side
@@ -263,26 +265,39 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   the world radius shrinks); a sample must rise above the receiver's tangent plane by 0.03 x distance + 0.0005 x w (no self occlusion on flat ground at any angle);
   thickness: a visible surface within the radius behind an occluder decays the horizon by 0.15 per sample, samples beyond the radius never count. Fade by the radius in AO
   texels, smoothstep 4..8: at 2940 x 1846 Medium is full to about 51 blocks and gone at 103, High full to 103 and gone at 206 (shimmer comes from features smaller than an
-  AO texel, so the fade follows the texel size, also at lower Render Scale).
+  AO texel, so the fade follows the texel size, also at lower Render Scale). A second fade, smoothstep 1..2 on the radius foreshortened along the view (radius in texels
+  x |N.V|), removes AO from surfaces seen at a grazing angle where it would span less than two texels: a floor 45 blocks away from eye height (one pixel row there is
+  more than half a block deep) kept AO that changed by up to 0.13 at fixed world points under quarter pixel camera motion; with the fade it is stable (0.001).
 - Blur and upsample: the AO value texel (R32Uint) packs AO x 1023, the flags and a half float plane key (coordinate along the face axis, or w for plants and leaves). The 3x3
   blur and the relight's upsample (one gather of the values and one of the depths) weight by class, plane key and view depth (tolerance 0.4 + 0.03 w), so AO never comes
-  from another surface or from far along a grazing plane; with no match in the 2x2 footprint the 12 texels around are tried, then AO is 1.
-- Apply (relight): ambient factor = max(1 - 0.6 x k x (1 - AO), 0.6), k = 0.5 on foliage, multiplied into the ambient term only (sky fill and bounce by day, vanilla's own
-  light by night): never the direct sun, and the block light share (wB) and the sky gate keep torches and caves untouched. Double darkening, measured at an inside corner
+  from another surface or from far along a grazing plane. When the 2x2 match weakens (total weight below 0.35) the 12 texels around join in through four more gathers,
+  with a weight that starts at 0 (continuous onset), a Gaussian of the screen distance and half the surface tolerances; the result fades continuously to 1 as the total
+  weight drops below 0.15. No switch, so a mob or a thin silhouette moving across the grid does not pop.
+- Apply (relight): ambient factor = max(1 - 0.6 x k x (1 - AO), 0.6), k = 0.5 on foliage. It scales the ambient share only and is applied after the soft knee, as
+  R = mix(knee(amb + sun) / shade - (1 - factor) x amb x kf / shade, 1, wB), with kf the knee's own scale of ambient plus sun computed without AO: the sun's contribution
+  does not depend on AO, and the block light share wB keeps its value, so torch light is protected continuously (the darkening scales with 1 - wB: sky 8 with block 13,
+  wB 0.68, darkens the corner by 0.05 against 0.27 without the torch). Caves (sky light 4 or less) take R = 1 - (1 - factor) x (1 - wB): AO on vanilla's own minimum
+  ambient and little sky light, strong torch light untouched (cave corner 0.27, with block 13 0.04). Cave pixels skip all sun work in the relight (they only read the
+  nearest shadow texel's class) and the trace adds nothing for them beyond the AO downsample. Double darkening, measured at an inside corner
   (floor beside a wall, Medium): AO 0.60 within a quarter block of the wall, 0.76 at 0.25..0.5, 0.94 at 0.5..1, 1.0 beyond 1; the ambient factor at the contact line is 0.76.
   Vanilla's baked AO is about 0.6 at that corner vertex and 0.8 half a block out, so in full shade the product is about 0.46 (vanilla alone 0.6) at the line and 0.77 (0.8)
   half a block out, and in sunlight AO touches only the ambient share (about a third). Shaded floor at the corner ends at 0.73 of the AO-off relight.
 - Debug view -Dpuremetal.shadersDebug=ao: the upsampled AO (white = unoccluded, 1 where AO does not apply). PASS-TIMING lines carry "ao" and "ao blur" (the downsample is
   inside "sun trace"); the reserved tail of the pass table grew to 10 keys.
-- Cost on this Mac at 2940 x 1846 (realistic scene of test_perf, GPU time per pass, AO on minus AO off): Medium about 0.6 ms
-  (trace +0.06, ao 0.22, blur 0.05, relight +0.26), High about 1.4 ms (trace +0.17, ao 0.83, blur 0.17, relight +0.24), over the
-  1.2 ms target; the in-game cost is not measured yet.
+- Cost on this Mac at 2940 x 1846 (realistic scene of test_perf, GPU time per pass, AO on minus AO off, after the review fixes): Medium about 0.6 ms
+  (trace +0.08, ao 0.22, blur 0.05, relight +0.2 to +0.25), High about 1.5 ms (trace +0.2, ao 0.86, blur 0.17, relight +0.25 to +0.3), over the 1.2 ms target.
+  The same scene as a cave (PM_SUN_CAVE=1: sky light 0..4 everywhere): Medium about 0.85 ms (trace +0.09, ao 0.22, blur 0.05, relight +0.51, which skipped cave
+  pixels before), High about 1.7 ms. The in-game cost is not measured yet.
 - Tested offline (both presets, Metal 3 and 4): corner and shelter get AO, open floor none (also at grazing angles from 0.6 to 6 blocks above it, lowest 0.9995), a pole
   3 blocks before a wall leaves the wall, the pixels beside its silhouette and its own face at 1.0, a pole 1 block before only darkens within the radius, four sub-pixel
   jitters move the profile at the wall foot by 0.006 to 0.007, emissive, no light data and sky pixels are bit identical with AO on and off, garbage depth stays finite.
+  Moving thin silhouettes (three fence posts 45 blocks away with the pixel size of 2940 x 1846, eight quarter pixel camera offsets, AO compared at fixed world points):
+  floor mean change 0.0001 / 0.0002 (Medium / High), post faces mean 0.0055 / 0.003 with 3.7 % / 1.0 % of points changing by more than 0.05 (largest 0.097 / 0.089: the
+  posts are under two AO texels wide, so their own 3x3 blur cannot hold the whole pattern). Torch and cave light as above; AO off or the explicit release also forgets an
+  AO allocation failure, so a preset toggle retries.
 - Known limits (screen space): occluders seen at a grazing angle (a ceiling from below, a floor strip at the far foot of a wall) cover less than an AO texel and give
-  weak AO (shelter back wall under the ceiling 0.77 Medium, 0.83 High); a roof two blocks up gives none with this radius; no AO where the relight does not run
-  (Nether, End, underwater view, caves below sky light 5). Not verified without the game: the look and strength against real textures, shimmer while moving in grass
+  weak AO (shelter back wall under the ceiling 0.77 Medium, 0.83 High); a roof two blocks up gives none with this radius; floors far away at a grazing angle get none
+  (the stability fade); no AO where the sun pass does not run (Nether, End, underwater view: planned for phase 9). Not verified without the game: the look and strength against real textures, shimmer while moving in grass
   and leaves, the in-game cost, Sodium and Distant Horizons together, MetalFX Temporal on AO edges.
 
 ## Volumetric clouds (P1)
