@@ -99,6 +99,16 @@ public final class Shaders {
         return !SHADOWS_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH);
     }
 
+    private static final boolean AO_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersAo"));
+
+    /**
+     * Ground truth ambient occlusion (phase 5), computed inside the sun pass and applied by its relight to the ambient term: Medium and High while {@link #shadows()} is
+     * on, unless -Dpuremetal.shadersAo=false (A/B). Off and Low: false, so every caller is one volatile read.
+     */
+    public static boolean gtao() {
+        return !AO_FORCED_OFF && shadows();
+    }
+
     public static boolean shafts() {
         return preset == Preset.HIGH;
     }

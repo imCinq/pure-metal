@@ -440,6 +440,8 @@ static void build_masks(uint32_t *m) {
     }
 }
 
+// Phase 5 AO mode written into res[3] (0 off, 1 Medium, 2 High). The sun checks here run with AO off; tools/test_shaders_ao.m sets it (PM_SUN_AO in test_perf).
+static int g_aoMode = 0;
 static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, PMSunParams *sp) {
     memset(vp, 0, sizeof(*vp));
     memset(sp, 0, sizeof(*sp));
@@ -464,6 +466,7 @@ static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, P
     sp->res[0] = (float)c->div;
     sp->res[1] = getenv("PM_SUN_MIP") ? 1.0f : 0.0f;
     sp->res[2] = (float)c->htop;
+    sp->res[3] = (float)g_aoMode;
     sp->pen[3] = (float)c->taps;
     sp->fog[0] = c->fogEnd * 0.5f; sp->fog[1] = c->fogEnd; sp->fog[2] = c->fogEnd * 0.5f; sp->fog[3] = c->fogEnd;
     sp->cfg[0] = (float)c->flags; sp->cfg[1] = 1.0f; sp->cfg[2] = (float)c->passes; sp->cfg[3] = (float)c->debug;
@@ -1330,6 +1333,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     PMSunParams *sp = calloc(1, sizeof(PMSunParams));
     fill_params(&f, &c, vp, sp);
     sp->res[1] = 1.0f; sp->res[2] = (float)c.top; // leaf coverage on and the heightmap cut as the game sends them
+    if (getenv("PM_SUN_AO")) sp->res[3] = (float)atoi(getenv("PM_SUN_AO")); // phase 5 AO: 1 Medium, 2 High
     MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
     cd.storageMode = MTLStorageModePrivate; cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
@@ -1409,7 +1413,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
                 printf("    %-34s x%-3llu fragment %.3f ms  span %.3f ms\n", name, cnt, (double)fns / 1e6 / cnt, (double)sns / 1e6 / cnt);
                 if (strstr(name, "sun filter")) filterSpan = (double)sns / 1e6 / cnt;
                 if (strstr(name, "sun relight")) relightSpan = (double)sns / 1e6 / cnt;
-                if (strstr(name, "sun ") || strstr(name, "light")) sumSpan += (double)sns / 1e6 / (double)N;
+                if (strstr(name, "sun ") || strstr(name, "light") || strstr(name, "Pure Metal ao")) sumSpan += (double)sns / 1e6 / (double)N;
             }
         }
         // The reported span of a pass is its own (exclusive) duration, not the time since an earlier start: the spans of one frame add up to no more than the frame's

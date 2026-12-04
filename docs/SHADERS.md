@@ -231,12 +231,59 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
   weather values, cost on real scenes and base M-series GPUs, the OIT standalone path, Sodium and Distant Horizons together, resource packs with other leaf textures.
 - The native test harness leaks two small textures in the garbage test on purpose: releasing them there made the next Metal 4 submit of that harness fail (not
   reproduced in engine paths, not diagnosed).
+- Plant shadows (phase 4f: grass, flowers and sugar cane casting texture-accurate soft shadows near the camera) were built and reverted (commits 8b2965a, ac37cce, 461d82e,
+  reverted in 2ed1423, 8107419, 0bbe9a4): too expensive and they flickered in game. Planned later as a near shadow cascade or with temporal
+  accumulation. Plants still have voxel ids 26 and 27 and cast nothing.
 
 ## Ambient occlusion
 
 GTAO at half resolution on Medium and High, coverage-aware (nearest depth per 2x2, depth + normal rejection, full-res fallback
 at discontinuities), radius 1.25 blocks, thickness heuristic, depth- and normal-aware blur, strength 0.6, never below 60 % of
 the pixel (vanilla AO is already baked). Not on sky, emissive (block light 7) or far pixels.
+
+### Phase 5 as built
+
+Code: native only inside pm_shaders_sun_pass (puremetal.m: pm_sh_sun_trace_ao_fs, pm_sh_ao_fs, pm_sh_ao_blur_fs, ao_upsample in the relight; PMAoParams built per frame
+from PMSunParams), Java: Shaders.gtao(), SunPass.aoMode (sent in res.w), ShaderPasses.captureFrame. Medium and High while the sun pass runs; -Dpuremetal.shadersAo=false
+forces it off (A/B). Off and Low never reach the sun pass, so nothing changes or is allocated there; AO mode 0 allocates no AO target and frees them when AO turns off.
+Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun test's scene and runner), tools/TestSunModel.java (res.w).
+- Grid: the sun texel grid (Medium quarter resolution, High half), not half resolution on Medium: the brief's 0.6 ms Medium budget is not reachable at half resolution
+  (GTAO alone measured 0.9 ms there). The downsample runs inside the sun trace (one MRT pass with two more targets: R32Float depth, R8Uint flags): of the four pixels
+  h x D + {0, D/2}^2 the nearest is kept unless the traced pixel is within 3 % of it (same plane), in which case the trace's own classification is reused. The depth
+  texel stores the view depth w with its low 3 mantissa bits replaced by the pixel index and a "not an occluder" bit, so positions are rebuilt exactly with the camera rule
+  (the x, y, w rows of ShaderPasses.effectiveViewProjection solved for the position; no other camera data).
+- Normals: the sun trace's stable classification (axis face from the smaller-step depth normal, voxel behind the surface: plant id 26 or empty = plant with an up normal,
+  27 = ground cover, leaf ids = leaf). Receivers: terrain with light data, sky light above 4 (the relight applies no AO below), block light below 15 (emissive untouched).
+  Entities, block entities and anything else without light data get no AO of their own (their depth normals are noise and vanilla shades them) but do occlude terrain
+  (contact AO under mobs). Plants do not occlude (grass fields would otherwise flicker); plants and leaves receive at half strength. The hand is drawn after P1.
+- GTAO: horizon based, cosine weighted (the GTAO slice integral), normalized by the unoccluded integral per slice so open ground is exactly 1. 2 slices, 4 steps per side
+  (Medium) or 3 (High), linear step spacing (block scale occluders sit near the radius). Directions and step offsets come from a 3x3 screen pattern (3 rotations x 3 offsets)
+  and the blur is exactly 3x3, so every blurred texel is a complete stratified estimate wherever the pattern sits: no noise to crawl, no temporal accumulation needed.
+  Constants: radius 1.25 blocks with the falloff over its outer 25 % (a roof one block away keeps 80 %); radius at most 192 full pixels (below about 8.6 blocks at 2940 x 1846
+  the world radius shrinks); a sample must rise above the receiver's tangent plane by 0.03 x distance + 0.0005 x w (no self occlusion on flat ground at any angle);
+  thickness: a visible surface within the radius behind an occluder decays the horizon by 0.15 per sample, samples beyond the radius never count. Fade by the radius in AO
+  texels, smoothstep 4..8: at 2940 x 1846 Medium is full to about 51 blocks and gone at 103, High full to 103 and gone at 206 (shimmer comes from features smaller than an
+  AO texel, so the fade follows the texel size, also at lower Render Scale).
+- Blur and upsample: the AO value texel (R32Uint) packs AO x 1023, the flags and a half float plane key (coordinate along the face axis, or w for plants and leaves). The 3x3
+  blur and the relight's upsample (one gather of the values and one of the depths) weight by class, plane key and view depth (tolerance 0.4 + 0.03 w), so AO never comes
+  from another surface or from far along a grazing plane; with no match in the 2x2 footprint the 12 texels around are tried, then AO is 1.
+- Apply (relight): ambient factor = max(1 - 0.6 x k x (1 - AO), 0.6), k = 0.5 on foliage, multiplied into the ambient term only (sky fill and bounce by day, vanilla's own
+  light by night): never the direct sun, and the block light share (wB) and the sky gate keep torches and caves untouched. Double darkening, measured at an inside corner
+  (floor beside a wall, Medium): AO 0.60 within a quarter block of the wall, 0.76 at 0.25..0.5, 0.94 at 0.5..1, 1.0 beyond 1; the ambient factor at the contact line is 0.76.
+  Vanilla's baked AO is about 0.6 at that corner vertex and 0.8 half a block out, so in full shade the product is about 0.46 (vanilla alone 0.6) at the line and 0.77 (0.8)
+  half a block out, and in sunlight AO touches only the ambient share (about a third). Shaded floor at the corner ends at 0.73 of the AO-off relight.
+- Debug view -Dpuremetal.shadersDebug=ao: the upsampled AO (white = unoccluded, 1 where AO does not apply). PASS-TIMING lines carry "ao" and "ao blur" (the downsample is
+  inside "sun trace"); the reserved tail of the pass table grew to 10 keys.
+- Cost on this Mac at 2940 x 1846 (realistic scene of test_perf, GPU time per pass, AO on minus AO off): Medium about 0.6 ms
+  (trace +0.06, ao 0.22, blur 0.05, relight +0.26), High about 1.4 ms (trace +0.17, ao 0.83, blur 0.17, relight +0.24), over the
+  1.2 ms target; the in-game cost is not measured yet.
+- Tested offline (both presets, Metal 3 and 4): corner and shelter get AO, open floor none (also at grazing angles from 0.6 to 6 blocks above it, lowest 0.9995), a pole
+  3 blocks before a wall leaves the wall, the pixels beside its silhouette and its own face at 1.0, a pole 1 block before only darkens within the radius, four sub-pixel
+  jitters move the profile at the wall foot by 0.006 to 0.007, emissive, no light data and sky pixels are bit identical with AO on and off, garbage depth stays finite.
+- Known limits (screen space): occluders seen at a grazing angle (a ceiling from below, a floor strip at the far foot of a wall) cover less than an AO texel and give
+  weak AO (shelter back wall under the ceiling 0.77 Medium, 0.83 High); a roof two blocks up gives none with this radius; no AO where the relight does not run
+  (Nether, End, underwater view, caves below sky light 5). Not verified without the game: the look and strength against real textures, shimmer while moving in grass
+  and leaves, the in-game cost, Sodium and Distant Horizons together, MetalFX Temporal on AO edges.
 
 ## Volumetric clouds (P1)
 
@@ -316,7 +363,7 @@ approves each feature visually. Performance with pass timing and whole-frame GPU
 2. P0 light packing patch (vanilla + Sodium, Fast Terrain proof) and the neutral relight.
 3. Voxel volume (3D textures, feed, uploads, coarse grid, heightmap). Built, offline tests pass; in-game check of the debug views pending.
 4. Sun shadows (trace, contact, filter) and full relight; moon; foliage. Built, offline tests pass; in-game check and the 2 ms target pending.
-5. GTAO. 6. Analytic sky and grading. 7. Volumetric clouds and cloud shadows. 8. Water (sideband, P1.5, SSR).
+5. GTAO (built, offline tests pass; in-game check pending). 6. Analytic sky and grading. 7. Volumetric clouds and cloud shadows. 8. Water (sideband, P1.5, SSR).
 9. Haze, shafts, bloom, dimension looks. 10. Presets, tooltip (rewritten from what ships and short enough to fit Sodium's
 tooltip box; the phase 0 text is cut off there and still says colors stay vanilla), tuning, performance, full review, owner sign-off.
 Phase 1 also adds a one-time Java log line when the segment first runs (the phase 0 stats line needs device labels and NSLog,

@@ -61,7 +61,8 @@ public final class PassTiming {
 
     /**
      * Logs the native pass timing lines taken since the last live log (the whole drain, so the counters restart): one line per second with the Shaders sun passes
-     * (trace, filter, relight), each as GPU ms per execution and executions in the window, plus the sum. Other passes are not printed.
+     * (trace, filter, relight) and the AO passes (ao, ao blur; the AO downsample is part of the trace), each as GPU ms per execution and executions in the window,
+     * plus the sum. Other passes are not printed.
      */
     public static void logLive(final Logger log, final String text) {
         StringBuilder sb = new StringBuilder();
@@ -69,7 +70,7 @@ public final class PassTiming {
         long frames = 0;
         for (String line : text.split("\n")) {
             String[] f = line.split("\t");
-            if (f.length != 5 || !f[0].startsWith("Pure Metal sun")) continue;
+            if (f.length != 5 || !f[0].startsWith("Pure Metal sun") && !f[0].startsWith("Pure Metal ao")) continue;
             try {
                 long count = Long.parseLong(f[1]);
                 double ms = Long.parseLong(f[4]) / 1e6 / Math.max(1L, count);

@@ -18,11 +18,17 @@ public final class SunPass {
     public static final int FLAG_CONTACT = 2;
     public static final int FLAG_RELIGHT = 4;
 
-    /** Debug views: 0 none, 1 shadow visibility, 2 normals, 3 relight factor. */
+    /** Debug views: 0 none, 1 shadow visibility, 2 normals, 3 relight factor, 4 ambient occlusion (white = unoccluded). */
     public static final int DEBUG_NONE = 0;
     public static final int DEBUG_SHADOW = 1;
     public static final int DEBUG_NORMALS = 2;
     public static final int DEBUG_RELIGHT = 3;
+    public static final int DEBUG_AO = 4;
+
+    /** Ambient occlusion modes ({@link #aoMode}, sent in res.w): off, Medium (quarter resolution grid), High (half resolution grid). */
+    public static final int AO_OFF = 0;
+    public static final int AO_MEDIUM = 1;
+    public static final int AO_HIGH = 2;
 
     /** Effective angular diameter of the sun used for penumbra widths, as a tangent (about 1.9 degrees; the real sun is 0.53, packs inflate it to read as soft). */
     public static final float PENUMBRA_TAN = 0.033F;
@@ -71,6 +77,8 @@ public final class SunPass {
     public final float[] fogColor = new float[3];
     public float fogAlpha = 1.0F;
     public int flags = FLAG_TRACE | FLAG_CONTACT | FLAG_RELIGHT;
+    /** Phase 5 ambient occlusion: {@link #AO_OFF}, {@link #AO_MEDIUM} or {@link #AO_HIGH}; the native side runs it on the shadow texel grid ({@link #divisor}). */
+    public int aoMode = AO_OFF;
     public int debugMode;
     /** Heightmap window minimum block x and z (the volume window's minimum minus 128), whether the heightmap holds anything yet, and the volume y above which nothing exists. */
     public int heightMinX;
@@ -125,7 +133,7 @@ public final class SunPass {
         out.putInt(o + 12, (this.height + div - 1) / div);
         o += 16;
         o = vec4(out, o, this.fogColor[0], this.fogColor[1], this.fogColor[2], CANOPY_LIFT);
-        o = vec4(out, o, div, 1.0F, Math.max(this.heightTop, this.heightmapTop), 0.0F);
+        o = vec4(out, o, div, 1.0F, Math.max(this.heightTop, this.heightmapTop), this.aoMode == AO_HIGH || this.aoMode == AO_MEDIUM ? this.aoMode : AO_OFF);
         buildLut();
         for (int i = 0; i < 256; i++) {
             out.putInt(o + i * 4, this.lut[i]);

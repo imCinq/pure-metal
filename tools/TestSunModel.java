@@ -177,6 +177,15 @@ public final class TestSunModel {
         check(b.getInt(256) == 2559 && b.getInt(260) == 1439 && b.getInt(264) == 640 && b.getInt(268) == 360, "dims (quarter resolution)");
         check(b.getFloat(272) == 0.6F && b.getFloat(276) == 0.7F && b.getFloat(280) == 0.8F && b.getFloat(284) == SunPass.CANOPY_LIFT, "fog color and canopy lift");
         check(b.getFloat(288) == 4.0F, "resolution divisor");
+        check(b.getFloat(300) == 0.0F, "AO off by default (res.w)");
+        p.aoMode = SunPass.AO_MEDIUM;
+        check(p.fill(b) && b.getFloat(300) == 1.0F, "AO Medium in res.w");
+        p.aoMode = SunPass.AO_HIGH;
+        check(p.fill(b) && b.getFloat(300) == 2.0F, "AO High in res.w");
+        p.aoMode = 7;
+        check(p.fill(b) && b.getFloat(300) == 0.0F, "unknown AO mode is not sent as off");
+        p.aoMode = SunPass.AO_OFF;
+        check(p.fill(b) && b.getFloat(300) == 0.0F, "AO off in res.w");
         check(b.getInt(1328) == 0x12345678 && b.getInt(1328 + 255 * 4) == 0x0FEDCBA9, "masks");
         // The light table: no block light means no block dominance, full block light at sky 0 means all block, the old luma grows with the light.
         int[] lut = p.lut();

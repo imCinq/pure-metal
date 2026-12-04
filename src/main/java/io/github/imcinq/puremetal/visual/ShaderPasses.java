@@ -62,12 +62,13 @@ public final class ShaderPasses {
         : "voxeldiff".equals(System.getProperty("puremetal.shadersDebug")) ? VoxelDebug.MODE_DIFF : 0;
     /**
      * Phase 4 debug views of the sun pass: -Dpuremetal.shadersDebug=shadow (visibility, white = lit), =normals (the reconstructed geometric normal), =relight (the relight
-     * factor only, 0.5 = unchanged). Medium and High only, and only where the sun is active.
+     * factor only, 0.5 = unchanged), =ao (phase 5 ambient occlusion, white = unoccluded). Medium and High only, and only where the sun is active.
      */
     private static final int SUN_DEBUG = switch (String.valueOf(System.getProperty("puremetal.shadersDebug"))) {
         case "shadow" -> SunPass.DEBUG_SHADOW;
         case "normals" -> SunPass.DEBUG_NORMALS;
         case "relight" -> SunPass.DEBUG_RELIGHT;
+        case "ao" -> SunPass.DEBUG_AO;
         default -> SunPass.DEBUG_NONE;
     };
     /** The voxel debug data (camera, window, box table): a holder class, so nothing is allocated unless the debug view is asked for at Medium or High. */
@@ -307,6 +308,7 @@ public final class ShaderPasses {
         p.divisor = high ? 2 : 4;
         p.taps = high ? 16 : 12;
         p.passes = high ? 2 : 1;
+        p.aoMode = !Shaders.gtao() ? SunPass.AO_OFF : high ? SunPass.AO_HIGH : SunPass.AO_MEDIUM;
         LeafMasks.fill(p.masks);
         p.fog[0] = camera.fogData.environmentalStart;
         p.fog[1] = camera.fogData.environmentalEnd;
