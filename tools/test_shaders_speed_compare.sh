@@ -17,13 +17,23 @@ cp tools/test_shaders_sun.m "$T/base/tools/"
 FLAGS="-fobjc-arc -O2 -mmacosx-version-min=14.0 -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface"
 clang $FLAGS "$T/base/tools/test_shaders_sun.m" -o "$T/sun-base"
 clang $FLAGS tools/test_shaders_sun.m -o "$T/sun-new"
+# Settings that would change what is rendered or skip the capture are never inherited from the caller.
+CLEAN="env -u PM_SUN_RGBA8 -u PM_SUN_AO -u PM_SUN_DEBUG -u PM_SUN_FLAGS -u PM_SUN_TAPS -u PM_SUN_DIV -u PM_SUN_PASSES -u PM_SUN_NO_PLANTS -u PM_SUN_NOISY_LIGHT -u PM_SUN_SIMPLE -u PM_SUN_SAFE"
 for case in medium high medium-cave high-cave; do
     preset=${case%-cave}
     cave=""
     [ "$case" != "$preset" ] && cave=1
     echo "== $case: base $BASE"
-    env PM_SUN_PERF_ONLY=1 PM_SUN_BIG=1 PM_SUN_PRESET=$preset ${cave:+PM_SUN_CAVE=1} PM_SUN_DUMP="$T/$case" "$T/sun-base" | grep -E "GPU time|fragment|FAIL"
+    $CLEAN PM_SUN_PERF_ONLY=1 PM_SUN_BIG=1 PM_SUN_PRESET=$preset ${cave:+PM_SUN_CAVE=1} PM_SUN_DUMP="$T/$case" "$T/sun-base" | grep -E "GPU time|fragment|FAIL"
     echo "== $case: working tree"
-    env PM_SUN_PERF_ONLY=1 PM_SUN_BIG=1 PM_SUN_PRESET=$preset ${cave:+PM_SUN_CAVE=1} PM_SUN_REF="$T/$case" "$T/sun-new" | grep -E "GPU time|fragment|image compare|FAIL"
+    $CLEAN PM_SUN_PERF_ONLY=1 PM_SUN_BIG=1 PM_SUN_PRESET=$preset ${cave:+PM_SUN_CAVE=1} PM_SUN_REF="$T/$case" "$T/sun-new" > "$T/out" 2>&1 || { grep -E "FAIL" "$T/out"; echo "FAIL $case: the test failed"; exit 1; }
+    grep -E "GPU time|fragment|image compare|specialized|FAIL" "$T/out"
+    # Every view on both backends must have been compared, with the specialized pipelines in use (a skipped capture or a fallback is a failure).
+    for m in "Metal 3" "Metal 4"; do
+        for v in color vis ao; do
+            grep -qE "^  $m image compare $v *:" "$T/out" || { echo "FAIL $case: no $v compare on $m"; exit 1; }
+        done
+        grep -q "^  $m specialized pipelines: filter 1, relight 1" "$T/out" || { echo "FAIL $case: specialized pipelines not confirmed on $m"; exit 1; }
+    done
 done
 echo "PASS image compare against $BASE"

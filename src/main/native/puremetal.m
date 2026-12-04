@@ -549,6 +549,7 @@ typedef struct PMDevice {
     NSUInteger shAoW, shAoH, shAoFailW, shAoFailH;
     NSUInteger shSunW, shSunH, shSunFailW, shSunFailH;
     uint64_t shSunPasses, shSunEncodeNs, shSunLoggedMs;
+    int shSunSpecUsed; // last sun pass: bit 0 the filter, bit 1 the relight ran a specialized pipeline (tests assert it, PM_SUN_SPEC_REPORT)
     int shPipelineFailed[2][2], shSkipLogged;
     uint64_t shProbes, shEncodeNs, shLoggedMs;
     // Shaders P2b (pm_shaders_resolve): the fullscreen resolve of the RGBA16F world into the 8-bit target, and the frame data.
@@ -8459,6 +8460,8 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
 }
 );
 
+#define PM_SUN_SPEC_REPORT 1 // PMDevice.shSunSpecUsed exists (the image compare builds this test against older sources too)
+
 // Parameter block of the sun pass; the layout is shared with SunP in the shader above and with the Java side (SunPass.PARAM_BYTES).
 typedef struct {
     float viewProj[16];
@@ -8767,12 +8770,13 @@ PM_EXPORT int pm_shaders_sun_pass(PMDevice *d, void *colorView, void *depthView,
         id<MTLRenderPipelineState> trace = ensure_sun_pipeline(d, 0, 0);
         id<MTLRenderPipelineState> filter = ensure_sun_pipeline(d, 1, 0);
         id<MTLRenderPipelineState> relight = ensure_sun_pipeline(d, relightIdx, 0);
-        if (filter && (tapsN == 12 || tapsN == 16)) { id<MTLRenderPipelineState> t = ensure_sun_pipeline(d, 1, tapsN == 12 ? 1 : 2); if (t) filter = t; }
+        d->shSunSpecUsed = 0;
+        if (filter && (tapsN == 12 || tapsN == 16)) { id<MTLRenderPipelineState> t = ensure_sun_pipeline(d, 1, tapsN == 12 ? 1 : 2); if (t) { filter = t; d->shSunSpecUsed |= 1; } }
         id<MTLRenderPipelineState> relightAo = relight; // with AO on (chosen after the AO passes: a failed AO pass turns AO off for the frame)
         if (relight && gameCfg) {
             id<MTLRenderPipelineState> t = ensure_sun_pipeline(d, relightIdx, 1);
             id<MTLRenderPipelineState> ta = ensure_sun_pipeline(d, relightIdx, 2);
-            if (t && ta) { relight = t; relightAo = ta; }
+            if (t && ta) { relight = t; relightAo = ta; d->shSunSpecUsed |= 2; }
         }
         if (!trace || !filter || !relight || !ensure_sun_targets(d, depth.width, depth.height, div)) return 0;
         id<MTLTexture> ta = PM_OBJ(id<MTLTexture>, d->shSunT0);

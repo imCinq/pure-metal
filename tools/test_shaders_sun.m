@@ -1488,6 +1488,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     }
     // Image compare (speed work must not change the picture): PM_SUN_DUMP=prefix writes the final world color (RGBA16F) and the visibility and AO debug views of
     // one frame of this bench; PM_SUN_REF=prefix compares them with the files of another build (tools/test_shaders_speed_compare.sh builds both).
+    CHECK(!(rgba8 && getenv("PM_SUN_REF")), "PM_SUN_REF needs the RGBA16F world (unset PM_SUN_RGBA8)");
     if (!rgba8 && (getenv("PM_SUN_DUMP") || getenv("PM_SUN_REF"))) {
         const int views[3] = { 0, 1, 4 };
         const char *vname[3] = { "color", "vis", "ao" };
@@ -1500,6 +1501,13 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
             assert(pm_shaders_sun_pass(d, color, depth, scene.vol, scene.crs, scene.hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 1);
             pm_copy_texture_to_buffer(d, color, 0, 0, 0, 0, W, H, rb, 0, W * 8);
             submit_and_wait(d, seq);
+#ifdef PM_SUN_SPEC_REPORT
+            // The compared build must run the optimized pipelines: the game's frame (view 0) uses the specialized filter (12 or 16 taps) and relight.
+            if (getenv("PM_SUN_REF") && views[k] == 0) {
+                printf("  %s specialized pipelines: filter %d, relight %d\n", mode_name(d), d->shSunSpecUsed & 1, (d->shSunSpecUsed >> 1) & 1);
+                CHECK(d->shSunSpecUsed == 3, "the specialized filter or relight was not used (%d): the compare would test the generic pipelines", d->shSunSpecUsed);
+            }
+#endif
             const uint16_t *px = pm_buffer_contents(rb);
             char nm[1024];
             snprintf(nm, sizeof nm, "%s.%s.%s", getenv("PM_SUN_DUMP") ? getenv("PM_SUN_DUMP") : getenv("PM_SUN_REF"), d->m4 ? "m4" : "m3", vname[k]);
@@ -1515,12 +1523,13 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
             if (fi) fclose(fi);
             CHECK(got == (size_t)W * H, "reference %s missing or short", nm);
             if (got == (size_t)W * H) {
-                double maxAbs = 0.0; size_t diffHalf = 0, diff8 = 0, n8x = 0;
+                double maxAbs = 0.0; size_t diffHalf = 0, diff8 = 0, n8x = 0, nonFinite = 0;
                 for (size_t i = 0; i < (size_t)W * H * 4; i++) {
                     if ((i & 3) == 3) continue; // alpha is not written by the sun pass
                     if (px[i] == ref[i]) continue;
                     diffHalf++;
                     float a = half_to_float(px[i]), b = half_to_float(ref[i]);
+                    if (!isfinite(a) || !isfinite(b)) { nonFinite++; continue; } // a NaN would pass the distance tests below
                     double e = fabs((double)a - (double)b);
                     if (e > maxAbs) maxAbs = e;
                     float ca = a < 0 ? 0 : (a > 1 ? 1 : a), cb = b < 0 ? 0 : (b > 1 ? 1 : b);
@@ -1531,6 +1540,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
                        mode_name(d), vname[k], diffHalf, (size_t)W * H * 3, maxAbs, diff8, n8x);
                 // The 8-bit resolve adds a triangular dither of one step, so a difference far below one step (1/255) is invisible; two steps never pass.
                 double tolAbs = getenv("PM_SUN_REF_TOL") ? atof(getenv("PM_SUN_REF_TOL")) : 0.0;
+                CHECK(nonFinite == 0, "image %s: %zu differing channels are not finite in this build or the reference", vname[k], nonFinite);
                 CHECK(n8x == 0 && maxAbs <= tolAbs, "image %s differs from the reference: max abs %.6f (tolerance %.6f), %zu channels off by two or more 8-bit steps",
                       vname[k], maxAbs, tolAbs, n8x);
             }
