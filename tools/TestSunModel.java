@@ -144,7 +144,7 @@ public final class TestSunModel {
             check(near(d[2], Math.cos(a) * Math.sin(Math.toRadians(tilt)), 1.0e-12), "tilted z");
         }
         // Parameter block layout (offsets are shared with PMSunParams in puremetal.m): 2 matrices, 11 vec4, lut, masks.
-        check(SunPass.PARAM_BYTES == 128 + 16 * 11 + 1024 + 2048, "PARAM_BYTES " + SunPass.PARAM_BYTES);
+        check(SunPass.PARAM_BYTES == 128 + 16 * 11 + 1024 + 2048 + 16, "PARAM_BYTES " + SunPass.PARAM_BYTES);
         SunPass p = new SunPass();
         for (int i = 0; i < 16; i++) {
             p.viewProjection[i] = 1.0F + i;
@@ -206,6 +206,14 @@ public final class TestSunModel {
             double lumS = 0.299 * ex.color[0] + 0.587 * ex.color[1] + 0.114 * ex.color[2];
             double lit = lumA + lumS * sin;
             check(lit > 0.38 && (deg < 20.0 || lit > 0.5) && (deg < 32.0 || lit > 0.7) && lit < 1.25, "lit ground at elevation " + ex.elevation + " is " + lit);
+        }
+        // Vanilla's plant offset hash (Mth.getSeed(x, 0, z) with its int multiply) as the shader and tools/test_shaders_sun.m compute it.
+        int[][] offs = {{0, 0, 0, 0}, {31, -3, 9, 15}, {37, 3, 15, 14}, {-100, 250, 1, 10}, {12345, -6789, 14, 3}, {-30000000, 29999999, 0, 12}, {2147483, -1, 2, 0}, {1000000, 1000000, 9, 10}};
+        for (int[] q : offs) {
+            long l = (long)(q[0] * 3129871) ^ ((long)q[1] * 116129781L);
+            l = l * l * 42317861L + l * 11L;
+            long seed = l >> 16;
+            check((seed & 15) == q[2] && ((seed >> 8) & 15) == q[3], "plant offset nibbles at " + q[0] + "," + q[1]);
         }
         // Half resolution layout.
         p.divisor = 2;

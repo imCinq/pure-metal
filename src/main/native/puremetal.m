@@ -7529,6 +7529,7 @@ struct SunP {
     float4 res;
     uint4 lut[64];
     uint4 masks[128];
+    uint4 offFlags;
 };
 struct SunV { float4 pos [[position]]; };
 vertex SunV pm_sh_sun_vs(uint vid [[vertex_id]]) {
@@ -7593,6 +7594,19 @@ float sun_face_shade(uint face) {
 bool sun_is_leaf(uint id) { return id == 2u || (id >= 64u && id <= 94u); }
 bool sun_is_plant(uint id) { return id == 26u || (id >= 96u && id <= 126u); }
 uint sun_plant_slot(uint id) { return id == 26u ? 63u : 32u + (id - 96u); }
+// Vanilla's XZ offset of a plant block (BlockBehaviour offset type XZ, max 0.25): Mth.getSeed(x, 0, z) = ((x * 3129871 as int) ^ (z * 116129781L) ^ y), l * l * 42317861 + l * 11, >> 16;
+// offset x = ((seed & 15) / 15 - 0.5) * 0.5, offset z = (((seed >> 8) & 15) / 15 - 0.5) * 0.5. Only for variants whose block has the offset function.
+float2 sun_plant_off(constant SunP &s, constant VoxP &p, uint id, int3 v) {
+    uint slot = sun_plant_slot(id);
+    if (slot < 32u || ((s.offFlags.x >> (slot - 32u)) & 1u) == 0u) return float2(0.0);
+    int wx = v.x + p.winMin.x;
+    int wz = v.z + p.winMin.z;
+    ulong l = ulong(long(as_type<int>(as_type<uint>(wx) * 3129871u)));
+    l ^= ulong(long(wz)) * 116129781ul;
+    l = l * l * 42317861ul + l * 11ul;
+    uint sb = uint(l >> 16);
+    return float2((float(sb & 15u) / 15.0 - 0.5) * 0.5, (float((sb >> 8) & 15u) / 15.0 - 0.5) * 0.5);
+}
 uint sun_probe(constant VoxP &p, texture3d<uint, access::read> vol, float3 q) {
     int3 v = int3(floor(q));
     if (v.x < 0 || v.y < 0 || v.z < 0 || v.x > 255 || v.y > 383 || v.z > 255) return 255u;
@@ -7603,17 +7617,18 @@ uint sun_voxel_id(constant VoxP &p, texture3d<uint, access::read> vol, float3 q)
     uint id = sun_probe(p, vol, q);
     return id == 255u ? 0u : id;
 }
-struct SunCls { float3 n; uint face; bool leaf; };
+struct SunCls { float3 n; uint face; bool leaf; uint id; };
 SunCls sun_classify(constant VoxP &p, constant SunP &s, texture2d<float, access::read> depth, texture3d<uint, access::read> vol, int2 f, Surf c0, bool has, float3 vb) {
     SunCls r;
     float3 raw = sun_normal_raw(s, depth, f, c0);
-    r.leaf = false;
+    r.leaf = false; r.id = 0u;
     if (!has) { r.n = raw; r.face = 7u; return r; }
     float3 a = abs(raw);
     uint face = (a.x >= a.y && a.x >= a.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((a.y >= a.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
     float3 an = sun_face_n(face);
     uint id = sun_probe(p, vol, vb - an * (0.02 + 0.0006 * c0.w));
     r.leaf = sun_is_leaf(id);
+    r.id = id;
     // Empty at the surface: a plant. Except when the pixel's own normal is axis aligned (leaf litter, petals, flat cutouts lying on the ground, a vine on a wall): those are flat
     // surfaces and keep their face, so they take the visibility of the ground under them (a tuft's crossed quads never read as axis aligned).
     // Block ids decide first: 26 upright plant (plant lighting), 27 flat ground cover (shades like the ground), both empty for every shadow trace.
@@ -7709,6 +7724,8 @@ SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access:
                         if (s.res.w > 0.5 && fade > 0.0) {
                             float tex = min(min(tn2.x, tn2.y), tn2.z);
                             float3 ol = o - float3(v);
+                            float2 po = sun_plant_off(s, p, id, v);
+                            ol.x -= po.x; ol.z -= po.y;
                             uint slot = sun_plant_slot(id);
                             float tLo = max(tv, tMin);
                             float tA = abs(dd.x - dd.z) > 1.0e-5 ? (ol.z - ol.x) / (dd.x - dd.z) : -1.0;
@@ -7868,7 +7885,8 @@ fragment SunTraceOut pm_sh_sun_trace_fs(SunV in [[stage_in]], texture2d<float, a
     bool receives = (flags & 1u) != 0u && (!has || ld.x > 4u) && (foliage || ndl > (cl.face == 7u ? -0.15 : 0.0));
     if (receives) {
         // A plant (cross model, face 6) takes ONE visibility per block, traced from the block's base centre: all its pixels agree (no smudges, no shimmer).
-        float3 vbS = cl.face == 6u ? float3(floor(vb.x) + 0.5, floor(vb.y) + 0.08, floor(vb.z) + 0.5) : vb;
+        float2 po = (cl.face == 6u && sun_is_plant(cl.id)) ? sun_plant_off(s, p, cl.id, int3(floor(vb))) : float2(0.0); // the tuft's centre, like vanilla's per-block offset
+        float3 vbS = cl.face == 6u ? float3(floor(vb.x) + 0.5 + po.x, floor(vb.y) + 0.08, floor(vb.z) + 0.5 + po.y) : vb;
         float2 sh = sun_shadow(p, s, vol, coarse, hmap, vbS, cl.n, L, c0.w, cl.leaf, cl.face == 6u);
         vis = sh.x;
         blocker = sh.y;
@@ -8188,8 +8206,9 @@ typedef struct {
     float res[4];          // x: full pixels per shadow texel (2 or 4), y: leaf coverage flag, z: heightmap cap, w: plant shadow range in blocks (0 off)
     uint32_t lut[256];     // [sky * 16 + block]: block light dominance (0..255) | (old light luma x 100) << 8
     uint32_t masks[512];   // 64 masks of 8 words (16 rows of 16 bits, two rows per word): slot 0 the generic leaf, slot k the leaf variant with id 63 + k, slots 32..62 the plant variants (id 96 + k), slot 63 the generic plant (id 26)
+    uint32_t offFlags[4];  // x: bit k = the plant variant of mask slot 32 + k has vanilla's XZ offset (see sun_plant_off)
 } PMSunParams;
-_Static_assert(sizeof(PMSunParams) == 64 + 64 + 16 * 11 + 1024 + 2048, "PMSunParams layout is shared with the shader and the Java side");
+_Static_assert(sizeof(PMSunParams) == 64 + 64 + 16 * 11 + 1024 + 2048 + 16, "PMSunParams layout is shared with the shader and the Java side");
 
 static void sun_release_textures(PMDevice *d) {
     pm_release(d->shSunT0); pm_release(d->shSunT1); pm_release(d->shSunD);

@@ -11,7 +11,7 @@ import java.nio.ByteBuffer;
  */
 public final class SunPass {
     /** Bytes of the native parameter block: two matrices, eleven vec4, the light dominance table and the leaf masks. */
-    public static final int PARAM_BYTES = 64 + 64 + 16 * 11 + 1024 + 2048;
+    public static final int PARAM_BYTES = 64 + 64 + 16 * 11 + 1024 + 2048 + 16;
 
     /** Switches in {@link #flags}. */
     public static final int FLAG_TRACE = 1;
@@ -85,6 +85,8 @@ public final class SunPass {
     public final int[] masks = new int[512];
     /** Plant shadow range in blocks from the camera (0 off); the last 4 blocks fade out. */
     public float plantRange;
+    /** Bit k set: the plant variant in mask slot 32 + k is shifted by vanilla's per-block XZ offset (see LeafMasks.plantOffsetFlags). */
+    public int plantOffset;
 
     private final int[] lut = new int[256];
     private final float[] lutKey = new float[18];
@@ -136,6 +138,11 @@ public final class SunPass {
         for (int i = 0; i < 512; i++) {
             out.putInt(o + i * 4, this.masks[i]);
         }
+        o += 2048;
+        out.putInt(o, this.plantOffset);
+        out.putInt(o + 4, 0);
+        out.putInt(o + 8, 0);
+        out.putInt(o + 12, 0);
         return true;
     }
 

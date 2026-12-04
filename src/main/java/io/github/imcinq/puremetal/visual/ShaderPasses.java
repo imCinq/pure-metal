@@ -309,6 +309,7 @@ public final class ShaderPasses {
         p.passes = high ? 2 : 1;
         p.plantRange = high ? 48.0F : 24.0F;
         LeafMasks.fill(p.masks);
+        p.plantOffset = LeafMasks.plantOffsetFlags();
         p.fog[0] = camera.fogData.environmentalStart;
         p.fog[1] = camera.fogData.environmentalEnd;
         p.fog[2] = camera.fogData.renderDistanceStart;

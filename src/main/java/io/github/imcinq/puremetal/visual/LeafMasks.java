@@ -62,6 +62,8 @@ public final class LeafMasks {
 
     /** The published masks (replaced as a whole after each resource reload). */
     private static volatile int[] masks;
+    /** Bit (slot - 32) set when the plant block of that slot has vanilla's XZ offset function (see {@link #computeOffsetFlags}); published with the masks. */
+    private static volatile int offsetFlags;
     private static boolean listening;
 
     private LeafMasks() {
@@ -139,6 +141,7 @@ public final class LeafMasks {
             ResourceManager manager = Minecraft.getInstance().getResourceManager();
             current = build(manager, true);
             masks = current;
+            offsetFlags = computeOffsetFlags();
             if (!listening && manager instanceof ReloadableResourceManager reloadable) {
                 listening = true;
                 reloadable.registerReloadListener((ResourceManagerReloadListener)LeafMasks::onReload);
@@ -154,6 +157,31 @@ public final class LeafMasks {
             LOGGER.info("Pure Metal: leaf shadow masks rebuilt after a resource reload");
         }
         masks = fresh;
+        offsetFlags = computeOffsetFlags();
+    }
+
+    /** Which plant slots (bit = slot - 32) shift per block like vanilla's XZ offset: asked of the registry's default states, so modded or changed blocks follow. Render thread. */
+    public static int plantOffsetFlags() {
+        return offsetFlags;
+    }
+
+    private static int computeOffsetFlags() {
+        int flags = 0;
+        for (int i = 0; i < PLANT_PATHS.length; i++) {
+            String name = PLANT_PATHS[i];
+            if (name.endsWith("_bottom") || name.endsWith("_top")) {
+                name = name.substring(0, name.lastIndexOf('_'));
+            }
+            try {
+                java.util.Optional<Block> block = BuiltInRegistries.BLOCK.getOptional(Identifier.fromNamespaceAndPath("minecraft", name));
+                if (block.isPresent() && block.get().defaultBlockState().hasOffsetFunction()) {
+                    flags |= 1 << i;
+                }
+            } catch (RuntimeException error) {
+                // no offset for this one
+            }
+        }
+        return flags;
     }
 
     private static int[] build(final ResourceManager manager, final boolean log) {
