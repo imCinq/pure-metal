@@ -7595,18 +7595,17 @@ bool sun_is_leaf(uint id) { return id == 2u || (id >= 64u && id <= 94u); }
 bool sun_is_plant(uint id) { return id == 26u || (id >= 96u && id <= 126u); }
 uint sun_plant_slot(uint id) { return id == 26u ? 63u : 32u + (id - 96u); }
 // Vanilla's XZ offset of a plant block (BlockBehaviour offset type XZ, max 0.25): Mth.getSeed(x, 0, z) = ((x * 3129871 as int) ^ (z * 116129781L) ^ y), l * l * 42317861 + l * 11, >> 16;
-// offset x = ((seed & 15) / 15 - 0.5) * 0.5, offset z = (((seed >> 8) & 15) / 15 - 0.5) * 0.5, XYZ blocks also y = ((seed >> 4 & 15) / 15 - 1) * 0.2. Only for variants whose block has the offset function.
-float3 sun_plant_off(constant SunP &s, constant VoxP &p, uint id, int3 v) {
+// offset x = ((seed & 15) / 15 - 0.5) * 0.5, offset z = (((seed >> 8) & 15) / 15 - 0.5) * 0.5. Only for variants whose block has the offset function.
+float2 sun_plant_off(constant SunP &s, constant VoxP &p, uint id, int3 v) {
     uint slot = sun_plant_slot(id);
-    if (slot < 32u || ((s.offFlags.x >> (slot - 32u)) & 1u) == 0u) return float3(0.0);
+    if (slot < 32u || ((s.offFlags.x >> (slot - 32u)) & 1u) == 0u) return float2(0.0);
     int wx = v.x + p.winMin.x;
     int wz = v.z + p.winMin.z;
-    // Bits 16..27 of the 64 bit product only depend on the low 32 bits of l, so 32 bit wrapping math gives the same nibbles.
-    uint l = (as_type<uint>(wx) * 3129871u) ^ (as_type<uint>(wz) * 116129781u);
-    l = l * (l * 42317861u + 11u);
-    uint sb = l >> 16;
-    float oy = ((s.offFlags.y >> (slot - 32u)) & 1u) != 0u ? (float((sb >> 4) & 15u) / 15.0 - 1.0) * 0.2 : 0.0; // OffsetType.XYZ: down by up to 0.2
-    return float3((float(sb & 15u) / 15.0 - 0.5) * 0.5, oy, (float((sb >> 8) & 15u) / 15.0 - 0.5) * 0.5);
+    ulong l = ulong(long(as_type<int>(as_type<uint>(wx) * 3129871u)));
+    l ^= ulong(long(wz)) * 116129781ul;
+    l = l * l * 42317861ul + l * 11ul;
+    uint sb = uint(l >> 16);
+    return float2((float(sb & 15u) / 15.0 - 0.5) * 0.5, (float((sb >> 8) & 15u) / 15.0 - 0.5) * 0.5);
 }
 uint sun_probe(constant VoxP &p, texture3d<uint, access::read> vol, float3 q) {
     int3 v = int3(floor(q));
@@ -7673,38 +7672,12 @@ float sun_leaf_cov(constant SunP &s, uint id, float3 f, float3 n, float fp) {
     uint slot = id == 2u ? 0u : ((id - 63u) & 31u);
     return sun_cov_uv(s, slot, u, v, fp);
 }
-// The two crossed planes of the plant block pc (vanilla cross model: each plane spans 0.9 in x, from 0.05, shifted by the block's offset) over the ray segment [tLo, tHi]:
-// the texture's cutout as soft coverage, near the camera only (full strength inside range - 4, fading to nothing at range). Hits are counted by the cell that contains them,
-// so a tuft shifted into a neighbor cell is also found from that cell.
-void sun_plant_planes(constant SunP &s, constant VoxP &p, float3 camV, float3 o, float3 dd, int3 pc, uint id, float tLo, float tHi, float fpBase,
-                      thread float &trans, thread bool &any, thread float &pT) {
-    float dc = length(float3(pc) + 0.5 - camV);
-    float fade = 1.0 - smoothstep(s.res.w - 4.0, s.res.w, dc);
-    if (fade <= 0.0) return;
-    float3 off = sun_plant_off(s, p, id, pc);
-    float3 ol = o - float3(pc) - off;
-    uint slot = sun_plant_slot(id);
-    float tA = abs(dd.x - dd.z) > 1.0e-5 ? (ol.z - ol.x) / (dd.x - dd.z) : -1.0;
-    float tB = abs(dd.x + dd.z) > 1.0e-5 ? (1.0 - ol.x - ol.z) / (dd.x + dd.z) : -1.0;
-    for (int k = 0; k < 2; k++) {
-        float tp = k == 0 ? tA : tB;
-        if (tp < tLo || tp > tHi) continue;
-        float3 q = ol + dd * tp;
-        float u = (q.x - 0.05) * (1.0 / 0.9);
-        if (q.y < 0.0 || q.y >= 1.0 || u < 0.0 || u >= 1.0) continue;
-        float cv = sun_cov_uv(s, slot, u, min(1.0 - q.y, 0.9999), fpBase + tp * s.pen.x * 0.3) * 0.55 * fade;
-        if (cv > 0.0) { trans *= 1.0 - cv; if (!any) { any = true; pT = tp; } }
-    }
-}
-struct SunHit { bool hit; bool leaf; float t; float trans; bool plant; };
+struct SunHit { bool hit; bool leaf; float t; float trans; };
 SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse, float3 o, float3 d, float tMax, float tMin,
-                     thread float &tBeg, thread float &tEnd, float fpBase, int3 skipV) {
+                     thread float &tBeg, thread float &tEnd, float fpBase) {
     float3 camV = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz;
-    SunHit r; r.hit = false; r.leaf = false; r.t = tMax; r.trans = 1.0; r.plant = false;
+    SunHit r; r.hit = false; r.leaf = false; r.t = tMax; r.trans = 1.0;
     float trans = 1.0;
-    bool plantAny = false;
-    float plantT = 0.0;
-    bool plantsOn = s.res.w > 0.5;
     bool haveLeaf = false;
     float leafT = tMax;
     float3 dd = select(d, float3(1.0e-8), abs(d) < 1.0e-8);
@@ -7741,20 +7714,32 @@ SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access:
             float3 nv = nrm;
             for (int j = 0; j < 40; j++) {
                 uint id = vox_read(vol, p, v);
-                if (plantsOn && tv < 12.0 && sun_is_plant(id) && !all(v == skipV)) { // plant shadows are short: only the first 12 blocks of a ray
-                    float3 dcv = float3(v) + 0.5 - camV;
-                    if (dot(dcv, dcv) < (s.res.w + 1.0) * (s.res.w + 1.0)) {
-                        // The tuft may stick out of its block by up to 0.25 + 0.05 (offset): test the ray over the whole footprint x, z in -0.3..1.3, not just this cell.
-                        float3 ol0 = o - float3(v);
-                        float2 t1 = (float2(-0.3) - ol0.xz) * inv.xz, t2 = (float2(1.3) - ol0.xz) * inv.xz;
-                        float tLoP = max(max(min(t1.x, t2.x), min(t1.y, t2.y)), tMin);
-                        float tHiP = min(min(max(t1.x, t2.x), max(t1.y, t2.y)), tOut);
-                        if (tLoP < tHiP) sun_plant_planes(s, p, camV, o, dd, v, id, tLoP, tHiP, fpBase, trans, plantAny, plantT);
-                    }
-                }
-                if (id != 0u && id != 26u && id != 27u) {
+                if (id != 0u && id != 27u) {
                     if (id == 1u) {
                         if (tv >= tMin) { r.hit = true; r.t = tv; return r; }
+                    } else if (sun_is_plant(id)) {
+                        // Two crossed diagonal planes through the block (vanilla cross model: 0.9 wide), the texture's cutout as soft coverage, near the camera only.
+                        float dc = length(float3(v) + 0.5 - camV);
+                        float fade = 1.0 - smoothstep(s.res.w - 4.0, s.res.w, dc);
+                        if (s.res.w > 0.5 && fade > 0.0) {
+                            float tex = min(min(tn2.x, tn2.y), tn2.z);
+                            float3 ol = o - float3(v);
+                            float2 po = sun_plant_off(s, p, id, v);
+                            ol.x -= po.x; ol.z -= po.y;
+                            uint slot = sun_plant_slot(id);
+                            float tLo = max(tv, tMin);
+                            float tA = abs(dd.x - dd.z) > 1.0e-5 ? (ol.z - ol.x) / (dd.x - dd.z) : -1.0;
+                            float tB = abs(dd.x + dd.z) > 1.0e-5 ? (1.0 - ol.x - ol.z) / (dd.x + dd.z) : -1.0;
+                            for (int k = 0; k < 2; k++) {
+                                float tp = k == 0 ? tA : tB;
+                                if (tp < tLo || tp > tex) continue;
+                                float3 q = ol + dd * tp;
+                                float u = ((q.x - 0.5) * 1.41421356 + 0.45) * (1.0 / 0.9);
+                                if (q.y < 0.0 || q.y >= 1.0 || u < 0.0 || u >= 1.0) continue;
+                                float cv = sun_cov_uv(s, slot, u, min(1.0 - q.y, 0.9999), fpBase + tp * s.pen.x * 0.3) * 0.55 * fade;
+                                if (cv > 0.0) { trans *= 1.0 - cv; if (!haveLeaf && cv > 0.02) { haveLeaf = true; leafT = tp; } }
+                            }
+                        }
                     } else if (id == 2u || (id >= 64u && id <= 94u)) {
                         float tex = min(min(tn2.x, tn2.y), tn2.z);
                         if (tv >= tMin && trans > 0.001) { // below 0.001 further leaves cannot change the 8 bit visibility
@@ -7785,7 +7770,6 @@ SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access:
         else { cc.z += stp.z; t = tNext.z; tNext.z += tDelta.z; nrm = float3(0.0, 0.0, -float(stp.z)); }
     }
     if (haveLeaf) { r.hit = true; r.leaf = true; r.t = leafT; r.trans = trans; }
-    else if (plantAny) { r.hit = true; r.leaf = true; r.t = plantT; r.trans = trans; r.plant = true; }
     return r;
 }
 float sun_height(constant VoxP &p, constant SunP &s, texture2d<uint, access::read> hmap, float3 o, float3 d, float t0, float t1) {
@@ -7805,12 +7789,12 @@ float sun_height(constant VoxP &p, constant SunP &s, texture2d<uint, access::rea
     return -1.0;
 }
 float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse, texture2d<uint, access::read> hmap,
-                  float3 vb, float3 N, float3 L, float dist, bool leaf, int3 skipV) {
+                  float3 vb, float3 N, float3 L, float dist, bool leaf, bool plantRecv) {
     float3 inside = vb - N * 0.02;
     float3 o0 = vb + N * (0.015 + 0.0006 * dist) + L * (0.005 + 0.0003 * dist);
     float tMin = 0.004;
-    if (leaf) {
-        o0 = inside;
+    if (leaf || plantRecv) {
+        if (leaf) o0 = inside;
         float3 dd = select(L, float3(1.0e-8), abs(L) < 1.0e-8);
         float3 inv = 1.0 / dd;
         int3 vv = int3(floor(o0));
@@ -7824,8 +7808,8 @@ float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::re
     float tMaxH = min(4096.0, (hTopH - o0.y) / max(L.y, 1.0e-3));
     float tMax = o0.y >= hTopV ? 0.0 : min(4096.0, (hTopV - o0.y) / max(L.y, 1.0e-3));
     float tBeg = 0.0; float tEnd = 0.0;
-    SunHit r; r.hit = false; r.leaf = false; r.t = tMax; r.trans = 1.0; r.plant = false;
-    if (tMax > 0.0) r = sun_vox_trace(p, s, vol, coarse, o0, L, tMax, tMin, tBeg, tEnd, dist / max(s.pen.y, 1.0e-3), skipV);
+    SunHit r; r.hit = false; r.leaf = false; r.t = tMax; r.trans = 1.0;
+    if (tMax > 0.0) r = sun_vox_trace(p, s, vol, coarse, o0, L, tMax, tMin, tBeg, tEnd, dist / max(s.pen.y, 1.0e-3));
     if (r.hit && !r.leaf) return float2(0.0, max(r.t, 0.05));
     if (s.hMin.y != 0) {
         float ts = 2.5 + 0.02 * dist;
@@ -7839,7 +7823,7 @@ float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::re
         }
         if (hT >= 0.0) return float2(0.0, max(hT, 0.05));
     }
-    if (r.hit) return float2(mix(s.shape.z, 1.0, r.trans), max(r.t, 0.05) * (r.plant ? saturate((1.0 - r.trans) * 6.0) : 1.0)); // a plant only hit widens the penumbra as it darkens
+    if (r.hit) return float2(mix(s.shape.z, 1.0, r.trans), max(r.t, 0.05));
     return float2(1.0, 0.0);
 }
 float sun_contact(constant SunP &s, constant VoxP &p, texture2d<float, access::read> depth, texture2d<uint, access::read> light, texture3d<uint, access::read> vol,
@@ -7901,10 +7885,9 @@ fragment SunTraceOut pm_sh_sun_trace_fs(SunV in [[stage_in]], texture2d<float, a
     bool receives = (flags & 1u) != 0u && (!has || ld.x > 4u) && (foliage || ndl > (cl.face == 7u ? -0.15 : 0.0));
     if (receives) {
         // A plant (cross model, face 6) takes ONE visibility per block, traced from the block's base centre: all its pixels agree (no smudges, no shimmer).
-        float3 po3 = (cl.face == 6u && sun_is_plant(cl.id)) ? sun_plant_off(s, p, cl.id, int3(floor(vb))) : float3(0.0);
-        float2 po = po3.xz; // the tuft's centre, like vanilla's per-block offset
+        float2 po = (cl.face == 6u && sun_is_plant(cl.id)) ? sun_plant_off(s, p, cl.id, int3(floor(vb))) : float2(0.0); // the tuft's centre, like vanilla's per-block offset
         float3 vbS = cl.face == 6u ? float3(floor(vb.x) + 0.5 + po.x, floor(vb.y) + 0.08, floor(vb.z) + 0.5 + po.y) : vb;
-        float2 sh = sun_shadow(p, s, vol, coarse, hmap, vbS, cl.n, L, c0.w, cl.leaf, cl.face == 6u ? int3(floor(vb)) : int3(-9999));
+        float2 sh = sun_shadow(p, s, vol, coarse, hmap, vbS, cl.n, L, c0.w, cl.leaf, cl.face == 6u);
         vis = sh.x;
         blocker = sh.y;
         if (cl.face == 6u) {
@@ -7913,7 +7896,7 @@ fragment SunTraceOut pm_sh_sun_trace_fs(SunV in [[stage_in]], texture2d<float, a
             int3 cell2 = int3(floor(vbS2));
             // The second origin must not start inside a solid block (a wall beside the tuft toward the sun): that ray would walk out of it and read 50 % at the wall foot.
             if (cell2.y >= 0 && cell2.y < 384 && vox_read(vol, p, cell2) != 1u) {
-                float2 sh2 = sun_shadow(p, s, vol, coarse, hmap, vbS2, cl.n, L, c0.w, false, int3(floor(vb)));
+                float2 sh2 = sun_shadow(p, s, vol, coarse, hmap, vbS2, cl.n, L, c0.w, false, true);
                 vis = 0.5 * (vis + sh2.x);
                 blocker = max(blocker, sh2.y);
             }

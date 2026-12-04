@@ -87,8 +87,6 @@ public final class SunPass {
     public float plantRange;
     /** Bit k set: the plant variant in mask slot 32 + k is shifted by vanilla's per-block XZ offset (see LeafMasks.plantOffsetFlags). */
     public int plantOffset;
-    /** Bit k set: that variant also has the downward Y offset (OffsetType.XYZ). */
-    public int plantOffsetY;
 
     private final int[] lut = new int[256];
     private final float[] lutKey = new float[18];
@@ -142,7 +140,7 @@ public final class SunPass {
         }
         o += 2048;
         out.putInt(o, this.plantOffset);
-        out.putInt(o + 4, this.plantOffsetY);
+        out.putInt(o + 4, 0);
         out.putInt(o + 8, 0);
         out.putInt(o + 12, 0);
         return true;

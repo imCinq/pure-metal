@@ -365,7 +365,7 @@ typedef struct {
     int taps, passes, top, div, htop;
     float tangent;
     float plant;             // plant shadow range in blocks (0 off)
-    int plantOff;            // 1: the plant variant of slot 32 has vanilla's XZ offset, 2: and the downward Y offset
+    int plantOff;            // 1: the plant variant of slot 32 has vanilla's XZ offset
 } SunCfg;
 static SunCfg default_cfg(void) {
     SunCfg c; memset(&c, 0, sizeof(c));
@@ -473,7 +473,6 @@ static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, P
     sp->res[1] = getenv("PM_SUN_MIP") ? 1.0f : 0.0f;
     sp->res[3] = c->plant;
     sp->offFlags[0] = c->plantOff ? 1u : 0u;
-    sp->offFlags[1] = c->plantOff == 2 ? 1u : 0u;
     sp->res[2] = (float)c->htop;
     sp->pen[3] = (float)c->taps;
     sp->fog[0] = c->fogEnd * 0.5f; sp->fog[1] = c->fogEnd; sp->fog[2] = c->fogEnd * 0.5f; sp->fog[3] = c->fogEnd;
@@ -978,13 +977,12 @@ static int ref_leaf_mask(int slot, double u, double v) {
 // planes (x = z and x + z = 1, 0.9 wide, texture u along x) with the mask, 0.55 coverage per hit, visibility = 0.15 + 0.85 * transmittance.
 static int ref_plant_mask(int slot, double u, double v) { return ref_leaf_mask(slot, u, v); }
 // Vanilla's XZ offset nibbles of a plant block (Mth.getSeed(x, 0, z), the same long math as the shader): returns the offsets in blocks.
-static void c_plant_off(int x, int z, uint32_t *nx, uint32_t *nz, double *ox, double *oz, double *oy) {
+static void c_plant_off(int x, int z, uint32_t *nx, uint32_t *nz, double *ox, double *oz) {
     uint64_t l = (uint64_t)(int64_t)(int32_t)((uint32_t)x * 3129871u);
     l ^= (uint64_t)(int64_t)z * 116129781ull;
     l = l * l * 42317861ull + l * 11ull;
     uint32_t sb = (uint32_t)(l >> 16);
     *nx = sb & 15u; *nz = (sb >> 8) & 15u;
-    *oy = ((double)(float)((sb >> 4) & 15u) / 15.0 - 1.0) * 0.2;
     *ox = ((double)(float)(*nx) / 15.0 - 0.5) * 0.5; *oz = ((double)(float)(*nz) / 15.0 - 0.5) * 0.5;
 }
 static void test_plant_offset_hash(void) {
@@ -992,7 +990,7 @@ static void test_plant_offset_hash(void) {
     static const int t[8][4] = { { 0, 0, 0, 0 }, { 31, -3, 9, 15 }, { 37, 3, 15, 14 }, { -100, 250, 1, 10 }, { 12345, -6789, 14, 3 },
                                  { -30000000, 29999999, 0, 12 }, { 2147483, -1, 2, 0 }, { 1000000, 1000000, 9, 10 } };
     int ok = 0;
-    for (int i = 0; i < 8; i++) { uint32_t a, b; double x, z, y; c_plant_off(t[i][0], t[i][1], &a, &b, &x, &z, &y); ok += (int)a == t[i][2] && (int)b == t[i][3]; }
+    for (int i = 0; i < 8; i++) { uint32_t a, b; double x, z; c_plant_off(t[i][0], t[i][1], &a, &b, &x, &z); ok += (int)a == t[i][2] && (int)b == t[i][3]; }
     printf("  plant offset hash: %d of 8 coordinates equal the Java values\n", ok);
     CHECK(ok == 8, "the plant offset hash differs from the Java values (%d of 8)", ok);
 }
@@ -1006,7 +1004,7 @@ static void test_plant_shadow(PMDevice *d, uint64_t *seq) {
     Cam cam = { { 31.5, 72.0, 6.0 }, 0.0, -55.0, 70.0 };
     make_frame(&f, 480, 320, &cam, 0, 0);
     SunCfg c = default_cfg();
-    c.debug = 1; c.flags = 1; c.tangent = 0.0005f; c.plant = 48.0f; c.plantOff = getenv("PM_NO_PLANT_OFFSET") ? 0 : 2;
+    c.debug = 1; c.flags = 1; c.tangent = 0.0005f; c.plant = 48.0f; c.plantOff = getenv("PM_NO_PLANT_OFFSET") ? 0 : 1;
     set_light_elevation(&c, 30.0, 90.0);
     int r = 0;
     Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
@@ -1022,16 +1020,16 @@ static void test_plant_shadow(PMDevice *d, uint64_t *seq) {
         if (wx > 30.8 || wx < 26.0 || fabs(wz) > 12.0) continue;
         double trans = 1.0;
         for (int cx = 31; cx <= 37; cx++) for (int cz = -3; cz <= 3; cz++) {
-            double pox = 0.0, poz = 0.0, poy = 0.0, oyv; uint32_t na, nb;
-            if (c.plantOff) { c_plant_off(cx, cz, &na, &nb, &pox, &poz, &oyv); if (c.plantOff == 2) poy = oyv; }
-            double ol[3] = { wx - cx - pox, y0 - 65.0 - poy, wz - cz - poz };
+            double pox = 0.0, poz = 0.0; uint32_t na, nb;
+            if (c.plantOff) c_plant_off(cx, cz, &na, &nb, &pox, &poz);
+            double ol[3] = { wx - cx - pox, y0 - 65.0, wz - cz - poz };
             for (int k = 0; k < 2; k++) {
                 double den = k == 0 ? L[0] - L[2] : L[0] + L[2];
                 if (fabs(den) < 1e-5) continue;
                 double t = k == 0 ? (ol[2] - ol[0]) / den : (1.0 - ol[0] - ol[2]) / den;
                 if (t < 0.004) continue;
                 double qx = ol[0] + L[0] * t, qy = ol[1] + L[1] * t;
-                double u = (qx - 0.05) / 0.9;
+                double u = ((qx - 0.5) * 1.41421356 + 0.45) / 0.9;
                 if (qy < 0.0 || qy >= 1.0 || u < 0.0 || u >= 1.0) continue;
                 if (ref_plant_mask(32, u, fmin(1.0 - qy, 0.9999))) trans *= 1.0 - 0.55;
             }
@@ -1423,7 +1421,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     PMVoxDebugParams *vp = calloc(1, sizeof(PMVoxDebugParams));
     PMSunParams *sp = calloc(1, sizeof(PMSunParams));
     fill_params(&f, &c, vp, sp);
-    sp->res[1] = 1.0f; sp->res[2] = (float)c.top; sp->res[3] = getenv("PM_SUN_PLANTS") ? (float)atof(getenv("PM_SUN_PLANTS")) : 0.0f; if (getenv("PM_SUN_PLANTS")) sp->offFlags[0] = sp->offFlags[1] = 0xffffffffu; // leaf coverage on and the heightmap cut as the game sends them
+    sp->res[1] = 1.0f; sp->res[2] = (float)c.top; sp->res[3] = getenv("PM_SUN_PLANTS") ? (float)atof(getenv("PM_SUN_PLANTS")) : 0.0f; // leaf coverage on and the heightmap cut as the game sends them
     MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
     cd.storageMode = MTLStorageModePrivate; cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
