@@ -7611,7 +7611,9 @@ SunCls sun_classify(constant VoxP &p, constant SunP &s, texture2d<float, access:
     float3 an = sun_face_n(face);
     uint id = sun_probe(p, vol, vb - an * (0.02 + 0.0006 * c0.w));
     r.leaf = sun_is_leaf(id);
-    if (id == 0u) { face = 6u; an = float3(0.0, 1.0, 0.0); }
+    // Empty at the surface: a plant. Except when the pixel's own normal is axis aligned (leaf litter, petals, flat cutouts lying on the ground, a vine on a wall): those are flat
+    // surfaces and keep their face, so they take the visibility of the ground under them (a tuft's crossed quads never read as axis aligned).
+    if (id == 0u && max(a.x, max(a.y, a.z)) < 0.92) { face = 6u; an = float3(0.0, 1.0, 0.0); }
     r.n = an;
     r.face = face;
     return r;
@@ -7638,8 +7640,12 @@ float sun_leaf_cov(constant SunP &s, uint id, float3 f, float3 n, float fp) {
     int B = cells < 4.0 ? 2 : 4;
     int bx = (ix / B) * B;
     int by = (iy / B) * B;
-    float sum = 0.0;
-    for (int yy = 0; yy < B; yy++) for (int xx = 0; xx < B; xx++) sum += sun_mbit(s, slot, bx + xx, by + yy) ? 1.0 : 0.0;
+    // Two bit rows per word: one popcount over a 2x2 block, two over a 4x4 block (same sums as testing the texels one by one).
+    uint wd = uint(by) >> 1;
+    uint msk = B == 2 ? 0x00030003u : 0x000f000fu;
+    uint cnt = popcount((s.masks[slot * 2u + (wd >> 2)][wd & 3u] >> uint(bx)) & msk);
+    if (B == 4) { uint wd1 = wd + 1u; cnt += popcount((s.masks[slot * 2u + (wd1 >> 2)][wd1 & 3u] >> uint(bx)) & msk); }
+    float sum = float(cnt);
     return mix(c0, sum / float(B * B), smoothstep(0.9, 2.0, cells));
 }
 struct SunHit { bool hit; bool leaf; float t; float trans; };
@@ -7688,11 +7694,11 @@ SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access:
                         if (tv >= tMin) { r.hit = true; r.t = tv; return r; }
                     } else if (id == 2u || id >= 64u) {
                         float tex = min(min(tn2.x, tn2.y), tn2.z);
-                        if (tv >= tMin) {
+                        if (tv >= tMin && trans > 0.001) { // below 0.001 further leaves cannot change the 8 bit visibility
                             float cv = sun_leaf_cov(s, id, o + dd * tv - float3(v), nv, fpBase + tv * s.pen.x * 0.3);
                             if (cv > 0.0) { trans *= 1.0 - cv; if (!haveLeaf && cv > 0.02) { haveLeaf = true; leafT = tv; } }
                         }
-                        if (tex > tMin + 0.002 && tex <= tOut) {
+                        if (tex > tMin + 0.002 && tex <= tOut && trans > 0.001) {
                             float3 ne = (tn2.x <= tn2.y && tn2.x <= tn2.z) ? float3(float(stp.x), 0.0, 0.0) : ((tn2.y <= tn2.z) ? float3(0.0, float(stp.y), 0.0) : float3(0.0, 0.0, float(stp.z)));
                             float cv = sun_leaf_cov(s, id, o + dd * tex - float3(v), ne, fpBase + tex * s.pen.x * 0.3);
                             if (cv > 0.0) { trans *= 1.0 - cv; if (!haveLeaf && cv > 0.02) { haveLeaf = true; leafT = tex; } }
@@ -7960,13 +7966,14 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     bool has = ld.x != 255u;
     uint mode = uint(s.cfg.w + 0.5);
     uint flags = uint(s.cfg.x + 0.5);
+    if (mode == 0u && ((flags & 4u) == 0u || (has && ld.x <= 4u))) { return dst; }
     float3 vb = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + c0.p;
     float sphD = length(c0.p);
     float cylD = max(length(c0.p.xz), abs(c0.p.y));
     float fogF = max(sun_lin_fog(sphD, s.fog.x, s.fog.y), sun_lin_fog(cylD, s.fog.z, s.fog.w)) * s.cfg.y;
     float se = -1.0;
     if (mode == 0u) {
-        if ((flags & 4u) == 0u || fogF >= 0.999 || (has && ld.x <= 4u)) return dst;
+        if (fogF >= 0.999) return dst;
         if (!has) {
             se = sun_sky_estimate(p, s, hmap, vb);
             if (!(se > 0.5)) return dst;
@@ -7989,7 +7996,8 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     // Plant identity: texels of a tuft carry their block in td.x; a pixel with an axis aligned normal is a solid face and never takes plant lighting.
     float pid = sun_pid(vb);
     bool wallPix = false;
-    if ((u0.z & 71u) == 70u || (u1.z & 71u) == 70u || (u2.z & 71u) == 70u || (u3.z & 71u) == 70u) {
+    bool p0 = (u0.z & 71u) == 70u, p1 = (u1.z & 71u) == 70u, p2 = (u2.z & 71u) == 70u, p3 = (u3.z & 71u) == 70u;
+    if ((p0 || p1 || p2 || p3) && !(p0 && p1 && p2 && p3)) { // four plant texels: inside a tuft, no wall can be near
         float3 rn = abs(sun_normal_raw(s, depth, f, c0));
         wallPix = max(rn.x, max(rn.y, rn.z)) >= 0.92;
     }
@@ -8091,8 +8099,8 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     if (mode == 2u) return float4(N * 0.5 + 0.5, dst.a);
     float3 L = s.light.xyz;
     float day = s.light.w;
-    float3 v = normalize(c0.p);
     bool foliage = leafPix || face == 6u;
+    float3 v = foliage ? normalize(c0.p) : float3(0.0, 0.0, 1.0);
     float ny = N.y;
     float hemi = ny >= 0.0 ? mix(s.shape.x, 1.0, ny) : mix(s.shape.x, s.shape.y, -ny);
     float3 ambC = s.amb.xyz * hemi * (foliage ? 1.25 : 1.0);
