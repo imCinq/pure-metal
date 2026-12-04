@@ -50,7 +50,7 @@ public final class TestVoxelVolume {
         check("glass is 0 (no sun shadow)", id(Blocks.GLASS.defaultBlockState()) == 0);
         check("glass pane is 0", id(Blocks.GLASS_PANE.defaultBlockState()) == 0);
         check("water and lava are 0", id(Blocks.WATER.defaultBlockState()) == 0 && id(Blocks.LAVA.defaultBlockState()) == 0);
-        check("short grass, dandelion, torch are 0", id(Blocks.SHORT_GRASS.defaultBlockState()) == 0 && id(Blocks.DANDELION.defaultBlockState()) == 0 && id(Blocks.TORCH.defaultBlockState()) == 0);
+        check("short grass and dandelion are plants (26), leaf litter and pink petals flat cover (27), torch is 0", id(Blocks.SHORT_GRASS.defaultBlockState()) == 26 && id(Blocks.DANDELION.defaultBlockState()) == 26 && id(Blocks.LEAF_LITTER.defaultBlockState()) == 27 && id(Blocks.PINK_PETALS.defaultBlockState()) == 27 && id(Blocks.TORCH.defaultBlockState()) == 0);
         check("barrier and light are 0 or empty", id(Blocks.LIGHT.defaultBlockState()) == 0);
         BlockState bottom = Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM);
         BlockState top = Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP);
@@ -113,7 +113,7 @@ public final class TestVoxelVolume {
             }
         }
         check("registry: " + states + " states classified, " + exceptions + " out of range or inconsistent", exceptions == 0 && states > 20000);
-        check("registry: unused ids 26, 27, 63 never produced", hist[26] == 0 && hist[27] == 0 && hist[63] == 0);
+        check("registry: id 63 never produced, plants (26) and flat cover (27) are", hist[63] == 0 && hist[26] > 0 && hist[27] > 0);
         StringBuilder sb = new StringBuilder("histogram:");
         for (int i = 0; i < 64; i++) if (hist[i] > 0) sb.append(' ').append(i).append('=').append(hist[i]);
         System.out.println(sb);

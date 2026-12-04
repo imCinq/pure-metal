@@ -7613,7 +7613,10 @@ SunCls sun_classify(constant VoxP &p, constant SunP &s, texture2d<float, access:
     r.leaf = sun_is_leaf(id);
     // Empty at the surface: a plant. Except when the pixel's own normal is axis aligned (leaf litter, petals, flat cutouts lying on the ground, a vine on a wall): those are flat
     // surfaces and keep their face, so they take the visibility of the ground under them (a tuft's crossed quads never read as axis aligned).
-    if (id == 0u && max(a.x, max(a.y, a.z)) < 0.92) { face = 6u; an = float3(0.0, 1.0, 0.0); }
+    // Block ids decide first: 26 upright plant (plant lighting), 27 flat ground cover (shades like the ground), both empty for every shadow trace.
+    if (id == 26u) { face = 6u; an = float3(0.0, 1.0, 0.0); }
+    else if (id == 27u) { face = 2u; an = float3(0.0, 1.0, 0.0); }
+    else if (id == 0u && max(a.x, max(a.y, a.z)) < 0.92) { face = 6u; an = float3(0.0, 1.0, 0.0); }
     r.n = an;
     r.face = face;
     return r;
@@ -7629,8 +7632,8 @@ float sun_leaf_cov(constant SunP &s, uint id, float3 f, float3 n, float fp) {
     float3 g = clamp(f, 0.0, 0.9999);
     float u = g.x;
     float v = g.z;
-    if (n.x != 0.0) { u = g.z; v = 1.0 - g.y; }
-    else if (n.z != 0.0) { u = g.x; v = 1.0 - g.y; }
+    if (n.x != 0.0) { u = g.z; v = min(1.0 - g.y, 0.9999); }
+    else if (n.z != 0.0) { u = g.x; v = min(1.0 - g.y, 0.9999); }
     int ix = int(u * 16.0);
     int iy = int(v * 16.0);
     uint slot = id == 2u ? 0u : ((id - 63u) & 31u);
@@ -7689,7 +7692,7 @@ SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access:
             float3 nv = nrm;
             for (int j = 0; j < 40; j++) {
                 uint id = vox_read(vol, p, v);
-                if (id != 0u) {
+                if (id != 0u && id != 26u && id != 27u) {
                     if (id == 1u) {
                         if (tv >= tMin) { r.hit = true; r.t = tv; return r; }
                     } else if (id == 2u || id >= 64u) {
@@ -7958,7 +7961,7 @@ float sun_sky_estimate(constant VoxP &p, constant SunP &s, texture2d<uint, acces
 }
 fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
                                      texture2d<uint, access::read> light [[texture(1)]], texture2d<uint, access::read> pk [[texture(2)]],
-                                     texture2d<float, access::read> td [[texture(3)]], texture2d<uint, access::read> hmap [[texture(6)]], constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]]) {
+                                     texture2d<float, access::read> td [[texture(3)]], texture3d<uint, access::read> vol [[texture(5)]], texture2d<uint, access::read> hmap [[texture(6)]], constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]]) {
     int2 f = int2(in.pos.xy);
     Surf c0 = sun_surf(s, depth, f);
     if (!c0.ok) return dst;
@@ -7996,10 +7999,13 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     // Plant identity: texels of a tuft carry their block in td.x; a pixel with an axis aligned normal is a solid face and never takes plant lighting.
     float pid = sun_pid(vb);
     bool wallPix = false;
-    bool p0 = (u0.z & 71u) == 70u, p1 = (u1.z & 71u) == 70u, p2 = (u2.z & 71u) == 70u, p3 = (u3.z & 71u) == 70u;
-    if ((p0 || p1 || p2 || p3) && !(p0 && p1 && p2 && p3)) { // four plant texels: inside a tuft, no wall can be near
-        float3 rn = abs(sun_normal_raw(s, depth, f, c0));
-        wallPix = max(rn.x, max(rn.y, rn.z)) >= 0.92;
+    if ((u0.z & 71u) == 70u || (u1.z & 71u) == 70u || (u2.z & 71u) == 70u || (u3.z & 71u) == 70u) {
+        // Is THIS pixel a plant? Same block id rule as the trace: a gap between blades shows the ground (a solid or flat cover block), which never takes plant lighting.
+        float3 raw = sun_normal_raw(s, depth, f, c0);
+        float3 ar = abs(raw);
+        uint fc = (ar.x >= ar.y && ar.x >= ar.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((ar.y >= ar.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
+        uint pidv = sun_probe(p, vol, vb - sun_face_n(fc) * (0.02 + 0.0006 * c0.w));
+        wallPix = !(pidv == 26u || (pidv == 0u && max(ar.x, max(ar.y, ar.z)) < 0.92));
     }
     int kn = (fr.x >= 0.5 ? 1 : 0) + (fr.y >= 0.5 ? 2 : 0);
     uint4 un = kn == 0 ? u0 : (kn == 1 ? u1 : (kn == 2 ? u2 : u3));
@@ -8355,6 +8361,7 @@ PM_EXPORT int pm_shaders_sun_pass(PMDevice *d, void *colorView, void *depthView,
             if (!e) return 1;
             bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
             bind_texture(d, e, PM_STAGE_FRAGMENT, light, 1);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, vol, 5);
             bind_texture(d, e, PM_STAGE_FRAGMENT, result, 2);
             bind_texture(d, e, PM_STAGE_FRAGMENT, tp, 3);
             bind_texture(d, e, PM_STAGE_FRAGMENT, hgt, 6);

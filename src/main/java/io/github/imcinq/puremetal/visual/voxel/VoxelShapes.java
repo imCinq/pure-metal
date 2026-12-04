@@ -7,6 +7,8 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.FlowerBedBlock;
+import net.minecraft.world.level.block.LeafLitterBlock;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.RenderShape;
@@ -14,6 +16,7 @@ import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.TintedGlassBlock;
 import net.minecraft.world.level.block.TransparentBlock;
+import net.minecraft.world.level.block.VegetationBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.shapes.VoxelShape;
@@ -34,7 +37,8 @@ import org.slf4j.LoggerFactory;
  *   12..25   stairs and other half-block plus quadrants shapes: bottom half full plus a nonempty, not full set q of the four upper quadrants
  *            (id = 11 + q, q = 1..14; quadrant bits: 1 = x half 0 z half 0, 2 = x half 1 z half 0, 4 = x half 0 z half 1, 8 = x half 1 z half 1):
  *            straight stairs (2 quadrants), outer corner (1), inner corner (3) of every facing; at most 3 boxes
- *   26, 27   unused
+ *   26       upright plant without collision (VegetationBlock: grass, ferns, flowers, saplings, crops): empty for every shadow trace, the sun pass gives its pixels plant lighting
+ *   27       flat ground cover without collision (leaf litter, pink petals, wildflowers): empty for every shadow trace, its pixels shade exactly like the ground
  *   28..41   the same for upside-down stairs: top half full plus lower quadrants q (id = 27 + q)
  *   42..57   pillar with arms: post 4/16 wide (x, z 6..10), full height; id = 42 + mask, mask bit 0 = arm toward +x, 1 = -x, 2 = +z, 3 = -z
  *            (arm 2/16 thick, full height, from the post to the block edge). Fences, walls, panes, iron bars, chains, rods, anvils (post only)
@@ -61,6 +65,8 @@ public final class VoxelShapes {
     public static final int STAIR_INVERTED_BASE = 27;
     public static final int PILLAR_BASE = 42;
     public static final int PANEL_BASE = 58;
+    public static final int UPRIGHT_PLANT = 26;
+    public static final int FLAT_COVER = 27;
     public static final int SMALL = 62;
     public static final int COUNT = 64;
     public static final int MAX_BOXES = 3;
@@ -196,6 +202,9 @@ public final class VoxelShapes {
         // Snow: the collision shape is one layer lower than what is drawn (layers - 1), so the outline gives the real height (2 layers trace as 2, 8 as a block).
         VoxelShape shape = block instanceof SnowLayerBlock ? state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO) : state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
         if (shape.isEmpty()) {
+            if (block instanceof VegetationBlock) {
+                return block instanceof FlowerBedBlock || block instanceof LeafLitterBlock ? FLAT_COVER : UPRIGHT_PLANT;
+            }
             return EMPTY;
         }
         return classifyShape(shape.toAabbs(), state.canOcclude() || !state.propagatesSkylightDown());
