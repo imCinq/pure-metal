@@ -144,7 +144,7 @@ public final class TestSunModel {
             check(near(d[2], Math.cos(a) * Math.sin(Math.toRadians(tilt)), 1.0e-12), "tilted z");
         }
         // Parameter block layout (offsets are shared with PMSunParams in puremetal.m): 2 matrices, 11 vec4, lut, masks.
-        check(SunPass.PARAM_BYTES == 128 + 16 * 11 + 1024 + 2048, "PARAM_BYTES " + SunPass.PARAM_BYTES);
+        check(SunPass.PARAM_BYTES == 128 + 16 * 11 + 1024 + 1024, "PARAM_BYTES " + SunPass.PARAM_BYTES);
         SunPass p = new SunPass();
         for (int i = 0; i < 16; i++) {
             p.viewProjection[i] = 1.0F + i;
@@ -162,7 +162,7 @@ public final class TestSunModel {
         p.heightMinX = -256; p.heightMinZ = 300; p.heightValid = true; p.heightTop = 200;
         p.fogColor[0] = 0.6F; p.fogColor[1] = 0.7F; p.fogColor[2] = 0.8F;
         p.width = 2559; p.height = 1439;
-        p.masks[0] = 0x12345678; p.masks[511] = 0x0FEDCBA9;
+        p.masks[0] = 0x12345678; p.masks[255] = 0x0FEDCBA9;
         ByteBuffer b = ByteBuffer.allocate(SunPass.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
         check(p.fill(b), "fill refused valid input");
         check(b.getFloat(0) == 1.0F && b.getFloat(60) == 16.0F && b.getFloat(64) == 101.0F && b.getFloat(124) == 116.0F, "matrices");
@@ -177,7 +177,7 @@ public final class TestSunModel {
         check(b.getInt(256) == 2559 && b.getInt(260) == 1439 && b.getInt(264) == 640 && b.getInt(268) == 360, "dims (quarter resolution)");
         check(b.getFloat(272) == 0.6F && b.getFloat(276) == 0.7F && b.getFloat(280) == 0.8F && b.getFloat(284) == SunPass.CANOPY_LIFT, "fog color and canopy lift");
         check(b.getFloat(288) == 4.0F, "resolution divisor");
-        check(b.getInt(1328) == 0x12345678 && b.getInt(1328 + 511 * 4) == 0x0FEDCBA9, "masks");
+        check(b.getInt(1328) == 0x12345678 && b.getInt(1328 + 255 * 4) == 0x0FEDCBA9, "masks");
         // The light table: no block light means no block dominance, full block light at sky 0 means all block, the old luma grows with the light.
         int[] lut = p.lut();
         check((lut[15 * 16] & 255) == 0 || (lut[15 * 16] & 255) < 10, "sky only light has block share " + (lut[15 * 16] & 255));

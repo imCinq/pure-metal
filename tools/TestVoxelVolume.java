@@ -50,7 +50,7 @@ public final class TestVoxelVolume {
         check("glass is 0 (no sun shadow)", id(Blocks.GLASS.defaultBlockState()) == 0);
         check("glass pane is 0", id(Blocks.GLASS_PANE.defaultBlockState()) == 0);
         check("water and lava are 0", id(Blocks.WATER.defaultBlockState()) == 0 && id(Blocks.LAVA.defaultBlockState()) == 0);
-        check("short grass, dandelion and sugar cane are plants with their own mask (96 and up), leaf litter and pink petals flat cover (27), torch is 0", id(Blocks.SHORT_GRASS.defaultBlockState()) == io.github.imcinq.puremetal.visual.LeafMasks.plantVariantOf("short_grass") && id(Blocks.DANDELION.defaultBlockState()) == io.github.imcinq.puremetal.visual.LeafMasks.plantVariantOf("dandelion") && id(Blocks.SUGAR_CANE.defaultBlockState()) == io.github.imcinq.puremetal.visual.LeafMasks.plantVariantOf("sugar_cane") && id(Blocks.LEAF_LITTER.defaultBlockState()) == 27 && id(Blocks.PINK_PETALS.defaultBlockState()) == 27 && id(Blocks.TORCH.defaultBlockState()) == 0);
+        check("short grass and dandelion are plants (26), leaf litter and pink petals flat cover (27), torch is 0", id(Blocks.SHORT_GRASS.defaultBlockState()) == 26 && id(Blocks.DANDELION.defaultBlockState()) == 26 && id(Blocks.LEAF_LITTER.defaultBlockState()) == 27 && id(Blocks.PINK_PETALS.defaultBlockState()) == 27 && id(Blocks.TORCH.defaultBlockState()) == 0);
         check("barrier and light are 0 or empty", id(Blocks.LIGHT.defaultBlockState()) == 0);
         BlockState bottom = Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM);
         BlockState top = Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP);
@@ -96,7 +96,7 @@ public final class TestVoxelVolume {
         boolean slabBox = table[(6 * 3) * 6 + 4] == 8 && table[(11 * 3) * 6 + 1] == 8 && table[(11 * 3) * 6 + 4] == 16;
         check("shape 6 is a half slab, 11 the top slab", slabBox);
         // Every block state of the registry: id in range, no exception, nothing classified as an unused id; print the histogram.
-        int[] hist = new int[128];
+        int[] hist = new int[64];
         int states = 0, exceptions = 0;
         VoxelShapes cache = new VoxelShapes();
         for (Block b : BuiltInRegistries.BLOCK) {
@@ -104,7 +104,7 @@ public final class TestVoxelVolume {
                 states++;
                 try {
                     int v = cache.idOf(s);
-                    if (v < 0 || v > 126) { exceptions++; continue; }
+                    if (v < 0 || v > 62) { exceptions++; continue; }
                     hist[v]++;
                     if (v != VoxelShapes.classify(s)) exceptions++;
                 } catch (Throwable t) {
@@ -113,9 +113,9 @@ public final class TestVoxelVolume {
             }
         }
         check("registry: " + states + " states classified, " + exceptions + " out of range or inconsistent", exceptions == 0 && states > 20000);
-        check("registry: ids 63, 95 and 127 never produced, plants (26 or 96 and up) and flat cover (27) are", hist[63] == 0 && hist[95] == 0 && hist[127] == 0 && hist[27] > 0 && hist[96] > 0);
+        check("registry: id 63 never produced, plants (26) and flat cover (27) are", hist[63] == 0 && hist[26] > 0 && hist[27] > 0);
         StringBuilder sb = new StringBuilder("histogram:");
-        for (int i = 0; i < 128; i++) if (hist[i] > 0) sb.append(' ').append(i).append('=').append(hist[i]);
+        for (int i = 0; i < 64; i++) if (hist[i] > 0) sb.append(' ').append(i).append('=').append(hist[i]);
         System.out.println(sb);
     }
 

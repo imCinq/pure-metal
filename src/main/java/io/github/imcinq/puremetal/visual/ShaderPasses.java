@@ -307,7 +307,6 @@ public final class ShaderPasses {
         p.divisor = high ? 2 : 4;
         p.taps = high ? 16 : 12;
         p.passes = high ? 2 : 1;
-        p.plantRange = high ? 48.0F : 24.0F;
         LeafMasks.fill(p.masks);
         p.fog[0] = camera.fogData.environmentalStart;
         p.fog[1] = camera.fogData.environmentalEnd;

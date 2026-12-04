@@ -20,7 +20,7 @@ import org.slf4j.LoggerFactory;
  * cutout of the texture (the pixels the player sees) instead of a made up pattern. A leaf block with a known texture gets its own voxel shape id (64 and up, see
  * {@link #variantOf}); every other leaf block keeps the generic id 2 with the generic mask in slot 0.
  *
- * <p>Layout of {@link #fill}: 64 slots of 8 ints (plants use slots 32..63, see {@link #plantVariantOf}). Slot 0 is the generic leaf, slot k the variant with id {@code 63 + k}. A slot holds 16 rows of 16 bits, two rows per int
+ * <p>Layout of {@link #fill}: 32 slots of 8 ints. Slot 0 is the generic leaf, slot k the variant with id {@code 63 + k}. A slot holds 16 rows of 16 bits, two rows per int
  * (row y in int {@code y >> 1}, bit {@code ((y & 1) << 4) + x}); a set bit is an opaque texel. Texture sampling is the center of each 1/16 cell, alpha above
  * {@link #ALPHA_CUTOUT} counts as opaque. {@link #variantOf} is pure (a static table) so voxel worker threads may call it; {@link #fill} runs on the render thread
  * and reloads when the selected resource packs change.
@@ -37,26 +37,11 @@ public final class LeafMasks {
         "oak_leaves", "spruce_leaves", "birch_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves", "mangrove_leaves", "cherry_leaves", "azalea_leaves",
         "flowering_azalea_leaves", "pale_oak_leaves"
     };
-    /** First plant variant id (96); slot 32 + k belongs to id FIRST_PLANT + k. 26 is the generic plant (slot 63). Ids 95 and 127 are unused. */
-    public static final int FIRST_PLANT = 96;
-    public static final int GENERIC_PLANT = 26;
-    public static final int GENERIC_PLANT_SLOT = 63;
-    /** Plant textures (cross models) with their own mask, texture name under textures/block; at most 31. Double plants use the _bottom and _top halves. */
-    static final String[] PLANT_PATHS = {
-        "short_grass", "fern", "tall_grass_bottom", "tall_grass_top", "large_fern_bottom", "large_fern_top", "sugar_cane", "dead_bush",
-        "oak_sapling", "spruce_sapling", "birch_sapling", "jungle_sapling", "acacia_sapling", "dark_oak_sapling", "cherry_sapling",
-        "dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "red_tulip", "orange_tulip", "white_tulip", "pink_tulip",
-        "oxeye_daisy", "cornflower", "lily_of_the_valley", "brown_mushroom", "red_mushroom", "wither_rose", "torchflower"
-    };
-    private static final Map<String, Integer> PLANT_VARIANTS = new HashMap<>();
     private static final Map<String, Integer> VARIANTS = new HashMap<>();
 
     static {
         for (int i = 0; i < PATHS.length; i++) {
             VARIANTS.put(PATHS[i], FIRST_VARIANT + i);
-        }
-        for (int i = 0; i < PLANT_PATHS.length; i++) {
-            PLANT_VARIANTS.put(PLANT_PATHS[i], FIRST_PLANT + i);
         }
     }
 
@@ -75,21 +60,6 @@ public final class LeafMasks {
         } catch (RuntimeException error) {
             return GENERIC;
         }
-    }
-
-    /** The voxel shape id of a plant by its texture name (see {@link #PLANT_PATHS}), or {@link #GENERIC_PLANT}. Pure, any thread. */
-    public static int plantVariantOf(final String textureName) {
-        Integer id = PLANT_VARIANTS.get(textureName);
-        return id == null ? GENERIC_PLANT : id;
-    }
-
-    /** The generic plant pattern (about 3/8 opaque, texel scale, grows thinner toward the top like a tuft) for slot 63 and for textures that cannot be read. */
-    static int genericPlantBit(final int x, final int y) {
-        int h = x * 83492791 ^ y * 28411073;
-        h ^= h >>> 13;
-        h *= 0x5bd1e995;
-        h ^= h >>> 15;
-        return (h & 7) < 3 && Math.abs(x - 8) < 2 + y / 3 ? 1 : 0;
     }
 
     /** The generic leaf pattern (about 5/8 opaque, texel scale) used for slot 0 and for textures that cannot be read. */
@@ -144,7 +114,7 @@ public final class LeafMasks {
                 reloadable.registerReloadListener((ResourceManagerReloadListener)LeafMasks::onReload);
             }
         }
-        System.arraycopy(current, 0, out, 0, 512);
+        System.arraycopy(current, 0, out, 0, 256);
     }
 
     private static void onReload(final ResourceManager manager) {
@@ -157,7 +127,7 @@ public final class LeafMasks {
     }
 
     private static int[] build(final ResourceManager manager, final boolean log) {
-        int[] fresh = new int[512];
+        int[] fresh = new int[256];
         load(manager, fresh, log);
         return fresh;
     }
@@ -190,35 +160,8 @@ public final class LeafMasks {
                 }
             }
         }
-        for (int y = 0; y < 16; y++) {
-            for (int x = 0; x < 16; x++) {
-                set(masks, GENERIC_PLANT_SLOT, x, y, genericPlantBit(x, y) != 0);
-            }
-        }
-        int plants = 0;
-        for (int i = 0; i < PLANT_PATHS.length; i++) {
-            int slot = 32 + i;
-            boolean ok = false;
-            java.util.Optional<Resource> resource = manager.getResource(Identifier.fromNamespaceAndPath("minecraft", "textures/block/" + PLANT_PATHS[i] + ".png"));
-            if (resource.isPresent()) {
-                try (InputStream in = resource.get().open(); NativeImage image = NativeImage.read(in)) {
-                    fromImage(masks, slot, image);
-                    ok = true;
-                    plants++;
-                } catch (java.io.IOException | RuntimeException error) {
-                    if (log) LOGGER.warn("Pure Metal: plant mask of {} could not be read ({}); using the generic pattern", PLANT_PATHS[i], error.toString());
-                }
-            }
-            if (!ok) {
-                for (int y = 0; y < 16; y++) {
-                    for (int x = 0; x < 16; x++) {
-                        set(masks, slot, x, y, genericPlantBit(x, y) != 0);
-                    }
-                }
-            }
-        }
         if (log) {
-            LOGGER.info("Pure Metal: leaf shadow masks loaded for {} of {} leaf textures and {} of {} plant textures", loaded, PATHS.length, plants, PLANT_PATHS.length);
+            LOGGER.info("Pure Metal: leaf shadow masks loaded for {} of {} leaf textures", loaded, PATHS.length);
         }
     }
 }

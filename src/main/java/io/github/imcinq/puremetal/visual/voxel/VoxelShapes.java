@@ -14,7 +14,6 @@ import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
-import net.minecraft.world.level.block.SugarCaneBlock;
 import net.minecraft.world.level.block.TintedGlassBlock;
 import net.minecraft.world.level.block.TransparentBlock;
 import net.minecraft.world.level.block.VegetationBlock;
@@ -38,8 +37,7 @@ import org.slf4j.LoggerFactory;
  *   12..25   stairs and other half-block plus quadrants shapes: bottom half full plus a nonempty, not full set q of the four upper quadrants
  *            (id = 11 + q, q = 1..14; quadrant bits: 1 = x half 0 z half 0, 2 = x half 1 z half 0, 4 = x half 0 z half 1, 8 = x half 1 z half 1):
  *            straight stairs (2 quadrants), outer corner (1), inner corner (3) of every facing; at most 3 boxes
- *   26       generic upright plant (VegetationBlock without collision, or sugar cane): no solid shadow, soft texture shadow from two crossed planes (generic mask), plant lighting on its pixels
- *   96..126  the same with the mask of the plant's own texture (see LeafMasks.PLANT_PATHS); 95 and 127 unused
+ *   26       upright plant without collision (VegetationBlock: grass, ferns, flowers, saplings, crops): empty for every shadow trace, the sun pass gives its pixels plant lighting
  *   27       flat ground cover without collision (leaf litter, pink petals, wildflowers): empty for every shadow trace, its pixels shade exactly like the ground
  *   28..41   the same for upside-down stairs: top half full plus lower quadrants q (id = 27 + q)
  *   42..57   pillar with arms: post 4/16 wide (x, z 6..10), full height; id = 42 + mask, mask bit 0 = arm toward +x, 1 = -x, 2 = +z, 3 = -z
@@ -201,35 +199,15 @@ public final class VoxelShapes {
         if ((block instanceof TransparentBlock && !(block instanceof TintedGlassBlock)) || block == Blocks.GLASS_PANE || block instanceof StainedGlassPaneBlock) {
             return EMPTY;
         }
-        if (block instanceof SugarCaneBlock) {
-            return plantId(state, block); // a cross model without collision of its own in the shadow model
-        }
         // Snow: the collision shape is one layer lower than what is drawn (layers - 1), so the outline gives the real height (2 layers trace as 2, 8 as a block).
         VoxelShape shape = block instanceof SnowLayerBlock ? state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO) : state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
         if (shape.isEmpty()) {
             if (block instanceof VegetationBlock) {
-                return block instanceof FlowerBedBlock || block instanceof LeafLitterBlock ? FLAT_COVER : plantId(state, block);
+                return block instanceof FlowerBedBlock || block instanceof LeafLitterBlock ? FLAT_COVER : UPRIGHT_PLANT;
             }
             return EMPTY;
         }
         return classifyShape(shape.toAabbs(), state.canOcclude() || !state.propagatesSkylightDown());
-    }
-
-    /** The id of an upright plant: its texture's variant (own mask), or the generic plant. Double plants (tall grass, large fern) use the half of the state. */
-    private static int plantId(final BlockState state, final Block block) {
-        try {
-            net.minecraft.resources.Identifier key = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block);
-            if (!"minecraft".equals(key.getNamespace())) {
-                return UPRIGHT_PLANT;
-            }
-            String name = key.getPath();
-            if (block instanceof net.minecraft.world.level.block.DoublePlantBlock) {
-                name += state.getValue(net.minecraft.world.level.block.DoublePlantBlock.HALF) == net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER ? "_bottom" : "_top";
-            }
-            return io.github.imcinq.puremetal.visual.LeafMasks.plantVariantOf(name);
-        } catch (RuntimeException error) {
-            return UPRIGHT_PLANT;
-        }
     }
 
     /**
