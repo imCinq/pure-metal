@@ -171,8 +171,19 @@ static int ref_box(int id, const double ro[3], const double inv[3], const double
 // silhouettes of a real frame (the voxel volume, and so every shadow trace, is unchanged).
 static int g_plantQuads = 0;
 static uint32_t ref_hash3(int a, int b, int c) { uint32_t h = (uint32_t)a * 73856093u ^ (uint32_t)b * 19349663u ^ (uint32_t)c * 83492791u; h ^= h >> 13; h *= 0x5bd1e995u; return h ^ (h >> 15); }
+static const uint32_t *g_leafCutMask = NULL; // when set (tools/test_shaders_flicker.m): leaf cutouts follow this 16 x 16 mask (slot layout of SunP.masks) on the entry face
 static int ref_leaf_opaque(const double o[3], const double dd[3], double t, const int v[3]) {
     double q[3] = { o[0] + dd[0] * t - v[0], o[1] + dd[1] * t - v[1], o[2] + dd[2] * t - v[2] };
+    if (g_leafCutMask) {
+        // the entry face is the coordinate closest to a block boundary; u, v as sun_leaf_cov addresses the texture
+        double e[3]; for (int a = 0; a < 3; a++) e[a] = fmin(fabs(q[a]), fabs(1.0 - q[a]));
+        int ax = (e[0] <= e[1] && e[0] <= e[2]) ? 0 : (e[1] <= e[2] ? 1 : 2);
+        double g[3]; for (int a = 0; a < 3; a++) g[a] = fmin(fmax(q[a], 0.0), 0.9999);
+        double u = g[0], vv = g[2];
+        if (ax == 0) { u = g[2]; vv = fmin(1.0 - g[1], 0.9999); } else if (ax == 2) { u = g[0]; vv = fmin(1.0 - g[1], 0.9999); }
+        int ix = (int)(u * 16.0), iy = (int)(vv * 16.0);
+        return (g_leafCutMask[iy >> 1] >> (((iy & 1) << 4) + ix)) & 1u;
+    }
     int a = (int)fmin(fmax(q[0] * 16.0, 0.0), 15.0), b = (int)fmin(fmax(q[1] * 16.0, 0.0), 15.0), c = (int)fmin(fmax(q[2] * 16.0, 0.0), 15.0);
     return (ref_hash3(v[0] * 16 + a, v[1] * 16 + b, v[2] * 16 + c) & 255u) < 180u;
 }

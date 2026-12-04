@@ -325,6 +325,27 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   passes cost 0.27 there against 1.05). RGBA8 world on Medium: the relight is unchanged (1.88 against 1.89); any gain is in the rest of the frame (game only).
 - Not verified without the game: the in-game timings with the specialized pipelines.
 
+### Far foliage flicker fix (Medium and High)
+
+- Cause (measured, tools/test_shaders_flicker.m: a forest 40 to 120 blocks away, the pixel size of 2940 x 1846, the camera turning in quarter pixel steps): mostly not
+  the shadows but the leaf faces. A leaf texel's face came from the depth normal of one pixel, which across cutout holes flips between faces (or misses the leaf voxel
+  and reads as a plant), and the relight copied that face to the pixels around it: the relight WITHOUT shadows moved 8 x 8 block means of far foliage by 0.0225
+  (Medium) where vanilla's own geometry moves them by 0.0031. Second, a quarter resolution texel often lands on another leaf layer seen through a hole and the relight
+  took its visibility. The leaf coverage detail was not a factor (mean coverage everywhere changed nothing). Phase 5 (da71095) and the speed round give the same numbers.
+- Fix: leaves are full cubes, so a leaf pixel's face follows from its own position (the coordinate nearest a whole block, the normal toward the camera, confirmed by a
+  leaf voxel behind it: sun_leaf_face), in the trace and per pixel in the relight. Leaf pixels take visibility only from leaf texels of their face on their own plane;
+  with none, the old texel search (the pixel keeps its exact face). Leaf traces start from a world locked point: on the face plane, the in-plane coordinates snapped to
+  a grid of at least twice the shadow texel's footprint (1/16 block close up, up to a block far away: sun_leaf_anchor).
+- Change between steps over far foliage (8 x 8 block means of the final luminance, Medium / High): 0.0191 / 0.0135 before, 0.0102 / 0.0079 after (vanilla 0.0031,
+  relight without shadows 0.0045 / 0.0048 after); visibility block means 0.067 / 0.048 before, 0.050 / 0.036 after.
+- Cost (realistic bench, 2940 x 1846, GPU ms): Medium trace 1.00 -> 0.97, relight 1.85 -> 1.94; High trace 2.36 -> 2.38, relight 1.92 -> 1.99 (about +0.06 and +0.1
+  per frame). Filter and AO unchanged.
+- Tried and rejected: a per pixel trace for leaf pixels with no texel on their plane (8 x 8 change 0.0062 / 0.0066, the best, but relight +0.8 / +0.65 ms: those pixels
+  are scattered, so almost every SIMD group in a canopy pays one trace); a 4 block trace for them (+0.46); the 12 texels around (+0.65 with the trace); depth weighted,
+  bilinear or "neighbours agree" fallbacks (no better than the old search); fading the leaf mask to its mean coverage by footprint (no change). A world space cache of
+  leaf cell visibility written by the trace would give the per pixel quality cheaply; not built.
+- Not verified without the game: the look in a real forest (real leaf masks, mipmapped cutouts, sky light under canopies), whether the remaining flicker is still visible.
+
 ## Volumetric clouds (P1)
 
 - Rendered in P1 so water, glass, particles and rain draw in front naturally and water reflections see them. Vanilla cloud

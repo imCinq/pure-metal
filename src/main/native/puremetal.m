@@ -7620,10 +7620,35 @@ uint sun_voxel_id(constant VoxP &p, texture3d<uint, access::read> vol, float3 q)
     return id == 255u ? 0u : id;
 }
 struct SunCls { float3 n; uint face; bool leaf; };
+// Leaves are full cubes whose faces lie on whole block planes, so the face a leaf pixel shows follows from its own position: the coordinate nearest a whole block,
+// the normal toward the camera, confirmed by a leaf voxel right behind it. World locked and exact per pixel, unlike the depth normal across cutout holes (which flips
+// between faces, or misses the leaf voxel and reads as a plant, as the camera moves). Returns face 8 when the pixel is not on a leaf face.
+uint sun_leaf_face(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float3 P, float w) {
+    float3 fr = abs(vb - round(vb));
+    uint ax = (fr.x <= fr.y && fr.x <= fr.z) ? 0u : ((fr.y <= fr.z) ? 1u : 2u);
+    float dm = ax == 0u ? fr.x : (ax == 1u ? fr.y : fr.z);
+    if (dm > 0.002 + 0.0005 * w) return 8u;
+    float pc = ax == 0u ? P.x : (ax == 1u ? P.y : P.z);
+    uint fe = ax * 2u + (pc < 0.0 ? 0u : 1u);
+    return sun_is_leaf(sun_probe(p, vol, vb - sun_face_n(fe) * (0.02 + 0.0006 * w))) ? fe : 8u;
+}
+// The trace origin of a leaf receiver, world locked: on its face plane, the two in-plane coordinates snapped to the centre of a grid cell at least twice the shadow
+// texel's footprint (1/16 block close up, the leaf texture's own texel; up to one block far away), so every pixel and texel of a cell traces the same ray and a far
+// canopy's light does not move with the camera.
+float3 sun_leaf_anchor(float3 vb, uint face, float fp) {
+    float g = exp2(clamp(ceil(log2(max(fp * 2.0, 0.0625))), -4.0, 0.0));
+    float3 q = (floor(vb / g) + 0.5) * g;
+    uint ax = face >> 1;
+    return float3(ax == 0u ? vb.x : q.x, ax == 1u ? vb.y : q.y, ax == 2u ? vb.z : q.z);
+}
 SunCls sun_classify(constant VoxP &p, constant SunP &s, texture2d<float, access::read> depth, texture3d<uint, access::read> vol, int2 f, Surf c0, bool has, float3 vb) {
     SunCls r;
-    float3 raw = sun_normal_raw(s, depth, f, c0);
     r.leaf = false;
+    if (has) {
+        uint lf = sun_leaf_face(p, vol, vb, c0.p, c0.w);
+        if (lf < 6u) { r.n = sun_face_n(lf); r.face = lf; r.leaf = true; return r; }
+    }
+    float3 raw = sun_normal_raw(s, depth, f, c0);
     if (!has) { r.n = raw; r.face = 7u; return r; }
     float3 a = abs(raw);
     uint face = (a.x >= a.y && a.x >= a.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((a.y >= a.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
@@ -7862,7 +7887,7 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
     bool receives = (flags & 1u) != 0u && (!has || ld.x > 4u) && (foliage || ndl > (cl.face == 7u ? -0.15 : 0.0));
     if (receives) {
         // A plant (cross model, face 6) takes ONE visibility per block, traced from the block's base centre: all its pixels agree (no smudges, no shimmer).
-        float3 vbS = cl.face == 6u ? float3(floor(vb.x) + 0.5, floor(vb.y) + 0.08, floor(vb.z) + 0.5) : vb;
+        float3 vbS = cl.face == 6u ? float3(floor(vb.x) + 0.5, floor(vb.y) + 0.08, floor(vb.z) + 0.5) : (cl.leaf ? sun_leaf_anchor(vb, cl.face, c0.w / max(s.pen.y, 1.0e-3)) : vb);
         float2 sh = sun_shadow(p, s, vol, coarse, hmap, vbS, cl.n, L, c0.w, cl.leaf);
         vis = sh.x;
         blocker = sh.y;
@@ -8296,110 +8321,144 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     if (h0.x + 1 >= 0 && h0.y >= 0 && h0.x + 1 < lim.x && h0.y < lim.y) u1 = pk.read(uint2(h0 + int2(1, 0)));
     if (h0.x >= 0 && h0.y + 1 >= 0 && h0.x < lim.x && h0.y + 1 < lim.y) u2 = pk.read(uint2(h0 + int2(0, 1)));
     if (h0.x + 1 >= 0 && h0.y + 1 >= 0 && h0.x + 1 < lim.x && h0.y + 1 < lim.y) u3 = pk.read(uint2(h0 + int2(1, 1)));
-    // A plant texel nearest to a plant pixel on the same depth: its one visibility per block is used as it is (no 4 texel blend, no slow loop).
-    // Plant identity: texels of a tuft carry their block in td.x; a pixel with an axis aligned normal is a solid face and never takes plant lighting.
-    float pid = sun_pid(vb);
-    bool wallPix = false;
-    if ((u0.z & 71u) == 70u || (u1.z & 71u) == 70u || (u2.z & 71u) == 70u || (u3.z & 71u) == 70u) {
-        // Is THIS pixel a plant? Same block id rule as the trace: a gap between blades shows the ground (a solid or flat cover block), which never takes plant lighting.
+    // Leaves: the pixel's own face (exact and world locked, see sun_leaf_face) and visibility only from leaf texels of that face on the pixel's own plane (bilinear
+    // weights). At a distance a quarter resolution texel often lands on another leaf layer seen through a cutout hole, and its depth normal flips between faces; taking
+    // its face or value made light and shade speckles that moved with the camera. Matched leaf pixels skip the generic texel search below.
+    uint lf = 9u; // 9: not tested, 8: not on a leaf face
+    bool leafDone = false;
+    if (has && ((u0.z | u1.z | u2.z | u3.z) & 8u) != 0u) {
+        lf = sun_leaf_face(p, vol, vb, c0.p, c0.w);
+        if (lf < 6u) {
+            uint ax = lf >> 1;
+            float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
+            float tolL = 0.03 + 0.006 * c0.w;
+            float lv = 0.0, lw = 0.0;
+            for (int k = 0; k < 4; k++) {
+                uint4 u = k == 0 ? u0 : (k == 1 ? u1 : (k == 2 ? u2 : u3));
+                if ((u.z & 79u) != (72u | lf)) continue;
+                float tdx = td.read(uint2(min(h0 + int2(k & 1, k >> 1), lim - 1))).x;
+                if (abs(cp - tdx) > tolL) continue;
+                float bw = ((k & 1) != 0 ? fr.x : 1.0 - fr.x) * ((k >> 1) != 0 ? fr.y : 1.0 - fr.y) + 1.0e-3;
+                lv += sun_tv(s, u) * bw;
+                lw += bw;
+            }
+            if (lw > 0.0) { vis = lv / lw; face = lf; leafPix = true; leafDone = true; }
+        }
+    }
+    if (!leafDone) {
+        // A plant texel nearest to a plant pixel on the same depth: its one visibility per block is used as it is (no 4 texel blend, no slow loop).
+        // Plant identity: texels of a tuft carry their block in td.x; a pixel with an axis aligned normal is a solid face and never takes plant lighting.
+        float pid = sun_pid(vb);
+        bool wallPix = false;
+        if ((u0.z & 71u) == 70u || (u1.z & 71u) == 70u || (u2.z & 71u) == 70u || (u3.z & 71u) == 70u) {
+            // Is THIS pixel a plant? Same block id rule as the trace: a gap between blades shows the ground (a solid or flat cover block), which never takes plant lighting.
+            float3 raw = sun_normal_raw(s, depth, f, c0);
+            float3 ar = abs(raw);
+            uint fc = (ar.x >= ar.y && ar.x >= ar.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((ar.y >= ar.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
+            uint pidv = sun_probe(p, vol, vb - sun_face_n(fc) * (0.02 + 0.0006 * c0.w));
+            wallPix = !(pidv == 26u || (pidv == 0u && max(ar.x, max(ar.y, ar.z)) < 0.92));
+        }
+        int kn = (fr.x >= 0.5 ? 1 : 0) + (fr.y >= 0.5 ? 2 : 0);
+        uint4 un = kn == 0 ? u0 : (kn == 1 ? u1 : (kn == 2 ? u2 : u3));
+        bool plantFast = false;
+        if ((un.z & 64u) != 0u && (un.z & 7u) == 6u) {
+            int2 tnp = min(h0 + int2(kn & 1, kn >> 1), lim - 1);
+            float2 tdn = td.read(uint2(tnp)).xy;
+            plantFast = !wallPix && tdn.x == pid && abs(c0.w - tdn.y) * 0.5 <= 0.2 + 0.03 * c0.w;
+        }
+        bool uni = !plantFast && (u0.z & 64u) != 0u && all(u1 == u0) && all(u2 == u0) && all(u3 == u0) && (u0.z & 7u) != 7u;
+        if (uni) {
+            // Four equal texels still have to describe this pixel's surface: the receiver plane of the nearest texel must agree (a thin silhouette between texels does not).
+            int2 tn = min(h0 + int2(fr.x >= 0.5 ? 1 : 0, fr.y >= 0.5 ? 1 : 0), lim - 1);
+            float2 tdv = td.read(uint2(tn)).xy;
+            uint tf = u0.z & 7u;
+            uint ax = tf >> 1;
+            float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
+            float pd = tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5;
+            uni = pd <= (tf < 6u ? 0.05 + 0.01 * c0.w : 0.2 + 0.03 * c0.w) && (tf < 6u || (!wallPix && tdv.x == pid));
+        }
+        bool cop = false;
+        if (!plantFast && !uni && (u0.z & 64u) != 0u && (u0.z & 7u) != 7u && u1.z == u0.z && u2.z == u0.z && u3.z == u0.z && (u1.w & 15u) == (u0.w & 15u) && (u2.w & 15u) == (u0.w & 15u) && (u3.w & 15u) == (u0.w & 15u)) {
+            // Same face, flags and sky light but different visibility (a penumbra on one surface): when all four texels lie on this pixel's plane, plain bilinear visibility.
+            uint tf = u0.z & 7u;
+            uint ax = tf >> 1;
+            float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
+            float tol = tf < 6u ? 0.05 + 0.01 * c0.w : 0.2 + 0.03 * c0.w;
+            float pd = 0.0;
+            for (int k = 0; k < 4; k++) {
+                float2 tdv = td.read(uint2(min(h0 + int2(k & 1, k >> 1), lim - 1))).xy;
+                if (tf == 6u && (wallPix || tdv.x != pid)) pd = 1.0e9;
+                pd = max(pd, tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5);
+            }
+            cop = pd <= tol;
+        }
+        if (plantFast) {
+            vis = sun_tv(s, un);
+            face = 6u;
+            leafPix = (un.z & 8u) != 0u;
+        } else if (cop) {
+            float vt = mix(sun_tv(s, u0), sun_tv(s, u1), fr.x);
+            float vb2 = mix(sun_tv(s, u2), sun_tv(s, u3), fr.x);
+            vis = mix(vt, vb2, fr.y);
+            face = u0.z & 7u;
+            leafPix = (u0.z & 8u) != 0u;
+        } else if (uni) {
+            vis = sun_tv(s, u0);
+            face = u0.z & 7u;
+            leafPix = (u0.z & 8u) != 0u;
+        } else {
+            float tolP = 0.03 + 0.006 * c0.w;
+            float tolB = 0.12 + 0.02 * c0.w;
+            float w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0;
+            float bestScore = 1.0e9;
+            uint4 bu = uint4(0u);
+            bool found = false;
+            for (int k = 0; k < 4; k++) {
+                uint4 u = k == 0 ? u0 : (k == 1 ? u1 : (k == 2 ? u2 : u3));
+                float bw = ((k & 1) != 0 ? fr.x : 1.0 - fr.x) * ((k >> 1) != 0 ? fr.y : 1.0 - fr.y);
+                int2 t = h0 + int2(k & 1, k >> 1);
+                float wv = 0.0;
+                if (bw > 1.0e-4 && (u.z & 64u) != 0u) {
+                    float2 tdv = td.read(uint2(t)).xy;
+                    uint tf = u.z & 7u;
+                    uint ax = tf >> 1;
+                    float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
+                    float pd = tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5;
+                    if (tf == 6u && (wallPix || tdv.x != pid)) pd = 1.0e9;
+                    float score = pd / (tf < 6u ? tolP : tolB);
+                    bool tHas = (u.z & 32u) != 0u;
+                    float sw = tHas == has ? (has ? exp(-abs(float(ld.x) - float(u.w & 15u)) * 0.35) : 1.0) : 0.02;
+                    wv = bw * exp(-score * score) * sw;
+                    if (score - bw * 0.01 < bestScore) { bestScore = score - bw * 0.01; bu = u; found = true; }
+                }
+                if (k == 0) w0 = wv; else if (k == 1) w1 = wv; else if (k == 2) w2 = wv; else w3 = wv;
+            }
+            if (found) {
+                float sv = 0.0;
+                float sw2 = 0.0;
+                if (w0 > 0.0 && (u0.z & 15u) == (bu.z & 15u)) { sv += sun_tv(s, u0) * w0; sw2 += w0; }
+                if (w1 > 0.0 && (u1.z & 15u) == (bu.z & 15u)) { sv += sun_tv(s, u1) * w1; sw2 += w1; }
+                if (w2 > 0.0 && (u2.z & 15u) == (bu.z & 15u)) { sv += sun_tv(s, u2) * w2; sw2 += w2; }
+                if (w3 > 0.0 && (u3.z & 15u) == (bu.z & 15u)) { sv += sun_tv(s, u3) * w3; sw2 += w3; }
+                vis = sw2 > 1.0e-3 ? sv / sw2 : sun_tv(s, bu);
+                face = bu.z & 7u;
+                leafPix = (bu.z & 8u) != 0u;
+                if (bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u) { // plants and leaves keep the nearest texel's face (their depth normals are noise)
+                    // No texel lies on this pixel's plane (a thin silhouette between texels): keep the nearest texel's visibility and take the face from the full resolution normal.
+                    float3 raw = sun_normal_raw(s, depth, f, c0);
+                    float3 ar = abs(raw);
+                    face = (ar.x >= ar.y && ar.x >= ar.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((ar.y >= ar.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
+                }
+            }
+        }
+    if (lf < 6u) { face = lf; leafPix = true; } // a leaf pixel with no texel on its plane: the generic visibility, its own face
+    else if (lf == 8u && leafPix) {
+        // not on a leaf (a trunk or the ground seen through a gap): never a leaf texel's face
         float3 raw = sun_normal_raw(s, depth, f, c0);
         float3 ar = abs(raw);
-        uint fc = (ar.x >= ar.y && ar.x >= ar.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((ar.y >= ar.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
-        uint pidv = sun_probe(p, vol, vb - sun_face_n(fc) * (0.02 + 0.0006 * c0.w));
-        wallPix = !(pidv == 26u || (pidv == 0u && max(ar.x, max(ar.y, ar.z)) < 0.92));
+        face = (ar.x >= ar.y && ar.x >= ar.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((ar.y >= ar.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
+        leafPix = false;
     }
-    int kn = (fr.x >= 0.5 ? 1 : 0) + (fr.y >= 0.5 ? 2 : 0);
-    uint4 un = kn == 0 ? u0 : (kn == 1 ? u1 : (kn == 2 ? u2 : u3));
-    bool plantFast = false;
-    if ((un.z & 64u) != 0u && (un.z & 7u) == 6u) {
-        int2 tnp = min(h0 + int2(kn & 1, kn >> 1), lim - 1);
-        float2 tdn = td.read(uint2(tnp)).xy;
-        plantFast = !wallPix && tdn.x == pid && abs(c0.w - tdn.y) * 0.5 <= 0.2 + 0.03 * c0.w;
-    }
-    bool uni = !plantFast && (u0.z & 64u) != 0u && all(u1 == u0) && all(u2 == u0) && all(u3 == u0) && (u0.z & 7u) != 7u;
-    if (uni) {
-        // Four equal texels still have to describe this pixel's surface: the receiver plane of the nearest texel must agree (a thin silhouette between texels does not).
-        int2 tn = min(h0 + int2(fr.x >= 0.5 ? 1 : 0, fr.y >= 0.5 ? 1 : 0), lim - 1);
-        float2 tdv = td.read(uint2(tn)).xy;
-        uint tf = u0.z & 7u;
-        uint ax = tf >> 1;
-        float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
-        float pd = tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5;
-        uni = pd <= (tf < 6u ? 0.05 + 0.01 * c0.w : 0.2 + 0.03 * c0.w) && (tf < 6u || (!wallPix && tdv.x == pid));
-    }
-    bool cop = false;
-    if (!plantFast && !uni && (u0.z & 64u) != 0u && (u0.z & 7u) != 7u && u1.z == u0.z && u2.z == u0.z && u3.z == u0.z && (u1.w & 15u) == (u0.w & 15u) && (u2.w & 15u) == (u0.w & 15u) && (u3.w & 15u) == (u0.w & 15u)) {
-        // Same face, flags and sky light but different visibility (a penumbra on one surface): when all four texels lie on this pixel's plane, plain bilinear visibility.
-        uint tf = u0.z & 7u;
-        uint ax = tf >> 1;
-        float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
-        float tol = tf < 6u ? 0.05 + 0.01 * c0.w : 0.2 + 0.03 * c0.w;
-        float pd = 0.0;
-        for (int k = 0; k < 4; k++) {
-            float2 tdv = td.read(uint2(min(h0 + int2(k & 1, k >> 1), lim - 1))).xy;
-            if (tf == 6u && (wallPix || tdv.x != pid)) pd = 1.0e9;
-            pd = max(pd, tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5);
-        }
-        cop = pd <= tol;
-    }
-    if (plantFast) {
-        vis = sun_tv(s, un);
-        face = 6u;
-        leafPix = (un.z & 8u) != 0u;
-    } else if (cop) {
-        float vt = mix(sun_tv(s, u0), sun_tv(s, u1), fr.x);
-        float vb2 = mix(sun_tv(s, u2), sun_tv(s, u3), fr.x);
-        vis = mix(vt, vb2, fr.y);
-        face = u0.z & 7u;
-        leafPix = (u0.z & 8u) != 0u;
-    } else if (uni) {
-        vis = sun_tv(s, u0);
-        face = u0.z & 7u;
-        leafPix = (u0.z & 8u) != 0u;
-    } else {
-        float tolP = 0.03 + 0.006 * c0.w;
-        float tolB = 0.12 + 0.02 * c0.w;
-        float w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0;
-        float bestScore = 1.0e9;
-        uint4 bu = uint4(0u);
-        bool found = false;
-        for (int k = 0; k < 4; k++) {
-            uint4 u = k == 0 ? u0 : (k == 1 ? u1 : (k == 2 ? u2 : u3));
-            float bw = ((k & 1) != 0 ? fr.x : 1.0 - fr.x) * ((k >> 1) != 0 ? fr.y : 1.0 - fr.y);
-            int2 t = h0 + int2(k & 1, k >> 1);
-            float wv = 0.0;
-            if (bw > 1.0e-4 && (u.z & 64u) != 0u) {
-                float2 tdv = td.read(uint2(t)).xy;
-                uint tf = u.z & 7u;
-                uint ax = tf >> 1;
-                float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
-                float pd = tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5;
-                if (tf == 6u && (wallPix || tdv.x != pid)) pd = 1.0e9;
-                float score = pd / (tf < 6u ? tolP : tolB);
-                bool tHas = (u.z & 32u) != 0u;
-                float sw = tHas == has ? (has ? exp(-abs(float(ld.x) - float(u.w & 15u)) * 0.35) : 1.0) : 0.02;
-                wv = bw * exp(-score * score) * sw;
-                if (score - bw * 0.01 < bestScore) { bestScore = score - bw * 0.01; bu = u; found = true; }
-            }
-            if (k == 0) w0 = wv; else if (k == 1) w1 = wv; else if (k == 2) w2 = wv; else w3 = wv;
-        }
-        if (found) {
-            float sv = 0.0;
-            float sw2 = 0.0;
-            if (w0 > 0.0 && (u0.z & 15u) == (bu.z & 15u)) { sv += sun_tv(s, u0) * w0; sw2 += w0; }
-            if (w1 > 0.0 && (u1.z & 15u) == (bu.z & 15u)) { sv += sun_tv(s, u1) * w1; sw2 += w1; }
-            if (w2 > 0.0 && (u2.z & 15u) == (bu.z & 15u)) { sv += sun_tv(s, u2) * w2; sw2 += w2; }
-            if (w3 > 0.0 && (u3.z & 15u) == (bu.z & 15u)) { sv += sun_tv(s, u3) * w3; sw2 += w3; }
-            vis = sw2 > 1.0e-3 ? sv / sw2 : sun_tv(s, bu);
-            face = bu.z & 7u;
-            leafPix = (bu.z & 8u) != 0u;
-            if (bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u) { // plants and leaves keep the nearest texel's face (their depth normals are noise)
-                // No texel lies on this pixel's plane (a thin silhouette between texels): keep the nearest texel's visibility and take the face from the full resolution normal.
-                float3 raw = sun_normal_raw(s, depth, f, c0);
-                float3 ar = abs(raw);
-                face = (ar.x >= ar.y && ar.x >= ar.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((ar.y >= ar.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
-            }
-        }
     }
     }
     float3 N = face == 7u ? sun_normal_raw(s, depth, f, c0) : sun_face_n(face);
