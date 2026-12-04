@@ -308,6 +308,7 @@ public final class VoxelFeed {
             Arrays.fill(this.containers, null);
             this.sectionMask = 0;
             this.sectionCount = 0;
+            this.top = -1;
             this.failed = false;
             this.skipped = false;
         }
@@ -554,6 +555,7 @@ public final class VoxelFeed {
             }
             int[] offsets = this.sectionOffsets;
             int first = -1;
+            int accTop = -1;
             int offset = 0;
             for (int s = 0; s < VoxelMath.SECTIONS; s++) {
                 offsets[s] = -1;
@@ -576,9 +578,10 @@ public final class VoxelFeed {
                     first = at;
                 }
                 offsets[s] = at;
+                accTop = s;
             }
             if (first >= 0 && j.top >= 0) {
-                noteTop(j.top);
+                noteTop(Math.min(j.top, accTop)); // only sections that were accepted raise the bound
             }
             for (int s = 0; s < VoxelMath.SECTIONS; s++) {
                 int at = offsets[s];
@@ -612,6 +615,7 @@ public final class VoxelFeed {
                     continue;
                 }
                 boolean any = false;
+                int slotTop = 0;
                 byte[] b = this.heightScratch;
                 for (int z = 0; z < 16; z++) {
                     for (int x = 0; x < 16; x++) {
@@ -619,7 +623,7 @@ public final class VoxelFeed {
                         // empty loaded column reads 1; the shader subtracts 1 and gets the top face of the highest block.
                         int h = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) + 2 - this.volumeMinY;
                         int v = Math.max(1, Math.min(65535, h));
-                        HEIGHT_TOP.accumulateAndGet(v, Math::max);
+                        slotTop = Math.max(slotTop, v);
                         any = true;
                         int o = (z * 16 + x) * 2;
                         b[o] = (byte)v;
@@ -631,6 +635,7 @@ public final class VoxelFeed {
                     return;
                 }
                 MetalVoxels.copy(MetalVoxels.TARGET_HEIGHT, false, at, 32, 512, (slot & 31) * 16, (slot >> 5) * 16, 0, 16, 16, 1, slot, slot + 1);
+                HEIGHT_TOP.accumulateAndGet(slotTop, Math::max); // published only once the copy is issued
                 this.heights.filled(slot, any);
                 this.uploadsThisSecond++;
                 done++;

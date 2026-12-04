@@ -1190,6 +1190,22 @@ static void test_garbage(PMDevice *d, uint64_t *seq, Scene *scene) {
         Out o = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
         CHECK(r == 1, "sun pass result %d", r);
         assert_finite(&o, "garbage depth");
+        // Rejected samples (depth not in (0, 1], by bit test) must come out exactly as the input; the counts are printed so a fast and a safe build (PM_SUN_SAFE) can be compared line by line.
+        long badRej = 0, nRej = 0, nChanged = 0;
+        for (int i = 0; i < f.W * f.H; i++) {
+            uint32_t zb; memcpy(&zb, &f.depth[i], 4);
+            bool valid = zb != 0u && zb <= 0x3f800000u;
+            if (!valid && (fabsf(o.rgba[i * 4] - 0.5f) > 1.0e-3f || fabsf(o.rgba[i * 4 + 1] - 0.5f) > 1.0e-3f)) badRej++;
+            if (!valid) nRej++;
+            if (valid && fabsf(o.rgba[i * 4 + 1] - 0.5f) > 0.02f) nChanged++;
+        }
+        CHECK(badRej == 0, "garbage variant %d: %ld rejected samples were changed", variant, badRej);
+        printf("  garbage variant %d: %ld rejected samples all unchanged, %ld valid pixels changed (green channel)\n", variant, nRej, nChanged);
+        if (getenv("PM_GARBAGE_DUMP") && d->m4 == 0) {
+            char nm[600]; snprintf(nm, sizeof nm, "%s.%d", getenv("PM_GARBAGE_DUMP"), variant);
+            FILE *fp = fopen(nm, "wb");
+            if (fp) { for (int i = 0; i < f.W * f.H * 4; i++) fputc((int)lrintf(fminf(fmaxf(o.rgba[i], 0.0f), 1.0f) * 255.0f), fp); fclose(fp); }
+        }
         free_out(&o);
     }
     c = default_cfg(); c.sixteen = 0;

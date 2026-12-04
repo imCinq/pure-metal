@@ -1779,7 +1779,14 @@ static void m4_ts_finish(PMDevice *d, uint64_t frame) {
                     uint64_t t0 = entries[base].timestamp;
                     uint64_t t1 = entries[base + 1].timestamp;
                     uint64_t t2 = entries[base + 2].timestamp;
-                    bool spanOk = t2 && ((t0 && t2 >= t0) || (!t0 && t1 && t2 >= t1));
+                    uint64_t lo = UINT64_MAX, hi = 0; // the surviving timestamps, like Metal 3
+                    const uint64_t all3[3] = { t0, t1, t2 };
+                    for (int k = 0; k < 3; k++) {
+                        if (!all3[k]) continue;
+                        if (all3[k] < lo) lo = all3[k];
+                        if (all3[k] > hi) hi = all3[k];
+                    }
+                    bool spanOk = hi > lo;
                     bool vOk = t0 && t1 && t1 >= t0;
                     bool fOk = t1 && t2 && t2 >= t1;
                     if (!spanOk && !vOk && !fOk) { dropped++; continue; }
@@ -1789,10 +1796,9 @@ static void m4_ts_finish(PMDevice *d, uint64_t frame) {
                     key->vertexNs += vOk ? m4_ticks_ns(d, t1 - t0) : 0;
                     key->fragmentNs += fOk ? m4_ticks_ns(d, t2 - t1) : 0;
                     if (spanOk) { // attributed time, see the Metal 3 path above; a missing start falls back to the vertex end like Metal 3 does
-                        uint64_t st = t0 ? t0 : t1;
-                        uint64_t from = st > prevEnd ? st : prevEnd;
-                        key->spanNs += t2 > from ? m4_ticks_ns(d, t2 - from) : 0;
-                        if (t2 > prevEnd) prevEnd = t2;
+                        uint64_t from = lo > prevEnd ? lo : prevEnd;
+                        key->spanNs += hi > from ? m4_ticks_ns(d, hi - from) : 0;
+                        if (hi > prevEnd) prevEnd = hi;
                     }
                 }
                 if (dropped) atomic_fetch_add(&d->passTimingDropped, dropped);
@@ -7528,18 +7534,22 @@ vertex SunV pm_sh_sun_vs(uint vid [[vertex_id]]) {
     float2 p = float2((vid << 1) & 2, vid & 2);
     SunV o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;
 }
+bool sun_depth_ok(float z) { return as_type<uint>(z) - 1u < 0x3f800000u; }
+bool sun_below(float x, uint lim) { return (as_type<uint>(x) & 0x7fffffffu) < lim; }
+bool sun_above(float x, uint lo) { return as_type<uint>(x) - lo < 0x7f800000u - lo; }
+float sun_pid(float3 vb) { return float((int(floor(vb.x)) & 31) + (int(floor(vb.z)) & 31) * 32); }
 struct Surf { float3 p; float w; bool ok; };
 Surf sun_surf(constant SunP &s, texture2d<float, access::read> depth, int2 c) {
     Surf r; r.p = float3(0.0); r.w = 1.0; r.ok = false;
     if (c.x < 0 || c.y < 0 || c.x >= int(s.dims.x) || c.y >= int(s.dims.y)) return r;
     float z = depth.read(uint2(c)).x;
-    if (!(z > 0.0 && z <= 1.0)) return r;
+    if (!sun_depth_ok(z)) return r;
     float2 ndc = (float2(c) + 0.5) / float2(float(s.dims.x), float(s.dims.y)) * 2.0 - 1.0;
     float4 h = s.invViewProj * float4(ndc, z, 1.0);
-    if (!(h.w > 1.0e-7)) return r;
+    if (!sun_above(h.w, 0x33d6bf95u)) return r;
     float3 pp = h.xyz / h.w;
     float ww = 1.0 / h.w;
-    if (!(ww < 1.0e5 && abs(pp.x) < 1.0e5 && abs(pp.y) < 1.0e5 && abs(pp.z) < 1.0e5)) return r;
+    if (!(sun_below(ww, 0x47c35000u) && sun_below(pp.x, 0x47c35000u) && sun_below(pp.y, 0x47c35000u) && sun_below(pp.z, 0x47c35000u))) return r;
     r.p = pp; r.w = ww; r.ok = true;
     return r;
 }
@@ -7712,7 +7722,7 @@ float sun_height(constant VoxP &p, constant SunP &s, texture2d<uint, access::rea
     float t = t0;
     for (int i = 0; i < 112 && t < t1; i++) {
         float3 q = o + d * t;
-        if (q.y > 384.0) break;
+        if (q.y > max(s.res.z, 384.0)) break;
         int bx = int(floor(q.x)) + p.winMin.x;
         int bz = int(floor(q.z)) + p.winMin.z;
         int ix = bx - s.hMin.x;
@@ -7769,15 +7779,15 @@ float sun_contact(constant SunP &s, constant VoxP &p, texture2d<float, access::r
         float sd = (float(i) + 0.5) * 0.0625 + 0.03;
         float3 q = P + N * 0.02 + L * sd;
         float4 cq = s.viewProj * float4(q, 1.0);
-        if (!(cq.w > 0.05)) break;
+        if (!sun_above(cq.w, 0x3d4cccccu + 1u)) break;
         float2 ndc = cq.xy / cq.w;
-        if (abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0) break;
+        if (!(sun_below(ndc.x, 0x3f800000u) && sun_below(ndc.y, 0x3f800000u))) break;
         int2 pix = min(int2((ndc * 0.5 + 0.5) * float2(float(s.dims.x), float(s.dims.y))), int2(int(s.dims.x), int(s.dims.y)) - 1);
         float z = depth.read(uint2(pix)).x;
-        if (!(z > 0.0 && z <= 1.0)) continue;
+        if (!sun_depth_ok(z)) continue;
         float2 pn = (float2(pix) + 0.5) / float2(float(s.dims.x), float(s.dims.y)) * 2.0 - 1.0;
         float hw = s.invViewProj[0][3] * pn.x + s.invViewProj[1][3] * pn.y + s.invViewProj[2][3] * z + s.invViewProj[3][3];
-        if (!(hw > 1.0e-7)) continue;
+        if (!sun_above(hw, 0x33d6bf95u)) continue;
         float dW = cq.w - 1.0 / hw;
         float thr = 0.03 + 0.04 * sd;
         float pen = smoothstep(thr, thr + 0.05 + 0.05 * sd, dW) * (1.0 - smoothstep(0.25, 0.5, dW));
@@ -7827,9 +7837,14 @@ fragment SunTraceOut pm_sh_sun_trace_fs(SunV in [[stage_in]], texture2d<float, a
         blocker = sh.y;
         if (cl.face == 6u) {
             // Tufts must not flip as a shadow edge crosses the block centre: the second trace sits half a block toward the sun, the pair gives a three level soft edge.
-            float2 sh2 = sun_shadow(p, s, vol, coarse, hmap, vbS + float3(L.x, 0.0, L.z) * (0.5 / max(length(L.xz), 0.3)), cl.n, L, c0.w, false);
-            vis = 0.5 * (vis + sh2.x);
-            blocker = max(blocker, sh2.y);
+            float3 vbS2 = vbS + float3(L.x, 0.0, L.z) * (0.5 / max(length(L.xz), 0.3));
+            int3 cell2 = int3(floor(vbS2));
+            // The second origin must not start inside a solid block (a wall beside the tuft toward the sun): that ray would walk out of it and read 50 % at the wall foot.
+            if (cell2.y >= 0 && cell2.y < 384 && vox_read(vol, p, cell2) != 1u) {
+                float2 sh2 = sun_shadow(p, s, vol, coarse, hmap, vbS2, cl.n, L, c0.w, false);
+                vis = 0.5 * (vis + sh2.x);
+                blocker = max(blocker, sh2.y);
+            }
         }
         if ((flags & 2u) != 0u && cl.face != 6u && !cl.leaf && c0.w < 24.0) {
             // Contact shadows are applied after the filter (the relight multiplies them in), so they never double the edge of the filtered voxel shadow.
@@ -7838,7 +7853,7 @@ fragment SunTraceOut pm_sh_sun_trace_fs(SunV in [[stage_in]], texture2d<float, a
     }
     res.a = sun_pack(vis, blocker, cl.face, cl.leaf, has, ld.x, occ);
     uint ax = cl.face >> 1;
-    res.d = float2(cl.face < 6u ? (ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z)) : c0.w, c0.w);
+    res.d = float2(cl.face < 6u ? (ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z)) : (cl.face == 6u ? sun_pid(vb) : c0.w), c0.w);
     return res;
 }
 float sun_radius_px(constant SunP &s, uint bq, float dist) {
@@ -7891,6 +7906,7 @@ fragment uint4 pm_sh_sun_filter_fs(SunV in [[stage_in]], texture2d<uint, access:
         if (gate <= 0.0) continue;
         if ((u.z & 15u) != (c.z & 15u)) continue;
         float w = gate * exp(-abs(float(c.w & 15u) - float(u.w & 15u)) * 0.35);
+        if (face == 6u && td.read(uint2(t)).x != cd.x) continue; // another block's tuft
         if (u.x != c.x) {
             float2 tdv = td.read(uint2(t)).xy;
             float pd = face < 6u ? abs(tdv.x - cd.x) : abs(tdv.y - cd.y) * 0.5;
@@ -7970,17 +7986,20 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     uint face = 7u;
     bool leafPix = false;
     // A plant texel nearest to a plant pixel on the same depth: its one visibility per block is used as it is (no 4 texel blend, no slow loop).
+    // Plant identity: texels of a tuft carry their block in td.x; a pixel with an axis aligned normal is a solid face and never takes plant lighting.
+    float pid = sun_pid(vb);
+    bool wallPix = false;
+    if ((u0.z & 71u) == 70u || (u1.z & 71u) == 70u || (u2.z & 71u) == 70u || (u3.z & 71u) == 70u) {
+        float3 rn = abs(sun_normal_raw(s, depth, f, c0));
+        wallPix = max(rn.x, max(rn.y, rn.z)) >= 0.92;
+    }
     int kn = (fr.x >= 0.5 ? 1 : 0) + (fr.y >= 0.5 ? 2 : 0);
     uint4 un = kn == 0 ? u0 : (kn == 1 ? u1 : (kn == 2 ? u2 : u3));
     bool plantFast = false;
     if ((un.z & 64u) != 0u && (un.z & 7u) == 6u) {
         int2 tnp = min(h0 + int2(kn & 1, kn >> 1), lim - 1);
-        plantFast = abs(c0.w - td.read(uint2(tnp)).y) * 0.5 <= 0.2 + 0.03 * c0.w;
-        if (plantFast) {
-            // A wall pixel beside grass must not inherit the plant's visibility and up normal: cross quads are not axis aligned, solid faces are.
-            float3 rn = abs(sun_normal_raw(s, depth, f, c0));
-            plantFast = max(rn.x, max(rn.y, rn.z)) < 0.92;
-        }
+        float2 tdn = td.read(uint2(tnp)).xy;
+        plantFast = !wallPix && tdn.x == pid && abs(c0.w - tdn.y) * 0.5 <= 0.2 + 0.03 * c0.w;
     }
     bool uni = !plantFast && (u0.z & 64u) != 0u && all(u1 == u0) && all(u2 == u0) && all(u3 == u0) && (u0.z & 7u) != 7u;
     if (uni) {
@@ -7991,7 +8010,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         uint ax = tf >> 1;
         float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
         float pd = tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5;
-        uni = pd <= (tf < 6u ? 0.05 + 0.01 * c0.w : 0.2 + 0.03 * c0.w);
+        uni = pd <= (tf < 6u ? 0.05 + 0.01 * c0.w : 0.2 + 0.03 * c0.w) && (tf < 6u || (!wallPix && tdv.x == pid));
     }
     bool cop = false;
     if (!plantFast && !uni && (u0.z & 64u) != 0u && (u0.z & 7u) != 7u && u1.z == u0.z && u2.z == u0.z && u3.z == u0.z && (u1.w & 15u) == (u0.w & 15u) && (u2.w & 15u) == (u0.w & 15u) && (u3.w & 15u) == (u0.w & 15u)) {
@@ -8003,6 +8022,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         float pd = 0.0;
         for (int k = 0; k < 4; k++) {
             float2 tdv = td.read(uint2(min(h0 + int2(k & 1, k >> 1), lim - 1))).xy;
+            if (tf == 6u && (wallPix || tdv.x != pid)) pd = 1.0e9;
             pd = max(pd, tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5);
         }
         cop = pd <= tol;
@@ -8039,6 +8059,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                 uint ax = tf >> 1;
                 float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
                 float pd = tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5;
+                if (tf == 6u && (wallPix || tdv.x != pid)) pd = 1.0e9;
                 float score = pd / (tf < 6u ? tolP : tolB);
                 bool tHas = (u.z & 32u) != 0u;
                 float sw = tHas == has ? (has ? exp(-abs(float(ld.x) - float(u.w & 15u)) * 0.35) : 1.0) : 0.02;
@@ -8103,7 +8124,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     if (mode == 3u) return float4(R * 0.5, dst.a);
     float3 surf = max(dst.rgb - s.fogColor.xyz * fogF, float3(0.0));
     float3 outc = max(dst.rgb + surf * (R - 1.0), float3(0.0));
-    if (!(abs(outc.x) < 1.0e4 && abs(outc.y) < 1.0e4 && abs(outc.z) < 1.0e4)) return dst;
+    if (!(sun_below(outc.x, 0x461c4000u) && sun_below(outc.y, 0x461c4000u) && sun_below(outc.z, 0x461c4000u))) return dst;
     return float4(outc, dst.a);
 }
 );
