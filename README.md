@@ -164,3 +164,31 @@ Bug reports go to the [issue tracker](https://github.com/imCinq/Pure-Metal/issue
 ## License
 
 Apache License 2.0, see [LICENSE](LICENSE).
+
+## Coming in 1.0.0
+
+**Shaders** (optional, built in, Off / Low / Medium / High)
+- Real sun shadows with warm sunlight and cool shade
+- Water reflections
+- Volumetric clouds
+- Ambient occlusion, glow (bloom), atmospheric haze and light shafts
+- Color grading
+
+**Visuals**
+- Waving Leaves (leaves, or leaves and plants) with adjustable Wind Strength
+
+**MetalFX**
+- Temporal anti-aliasing at 100% Render Scale: smoother edges without lowering resolution
+- Less ghosting behind rain, snow, particles and clouds
+- Auto Render Scale changes scale without hitches
+
+**Compatibility**
+- Future Sodium and Distant Horizons versions keep working, unless they change what Pure Metal relies on
+- Distant Horizons on NeoForge
+- Sodium Extra support
+- A note in settings that names the mod, when another mod made Metal turn off
+
+**Also**
+- Smooth Frame Pacing works with FPS caps below your display's refresh rate
+
+Plans can change before release.
