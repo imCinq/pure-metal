@@ -175,6 +175,8 @@ nothing and run one volatile read per frame. Tests: tools/test_shaders_voxel.m (
 
 ### Phase 4 as built (differences from the design above), reworked in phase 4b
 
+Phase 4d changes: the heightmap ray limit is independent of the voxel top (separate caps), plants average two traces and ignore wall pixels beside them, no fog skip in the trace, contact opacity no longer feeds the blocker distance, attributed pass timing handles missing starts. The sun library is compiled with fast math (set PM_SUN_SAFE in the environment to compare; the garbage-input test stays identical). Exposure gain is weighed over ground (35%) and a sun facing wall (65%), capped at 1.25, with a soft knee above 1.0 before the face shade is undone. Look constants: sun high {1.00, 0.86, 0.62}, ambient high {0.80, 0.96, 1.22} x 0.42, bounce 0.16. Offline benchmark (tools/test_shaders_sun.m PM_SUN_BIG=1) uses a realistic scene (ground at volume y 128, real top, varied light, leaf coverage, shapes, entities).
+
 Code: visual/SunModel.java (direction, colors, ambient, fades), visual/SunPass.java (native parameter block, 2352 bytes, plus the CPU light table),
 visual/LeafMasks.java (leaf texture bitmasks), mixin/SkyRendererTiltMixin.java (sun, moon and star tilt), ShaderPasses.captureFrame / prepareSun, native
 pm_shaders_sun_pass in puremetal.m (trace, one or two filter passes, relight). Medium and High only (Shaders.shadows() is false at Off and Low: no capture, no

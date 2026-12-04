@@ -175,6 +175,7 @@ public final class VoxelFeed {
         int vmin = VoxelMath.volumeMinY(level.getMinY(), level.getHeight(), (int)Math.floor(camera.getY()));
         if (vmin != s.volumeMinY) {
             TOP.set(0);
+            HEIGHT_TOP.set(0);
             s.volumeMinY = vmin;
             s.resetContent();
         }
@@ -293,6 +294,8 @@ public final class VoxelFeed {
         int volumeMinY;
         int sectionMask;
         int sectionCount;
+        /** Highest section with any block in this job (-1 none), set by the worker, published only when the job is accepted in the live epoch. */
+        int top = -1;
         final int[] secRev = new int[VoxelMath.SECTIONS];
         @SuppressWarnings("unchecked")
         final PalettedContainer<BlockState>[] containers = new PalettedContainer[VoxelMath.SECTIONS];
@@ -351,6 +354,8 @@ public final class VoxelFeed {
             this.window.reset(false);
             this.heights.reset(false);
             this.liveEpoch.set(this.window.epoch());
+            TOP.set(0);
+            HEIGHT_TOP.set(0);
             this.worker = new Thread(this::workerLoop, "Pure Metal voxels");
             this.worker.setDaemon(true);
             this.worker.setPriority(Thread.MIN_PRIORITY);
@@ -380,6 +385,8 @@ public final class VoxelFeed {
             this.window.reset(false);
             this.heights.reset(false);
             this.liveEpoch.set(this.window.epoch());
+            TOP.set(0);
+            HEIGHT_TOP.set(0);
             this.cacheGeneration++;
             this.recycleFinished();
             this.burst = BURST_FRAMES;
@@ -533,6 +540,9 @@ public final class VoxelFeed {
                     MetalVoxels.unstage(at);
                     return true;
                 }
+                if (j.top >= 0) {
+                    noteTop(j.top);
+                }
                 MetalVoxels.copy(MetalVoxels.TARGET_VOLUME, false, at, 16, 256, sx * 16, sz * 16, 0, 16, 16, VoxelMath.HEIGHT_Y, j.slot * 24, j.slot * 24 + 24);
                 MetalVoxels.copy(MetalVoxels.TARGET_COARSE, false, at + VoxelMath.COLUMN_BYTES, 2, 4, sx * 2, sz * 2, 0, 2, 2, VoxelMath.COARSE_Y, j.slot * 24, j.slot * 24 + 24);
                 this.uploadsThisSecond++;
@@ -566,6 +576,9 @@ public final class VoxelFeed {
                     first = at;
                 }
                 offsets[s] = at;
+            }
+            if (first >= 0 && j.top >= 0) {
+                noteTop(j.top);
             }
             for (int s = 0; s < VoxelMath.SECTIONS; s++) {
                 int at = offsets[s];
@@ -606,6 +619,7 @@ public final class VoxelFeed {
                         // empty loaded column reads 1; the shader subtracts 1 and gets the top face of the highest block.
                         int h = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) + 2 - this.volumeMinY;
                         int v = Math.max(1, Math.min(65535, h));
+                        HEIGHT_TOP.accumulateAndGet(v, Math::max);
                         any = true;
                         int o = (z * 16 + x) * 2;
                         b[o] = (byte)v;
@@ -771,6 +785,14 @@ public final class VoxelFeed {
         TOP.accumulateAndGet((section + 1) * 16, Math::max);
     }
 
+    /** Highest heightmap value seen (first free layer + 1, volume units), tracked apart from the voxel top because the heightmap is 512 wide and the volume 256. */
+    private static final java.util.concurrent.atomic.AtomicInteger HEIGHT_TOP = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** Volume y above which no heightmap column rises; 0 when unknown. */
+    public static int heightTopY() {
+        return HEIGHT_TOP.get();
+    }
+
     /** Volume y above which no block has been seen (shadow rays starting above it are lit and rays stop there); 0 when unknown. */
     public static int topY() {
         return TOP.get();
@@ -782,7 +804,7 @@ public final class VoxelFeed {
         if (j.full) {
             for (int s = 0; s < VoxelMath.SECTIONS; s++) {
                 if (classify(j.containers[s], shapes, out, s * VoxelMath.SECTION_BYTES)) {
-                    noteTop(s);
+                    j.top = s;
                 }
                 // Column coarse layout (2 x 2 x 48, x fastest, then z, then y): section s owns the 8 bytes of y cells 2s and 2s + 1.
                 VoxelMath.coarseOfSection(out, s * VoxelMath.SECTION_BYTES, out, VoxelMath.COLUMN_BYTES + s * VoxelMath.SECTION_COARSE_BYTES);
@@ -795,7 +817,7 @@ public final class VoxelFeed {
                 continue;
             }
             if (classify(j.containers[s], shapes, out, offset)) {
-                noteTop(s);
+                j.top = s;
             }
             VoxelMath.coarseOfSection(out, offset, out, offset + VoxelMath.SECTION_BYTES);
             offset += SECTION_OUT;

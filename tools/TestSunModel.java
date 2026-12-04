@@ -194,7 +194,7 @@ public final class TestSunModel {
         check(((p.lut()[15 * 16] >> 8) & 255) < ((base[15 * 16] >> 8) & 255), "the boss darkening does not lower the old luma");
         p.bossDarkening = 0.0F;
         check(java.util.Arrays.equals(p.lut(), base), "the table does not return to the base when the effects end");
-        // Exposure: a lit ground pixel (ambient + sun x sin(elevation), luma) stays near vanilla brightness from about 28 degrees up (0.6 from 16 degrees); the gain is capped at 1.6, so a very low sun is still dimmer, as a sunset should be.
+        // Exposure: a lit ground pixel (ambient + sun x sin(elevation), luma) is weighed together with a sun facing wall (35 / 65), so the gain is capped at 1.25: the ground is dimmer than vanilla at a low sun (the pack look) and walls do not clip.
         SunModel ex = new SunModel();
         for (double deg = 8.0; deg <= 60.0; deg += 4.0) {
             double a = Math.toRadians(90.0 - deg / Math.cos(Math.toRadians(30.0)) * 0.0);
@@ -205,7 +205,7 @@ public final class TestSunModel {
             double lumA = 0.299 * ex.ambient[0] + 0.587 * ex.ambient[1] + 0.114 * ex.ambient[2];
             double lumS = 0.299 * ex.color[0] + 0.587 * ex.color[1] + 0.114 * ex.color[2];
             double lit = lumA + lumS * sin;
-            check(lit > 0.38 && (deg < 16.0 || lit > 0.6) && (deg < 28.0 || lit > 0.9) && lit < 1.25, "lit ground at elevation " + ex.elevation + " is " + lit);
+            check(lit > 0.38 && (deg < 20.0 || lit > 0.5) && (deg < 32.0 || lit > 0.7) && lit < 1.25, "lit ground at elevation " + ex.elevation + " is " + lit);
         }
         // Half resolution layout.
         p.divisor = 2;
@@ -214,8 +214,8 @@ public final class TestSunModel {
         SunModel look = new SunModel();
         look.compute(0.0, Math.PI, 0, 0.0, 0.0);
         double noonLuma = look.color[0] + look.color[1] + look.color[2];
-        check(look.ambient[2] > look.ambient[0] * 1.5 && look.ambient[2] > 0.35 && look.ambient[2] < 0.6, "noon ambient is not blue (" + look.ambient[2] + ")");
-        check(near(look.bounce, SunModel.BOUNCE, 1.0e-9), "noon bounce");
+        check(look.ambient[2] > look.ambient[0] * 1.5 && look.ambient[2] > 0.35 && look.ambient[2] < 0.7, "noon ambient is not blue (" + look.ambient[2] + ")");
+        check(look.bounce >= SunModel.BOUNCE - 1.0e-9 && look.bounce <= SunModel.BOUNCE * SunModel.EXPOSURE_MAX + 1.0e-9, "noon bounce");
         look.compute(Math.toRadians(-90.0 + 10.0 + (30.0 * 0.0)), Math.PI, 0, 0.0, 0.0);
         check(look.color[0] > look.color[2] * 1.5 && look.color[0] + look.color[1] + look.color[2] < noonLuma, "golden hour is not warmer and weaker than noon");
         look.compute(Math.PI, 0.0, 0, 0.0, 0.0);

@@ -77,6 +77,8 @@ public final class SunPass {
     public int heightMinZ;
     public boolean heightValid = true;
     public int heightTop = 384;
+    /** Volume y above which no heightmap column rises (the heightmap is wider than the volume, so its cut is separate from heightTop). */
+    public int heightmapTop = 384;
     public int width;
     public int height;
     /** Leaf texture masks (see {@link LeafMasks}): 32 slots of 8 words; slot 0 the generic leaf. */
@@ -123,7 +125,7 @@ public final class SunPass {
         out.putInt(o + 12, (this.height + div - 1) / div);
         o += 16;
         o = vec4(out, o, this.fogColor[0], this.fogColor[1], this.fogColor[2], CANOPY_LIFT);
-        o = vec4(out, o, div, 1.0F, 0.0F, 0.0F);
+        o = vec4(out, o, div, 1.0F, Math.max(this.heightTop, this.heightmapTop), 0.0F);
         buildLut();
         for (int i = 0; i < 256; i++) {
             out.putInt(o + i * 4, this.lut[i]);

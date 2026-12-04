@@ -81,7 +81,7 @@ public final class PassTiming {
             }
         }
         if (sb.length() > 0) {
-            log.info("PASS-TIMING sun GPU, own time per pass (last second, {} frames):{} total per frame {} ms", frames, sb, fmt(sum / Math.max(1L, frames)));
+            log.info("PASS-TIMING sun GPU, attributed time per pass (overlap with the previous pass counts in the previous one) (last second, {} frames):{} total per frame {} ms", frames, sb, fmt(sum / Math.max(1L, frames)));
         }
     }
 

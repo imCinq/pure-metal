@@ -31,15 +31,15 @@ public final class SunModel {
     public static final double LOOK_HIGH = 40.0;
     /** Sun color, sky ambient color and level facing up, at the golden hour (low) and at noon (high); ambient is blue and scaled by the level. */
     private static final double[] SUN_LOW = {1.00, 0.55, 0.25};
-    private static final double[] SUN_HIGH = {1.00, 0.93, 0.80};
-    private static final double[] AMB_LOW = {0.85, 0.90, 1.35};
-    private static final double[] AMB_HIGH = {0.78, 1.00, 1.35};
-    private static final double AMB_LEVEL_LOW = 0.24;
-    private static final double AMB_LEVEL_HIGH = 0.34;
+    private static final double[] SUN_HIGH = {1.00, 0.86, 0.62};
+    private static final double[] AMB_LOW = {0.86, 0.92, 1.25};
+    private static final double[] AMB_HIGH = {0.80, 0.96, 1.22};
+    private static final double AMB_LEVEL_LOW = 0.28;
+    private static final double AMB_LEVEL_HIGH = 0.42;
     /** Strength of the warm ground bounce (the ground bounces some of the sun back to faces that look down or sideways). */
-    public static final double BOUNCE = 0.11;
-    /** Exposure normalization (until the phase 6 grading): lit open ground keeps about vanilla brightness at any sun height, at most this much gain (1.6: near vanilla from about 28 degrees up; 1.4 would only reach 30). */
-    public static final double EXPOSURE_MAX = 1.6;
+    public static final double BOUNCE = 0.16;
+    /** Exposure normalization (until the phase 6 grading): lit open ground keeps about vanilla brightness at any sun height, at most this much gain (sun facing walls are weighed in, so they do not clip at a low sun). */
+    public static final double EXPOSURE_MAX = 1.25;
     private static final double[] MOON_COLOR = {0.55, 0.68, 1.00};
 
     /** Unit direction TO the light (world axes), elevation clamped to at least {@link #MIN_TRACE_ELEVATION}. */
@@ -139,12 +139,15 @@ public final class SunModel {
         }
     }
 
-    /** Gain that keeps a lit ground pixel (N.L = sin of the elevation) near vanilla brightness: 1 / (ambient level + intensity x sin(elevation)), between 1 and 1.6. */
+    /** Gain that keeps lit surfaces near vanilla brightness: 1 / (0.35 x lit ground + 0.65 x sun facing wall), the ground being level + I sin(e) and the wall SIDE_RATIO x level + 0.6 x BOUNCE + I cos(e), between 1 and {@link #EXPOSURE_MAX}. */
     static double exposure(final double elevationDegrees) {
         double t = lookBlend(elevationDegrees);
         double level = AMB_LEVEL_LOW + (AMB_LEVEL_HIGH - AMB_LEVEL_LOW) * t;
-        double lit = level + sunIntensity(elevationDegrees) * Math.sin(Math.toRadians(Math.max(elevationDegrees, MIN_TRACE_ELEVATION)));
-        return Math.max(1.0, Math.min(EXPOSURE_MAX, 1.0 / lit));
+        double e = Math.toRadians(Math.max(elevationDegrees, MIN_TRACE_ELEVATION));
+        double i = sunIntensity(elevationDegrees);
+        double ground = level + i * Math.sin(e);
+        double wall = SunPass.SIDE_RATIO * level + 0.6 * BOUNCE + i * Math.cos(e);
+        return Math.max(1.0, Math.min(EXPOSURE_MAX, 1.0 / (0.35 * ground + 0.65 * wall)));
     }
 
     /** Computes the light for the given angles (radians), moon phase index, rain and thunder levels. */

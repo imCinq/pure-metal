@@ -359,14 +359,14 @@ typedef struct {
     int sixteen;
     float fogEnd;
     float penumbraScale;
-    int taps, passes, top, div;
+    int taps, passes, top, div, htop;
     float tangent;
 } SunCfg;
 static SunCfg default_cfg(void) {
     SunCfg c; memset(&c, 0, sizeof(c));
     double e = 40.0 * M_PI / 180.0, az = 30.0 * M_PI / 180.0;
     c.light[0] = (float)(cos(e) * sin(az)); c.light[1] = (float)sin(e); c.light[2] = (float)(cos(e) * cos(az));
-    c.color[0] = 1.00f * 0.80f; c.color[1] = 0.93f * 0.80f; c.color[2] = 0.80f * 0.80f;
+    c.color[0] = 1.00f * 0.80f; c.color[1] = 0.86f * 0.80f; c.color[2] = 0.62f * 0.80f;
     c.taps = 16; c.passes = 1; c.top = 0; c.tangent = 0.033f; c.div = 2;
     c.dayness = 1.0f; c.floorV = 0.0f; c.brightness = 0.5f;
     c.flags = 7; c.debug = 0; c.sixteen = 1; c.fogEnd = 1.0e6f;
@@ -456,13 +456,14 @@ static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, P
     for (int i = 0; i < 3; i++) { sp->light[i] = c->light[i]; sp->lightColor[i] = c->color[i]; }
     sp->light[3] = c->dayness; sp->lightColor[3] = c->floorV;
     // The look constants of SunModel (noon) and the shape of the relight.
-    sp->amb[0] = 0.78f * 0.34f; sp->amb[1] = 1.00f * 0.34f; sp->amb[2] = 1.35f * 0.34f; sp->amb[3] = 0.11f * c->dayness;
+    sp->amb[0] = 0.80f * 0.42f; sp->amb[1] = 0.96f * 0.42f; sp->amb[2] = 1.22f * 0.42f; sp->amb[3] = 0.16f * c->dayness;
     sp->shape[0] = 0.85f; sp->shape[1] = 0.60f; sp->shape[2] = 0.15f; sp->shape[3] = 0.5f;
     sp->pen[0] = c->tangent;
     sp->pen[1] = (0.5f * f->H * fabsf(f->vp[5])) / (float)c->div;
     sp->pen[2] = 24.0f / (float)c->div;
     sp->res[0] = (float)c->div;
     sp->res[1] = getenv("PM_SUN_MIP") ? 1.0f : 0.0f;
+    sp->res[2] = (float)c->htop;
     sp->pen[3] = (float)c->taps;
     sp->fog[0] = c->fogEnd * 0.5f; sp->fog[1] = c->fogEnd; sp->fog[2] = c->fogEnd * 0.5f; sp->fog[3] = c->fogEnd;
     sp->cfg[0] = (float)c->flags; sp->cfg[1] = 1.0f; sp->cfg[2] = (float)c->passes; sp->cfg[3] = (float)c->debug;
@@ -754,12 +755,14 @@ static void test_heightmap_top(PMDevice *d, uint64_t *seq) {
     Frame f;
     Cam cam = { { 0.5, 100.5, 0.5 }, 90.0, -75.0, 100.0 };
     make_frame(&f, 480, 320, &cam, 0, 0);
-    int lowShaded = 0, highShaded = 0;
-    for (int k = 0; k < 2; k++) {
+    int lowShaded = 0, highShaded = 0, hillSeen = 0, hillCut = 0;
+    for (int k = 0; k < 4; k++) {
         SunCfg c = default_cfg();
         c.debug = 1; c.flags = 1;
+        if (k >= 2) c.top = 65; // the voxel volume's own highest block is below the far hill
+        if (k == 2) c.htop = 100; // the heightmap's cap is separate and above it
         // Receivers at the floor top y 64 (+ bias 0.015 .. 0.04): the ray reaches y 65.5 (k 0) or y 66.6 (k 1) at the bump (about 150 blocks out).
-        double elevation = atan((k == 0 ? 65.0 - 64.02 : 66.6 - 64.02) / 150.0) * 180.0 / M_PI;
+        double elevation = atan((k == 0 || k >= 2 ? 65.0 - 64.02 : 66.6 - 64.02) / 150.0) * 180.0 / M_PI;
         set_light_elevation(&c, elevation, 90.0);
         int r = 0;
         Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
@@ -771,10 +774,12 @@ static void test_heightmap_top(PMDevice *d, uint64_t *seq) {
             if (hx < -5.0 || hx > 15.0 || hz < -20.0 || hz > 20.0) continue;
             n++; dark += o.rgba[i * 4] < 0.3f;
         }
-        if (k == 0) lowShaded = n > 0 && dark * 10 >= n * 8; else highShaded = n > 0 && dark * 10 >= n * 8;
+        int blocked = n > 0 && dark * 10 >= n * 8;
+        if (k == 0) lowShaded = blocked; else if (k == 1) highShaded = blocked; else if (k == 2) hillSeen = blocked; else hillCut = blocked;
         free_out(&o);
     }
     CHECK(lowShaded && !highShaded, "heightmap top: low ray blocked %d, high ray blocked %d", lowShaded, highShaded);
+    CHECK(hillSeen && !hillCut, "heightmap cap apart from the voxel top: far hill with its own cap blocks %d, with the voxel cap only %d", hillSeen, hillCut);
     printf("  %s heightmap top: a ray under the first free layer is blocked (%d), a ray above it passes (%d)\n", mode_name(d), lowShaded, !highShaded);
     free_frame(&f);
     free_scene(&scene);
@@ -1225,14 +1230,20 @@ static void test_garbage(PMDevice *d, uint64_t *seq, Scene *scene) {
 
 // ---- performance: 2560 x 1440 on a random terrain with trees ---------------------------------------------------------------------------
 
+static double g_base = 64.0;
 static double terrain_h(int wx, int wz) {
-    return 64.0 + 9.0 * sin(wx * 0.045) * cos(wz * 0.06) + 4.0 * sin(0.11 * wx + 0.09 * wz);
+    return g_base + 9.0 * sin(wx * 0.045) * cos(wz * 0.06) + 4.0 * sin(0.11 * wx + 0.09 * wz);
 }
 static void test_perf(PMDevice *d, uint64_t *seq) {
+    // Realistic by default (PM_SUN_SIMPLE=1 gives the old synthetic scene): the ground sits at volume y 128 like the real Overworld, the shape table is exercised (slabs,
+    // stairs, posts), grass-like thin casters cover a share of the ground, the frame is ray cast at the full size (every pixel has its own depth, so silhouettes defeat the
+    // shadow texel fast paths) and the light data varies (open sky, under canopy, torch light, entities without light data).
+    int realistic = getenv("PM_SUN_SIMPLE") == NULL;
+    g_base = realistic ? 128.0 : 64.0;
     memset(g_vox, 0, VOL_BYTES);
     for (int wz = -125; wz < 125; wz++) for (int wx = -125; wx < 125; wx++) {
         int h = (int)terrain_h(wx, wz);
-        for (int y = 40; y <= h; y++) put(wx, y, wz, 1);
+        for (int y = (int)g_base - 24; y <= h; y++) put(wx, y, wz, 1);
     }
     rng_state = 777u;
     int trees = getenv("PM_SUN_TREES") ? atoi(getenv("PM_SUN_TREES")) : 400;
@@ -1243,6 +1254,14 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
         for (int dy = -2; dy <= 3; dy++) for (int dz = -3; dz <= 3; dz++) for (int dx = -3; dx <= 3; dx++) {
             if (dx * dx + dz * dz + dy * dy * 2 > 10) continue;
             if (!get(tx + dx, base + 5 + dy, tz + dz)) put(tx + dx, base + 5 + dy, tz + dz, 2);
+        }
+    }
+    if (realistic) {
+        for (int wz = -125; wz < 125; wz++) for (int wx = -125; wx < 125; wx++) {
+            int r = (int)(rnd() % 100), h = (int)terrain_h(wx, wz);
+            if (get(wx, h + 1, wz)) continue;
+            if (r < 5) put(wx, h + 1, wz, 3 + (int)(rnd() % 60));
+            else if (r < 30) put(wx, h + 1, wz, 62);
         }
     }
     if (getenv("PM_SUN_GRASS")) { // thin plant-like casters (a 1/2 block object, 1 high) on a share of the ground cells: many tiny depth discontinuities as in real grass
@@ -1259,27 +1278,42 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     Cam cam = { { 0.5, terrain_h(0, 0) + 4.0, 0.5 }, 35.0, -12.0, 70.0 };
     Frame small;
     int BIG = getenv("PM_SUN_BIG") != NULL; // 2940x1846, the render size seen on the M5
-    make_frame(&small, BIG ? 1470 : 1280, BIG ? 923 : 720, &cam, 0, 0);
     int W = BIG ? 2940 : 2560, H = BIG ? 1846 : 1440;
     Frame f; memset(&f, 0, sizeof(f));
-    f.W = W; f.H = H; f.cam = cam;
-    f.depth = malloc((size_t)W * H * 4); f.sky = malloc((size_t)W * H); f.blk = calloc((size_t)W * H, 1);
-    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
-        size_t i = (size_t)y * W + x, j = (size_t)(y / 2) * small.W + x / 2;
-        f.depth[i] = small.depth[j]; f.sky[i] = small.sky[j];
+    if (realistic) {
+        memset(&small, 0, sizeof(small));
+        make_frame(&f, W, H, &cam, 0, 0);
+        // varied light data: open sky, shade under canopy (sky 4..14), torch light, entities (no light data) in blocks of pixels
+        for (size_t i = 0; i < (size_t)W * H; i++) {
+            if (f.depth[i] <= 0.0f) continue;
+            uint32_t h = (uint32_t)i * 2654435761u; h ^= h >> 15;
+            int x = (int)(i % (size_t)W), y = (int)(i / (size_t)W);
+            f.sky[i] = (h % 100) < 25 ? (uint8_t)(4 + (h >> 8) % 11) : 15;
+            f.blk[i] = (h >> 16) % 100 < 6 ? (uint8_t)(1 + (h >> 20) % 14) : 0;
+            if (((x / 64) + (y / 96)) % 17 == 0) f.sky[i] = 255;
+        }
+    } else {
+        make_frame(&small, BIG ? 1470 : 1280, BIG ? 923 : 720, &cam, 0, 0);
+        f.W = W; f.H = H; f.cam = cam;
+        f.depth = malloc((size_t)W * H * 4); f.sky = malloc((size_t)W * H); f.blk = calloc((size_t)W * H, 1);
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            size_t i = (size_t)y * W + x, j = (size_t)(y / 2) * small.W + x / 2;
+            f.depth[i] = small.depth[j]; f.sky[i] = small.sky[j];
+        }
+        double vpD[16], invD[16];
+        build_camera_matrices(&f, 0, 0, vpD, invD);
+        for (int i = 0; i < 16; i++) { f.vp[i] = (float)vpD[i]; f.inv[i] = (float)invD[i]; }
     }
-    double vpD[16], invD[16];
-    build_camera_matrices(&f, 0, 0, vpD, invD);
-    for (int i = 0; i < 16; i++) { f.vp[i] = (float)vpD[i]; f.inv[i] = (float)invD[i]; }
     SunCfg c = default_cfg();
     if (getenv("PM_SUN_TAPS")) c.taps = atoi(getenv("PM_SUN_TAPS"));
     if (getenv("PM_SUN_DIV")) c.div = atoi(getenv("PM_SUN_DIV"));
     if (getenv("PM_SUN_PASSES")) c.passes = atoi(getenv("PM_SUN_PASSES"));
-    c.top = getenv("PM_SUN_TOP") ? atoi(getenv("PM_SUN_TOP")) : 97;   // the highest column (77) plus the 20 block margin the Java side adds
+    c.top = getenv("PM_SUN_TOP") ? atoi(getenv("PM_SUN_TOP")) : (int)g_base + 33;   // the highest column (77) plus the 20 block margin the Java side adds
     set_light_elevation(&c, getenv("PM_SUN_ELEV") ? atof(getenv("PM_SUN_ELEV")) : 35.0, 45.0);
     PMVoxDebugParams *vp = calloc(1, sizeof(PMVoxDebugParams));
     PMSunParams *sp = calloc(1, sizeof(PMSunParams));
     fill_params(&f, &c, vp, sp);
+    sp->res[1] = 1.0f; sp->res[2] = (float)c.top; // leaf coverage on and the heightmap cut as the game sends them
     MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
     cd.storageMode = MTLStorageModePrivate; cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
@@ -1291,7 +1325,10 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     _Float16 *ch = pm_buffer_contents(cbuf);
     for (size_t i = 0; i < (size_t)W * H; i++) {
         ch[i * 4] = ch[i * 4 + 1] = ch[i * 4 + 2] = (_Float16)0.5f;
-        ch[i * 4 + 3] = f.depth[i] > 0.0f ? (_Float16)(120.0f / 255.0f) : (_Float16)0.0f;
+        if (f.depth[i] <= 0.0f) { ch[i * 4 + 3] = (_Float16)0.0f; continue; }
+        if (f.sky[i] == 255) { ch[i * 4 + 3] = (_Float16)1.0f; continue; }
+        int blk = f.blk[i], b3 = blk >= 14 ? 7 : (blk * 6 + 6) / 13;
+        ch[i * 4 + 3] = (_Float16)((float)((f.sky[i] << 3) | b3) / 255.0f);
     }
     memcpy(pm_buffer_contents(zbuf), f.depth, (size_t)W * H * 4);
     pm_copy_buffer_to_texture(d, cbuf, 0, W * 8, H, color, 0, 0, 0, 0, W, H);
@@ -1372,7 +1409,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     free(vp); free(sp);
     pm_release(color); pm_release(depth); pm_release(cbuf); pm_release(zbuf);
     free_frame(&small);
-    free(f.depth); free(f.sky); free(f.blk);
+    if (realistic) free_frame(&f); else { free(f.depth); free(f.sky); free(f.blk); }
     free_scene(&scene);
 }
 

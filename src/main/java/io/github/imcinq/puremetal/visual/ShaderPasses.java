@@ -364,6 +364,8 @@ public final class ShaderPasses {
         p.heightValid = true;
         int top = io.github.imcinq.puremetal.visual.voxel.VoxelFeed.topY();
         p.heightTop = top <= 0 ? 384 : Math.min(384, top + 2);
+        int htop = io.github.imcinq.puremetal.visual.voxel.VoxelFeed.heightTopY();
+        p.heightmapTop = htop <= 0 ? 384 : Math.min(384, htop + 2);
         boolean ok = p.fill(sunBlock);
         sunAllocated |= ok;
         if (ok && !loggedSun) {

@@ -1779,7 +1779,7 @@ static void m4_ts_finish(PMDevice *d, uint64_t frame) {
                     uint64_t t0 = entries[base].timestamp;
                     uint64_t t1 = entries[base + 1].timestamp;
                     uint64_t t2 = entries[base + 2].timestamp;
-                    bool spanOk = t0 && t2 && t2 >= t0;
+                    bool spanOk = t2 && ((t0 && t2 >= t0) || (!t0 && t1 && t2 >= t1));
                     bool vOk = t0 && t1 && t1 >= t0;
                     bool fOk = t1 && t2 && t2 >= t1;
                     if (!spanOk && !vOk && !fOk) { dropped++; continue; }
@@ -1788,8 +1788,9 @@ static void m4_ts_finish(PMDevice *d, uint64_t frame) {
                     key->count++;
                     key->vertexNs += vOk ? m4_ticks_ns(d, t1 - t0) : 0;
                     key->fragmentNs += fOk ? m4_ticks_ns(d, t2 - t1) : 0;
-                    if (spanOk) { // exclusive duration, see the Metal 3 path above
-                        uint64_t from = t0 > prevEnd ? t0 : prevEnd;
+                    if (spanOk) { // attributed time, see the Metal 3 path above; a missing start falls back to the vertex end like Metal 3 does
+                        uint64_t st = t0 ? t0 : t1;
+                        uint64_t from = st > prevEnd ? st : prevEnd;
                         key->spanNs += t2 > from ? m4_ticks_ns(d, t2 - from) : 0;
                         if (t2 > prevEnd) prevEnd = t2;
                     }
@@ -2431,8 +2432,8 @@ static void pass_time_resolve(PMDevice *d, PMPassSamples *ps, bool completed) {
                 key->vertexNs += vertex;
                 key->fragmentNs += fragment;
                 // The vertex stage of a pass starts as soon as the GPU can schedule it, often while the previous pass is still running, so end - start would count that
-                // wait as the pass's own time (and read as cumulative over a chain of dependent passes). The span is the exclusive duration: end minus the later of the
-                // pass's start and the previous pass's end in the same command buffer.
+                // wait as the pass's time (and read as cumulative over a chain of dependent passes). The span is the ATTRIBUTED time: end minus the later of the pass's
+                // start and the previous pass's end in the same command buffer. Overlap goes to the earlier pass, so a pass that overlaps its predecessor reads low.
                 if (hi > lo) {
                     uint64_t from = lo > prevEnd ? lo : prevEnd;
                     key->spanNs += hi > from ? hi - from : 0;
@@ -6964,6 +6965,7 @@ static NSString *const SHADERS_LIGHT_SHADER =
 
 static BOOL temporal_depth_ok(MTLPixelFormat f);
 static MTLCompileOptions *shaders_safe_options(void);
+static MTLCompileOptions *shaders_sun_options(void);
 
 static void shaders_skip(PMDevice *d, const char *why) {
     if (d->shSkipLogged) return;
@@ -7735,21 +7737,25 @@ float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::re
         float3 tn = (float3(vv + select(int3(0), int3(1), dd > 0.0)) - inside) * inv;
         tMin = min(min(tn.x, tn.y), tn.z) - 1.0e-3;
     }
-    float hTop = float(s.hMin.w);
-    if (o0.y >= hTop) return float2(1.0, 0.0);
-    float tMax = min(4096.0, (hTop - o0.y) / max(L.y, 1.0e-3));
-    float tBeg; float tEnd;
-    SunHit r = sun_vox_trace(p, s, vol, coarse, o0, L, tMax, tMin, tBeg, tEnd, dist / max(s.pen.y, 1.0e-3));
+    // Two caps: the voxel volume ends at its own highest block, the 512 wide heightmap (hills beyond the volume) at its own, higher one.
+    float hTopV = float(s.hMin.w);
+    float hTopH = max(s.res.z, hTopV);
+    if (o0.y >= hTopH) return float2(1.0, 0.0);
+    float tMaxH = min(4096.0, (hTopH - o0.y) / max(L.y, 1.0e-3));
+    float tMax = o0.y >= hTopV ? 0.0 : min(4096.0, (hTopV - o0.y) / max(L.y, 1.0e-3));
+    float tBeg = 0.0; float tEnd = 0.0;
+    SunHit r; r.hit = false; r.leaf = false; r.t = tMax; r.trans = 1.0;
+    if (tMax > 0.0) r = sun_vox_trace(p, s, vol, coarse, o0, L, tMax, tMin, tBeg, tEnd, dist / max(s.pen.y, 1.0e-3));
     if (r.hit && !r.leaf) return float2(0.0, max(r.t, 0.05));
     if (s.hMin.y != 0) {
         float ts = 2.5 + 0.02 * dist;
         bool crosses = tBeg < tEnd;
         float hT = -1.0;
         if (!crosses) {
-            hT = sun_height(p, s, hmap, o0, L, ts, tMax);
+            hT = sun_height(p, s, hmap, o0, L, ts, tMaxH);
         } else {
-            if (tBeg > ts) hT = sun_height(p, s, hmap, o0, L, ts, min(tBeg, tMax));
-            if (hT < 0.0) hT = sun_height(p, s, hmap, o0, L, max(tEnd, ts), tMax);
+            if (tBeg > ts) hT = sun_height(p, s, hmap, o0, L, ts, min(tBeg, tMaxH));
+            if (hT < 0.0) hT = sun_height(p, s, hmap, o0, L, max(tEnd, ts), tMaxH);
         }
         if (hT >= 0.0) return float2(0.0, max(hT, 0.05));
     }
@@ -7801,13 +7807,6 @@ fragment SunTraceOut pm_sh_sun_trace_fs(SunV in [[stage_in]], texture2d<float, a
     SunTraceOut res; res.a = uint4(0u); res.d = float2(0.0);
     Surf c0 = sun_surf(s, depth, f);
     if (!c0.ok) return res;
-    {
-        // Fully fogged pixels are not relit (the relight returns them untouched), so they are not traced either.
-        float sphD = length(c0.p);
-        float cylD = max(length(c0.p.xz), abs(c0.p.y));
-        float fogF = max(sun_lin_fog(sphD, s.fog.x, s.fog.y), sun_lin_fog(cylD, s.fog.z, s.fog.w)) * s.cfg.y;
-        if (fogF >= 0.999 && uint(s.cfg.w + 0.5) == 0u) return res;
-    }
     uint2 ld = light.read(uint2(f)).xy;
     bool has = ld.x != 255u;
     float3 vb = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + c0.p;
@@ -7826,10 +7825,15 @@ fragment SunTraceOut pm_sh_sun_trace_fs(SunV in [[stage_in]], texture2d<float, a
         float2 sh = sun_shadow(p, s, vol, coarse, hmap, vbS, cl.n, L, c0.w, cl.leaf);
         vis = sh.x;
         blocker = sh.y;
+        if (cl.face == 6u) {
+            // Tufts must not flip as a shadow edge crosses the block centre: the second trace sits half a block toward the sun, the pair gives a three level soft edge.
+            float2 sh2 = sun_shadow(p, s, vol, coarse, hmap, vbS + float3(L.x, 0.0, L.z) * (0.5 / max(length(L.xz), 0.3)), cl.n, L, c0.w, false);
+            vis = 0.5 * (vis + sh2.x);
+            blocker = max(blocker, sh2.y);
+        }
         if ((flags & 2u) != 0u && cl.face != 6u && !cl.leaf && c0.w < 24.0) {
             // Contact shadows are applied after the filter (the relight multiplies them in), so they never double the edge of the filtered voxel shadow.
             occ = sun_contact(s, p, depth, light, vol, c0.p, cl.n, L, vb) * (1.0 - smoothstep(16.0, 24.0, c0.w));
-            blocker = max(blocker, 0.3 * occ);
         }
     }
     res.a = sun_pack(vis, blocker, cl.face, cl.leaf, has, ld.x, occ);
@@ -7972,6 +7976,11 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     if ((un.z & 64u) != 0u && (un.z & 7u) == 6u) {
         int2 tnp = min(h0 + int2(kn & 1, kn >> 1), lim - 1);
         plantFast = abs(c0.w - td.read(uint2(tnp)).y) * 0.5 <= 0.2 + 0.03 * c0.w;
+        if (plantFast) {
+            // A wall pixel beside grass must not inherit the plant's visibility and up normal: cross quads are not axis aligned, solid faces are.
+            float3 rn = abs(sun_normal_raw(s, depth, f, c0));
+            plantFast = max(rn.x, max(rn.y, rn.z)) < 0.92;
+        }
     }
     bool uni = !plantFast && (u0.z & 64u) != 0u && all(u1 == u0) && all(u2 == u0) && all(u3 == u0) && (u0.z & 7u) != 7u;
     if (uni) {
@@ -8084,7 +8093,9 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         float3 amb = mix(float3(1.0), (ambC + bounce) * pow(max(lold, 0.2), -s.fogColor.w), day);
         float3 sunR = sun_term(s, N, v, vis, foliage) / lold;
         float fsh = mix(1.0, sun_face_shade(face), day);
-        float3 rFull = (amb + sunR) / fsh;
+        float3 xs = amb + sunR;
+        xs = select(xs, 1.0 + (xs - 1.0) / (1.0 + (xs - 1.0)), xs > 1.0);
+        float3 rFull = xs / fsh;
         float skyGate = smoothstep(4.0, 9.0, float(ld.x));
         R = mix(float3(1.0), mix(rFull, float3(1.0), wB), skyGate);
     }
@@ -8161,7 +8172,7 @@ static id<MTLRenderPipelineState> ensure_sun_pipeline(PMDevice *d, int which) {
     NSError *error = nil;
     if (!d->shSunLibrary) {
         if (d->shSunLibraryFailed) return nil;
-        id<MTLLibrary> lib = pm_new_library(d, [SHADERS_VOXEL_SHADER stringByAppendingString:SHADERS_SUN_SHADER], shaders_safe_options(), &error);
+        id<MTLLibrary> lib = pm_new_library(d, [SHADERS_VOXEL_SHADER stringByAppendingString:SHADERS_SUN_SHADER], shaders_sun_options(), &error);
         if (!lib) {
             d->shSunLibraryFailed = 1;
             NSLog(@"Pure Metal: the shaders sun shader failed to compile (%@); sun shadows are off", error.localizedDescription);
@@ -8404,6 +8415,14 @@ static MTLCompileOptions *shaders_safe_options(void) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         opts.fastMathEnabled = NO;
 #pragma clang diagnostic pop
+    }
+    return opts;
+}
+
+static MTLCompileOptions *shaders_sun_options(void) {
+    MTLCompileOptions *opts = shaders_safe_options();
+    if (!getenv("PM_SUN_SAFE")) {
+        if (@available(macOS 15.0, *)) opts.mathMode = MTLMathModeFast;
     }
     return opts;
 }
