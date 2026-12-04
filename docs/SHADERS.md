@@ -300,6 +300,31 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   (the stability fade); no AO where the sun pass does not run (Nether, End, underwater view: planned for phase 9). Not verified without the game: the look and strength against real textures, shimmer while moving in grass
   and leaves, the in-game cost, Sodium and Distant Horizons together, MetalFX Temporal on AO edges.
 
+### Phase 5 speed round (no visible change)
+
+- Benchmark (tools/test_shaders_sun.m test_perf, now realistic by default): grass cells drawn as crossed cutout quads and cutout leaves in the CPU ray cast (silhouettes
+  in the depth buffer; the voxels and every shadow trace are unchanged), light data in 40 x 40 pixel patches, PM_SUN_PRESET=medium or high, PM_SUN_CAVE=1. At
+  2940 x 1846 it now matches the in-game split (Medium 3.39 ms: trace 1.02, filter 0.14, AO 0.22, blur 0.05, relight 1.96; High 6.97 ms).
+- Image compare: tools/test_shaders_speed_compare.sh [base revision] builds the test against the base native source and the working tree, renders Medium, High and
+  both caves on Metal 3 and 4 and compares the final color, visibility and AO views (tolerance one RGBA16F step below 1.0, never two 8-bit steps).
+- Kept (interleaved medians, GPU ms per frame, base -> new): relight specialized with function constants (debug view 0, all flags, AO on or off; generic pipeline for
+  debug views and test flags) and the filter's tap count as a constant (unrolled loop, the reciprocal stays the runtime one); DDA tracks the crossed axis instead
+  of normal vectors, contact shadows test the entity flag before rebuilding the surface, the AO downsample rebuilds the nearest position only when it is compared, one
+  plane read per filter tap. Medium 3.39 -> 3.31 (relight 1.96 -> 1.89), High 6.97 -> 6.83 (relight 2.06 -> 1.98, filters -0.015 and -0.02 each, trace -0.02),
+  caves 1.75 -> 1.67 and 4.00 -> 3.87. Output: visibility and AO views bit identical; color within one RGBA16F step in 11 to 42 of 16 million channels (the
+  specialized relight folds constants differently), 3 to 6 channels in the caves cross an 8-bit rounding boundary by that step.
+- Rejected after measuring: shadow texels packed in R32Uint with one gather in the relight (+0.13, unpacking costs more than the reads); the plant wall test made
+  lazy (+0.1) or gated by same-block plant texels (+0.06); AO upsample early-outs (all four 1023: +0.05, beyond the fade: +0.02; divergence); uniform 8 x 8 tile
+  skipping in the filter (filter -0.11 and -0.14 at High but the reduce and dilate passes cost +0.22; Medium a net loss); the AO ring loop kept rolled (+0.05); the
+  trace specialized on the divisor (-0.01 to -0.03, but at Medium fast math fused the pixel position math differently and 1600 channels moved by more than one
+  8-bit step). Not built: AO downsample as its own pass (it is 0.1 / 0.28 of the trace and a pass would redo its reads and classification); plant second rays on
+  idle SIMD lanes (texel class map: 1.096 -> 1.04 trace rounds per group at Medium, at most about 5 % of the trace); half precision, incremental neighbour
+  positions, polynomial acos and baked disc radii (they move values beyond one RGBA16F step or flip classifications); a compute relight (ShaderWrite on the world).
+- Visible trade-offs, measured on the benchmark (for the owner; none applied): no second plant trace -0.29 Medium / -0.51 High; one filter pass on High -0.67; AO
+  upsample without the 12-texel ring on Medium -0.17; contact shadows off -0.08 / -0.18; AO off -0.76 / -1.74; High AO on the quarter grid about -0.8 (the AO
+  passes cost 0.27 there against 1.05). RGBA8 world on Medium: the relight is unchanged (1.88 against 1.89); any gain is in the rest of the frame (game only).
+- Not verified without the game: the in-game timings with the specialized pipelines.
+
 ## Volumetric clouds (P1)
 
 - Rendered in P1 so water, glass, particles and rain draw in front naturally and water reflections see them. Vanilla cloud

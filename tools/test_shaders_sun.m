@@ -12,7 +12,10 @@
 //      leaves are dappled (neither all lit nor all dark); the normals debug view reads (0, 1, 0) on the floor;
 //   8. nothing non-finite is ever written, also from garbage depth, a zero sized frame and absurd parameters;
 //   9. Off and Low: pm_shaders_sun_pass is never called there (Java), the native entry refuses mismatched sizes and wrong textures and encodes nothing;
-//  10. GPU time of the whole sun pass at 2560 x 1440 on a random terrain (printed).
+//  10. GPU time of the whole sun pass at 2560 x 1440 on a random terrain (printed). The terrain is realistic by default: ground at volume y 128, shapes, trees,
+//      grass drawn as crossed cutout quads and cutout leaves in the depth buffer (silhouettes), light data in 40 x 40 pixel patches; PM_SUN_PRESET=medium or high
+//      sets the game's settings and AO, PM_SUN_BIG=1 the 2940 x 1846 render size, PM_SUN_CAVE=1 sky light 0..4. PM_SUN_DUMP / PM_SUN_REF write and compare the
+//      final color, visibility and AO views of one frame (tools/test_shaders_speed_compare.sh: a base revision against the working tree).
 // clang -fobjc-arc -O2 -mmacosx-version-min=14.0 -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface tools/test_shaders_sun.m -o /tmp/pm-shaders-sun
 // MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog /tmp/pm-shaders-sun
 #include "../src/main/native/puremetal.m"
@@ -164,6 +167,37 @@ static int ref_box(int id, const double ro[3], const double inv[3], const double
     *tHit = best;
     return found;
 }
+// Benchmark realism (test_perf only): grass cells (id 26) are drawn as two crossed cutout quads and leaf faces have transparent texels, so the depth buffer has the
+// silhouettes of a real frame (the voxel volume, and so every shadow trace, is unchanged).
+static int g_plantQuads = 0;
+static uint32_t ref_hash3(int a, int b, int c) { uint32_t h = (uint32_t)a * 73856093u ^ (uint32_t)b * 19349663u ^ (uint32_t)c * 83492791u; h ^= h >> 13; h *= 0x5bd1e995u; return h ^ (h >> 15); }
+static int ref_leaf_opaque(const double o[3], const double dd[3], double t, const int v[3]) {
+    double q[3] = { o[0] + dd[0] * t - v[0], o[1] + dd[1] * t - v[1], o[2] + dd[2] * t - v[2] };
+    int a = (int)fmin(fmax(q[0] * 16.0, 0.0), 15.0), b = (int)fmin(fmax(q[1] * 16.0, 0.0), 15.0), c = (int)fmin(fmax(q[2] * 16.0, 0.0), 15.0);
+    return (ref_hash3(v[0] * 16 + a, v[1] * 16 + b, v[2] * 16 + c) & 255u) < 180u;
+}
+static int ref_plant(const double ro[3], const double dd[3], double tLo, double tHi, const int v[3], double *tHit, double n[3]) {
+    double best = 1e30;
+    for (int k = 0; k < 2; k++) {
+        // plane x - z = 0 (k 0) or x + z = 1 (k 1)
+        double den = k == 0 ? dd[0] - dd[2] : dd[0] + dd[2];
+        if (fabs(den) < 1e-9) continue;
+        double tt = k == 0 ? -(ro[0] - ro[2]) / den : (1.0 - ro[0] - ro[2]) / den;
+        if (tt < tLo || tt > tHi || tt >= best) continue;
+        double x = ro[0] + dd[0] * tt, y = ro[1] + dd[1] * tt;
+        if (x < 0.0 || x > 1.0 || y < 0.0 || y > 0.85) continue;
+        int cu = (int)(x * 16.0), cv = (int)(y * 16.0);
+        uint32_t hb = ref_hash3(v[0] * 2 + k, v[2], cu);
+        int bladeTop = 6 + (int)(hb % 8u); // blades of different heights
+        if (cv > bladeTop || (hb >> 8) % 3u == 0u) continue;
+        best = tt;
+        double s = 1.0 / sqrt(2.0);
+        n[0] = s; n[1] = 0.0; n[2] = k == 0 ? -s : s;
+        if (n[0] * dd[0] + n[2] * dd[2] > 0.0) { n[0] = -n[0]; n[2] = -n[2]; }
+    }
+    *tHit = best;
+    return best < 1e29;
+}
 // o in the voxel frame (window minimum at the origin).
 static RefHit ref_trace(const double o[3], const double d[3], double tMax) {
     RefHit r = { 0, 0, tMax, { 0, 1, 0 }, 0 };
@@ -193,7 +227,12 @@ static RefHit ref_trace(const double o[3], const double d[3], double tMax) {
     double nrm[3] = { 0, 1, 0 };
     for (int i = 0; i < 4000; i++) {
         int id = g_vox[tex_index(v[0], v[1], v[2])];
-        if (id) {
+        if (id == 26 && g_plantQuads) { // the benchmark's grass: two crossed cutout quads per cell, as the game draws them (the shadow trace sees the cell as empty)
+            double ro[3] = { o[0] - v[0], o[1] - v[1], o[2] - v[2] }, th, nh[3];
+            if (ref_plant(ro, dd, t, fmin(fmin(tn[0], tn[1]), tn[2]), v, &th, nh)) { r.hit = 1; r.t = th; memcpy(r.n, nh, sizeof(nh)); r.id = id; return r; }
+        } else if (id == 2 && g_plantQuads && !ref_leaf_opaque(o, dd, t, v)) {
+            // cutout leaves: the ray goes on through a transparent texel of the entry face
+        } else if (id) {
             if (id <= 2) { r.hit = 1; r.t = t; memcpy(r.n, nrm, sizeof(nrm)); r.id = id; return r; }
             double ro[3] = { o[0] - v[0], o[1] - v[1], o[2] - v[2] }, th, nh[3];
             if (ref_box(id, ro, inv, dd, t, nrm, &th, nh)) { r.hit = 1; r.t = th; memcpy(r.n, nh, sizeof(nh)); r.id = id; return r; }
@@ -1282,6 +1321,14 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
             if (r < 5) put(wx, h + 1, wz, 3 + (int)(rnd() % 60));
             else if (r < 30) put(wx, h + 1, wz, 62);
         }
+        // Grass (id 26, empty for the shadow trace, drawn as crossed cutout quads by the CPU ray cast) on a share of the free ground cells, cutout leaves
+        // (PM_SUN_GRASS_PCT, default 40; PM_SUN_NO_PLANTS=1 gives the phase 5 bench without plant and leaf silhouettes)
+        g_plantQuads = getenv("PM_SUN_NO_PLANTS") == NULL;
+        int gp = getenv("PM_SUN_GRASS_PCT") ? atoi(getenv("PM_SUN_GRASS_PCT")) : 40;
+        if (g_plantQuads) for (int wz = -125; wz < 125; wz++) for (int wx = -125; wx < 125; wx++) {
+            int h = (int)terrain_h(wx, wz);
+            if ((int)(rnd() % 100) < gp && !get(wx, h + 1, wz)) put(wx, h + 1, wz, 26);
+        }
     }
     if (getenv("PM_SUN_GRASS")) { // thin plant-like casters (a 1/2 block object, 1 high) on a share of the ground cells: many tiny depth discontinuities as in real grass
         int pct = atoi(getenv("PM_SUN_GRASS"));
@@ -1305,8 +1352,10 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
         // varied light data: open sky, shade under canopy (sky 4..14), torch light, entities (no light data) in blocks of pixels
         for (size_t i = 0; i < (size_t)W * H; i++) {
             if (f.depth[i] <= 0.0f) continue;
-            uint32_t h = (uint32_t)i * 2654435761u; h ^= h >> 15;
             int x = (int)(i % (size_t)W), y = (int)(i / (size_t)W);
+            // The light data comes in screen patches of 40 x 40 pixels (as in a real frame, where neighbours share their light); PM_SUN_NOISY_LIGHT=1 gives the
+            // phase 5 bench's per pixel random light
+            uint32_t h = !getenv("PM_SUN_NOISY_LIGHT") ? (uint32_t)((y / 40) * 1009 + x / 40) * 2654435761u : (uint32_t)i * 2654435761u; h ^= h >> 15;
             f.sky[i] = (h % 100) < 25 ? (uint8_t)(4 + (h >> 8) % 11) : 15;
             f.blk[i] = (h >> 16) % 100 < 6 ? (uint8_t)(1 + (h >> 20) % 14) : 0;
             if (((x / 64) + (y / 96)) % 17 == 0) f.sky[i] = 255;
@@ -1325,6 +1374,9 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
         for (int i = 0; i < 16; i++) { f.vp[i] = (float)vpD[i]; f.inv[i] = (float)invD[i]; }
     }
     SunCfg c = default_cfg();
+    const char *preset = getenv("PM_SUN_PRESET"); // medium or high: the game's settings (and AO mode) for that preset
+    if (preset && !strcmp(preset, "medium")) { c.div = 4; c.taps = 12; c.passes = 1; }
+    if (preset && !strcmp(preset, "high")) { c.div = 2; c.taps = 16; c.passes = 2; }
     if (getenv("PM_SUN_TAPS")) c.taps = atoi(getenv("PM_SUN_TAPS"));
     if (getenv("PM_SUN_DIV")) c.div = atoi(getenv("PM_SUN_DIV"));
     if (getenv("PM_SUN_PASSES")) c.passes = atoi(getenv("PM_SUN_PASSES"));
@@ -1334,8 +1386,11 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     PMSunParams *sp = calloc(1, sizeof(PMSunParams));
     fill_params(&f, &c, vp, sp);
     sp->res[1] = 1.0f; sp->res[2] = (float)c.top; // leaf coverage on and the heightmap cut as the game sends them
+    if (preset) sp->res[3] = !strcmp(preset, "high") ? 2.0f : 1.0f;
     if (getenv("PM_SUN_AO")) sp->res[3] = (float)atoi(getenv("PM_SUN_AO")); // phase 5 AO: 1 Medium, 2 High
-    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
+    // PM_SUN_RGBA8=1 measures an 8-bit world target (the light data then goes in through an RGBA8 copy; no image compare)
+    int rgba8 = getenv("PM_SUN_RGBA8") != NULL;
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:rgba8 ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
     cd.storageMode = MTLStorageModePrivate; cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
     dd.storageMode = MTLStorageModePrivate; dd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -1352,19 +1407,23 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
         ch[i * 4 + 3] = (_Float16)((float)((f.sky[i] << 3) | b3) / 255.0f);
     }
     memcpy(pm_buffer_contents(zbuf), f.depth, (size_t)W * H * 4);
-    pm_copy_buffer_to_texture(d, cbuf, 0, W * 8, H, color, 0, 0, 0, 0, W, H);
+    if (rgba8) { // repack the half floats as RGBA8 in place (the buffer is twice as large as needed)
+        uint8_t *b8 = pm_buffer_contents(cbuf);
+        for (size_t i = 0; i < (size_t)W * H * 4; i++) { float v = (float)ch[i]; b8[i] = (uint8_t)((v < 0 ? 0 : (v > 1 ? 1 : v)) * 255.0f + 0.5f); }
+    }
+    pm_copy_buffer_to_texture(d, cbuf, 0, W * (rgba8 ? 4 : 8), H, color, 0, 0, 0, 0, W, H);
     pm_copy_buffer_to_texture(d, zbuf, 0, W * 4, H, depth, 0, 0, 0, 0, W, H);
     submit_and_wait(d, seq);
     // The light pass restores the alpha it consumed, so every sample starts from the original color with the packed light in alpha (restored outside the timed
     // region); otherwise only the first frame would see light data and the rest would take the no-light-data path.
-#define RESTORE_COLOR() do { pm_copy_buffer_to_texture(d, cbuf, 0, W * 8, H, color, 0, 0, 0, 0, W, H); submit_and_wait(d, seq); } while (0)
+#define RESTORE_COLOR() do { pm_copy_buffer_to_texture(d, cbuf, 0, W * (rgba8 ? 4 : 8), H, color, 0, 0, 0, 0, W, H); submit_and_wait(d, seq); } while (0)
     for (int i = 0; i < 3; i++) {
         RESTORE_COLOR();
         assert(pm_shaders_light_pass(d, color, depth, 0) == 1);
         assert(pm_shaders_sun_pass(d, color, depth, scene.vol, scene.crs, scene.hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 1);
         submit_and_wait(d, seq);
     }
-    const int N = 20;
+    const int N = getenv("PM_SUN_N") ? atoi(getenv("PM_SUN_N")) : 20;
     double lightOnly = 0, tms[4] = { 0 };
     const int fl[4] = { 0, 1, 3, 7 };
     for (int pass = 0; pass < 5; pass++) {
@@ -1427,11 +1486,64 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     } else {
         printf("  %s GPU pass counters unavailable\n", mode_name(d));
     }
+    // Image compare (speed work must not change the picture): PM_SUN_DUMP=prefix writes the final world color (RGBA16F) and the visibility and AO debug views of
+    // one frame of this bench; PM_SUN_REF=prefix compares them with the files of another build (tools/test_shaders_speed_compare.sh builds both).
+    if (!rgba8 && (getenv("PM_SUN_DUMP") || getenv("PM_SUN_REF"))) {
+        const int views[3] = { 0, 1, 4 };
+        const char *vname[3] = { "color", "vis", "ao" };
+        void *rb = pm_buffer_create(d, (size_t)W * H * 8);
+        for (int k = 0; k < 3; k++) {
+            if (views[k] == 4 && sp->res[3] < 0.5f) continue;
+            sp->cfg[0] = 7.0f; sp->cfg[3] = (float)views[k];
+            RESTORE_COLOR();
+            assert(pm_shaders_light_pass(d, color, depth, 0) == 1);
+            assert(pm_shaders_sun_pass(d, color, depth, scene.vol, scene.crs, scene.hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 1);
+            pm_copy_texture_to_buffer(d, color, 0, 0, 0, 0, W, H, rb, 0, W * 8);
+            submit_and_wait(d, seq);
+            const uint16_t *px = pm_buffer_contents(rb);
+            char nm[1024];
+            snprintf(nm, sizeof nm, "%s.%s.%s", getenv("PM_SUN_DUMP") ? getenv("PM_SUN_DUMP") : getenv("PM_SUN_REF"), d->m4 ? "m4" : "m3", vname[k]);
+            if (getenv("PM_SUN_DUMP")) {
+                FILE *fo = fopen(nm, "wb");
+                CHECK(fo != NULL, "cannot write %s", nm);
+                if (fo) { fwrite(px, 8, (size_t)W * H, fo); fclose(fo); }
+                continue;
+            }
+            uint16_t *ref = malloc((size_t)W * H * 8);
+            FILE *fi = fopen(nm, "rb");
+            size_t got = fi ? fread(ref, 8, (size_t)W * H, fi) : 0;
+            if (fi) fclose(fi);
+            CHECK(got == (size_t)W * H, "reference %s missing or short", nm);
+            if (got == (size_t)W * H) {
+                double maxAbs = 0.0; size_t diffHalf = 0, diff8 = 0, n8x = 0;
+                for (size_t i = 0; i < (size_t)W * H * 4; i++) {
+                    if ((i & 3) == 3) continue; // alpha is not written by the sun pass
+                    if (px[i] == ref[i]) continue;
+                    diffHalf++;
+                    float a = half_to_float(px[i]), b = half_to_float(ref[i]);
+                    double e = fabs((double)a - (double)b);
+                    if (e > maxAbs) maxAbs = e;
+                    float ca = a < 0 ? 0 : (a > 1 ? 1 : a), cb = b < 0 ? 0 : (b > 1 ? 1 : b);
+                    int qa = (int)lrintf(ca * 255.0f), qb = (int)lrintf(cb * 255.0f);
+                    if (qa != qb) { diff8++; if (abs(qa - qb) > 1) n8x++; }
+                }
+                printf("  %s image compare %-5s: %zu of %zu channels differ, max abs %.6f, %zu differ after 8-bit rounding (%zu by more than one step)\n",
+                       mode_name(d), vname[k], diffHalf, (size_t)W * H * 3, maxAbs, diff8, n8x);
+                // The 8-bit resolve adds a triangular dither of one step, so a difference far below one step (1/255) is invisible; two steps never pass.
+                double tolAbs = getenv("PM_SUN_REF_TOL") ? atof(getenv("PM_SUN_REF_TOL")) : 0.0;
+                CHECK(n8x == 0 && maxAbs <= tolAbs, "image %s differs from the reference: max abs %.6f (tolerance %.6f), %zu channels off by two or more 8-bit steps",
+                      vname[k], maxAbs, tolAbs, n8x);
+            }
+            free(ref);
+        }
+        pm_release(rb);
+    }
     free(vp); free(sp);
     pm_release(color); pm_release(depth); pm_release(cbuf); pm_release(zbuf);
     free_frame(&small);
     if (realistic) free_frame(&f); else { free(f.depth); free(f.sky); free(f.blk); }
     free_scene(&scene);
+    g_plantQuads = 0; // the other tests (and the next device's) ray cast plain voxels
 }
 
 int main(void) {
