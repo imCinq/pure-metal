@@ -22,7 +22,7 @@ public final class SunModel {
     public static final double FADE_LOW = -3.0;
     public static final double FADE_HIGH = 5.0;
     /** Direct light of the sun at noon and at the golden hour, times the color (the framebuffer already holds vanilla's sky light, the relight adds only the difference). */
-    public static final double SUN_INTENSITY_NOON = 0.96;
+    public static final double SUN_INTENSITY_NOON = 0.80;
     public static final double SUN_INTENSITY_LOW = 0.70;
     public static final double MOON_INTENSITY = 0.12;
     public static final double MOON_SHADOW_FLOOR = 0.75;
@@ -31,13 +31,15 @@ public final class SunModel {
     public static final double LOOK_HIGH = 40.0;
     /** Sun color, sky ambient color and level facing up, at the golden hour (low) and at noon (high); ambient is blue and scaled by the level. */
     private static final double[] SUN_LOW = {1.00, 0.55, 0.25};
-    private static final double[] SUN_HIGH = {1.00, 0.95, 0.85};
-    private static final double[] AMB_LOW = {0.50, 0.52, 0.75};
-    private static final double[] AMB_HIGH = {0.62, 0.78, 1.00};
-    private static final double AMB_LEVEL_LOW = 0.16;
-    private static final double AMB_LEVEL_HIGH = 0.26;
+    private static final double[] SUN_HIGH = {1.00, 0.93, 0.80};
+    private static final double[] AMB_LOW = {0.85, 0.90, 1.35};
+    private static final double[] AMB_HIGH = {0.78, 1.00, 1.35};
+    private static final double AMB_LEVEL_LOW = 0.24;
+    private static final double AMB_LEVEL_HIGH = 0.34;
     /** Strength of the warm ground bounce (the ground bounces some of the sun back to faces that look down or sideways). */
-    public static final double BOUNCE = 0.05;
+    public static final double BOUNCE = 0.11;
+    /** Exposure normalization (until the phase 6 grading): lit open ground keeps about vanilla brightness at any sun height, at most this much gain (1.6: near vanilla from about 28 degrees up; 1.4 would only reach 30). */
+    public static final double EXPOSURE_MAX = 1.6;
     private static final double[] MOON_COLOR = {0.55, 0.68, 1.00};
 
     /** Unit direction TO the light (world axes), elevation clamped to at least {@link #MIN_TRACE_ELEVATION}. */
@@ -137,6 +139,14 @@ public final class SunModel {
         }
     }
 
+    /** Gain that keeps a lit ground pixel (N.L = sin of the elevation) near vanilla brightness: 1 / (ambient level + intensity x sin(elevation)), between 1 and 1.6. */
+    static double exposure(final double elevationDegrees) {
+        double t = lookBlend(elevationDegrees);
+        double level = AMB_LEVEL_LOW + (AMB_LEVEL_HIGH - AMB_LEVEL_LOW) * t;
+        double lit = level + sunIntensity(elevationDegrees) * Math.sin(Math.toRadians(Math.max(elevationDegrees, MIN_TRACE_ELEVATION)));
+        return Math.max(1.0, Math.min(EXPOSURE_MAX, 1.0 / lit));
+    }
+
     /** Computes the light for the given angles (radians), moon phase index, rain and thunder levels. */
     public void compute(final double sunAngle, final double moonAngle, final int moonPhase, final double rain, final double thunder) {
         double[] sd = new double[3];
@@ -186,6 +196,12 @@ public final class SunModel {
             this.dayness = fade(se) * weather;
             ambient(se, this.ambient);
             this.bounce = BOUNCE * this.dayness;
+            double k = exposure(se);
+            for (int i = 0; i < 3; i++) {
+                this.color[i] *= k;
+                this.ambient[i] *= k;
+            }
+            this.bounce *= k;
         }
         this.active = Math.max(Math.max(this.color[0], this.color[1]), this.color[2]) > 0.002;
     }

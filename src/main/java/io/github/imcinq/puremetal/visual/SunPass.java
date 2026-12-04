@@ -27,12 +27,12 @@ public final class SunPass {
     /** Effective angular diameter of the sun used for penumbra widths, as a tangent (about 1.9 degrees; the real sun is 0.53, packs inflate it to read as soft). */
     public static final float PENUMBRA_TAN = 0.033F;
     /** How much the contact shadows darken (1 = fully). */
-    public static final float CONTACT_STRENGTH = 0.85F;
+    public static final float CONTACT_STRENGTH = 0.5F;
     /** Visibility floor of a leaf texture alone (the part of the sun a leaf canopy never removes, scatter and gaps in the layers). */
     public static final float LEAF_FLOOR = 0.15F;
     /** Side and down ambient relative to the up ambient (vanilla face shade 0.6..0.8 and 0.5 with a bluer sky above). */
-    public static final float SIDE_RATIO = 0.69F;
-    public static final float DOWN_RATIO = 0.46F;
+    public static final float SIDE_RATIO = 0.85F;
+    public static final float DOWN_RATIO = 0.60F;
     /** The relight lifts the sky ambient under a canopy by (old light luma) to the power of minus this. */
     public static final float CANOPY_LIFT = 0.4F;
     /** Largest penumbra radius in full resolution pixels (about 12 shadow texels at half resolution). */
@@ -123,7 +123,7 @@ public final class SunPass {
         out.putInt(o + 12, (this.height + div - 1) / div);
         o += 16;
         o = vec4(out, o, this.fogColor[0], this.fogColor[1], this.fogColor[2], CANOPY_LIFT);
-        o = vec4(out, o, div, 0.0F, 0.0F, 0.0F);
+        o = vec4(out, o, div, 1.0F, 0.0F, 0.0F);
         buildLut();
         for (int i = 0; i < 256; i++) {
             out.putInt(o + i * 4, this.lut[i]);

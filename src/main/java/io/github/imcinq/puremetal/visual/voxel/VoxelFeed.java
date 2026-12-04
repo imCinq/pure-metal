@@ -174,6 +174,7 @@ public final class VoxelFeed {
         int cz = (int)Math.floor(camera.getZ()) >> 4;
         int vmin = VoxelMath.volumeMinY(level.getMinY(), level.getHeight(), (int)Math.floor(camera.getY()));
         if (vmin != s.volumeMinY) {
+            TOP.set(0);
             s.volumeMinY = vmin;
             s.resetContent();
         }
@@ -763,12 +764,26 @@ public final class VoxelFeed {
         }
     }
 
+    /** Top of the highest non-empty section seen since the window's vertical origin last changed, in volume units (a multiple of 16; 0 when nothing yet). */
+    private static final java.util.concurrent.atomic.AtomicInteger TOP = new java.util.concurrent.atomic.AtomicInteger();
+
+    private static void noteTop(final int section) {
+        TOP.accumulateAndGet((section + 1) * 16, Math::max);
+    }
+
+    /** Volume y above which no block has been seen (shadow rays starting above it are lit and rays stop there); 0 when unknown. */
+    public static int topY() {
+        return TOP.get();
+    }
+
     /** Classifies the job's containers into its output array (worker thread). */
     private static void build(final Job j, final VoxelShapes shapes) {
         byte[] out = j.out;
         if (j.full) {
             for (int s = 0; s < VoxelMath.SECTIONS; s++) {
-                classify(j.containers[s], shapes, out, s * VoxelMath.SECTION_BYTES);
+                if (classify(j.containers[s], shapes, out, s * VoxelMath.SECTION_BYTES)) {
+                    noteTop(s);
+                }
                 // Column coarse layout (2 x 2 x 48, x fastest, then z, then y): section s owns the 8 bytes of y cells 2s and 2s + 1.
                 VoxelMath.coarseOfSection(out, s * VoxelMath.SECTION_BYTES, out, VoxelMath.COLUMN_BYTES + s * VoxelMath.SECTION_COARSE_BYTES);
             }
@@ -779,22 +794,26 @@ public final class VoxelFeed {
             if ((j.sectionMask & (1 << s)) == 0) {
                 continue;
             }
-            classify(j.containers[s], shapes, out, offset);
+            if (classify(j.containers[s], shapes, out, offset)) {
+                noteTop(s);
+            }
             VoxelMath.coarseOfSection(out, offset, out, offset + VoxelMath.SECTION_BYTES);
             offset += SECTION_OUT;
         }
     }
 
     /** One section into 4096 shape ids (y * 256 + z * 16 + x); a null container is all air. */
-    static void classify(final @Nullable PalettedContainer<BlockState> container, final VoxelShapes shapes, final byte[] out, final int offset) {
+    static boolean classify(final @Nullable PalettedContainer<BlockState> container, final VoxelShapes shapes, final byte[] out, final int offset) {
         if (container == null) {
             Arrays.fill(out, offset, offset + VoxelMath.SECTION_BYTES, (byte)0);
-            return;
+            return false;
         }
         if (container.bitsPerEntry() == 0) {
-            Arrays.fill(out, offset, offset + VoxelMath.SECTION_BYTES, (byte)shapes.idOf(container.get(0, 0, 0)));
-            return;
+            byte id = (byte)shapes.idOf(container.get(0, 0, 0));
+            Arrays.fill(out, offset, offset + VoxelMath.SECTION_BYTES, id);
+            return id != 0;
         }
+        boolean any = false;
         BlockState last = null;
         byte lastId = 0;
         int i = offset;
@@ -806,9 +825,11 @@ public final class VoxelFeed {
                         last = s;
                         lastId = (byte)shapes.idOf(s);
                     }
+                    any |= lastId != 0;
                     out[i++] = lastId;
                 }
             }
         }
+        return any;
     }
 }

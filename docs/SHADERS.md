@@ -192,24 +192,36 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
 - Penumbra and filter: radius from the blocker distance (world units) x tangent 0.033 x pixels per unit / distance, clamped to 0.5..12 half resolution pixels (24 full
   pixels at any resolution divisor), a golden angle disc of 12 (Medium) or 16 (High) taps rotated per pixel by interleaved gradient noise and weighted by plane
   distance, face and sky light. Medium runs one pass at quarter resolution, High two passes at half resolution.
-- Relight (no lightmap evaluation; a ratio on the framebuffer): sky ambient up (0.62, 0.78, 1.0) x 0.26 at noon (0.50, 0.52, 0.75) x 0.16 at golden hour, side 0.69 and
-  down 0.46 of it, warm bounce (1, 0.9, 0.7) x 0.05, sun (1.0, 0.95, 0.85) x 0.96 at noon to (1.0, 0.55, 0.25) x 0.70 low (blended over 4..40 degrees of elevation).
-  R = (ambient + bounce + sun x vis x max(N.L, 0)) / (the same with vis 1) in the shadow, and against the old light for a lit pixel: the old light luma and the
-  block light dominance come from a 256 entry CPU table (SunPass.buildLut, vanilla's lightmap order from the live inputs: ambient or night vision, sky, block, boss
-  tint, darkness, per channel clamp, gamma mix; indexed by the pixel's sky and block level), so the Brightness option only enters the old luma and the relight is independent of it. The vanilla face shade is fully undone
-  under open sky (weighted by sky exposure and 1 - block dominance); there is no shoulder. Under a canopy the sky ambient is lifted by (old luma)^-0.4. Foliage and
-  plants use wrap (n.l + 0.5) / 1.5 and a yellow green backlit scatter. Sky light 0 returns the input untouched (sealed rooms get no sun, tested); the fog part of the
+- Relight (no lightmap evaluation; a ratio on the framebuffer), phase 4c look: sky ambient up (0.78, 1.0, 1.35) x 0.34 at noon, (0.85, 0.90, 1.35) x 0.24 at golden
+  hour (luminance neutral blue tint, the strong blue comes with the phase 6 grading), side 0.85 and down 0.60 of it, warm bounce (1, 0.9, 0.7) x 0.11, sun (1.0, 0.93,
+  0.80) x 0.80 at noon to (1.0, 0.55, 0.25) x 0.70 low (blend over 4..40 degrees). Exposure gain k = clamp(1 / (ambient + sun x sin(elevation)), 1, 1.6) multiplies
+  sun, ambient and bounce so lit open ground stays near vanilla brightness from about 28 degrees up (0.6 at 16; a sunset is dimmer by design); the lit:shadow ratio is
+  about 2.5 to 3. R = (ambient + bounce + sun x vis x max(N.L, 0)) / old light for a lit pixel, with the old light luma and the block light dominance from the CPU table
+  (SunPass.buildLut: vanilla's lightmap order from the live inputs: ambient or night vision, sky, block, boss tint, darkness, per channel clamp, gamma mix; indexed by the
+  pixel's sky and block level), so the Brightness option only enters the old luma and the relight is independent of it. The vanilla face shade is fully undone under open
+  sky; no shoulder. Under a canopy the sky ambient is lifted by (old luma)^-0.4. Foliage and plants: ambient x 1.25, wrap (n.l + 0.5) / 1.5, a yellow green backlit
+  scatter and at least 15 % of the wrap term when shadowed (translucency). Sky light 0 returns the input untouched (sealed rooms get no sun, tested); the fog part of the
   color is kept (tested to 0.0002).
+- Plants (cross models, face 6) take one visibility per block, traced from the block's base centre: all their pixels agree (no per pixel smudges or shimmer), they are
+  excluded from the contact march as receiver and as caster (only entities cast contact shadows). Contact shadows: 0.5 block long, strength 0.5, stored per texel and
+  multiplied in by the relight AFTER the filter (never in the filtered visibility, which doubled the edge). A relight pixel whose nearest shadow texel is a plant on the same
+  depth uses that texel directly.
+- Leaf stability: leaf coverage is a texture texel close up and the average of an aligned 2x2 or 4x4 block of texels when the footprint of a shadow texel plus the
+  penumbra at the leaf plane spans several texels, accumulated as a transmittance over all leaf planes (visibility = floor + (1 - floor) x transmittance), so distant
+  canopies give a stable soft dapple instead of texel noise that shimmers with the camera. Temporal accumulation was not added (see the report): plants and contact, the
+  other shimmer sources, are removed first.
 - No per pixel binary path switches: the relight takes a fast path only when the shadow texels agree AND lie on the pixel's receiver plane (all four identical: the nearest
   texel is checked; same face and sky with different visibility: all four are checked, bilinear visibility); other pixels blend 4 texels with plane, face and sky weights.
   When no texel is on the pixel's plane (a thin silhouette between quarter resolution texels) the nearest visibility is kept and the face comes from the full resolution
   normal; there is never a retrace.
-- Cost (item 6), measured on this Mac (Apple M-series, Metal 3 and 4 agree within noise) at 2940 x 1846, dense synthetic terrain with 400 trees, real packed light in
-  every sample, GPU time per pass: Medium (quarter resolution, 12 taps, one filter pass) trace 0.69 ms, filter 0.19 ms, relight 1.81 ms, about 2.7 ms in total; High (half
-  resolution, 16 taps, two filter passes) trace 1.92 ms, filters 0.91 + 0.98 ms, relight 1.87 ms, about 5.7 ms. The light pass (about 0.5 ms) is separate. Medium is about
-  0.7 ms over the 2 ms target. Phase 4 measured 7.3 ms at 2560 x 1440 in the same kind of scene.
+- Cost (item 6), measured on this Mac at 2940 x 1846, dense synthetic terrain with 400 trees, real packed light in every sample, GPU time per pass, ground top 97:
+  Medium (quarter resolution, 12 taps, one filter pass, leaf coverage on) trace 0.92 ms, filter 0.19 ms, relight 1.75 ms, about 2.9 ms. In game Medium measured about 6 ms
+  (the first PASS-TIMING lines read as cumulative offsets; the real own times were about trace 2.3, filter 0.2, relight 2.1 ms in Medium): the trace costs 3.5 to 4 times
+  the synthetic scene in real worlds, the relight 1.2 to 1.9 times. Cuts made: shadow rays start no higher than the real top of the world seen by the voxel feed
+  (VoxelFeed.topY, was 384: -30 % in the synthetic scene), fully fogged pixels are not traced, plant pixels skip the 4 texel blend, leaf transmittance never needs a second
+  trace. Not reproducible offline: grass density, tall forests and low sun did not move the synthetic numbers; the next -PpassTiming launch (now with true own times) shows the split.
 - GPU timing: -Dpuremetal.passTiming (Gradle -PpassTiming) now logs one PASS-TIMING line per second in gameplay with the GPU time of "sun trace", "sun filter" and
-  "sun relight" (the sun passes have size-less key names and a reserved tail of the 96 slot table, so resizes cannot push them into "(more passes)"; MetalCommandEncoder drains the native keys once per second when no benchmark runs; before only the benchmark path drained them).
+  "sun relight", each as the pass's OWN GPU duration (the exclusive time: end minus the later of its start and the previous pass's end in the command buffer; the plain end-minus-start read as cumulative because vertex work starts while the previous pass still runs) plus frames per second and the total per frame (the sun passes have size-less key names and a reserved tail of the 96 slot table, so resizes cannot push them into "(more passes)"; MetalCommandEncoder drains the native keys once per second when no benchmark runs; before only the benchmark path drained them).
 - Leaf masks: 16 x 16 per texture from textures/block/<leaf>.png alpha (above 26 of 255 is opaque), sampled at cell centers, built at first use and rebuilt by a ResourceManagerReloadListener registered on the client's ReloadableResourceManager (every reload: F3+T, pack changes; published
   atomically, no polling; animated strips use the first square frame); vanilla leaves have voxel ids 64..74, any other leaf block keeps id 2 and a generic pattern. The mask lookup uses the plane crossing point, not the voxel center.
 - Debug views: -Dpuremetal.shadersDebug=shadow, normals, relight.

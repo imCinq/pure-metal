@@ -366,7 +366,7 @@ static SunCfg default_cfg(void) {
     SunCfg c; memset(&c, 0, sizeof(c));
     double e = 40.0 * M_PI / 180.0, az = 30.0 * M_PI / 180.0;
     c.light[0] = (float)(cos(e) * sin(az)); c.light[1] = (float)sin(e); c.light[2] = (float)(cos(e) * cos(az));
-    c.color[0] = 1.00f * 0.96f; c.color[1] = 0.95f * 0.96f; c.color[2] = 0.85f * 0.96f;
+    c.color[0] = 1.00f * 0.80f; c.color[1] = 0.93f * 0.80f; c.color[2] = 0.80f * 0.80f;
     c.taps = 16; c.passes = 1; c.top = 0; c.tangent = 0.033f; c.div = 2;
     c.dayness = 1.0f; c.floorV = 0.0f; c.brightness = 0.5f;
     c.flags = 7; c.debug = 0; c.sixteen = 1; c.fogEnd = 1.0e6f;
@@ -456,12 +456,13 @@ static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, P
     for (int i = 0; i < 3; i++) { sp->light[i] = c->light[i]; sp->lightColor[i] = c->color[i]; }
     sp->light[3] = c->dayness; sp->lightColor[3] = c->floorV;
     // The look constants of SunModel (noon) and the shape of the relight.
-    sp->amb[0] = 0.62f * 0.26f; sp->amb[1] = 0.78f * 0.26f; sp->amb[2] = 1.00f * 0.26f; sp->amb[3] = 0.05f * c->dayness;
-    sp->shape[0] = 0.69f; sp->shape[1] = 0.46f; sp->shape[2] = 0.15f; sp->shape[3] = 0.85f;
+    sp->amb[0] = 0.78f * 0.34f; sp->amb[1] = 1.00f * 0.34f; sp->amb[2] = 1.35f * 0.34f; sp->amb[3] = 0.11f * c->dayness;
+    sp->shape[0] = 0.85f; sp->shape[1] = 0.60f; sp->shape[2] = 0.15f; sp->shape[3] = 0.5f;
     sp->pen[0] = c->tangent;
     sp->pen[1] = (0.5f * f->H * fabsf(f->vp[5])) / (float)c->div;
     sp->pen[2] = 24.0f / (float)c->div;
     sp->res[0] = (float)c->div;
+    sp->res[1] = getenv("PM_SUN_MIP") ? 1.0f : 0.0f;
     sp->pen[3] = (float)c->taps;
     sp->fog[0] = c->fogEnd * 0.5f; sp->fog[1] = c->fogEnd; sp->fog[2] = c->fogEnd * 0.5f; sp->fog[3] = c->fogEnd;
     sp->cfg[0] = (float)c->flags; sp->cfg[1] = 1.0f; sp->cfg[2] = (float)c->passes; sp->cfg[3] = (float)c->debug;
@@ -883,15 +884,15 @@ static void test_relight(PMDevice *d, uint64_t *seq, Scene *scene) {
         if (variant == 0) {
             CHECK(nLit > 100 && nSh > 100, "classes too small %ld %ld", nLit, nSh);
             for (int k = 0; k < 3; k++) { sumLit[k] /= nLit; sumSh[k] /= nSh; shade0[k] = sumSh[k]; }
-            printf("  %s relight, open sky: sunlit floor (%.3f %.3f %.3f) is about the input 0.5 and warmer than the blue shadow (%.3f %.3f %.3f), lit : shadow about 3.5 to 6\n",
+            printf("  %s relight, open sky: sunlit floor (%.3f %.3f %.3f) is about the input 0.5 and warmer than the blue shadow (%.3f %.3f %.3f), lit : shadow about 2.5 to 3\n",
                    mode_name(d), sumLit[0], sumLit[1], sumLit[2], sumSh[0], sumSh[1], sumSh[2]);
             double lumL = 0.299 * sumLit[0] + 0.587 * sumLit[1] + 0.114 * sumLit[2], lumS = 0.299 * sumSh[0] + 0.587 * sumSh[1] + 0.114 * sumSh[2];
             CHECK(lumL > 0.3 && lumL < 0.65 && sumLit[0] / sumLit[2] > sumSh[0] / sumSh[2] + 0.15, "sunlit floor is not near the input and warmer than the shadow: %.3f %.3f %.3f", sumLit[0], sumLit[1], sumLit[2]);
-            CHECK(lumL / lumS > 3.0 && lumL / lumS < 6.5 && sumSh[2] > sumSh[0] * 1.2, "shadow is not blue and 3 to 6 times darker: %.3f %.3f %.3f (ratio %.2f)", sumSh[0], sumSh[1], sumSh[2], lumL / lumS);
+            CHECK(lumL / lumS > 2.0 && lumL / lumS < 3.6 && sumSh[2] > sumSh[0] * 1.2, "shadow is not blue and 2 to 3.6 times darker: %.3f %.3f %.3f (ratio %.2f)", sumSh[0], sumSh[1], sumSh[2], lumL / lumS);
         } else if (variant == 1) {
             for (int k = 0; k < 3; k++) sumSh[k] /= nSh;
             printf("  %s relight, torch (block 8) inside the shadow: (%.3f %.3f %.3f) against (%.3f %.3f %.3f) without it, warm\n", mode_name(d), sumSh[0], sumSh[1], sumSh[2], shade0[0], shade0[1], shade0[2]);
-            CHECK(nSh > 100 && sumSh[0] / sumSh[2] > shade0[0] / shade0[2] + 0.1 && sumSh[0] > 1.5 * shade0[0], "torch light is not kept (warmer, brighter) under shadow: %.3f %.3f %.3f", sumSh[0], sumSh[1], sumSh[2]);
+            CHECK(nSh > 100 && sumSh[0] / sumSh[2] > shade0[0] / shade0[2] + 0.1 && sumSh[0] > 1.25 * shade0[0], "torch light is not kept (warmer, brighter) under shadow: %.3f %.3f %.3f", sumSh[0], sumSh[1], sumSh[2]);
         } else if (variant == 2) {
             printf("  %s relight, sky light 0 west of x -2: %ld pixels, %ld changed (must be 0); the open half is relit\n", mode_name(d), sealed, changed);
             CHECK(sealed > 3000 && changed == 0, "sky light 0 changed %ld of %ld pixels", changed, sealed);
@@ -1121,6 +1122,42 @@ static void test_leaf_behind_solid(PMDevice *d, uint64_t *seq) {
     free_out(&o); free_frame(&f); free_scene(&scene);
 }
 
+// Medium (quarter resolution, 12 taps, one filter pass) and High (half resolution, 16 taps, two passes) must have the same tone: the mean relight factor of the lit,
+// penumbra and shadowed pixels agrees (the filter only moves edges, it must not lift or darken a class).
+static void test_tone_presets(PMDevice *d, uint64_t *seq, Scene *scene) {
+    build_stage();
+    free_scene(scene);
+    *scene = upload_scene(d, seq);
+    Frame f; Cam cam = stage_cam();
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    double meanR[2][3] = {{0}}; long cnt[2][3] = {{0}};
+    for (int preset = 0; preset < 2; preset++) {
+        SunCfg c = default_cfg();
+        set_light_elevation(&c, 40.0, 30.0);
+        c.div = preset == 0 ? 4 : 2; c.taps = preset == 0 ? 12 : 16; c.passes = preset == 0 ? 1 : 2;
+        int r = 0;
+        c.debug = 1;
+        Out ov = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        c.debug = 3;
+        Out oR = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        for (int i = 0; i < f.W * f.H; i++) {
+            if (f.depth[i] <= 0.0f) continue;
+            float v = ov.rgba[i * 4];
+            int cls = v > 0.95f ? 0 : (v < 0.05f ? 2 : 1);
+            if (cls == 1) continue; // edges differ by design; the tone of the settled classes must not
+            meanR[preset][cls] += oR.rgba[i * 4 + 1] * 2.0; cnt[preset][cls]++;
+        }
+        free_out(&ov); free_out(&oR);
+    }
+    for (int cls = 0; cls < 3; cls += 2) {
+        double a = meanR[0][cls] / (double)(cnt[0][cls] ? cnt[0][cls] : 1), b = meanR[1][cls] / (double)(cnt[1][cls] ? cnt[1][cls] : 1);
+        printf("  %s tone, %s pixels: relight factor Medium %.3f, High %.3f (%ld, %ld pixels)\n", mode_name(d), cls == 0 ? "lit" : "shadowed", a, b, cnt[0][cls], cnt[1][cls]);
+        CHECK(cnt[0][cls] > 500 && cnt[1][cls] > 500, "tone classes too small");
+        CHECK(fabs(a - b) < 0.04, "Medium and High differ in tone for %s pixels: %.3f against %.3f", cls == 0 ? "lit" : "shadowed", a, b);
+    }
+    free_frame(&f);
+}
+
 static void test_garbage(PMDevice *d, uint64_t *seq, Scene *scene) {
     Frame f; Cam cam = stage_cam();
     make_frame(&f, 160, 96, &cam, 0, 0);
@@ -1198,13 +1235,22 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
         for (int y = 40; y <= h; y++) put(wx, y, wz, 1);
     }
     rng_state = 777u;
-    for (int t = 0; t < 400; t++) {
+    int trees = getenv("PM_SUN_TREES") ? atoi(getenv("PM_SUN_TREES")) : 400;
+    for (int t = 0; t < trees; t++) {
         int tx = (int)(rndf() * 220.0) - 110, tz = (int)(rndf() * 220.0) - 110;
         int base = (int)terrain_h(tx, tz) + 1;
         for (int y = 0; y < 6; y++) put(tx, base + y, tz, 1);
         for (int dy = -2; dy <= 3; dy++) for (int dz = -3; dz <= 3; dz++) for (int dx = -3; dx <= 3; dx++) {
             if (dx * dx + dz * dz + dy * dy * 2 > 10) continue;
             if (!get(tx + dx, base + 5 + dy, tz + dz)) put(tx + dx, base + 5 + dy, tz + dz, 2);
+        }
+    }
+    if (getenv("PM_SUN_GRASS")) { // thin plant-like casters (a 1/2 block object, 1 high) on a share of the ground cells: many tiny depth discontinuities as in real grass
+        int pct = atoi(getenv("PM_SUN_GRASS"));
+        for (int wz = -125; wz < 125; wz++) for (int wx = -125; wx < 125; wx++) {
+            if ((int)(rnd() % 100) >= pct) continue;
+            int h = (int)terrain_h(wx, wz);
+            if (!get(wx, h + 1, wz)) put(wx, h + 1, wz, 62);
         }
     }
     finish_scene();
@@ -1229,8 +1275,8 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     if (getenv("PM_SUN_TAPS")) c.taps = atoi(getenv("PM_SUN_TAPS"));
     if (getenv("PM_SUN_DIV")) c.div = atoi(getenv("PM_SUN_DIV"));
     if (getenv("PM_SUN_PASSES")) c.passes = atoi(getenv("PM_SUN_PASSES"));
-    c.top = 97;   // the highest column (77) plus the 20 block margin the Java side adds
-    set_light_elevation(&c, 35.0, 45.0);
+    c.top = getenv("PM_SUN_TOP") ? atoi(getenv("PM_SUN_TOP")) : 97;   // the highest column (77) plus the 20 block margin the Java side adds
+    set_light_elevation(&c, getenv("PM_SUN_ELEV") ? atof(getenv("PM_SUN_ELEV")) : 35.0, 45.0);
     PMVoxDebugParams *vp = calloc(1, sizeof(PMVoxDebugParams));
     PMSunParams *sp = calloc(1, sizeof(PMSunParams));
     fill_params(&f, &c, vp, sp);
@@ -1303,11 +1349,22 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
         pm_take_pass_timing(d, buf, 1 << 16);
         printf("  %s GPU time per pass (all flags):\n", mode_name(d));
         char *save = NULL;
+        double sumSpan = 0.0, filterSpan = 0.0, relightSpan = 0.0;
         for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
             char name[96]; unsigned long long cnt, vns, fns, sns;
-            if (sscanf(line, "%95[^\t]\t%llu\t%llu\t%llu\t%llu", name, &cnt, &vns, &fns, &sns) == 5 && cnt > 0 && strstr(name, "Pure Metal"))
+            if (sscanf(line, "%95[^\t]\t%llu\t%llu\t%llu\t%llu", name, &cnt, &vns, &fns, &sns) == 5 && cnt > 0 && strstr(name, "Pure Metal")) {
                 printf("    %-34s x%-3llu fragment %.3f ms  span %.3f ms\n", name, cnt, (double)fns / 1e6 / cnt, (double)sns / 1e6 / cnt);
+                if (strstr(name, "sun filter")) filterSpan = (double)sns / 1e6 / cnt;
+                if (strstr(name, "sun relight")) relightSpan = (double)sns / 1e6 / cnt;
+                if (strstr(name, "sun ") || strstr(name, "light")) sumSpan += (double)sns / 1e6 / (double)N;
+            }
         }
+        // The reported span of a pass is its own (exclusive) duration, not the time since an earlier start: the spans of one frame add up to no more than the frame's
+        // wall time, and the cheap filter pass and the expensive relight pass report clearly different times.
+        double wallFrame = tms[3];
+        printf("  %s pass spans of one frame sum to %.2f ms against %.2f ms wall (sun passes with the light pass); filter %.3f, relight %.3f\n", mode_name(d), sumSpan, wallFrame, filterSpan, relightSpan);
+        CHECK(sumSpan <= wallFrame * 1.15 + 0.3, "pass spans look cumulative: %.2f ms of spans in a %.2f ms frame", sumSpan, wallFrame);
+        CHECK(filterSpan > 0.0 && relightSpan > 1.5 * filterSpan, "pass spans do not tell a cheap pass (%.3f) from an expensive one (%.3f)", filterSpan, relightSpan);
         free(buf);
     } else {
         printf("  %s GPU pass counters unavailable\n", mode_name(d));
@@ -1348,6 +1405,7 @@ int main(void) {
             test_thin(d, &seq);
             test_leaf_behind_solid(d, &seq);
             test_leaf_texture(d, &seq);
+            test_tone_presets(d, &seq, &scene);
             if (!getenv("PM_SKIP_GARBAGE")) test_garbage(d, &seq, &scene);
             free_scene(&scene);
             test_perf(d, &seq);

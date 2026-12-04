@@ -66,6 +66,7 @@ public final class PassTiming {
     public static void logLive(final Logger log, final String text) {
         StringBuilder sb = new StringBuilder();
         double sum = 0.0;
+        long frames = 0;
         for (String line : text.split("\n")) {
             String[] f = line.split("\t");
             if (f.length != 5 || !f[0].startsWith("Pure Metal sun")) continue;
@@ -73,13 +74,14 @@ public final class PassTiming {
                 long count = Long.parseLong(f[1]);
                 double ms = Long.parseLong(f[4]) / 1e6 / Math.max(1L, count);
                 sum += ms * count;
+                frames = Math.max(frames, count);
                 sb.append(" [").append(f[0].substring("Pure Metal ".length())).append(": ").append(fmt(ms)).append(" ms x").append(count).append("]");
             } catch (NumberFormatException ignored) {
                 // a damaged line is skipped
             }
         }
         if (sb.length() > 0) {
-            log.info("PASS-TIMING sun GPU per pass (last second):{} total {} ms", sb, fmt(sum));
+            log.info("PASS-TIMING sun GPU, own time per pass (last second, {} frames):{} total per frame {} ms", frames, sb, fmt(sum / Math.max(1L, frames)));
         }
     }
 
