@@ -77,6 +77,14 @@ public final class MetalShaders {
         return ((long)d.getWidth(0) << 32) | (d.getHeight(0) & 0xFFFFFFFFL);
     }
 
+    /** Releases the half resolution sun targets (reallocated on demand). */
+    public static void releaseSun() {
+        MetalDevice device = MetalDevice.current;
+        if (device != null) {
+            MetalNative.shadersSunRelease(device.handle());
+        }
+    }
+
     /** Releases the private light texture (it is reallocated on demand). */
     public static void releaseLight() {
         MetalDevice device = MetalDevice.current;

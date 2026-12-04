@@ -56,7 +56,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass;
 
     private MetalNative() {
     }
@@ -221,6 +221,7 @@ public final class MetalNative {
         H_temporalInfo = fn("pm_temporal_info", false, I, L, L, I);
         H_shadersLightPass = fn("pm_shaders_light_pass", false, I, L, L, L, I);
         H_shadersLightRelease = fn("pm_shaders_light_release", false, null, L);
+        H_shadersSunRelease = fn("pm_shaders_sun_release", false, null, L);
         H_temporalPrepareSpec = fn("pm_temporal_prepare_spec", false, I, L, L, L, L, L, L, I);
         H_shadersResolvePrepare = fn("pm_shaders_resolve_prepare", false, I, L);
         H_shadersResolve = fn("pm_shaders_resolve", false, I, L, L, L, L, I, F, I);
@@ -974,6 +975,14 @@ public final class MetalNative {
     ) {
         try {
             return (int) H_shadersSunPass.invokeExact(device, colorView, depthView, volume, coarse, height, voxParams, voxBytes, sunParams, sunBytes);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    static void shadersSunRelease(final long device) {
+        try {
+            H_shadersSunRelease.invokeExact(device);
         } catch (Throwable t) {
             throw rethrow(t);
         }

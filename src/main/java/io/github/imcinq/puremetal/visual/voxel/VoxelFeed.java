@@ -601,9 +601,11 @@ public final class VoxelFeed {
                 byte[] b = this.heightScratch;
                 for (int z = 0; z < 16; z++) {
                     for (int x = 0; x < 16; x++) {
-                        int h = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) - this.volumeMinY;
-                        int v = Math.max(0, Math.min(65535, h));
-                        any |= v != 0;
+                        // getHeight is the highest OCCUPIED block (first available - 1). Stored: the first free layer + 1, so 0 stays the unknown sentinel and an
+                        // empty loaded column reads 1; the shader subtracts 1 and gets the top face of the highest block.
+                        int h = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) + 2 - this.volumeMinY;
+                        int v = Math.max(1, Math.min(65535, h));
+                        any = true;
                         int o = (z * 16 + x) * 2;
                         b[o] = (byte)v;
                         b[o + 1] = (byte)(v >> 8);

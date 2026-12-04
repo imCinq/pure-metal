@@ -64,6 +64,30 @@ public final class TestSunModel {
             minElevation = Math.min(minElevation, m.elevation);
         }
         check(moonSteps > 600 && sunSteps > 600, "the day is not shared by the sun and the moon (" + sunSteps + " sun, " + moonSteps + " moon)");
+        // No pops: the light (color, shadow floor, dayness) changes smoothly over the day, also at the dusk and dawn switch between sun and moon, and a
+        // direction flip only happens while both lights are 0.
+        for (double rainLevel = 0.0; rainLevel <= 1.0; rainLevel += 0.5) {
+            SunModel prev = new SunModel();
+            SunModel cur = new SunModel();
+            prev.compute(0.0, Math.PI, 2, rainLevel, rainLevel);
+            int flips = 0;
+            for (int i = 1; i <= 24000; i++) {
+                double a = i / 24000.0 * Math.PI * 2.0;
+                cur.compute(a, a + Math.PI, 2, rainLevel, rainLevel);
+                double step = Math.max(Math.max(Math.abs(cur.color[0] - prev.color[0]), Math.abs(cur.color[1] - prev.color[1])), Math.abs(cur.color[2] - prev.color[2]));
+                check(step < 0.01, "light pops by " + step + " at step " + i + " rain " + rainLevel);
+                check(Math.abs(cur.dayness - prev.dayness) < 0.01, "dayness pops at step " + i);
+                if (cur.moon != prev.moon) {
+                    flips++;
+                    check(Math.max(prev.color[0], Math.max(prev.color[1], prev.color[2])) < 0.002 && Math.max(cur.color[0], Math.max(cur.color[1], cur.color[2])) < 0.002,
+                        "the sun/moon switch happens while a light is on at step " + i + " rain " + rainLevel);
+                }
+                prev.moon = cur.moon;
+                System.arraycopy(cur.color, 0, prev.color, 0, 3);
+                prev.dayness = cur.dayness;
+            }
+            check(flips == 2, "expected two switches a day, got " + flips);
+        }
         // Noon: the sun stands at 90 - tilt degrees (the path is tilted about the east-west axis).
         m.compute(0.0, Math.PI, 0, 0.0, 0.0);
         check(!m.moon, "noon is the moon");
@@ -120,7 +144,7 @@ public final class TestSunModel {
             check(near(d[2], Math.cos(a) * Math.sin(Math.toRadians(tilt)), 1.0e-12), "tilted z");
         }
         // Parameter block layout (offsets are shared with PMSunParams in puremetal.m).
-        check(SunPass.PARAM_BYTES == 304, "PARAM_BYTES " + SunPass.PARAM_BYTES);
+        check(SunPass.PARAM_BYTES == 320, "PARAM_BYTES " + SunPass.PARAM_BYTES);
         SunPass p = new SunPass();
         for (int i = 0; i < 16; i++) {
             p.viewProjection[i] = 1.0F + i;
@@ -136,6 +160,7 @@ public final class TestSunModel {
         p.fog[0] = 1.0F; p.fog[1] = 2.0F; p.fog[2] = 3.0F; p.fog[3] = 4.0F;
         p.fogAlpha = 0.95F; p.flags = SunPass.FLAG_TRACE | SunPass.FLAG_RELIGHT; p.debugMode = SunPass.DEBUG_NORMALS;
         p.heightMinX = -256; p.heightMinZ = 300; p.heightValid = true;
+        p.fogColor[0] = 0.6F; p.fogColor[1] = 0.7F; p.fogColor[2] = 0.8F;
         p.width = 2559; p.height = 1439;
         ByteBuffer b = ByteBuffer.allocate(SunPass.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
         check(p.fill(b), "fill refused valid input");
@@ -150,6 +175,7 @@ public final class TestSunModel {
         check(b.getFloat(240) == 1.0F && b.getFloat(252) == 4.0F, "fog");
         check(b.getFloat(256) == 5.0F && b.getFloat(260) == 0.95F && b.getFloat(264) == SunPass.CONTACT_STRENGTH && b.getFloat(268) == 2.0F, "cfg");
         check(b.getInt(272) == -256 && b.getInt(276) == 1 && b.getInt(280) == 300, "height window");
+        check(b.getFloat(304) == 0.6F && b.getFloat(308) == 0.7F && b.getFloat(312) == 0.8F, "fog color");
         check(b.getInt(288) == 2559 && b.getInt(292) == 1439 && b.getInt(296) == 1280 && b.getInt(300) == 720, "dims");
         // Garbage in: nothing is written, non-finite lighting scalars are zeroed.
         SunPass bad = new SunPass();

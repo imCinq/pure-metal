@@ -11,7 +11,7 @@ import java.nio.ByteBuffer;
  */
 public final class SunPass {
     /** Bytes of the native parameter block. */
-    public static final int PARAM_BYTES = 64 + 64 + 16 * 9 + 16 + 16;
+    public static final int PARAM_BYTES = 64 + 64 + 16 * 9 + 16 + 16 + 16;
 
     /** Switches in {@link #flags}. */
     public static final int FLAG_TRACE = 1;
@@ -51,6 +51,8 @@ public final class SunPass {
     public float pixelsPerUnit;
     /** Vanilla fog: environmental start and end, render distance start and end (blocks), and the fog color alpha. */
     public final float[] fog = new float[4];
+    /** Vanilla fog color (rgb): the relight corrects the surface part of the world color only and keeps the fog part. */
+    public final float[] fogColor = new float[3];
     public float fogAlpha = 1.0F;
     public int flags = FLAG_TRACE | FLAG_CONTACT | FLAG_RELIGHT;
     public int debugMode;
@@ -97,6 +99,8 @@ public final class SunPass {
         out.putInt(o + 4, this.height);
         out.putInt(o + 8, (this.width + 1) / 2);
         out.putInt(o + 12, (this.height + 1) / 2);
+        o += 16;
+        vec4(out, o, this.fogColor[0], this.fogColor[1], this.fogColor[2], 0.0F);
         return true;
     }
 

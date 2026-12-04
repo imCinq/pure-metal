@@ -101,15 +101,16 @@ static void fill_heightmap(void) {
         if (inVolume) {
             h = 0;
             for (int y = VY - 1; y >= 0; y--) if (get(wx, y, wz) != 0) { h = y + 1; break; }
-        } else if (wx >= 160 && wx < 200 && wz >= -40 && wz < 40) {
+        } else if (wx >= g_win[0] + 288 && wx < g_win[0] + 328 && wz >= g_win[2] + 88 && wz < g_win[2] + 168) {
             h = 90; // the far hill (only the heightmap knows it)
         }
-        g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)h;
+        // Stored like VoxelFeed: first free layer + 1, so 0 stays the unknown sentinel and an empty column reads 1.
+        g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)(h + 1);
     }
 }
 static void build_flat_floor(void) {
     memset(g_vox, 0, VOL_BYTES);
-    for (int wz = -120; wz < 120; wz++) for (int wx = -120; wx < 120; wx++) for (int y = 56; y <= 63; y++) put(wx, y, wz, 1);
+    for (int wz = g_win[2] + 8; wz < g_win[2] + 248; wz++) for (int wx = g_win[0] + 8; wx < g_win[0] + 248; wx++) for (int y = 56; y <= 63; y++) put(wx, y, wz, 1);
 }
 static void build_stage(void) {
     build_flat_floor();
@@ -242,8 +243,8 @@ static int ref_shadow(const double P[3], const double N[3], const double L[3], d
             int wx = (int)floor(q[0] + g_win[0]), wz = (int)floor(q[2] + g_win[2]);
             int ix = wx - (g_win[0] - 128), iz = wz - (g_win[2] - 128);
             if (ix < 0 || ix >= 512 || iz < 0 || iz >= 512) return 0;
-            double h = g_height[(wz & 511) * 512 + (wx & 511)];
-            if (h > 0 && q[1] < h - 0.35) return 1;
+            double h = (double)g_height[(wz & 511) * 512 + (wx & 511)] - 1.0;
+            if (h >= 0 && q[1] < h - 0.35) return 1;
         }
     }
     return 0;
@@ -420,6 +421,7 @@ static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, P
     sp->lm4[3] = 0.5f * f->H * fabsf(f->vp[5]);
     sp->fog[0] = c->fogEnd * 0.5f; sp->fog[1] = c->fogEnd; sp->fog[2] = c->fogEnd * 0.5f; sp->fog[3] = c->fogEnd;
     sp->cfg[0] = (float)c->flags; sp->cfg[1] = 1.0f; sp->cfg[2] = 0.85f; sp->cfg[3] = (float)c->debug;
+    sp->fogColor[0] = sp->fogColor[1] = sp->fogColor[2] = 0.5f;
     sp->hMin[0] = g_win[0] - 128; sp->hMin[1] = 1; sp->hMin[2] = g_win[2] - 128;
     sp->dims[0] = f->W; sp->dims[1] = f->H; sp->dims[2] = (f->W + 1) / 2; sp->dims[3] = (f->H + 1) / 2;
 }
@@ -656,13 +658,15 @@ static void test_unknown(PMDevice *d, uint64_t *seq) {
     free_scene(&scene);
 }
 
-static void test_heightmap(PMDevice *d, uint64_t *seq) {
+static void test_heightmap_at(PMDevice *d, uint64_t *seq, int winX, const char *what) {
+    g_win[0] = winX;
     build_flat_floor();
     finish_scene();
     fill_heightmap();
     Scene scene = upload_scene(d, seq);
+    double ox = (double)winX + 128.0; // world x of the old origin: every coordinate below is relative to it
     Frame f;
-    Cam cam = { { 25.5, 140.5, 0.5 }, 90.0, -80.0, 100.0 };
+    Cam cam = { { ox + 25.5, 140.5, 0.5 }, 90.0, -80.0, 100.0 };
     make_frame(&f, 480, 320, &cam, 0, 0);
     SunCfg c = default_cfg();
     c.debug = 1;
@@ -674,13 +678,57 @@ static void test_heightmap(PMDevice *d, uint64_t *seq) {
     long nS = 0, okS = 0, nL = 0, okL = 0;
     for (int i = 0; i < f.W * f.H; i++) {
         if (!is_floor(&f, i)) continue;
-        double hx = f.hit[i * 3] + g_win[0], hz = f.hit[i * 3 + 2] + g_win[2];
+        double hx = f.hit[i * 3] + g_win[0] - ox, hz = f.hit[i * 3 + 2] + g_win[2];
         if (hx > 60.0 && hx < 120.0 && hz > -30.0 && hz < 30.0) { nS++; okS += o.rgba[i * 4] < 0.15f; }
         if (hx > 30.0 && hx < 120.0 && (hz < -70.0 || hz > 70.0)) { nL++; okL += o.rgba[i * 4] > 0.95f; }
     }
-    printf("  %s heightmap beyond the volume: %ld/%ld pixels under the far hill's shadow are dark, %ld/%ld far from it are lit\n", mode_name(d), okS, nS, okL, nL);
-    CHECK(nS > 200 && okS * 100 >= nS * 98 && nL > 200 && okL * 100 >= nL * 98, "heightmap shadow wrong");
+    printf("  %s heightmap beyond the volume (%s): %ld/%ld pixels under the far hill's shadow are dark, %ld/%ld far from it are lit\n", mode_name(d), what, okS, nS, okL, nL);
+    CHECK(nS > 200 && okS * 100 >= nS * 98 && nL > 200 && okL * 100 >= nL * 98, "heightmap shadow wrong (%s)", what);
     free_out(&o);
+    free_frame(&f);
+    free_scene(&scene);
+    g_win[0] = -128;
+}
+static void test_heightmap(PMDevice *d, uint64_t *seq) {
+    test_heightmap_at(d, seq, -128, "near the origin");
+    test_heightmap_at(d, seq, 29999872, "at X 29,999,872");
+}
+
+// Heightmap top: the stored value is the first free layer + 1. A distant 2 block high bump (blocks at y 64 and 65, so the first free layer is 66) must shade a ray
+// that passes at y 65.5 and must not shade one that passes at y 66.6; a tiny sun elevation makes the ray nearly level.
+static void test_heightmap_top(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    finish_scene();
+    fill_heightmap();
+    for (int wz = g_win[2] - 128; wz < g_win[2] - 128 + 512; wz++) for (int wx = g_win[0] + 276; wx < g_win[0] + 296; wx++)
+        g_height[(wz & 511) * 512 + (wx & 511)] = 67; // first free layer 66 (stored + 1)
+    for (int wz = g_win[2] + 88; wz < g_win[2] + 168; wz++) for (int wx = g_win[0] + 288; wx < g_win[0] + 328; wx++) g_height[(wz & 511) * 512 + (wx & 511)] = 65; // no far hill here
+    Scene scene = upload_scene(d, seq);
+    Frame f;
+    Cam cam = { { 0.5, 100.5, 0.5 }, 90.0, -75.0, 100.0 };
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    int lowShaded = 0, highShaded = 0;
+    for (int k = 0; k < 2; k++) {
+        SunCfg c = default_cfg();
+        c.debug = 1; c.flags = 1;
+        // Receivers at the floor top y 64 (+ bias 0.015 .. 0.04): the ray reaches y 65.5 (k 0) or y 66.6 (k 1) at the bump (about 150 blocks out).
+        double elevation = atan((k == 0 ? 65.0 - 64.02 : 66.6 - 64.02) / 150.0) * 180.0 / M_PI;
+        set_light_elevation(&c, elevation, 90.0);
+        int r = 0;
+        Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+        CHECK(r == 1, "sun pass result %d", r);
+        long n = 0, dark = 0;
+        for (int i = 0; i < f.W * f.H; i++) {
+            if (!is_floor(&f, i)) continue;
+            double hx = f.hit[i * 3] + g_win[0], hz = f.hit[i * 3 + 2] + g_win[2];
+            if (hx < -5.0 || hx > 15.0 || hz < -20.0 || hz > 20.0) continue;
+            n++; dark += o.rgba[i * 4] < 0.3f;
+        }
+        if (k == 0) lowShaded = n > 0 && dark * 10 >= n * 8; else highShaded = n > 0 && dark * 10 >= n * 8;
+        free_out(&o);
+    }
+    CHECK(lowShaded && !highShaded, "heightmap top: low ray blocked %d, high ray blocked %d", lowShaded, highShaded);
+    printf("  %s heightmap top: a ray under the first free layer is blocked (%d), a ray above it passes (%d)\n", mode_name(d), lowShaded, !highShaded);
     free_frame(&f);
     free_scene(&scene);
 }
@@ -853,6 +901,62 @@ static void test_relight(PMDevice *d, uint64_t *seq, Scene *scene) {
     free_frame(&f);
 }
 
+
+// The relight corrects the surface part of the framebuffer only: with the world color 0.5 everywhere and the fog color 0.5, out - 0.5 must scale with (1 - fog).
+static void test_fog(PMDevice *d, uint64_t *seq, Scene *scene) {
+    Frame f; Cam cam = stage_cam();
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    SunCfg c0 = default_cfg(), c1 = default_cfg();
+    set_light_elevation(&c0, 35.0, 90.0); set_light_elevation(&c1, 35.0, 90.0);
+    c1.fogEnd = 70.0f;
+    int r = 0;
+    Out a = run_sun(d, seq, scene, &f, &c0, NULL, &r, NULL);
+    Out b = run_sun(d, seq, scene, &f, &c1, NULL, &r, NULL);
+    double o[3] = { cam.pos[0] - g_win[0], cam.pos[1] - g_win[1], cam.pos[2] - g_win[2] };
+    long n = 0, ok = 0; double worst = 0;
+    for (int i = 0; i < f.W * f.H; i++) {
+        if (!is_floor(&f, i)) continue;
+        double dx = f.hit[i * 3] - o[0], dy = f.hit[i * 3 + 1] - o[1], dz = f.hit[i * 3 + 2] - o[2];
+        double dist = sqrt(dx * dx + dy * dy + dz * dz), fogF = fmin(fmax((dist - 35.0) / 35.0, 0.0), 1.0);
+        if (fogF < 0.1 || fogF > 0.9) continue;
+        double da = a.rgba[i * 4] - 0.5, db = b.rgba[i * 4] - 0.5;
+        if (fabs(da) < 0.03) continue;
+        n++;
+        double err = fabs(db - (1.0 - fogF) * da);
+        worst = fmax(worst, err);
+        ok += err < 0.02;
+    }
+    printf("  %s fog: %ld relit floor pixels in the fog band, %ld keep the fog part untouched (worst error %.4f)\n", mode_name(d), n, ok, worst);
+    CHECK(n > 300 && ok * 100 >= n * 98, "the fog contribution was changed by the relight");
+    free_out(&a); free_out(&b);
+    free_frame(&f);
+}
+
+// A thin sunlit pillar in front of a shaded floor: its pixels never inherit the shadow of the floor behind them.
+static void test_thin(PMDevice *d, uint64_t *seq) {
+    build_stage();
+    for (int y = 64; y <= 80; y++) put(-6, y, 0, 1);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    Frame f; Cam cam = stage_cam();
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    SunCfg c = default_cfg();
+    c.debug = 1; c.flags = 1;
+    set_light_elevation(&c, 35.0, 20.0); // from the camera side: the pillar's +z face is lit
+    int r = 0;
+    Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+    long n = 0, bad = 0;
+    for (int i = 0; i < f.W * f.H; i++) {
+        if (f.depth[i] <= 0.0f) continue;
+        double hx = f.hit[i * 3] + g_win[0], hy = f.hit[i * 3 + 1], hz = f.hit[i * 3 + 2] + g_win[2];
+        if (hy > 66.0 && hx > -6.01 && hx < -4.99 && fabs(hz - 1.0) < 0.01 && f.nrm[i * 3 + 2] > 0.5) { n++; bad += o.rgba[i * 4] < 0.9f; }
+    }
+    printf("  %s thin pillar: %ld pixels on its sunlit face, %ld darkened\n", mode_name(d), n, bad);
+    CHECK(n > 100 && bad == 0, "the pillar inherits a shadow (%ld of %ld)", bad, n);
+    free_out(&o); free_frame(&f); free_scene(&scene);
+}
+
 static void test_garbage(PMDevice *d, uint64_t *seq, Scene *scene) {
     Frame f; Cam cam = stage_cam();
     make_frame(&f, 160, 96, &cam, 0, 0);
@@ -978,7 +1082,11 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     pm_copy_buffer_to_texture(d, cbuf, 0, W * 8, H, color, 0, 0, 0, 0, W, H);
     pm_copy_buffer_to_texture(d, zbuf, 0, W * 4, H, depth, 0, 0, 0, 0, W, H);
     submit_and_wait(d, seq);
+    // The light pass restores the alpha it consumed, so every sample starts from the original color with the packed light in alpha (restored outside the timed
+    // region); otherwise only the first frame would see light data and the rest would take the no-light-data path.
+#define RESTORE_COLOR() do { pm_copy_buffer_to_texture(d, cbuf, 0, W * 8, H, color, 0, 0, 0, 0, W, H); submit_and_wait(d, seq); } while (0)
     for (int i = 0; i < 3; i++) {
+        RESTORE_COLOR();
         assert(pm_shaders_light_pass(d, color, depth, 0) == 1);
         assert(pm_shaders_sun_pass(d, color, depth, scene.vol, scene.crs, scene.hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 1);
         submit_and_wait(d, seq);
@@ -988,13 +1096,16 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     const int fl[4] = { 0, 1, 3, 7 };
     for (int pass = 0; pass < 5; pass++) {
         if (pass > 0) { sp->cfg[0] = (float)fl[pass - 1]; }
-        double t0 = CACurrentMediaTime();
+        double total = 0;
         for (int i = 0; i < N; i++) {
+            RESTORE_COLOR();
+            double t0 = CACurrentMediaTime();
             assert(pm_shaders_light_pass(d, color, depth, 0) == 1);
             if (pass > 0) assert(pm_shaders_sun_pass(d, color, depth, scene.vol, scene.crs, scene.hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 1);
             submit_and_wait(d, seq);
+            total += CACurrentMediaTime() - t0;
         }
-        double ms = (CACurrentMediaTime() - t0) * 1000.0 / N;
+        double ms = total * 1000.0 / N;
         if (pass == 0) lightOnly = ms; else tms[pass - 1] = ms;
     }
     printf("  %s 2560x1440 random terrain with 400 trees, wall time per frame including submit and wait: light pass alone %.2f ms; sun pass added: no trace/contact/relight flags %.2f, trace %.2f, trace+contact %.2f, all %.2f ms\n",
@@ -1004,6 +1115,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
         sp->cfg[0] = 7.0f;
                 char *buf = calloc(1, 1 << 16);
         for (int i = 0; i < 3; i++) {
+            RESTORE_COLOR();
             assert(pm_shaders_light_pass(d, color, depth, 0) == 1);
             assert(pm_shaders_sun_pass(d, color, depth, scene.vol, scene.crs, scene.hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 1);
             submit_and_wait(d, seq);
@@ -1011,6 +1123,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
         pm_pass_timing_reset(d);
         pm_take_pass_timing(d, buf, 1 << 16);
         for (int i = 0; i < N; i++) {
+            RESTORE_COLOR();
             assert(pm_shaders_light_pass(d, color, depth, 0) == 1);
             assert(pm_shaders_sun_pass(d, color, depth, scene.vol, scene.crs, scene.hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp)) == 1);
             submit_and_wait(d, seq);
@@ -1037,6 +1150,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
         build_table();
         g_vox = calloc(VOL_BYTES, 1);
@@ -1047,17 +1161,21 @@ int main(void) {
             if (!d) { printf("SKIP %s (Metal unavailable)\n", m4 ? "Metal 4" : "Metal 3"); continue; }
             if (m4 && !d->m4) { printf("SKIP Metal 4 (%s)\n", d->m4Reason); pm_device_destroy(d); continue; }
             uint64_t seq = 0;
+            if (getenv("PM_SUN_PERF_ONLY")) { test_perf(d, &seq); pm_device_destroy(d); continue; }
             build_stage();
             Scene scene = upload_scene(d, &seq);
             test_shadow_vs_reference(d, &seq, &scene);
             test_acne(d, &seq);
             test_unknown(d, &seq);
             test_heightmap(d, &seq);
+            test_heightmap_top(d, &seq);
             build_stage();
             free_scene(&scene);
             scene = upload_scene(d, &seq);
             test_jitter(d, &seq, &scene);
             test_relight(d, &seq, &scene);
+            test_fog(d, &seq, &scene);
+            test_thin(d, &seq);
             test_garbage(d, &seq, &scene);
             free_scene(&scene);
             test_perf(d, &seq);

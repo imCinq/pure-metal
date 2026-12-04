@@ -16,6 +16,11 @@ package io.github.imcinq.puremetal.visual;
  * rain and thunder dim the sun.
  */
 public final class SunModel {
+    /**
+     * Default tilt of the sun path. 0 until phase 6 draws the sun disc itself: the vanilla sprite stays on the untilted path, so a tilt would make shadows disagree
+     * with the visible sun (up to 30 degrees at noon). The design value is 30 (test it with -Dpuremetal.sunTilt=30); phase 6 raises this default.
+     */
+    public static final double DEFAULT_TILT_DEGREES = 0.0;
     public static final double TILT_DEGREES = readTilt();
     public static final double MIN_TRACE_ELEVATION = 2.0;
     public static final double FADE_LOW = -3.0;
@@ -55,7 +60,7 @@ public final class SunModel {
                 // fall through to the default
             }
         }
-        return 30.0;
+        return DEFAULT_TILT_DEGREES;
     }
 
     public static double smoothstep(final double a, final double b, final double x) {
@@ -119,7 +124,12 @@ public final class SunModel {
         double weather = weather(rain, thunder);
         double sunStrength = SUN_INTENSITY * fade(se) * sunExtinction(se) * weather;
         double moonStrength = MOON_INTENSITY * moonPhaseBrightness(moonPhase) * fade(me);
-        this.moon = moonStrength > sunStrength;
+        // No pop at dusk and dawn: the sun's light is exactly 0 at elevation -3 (fade) and the moon is held at 0 until then and ramps in over the next 5 degrees
+        // below (weather cannot move the switch, it is decided by the sun's elevation alone), so the trace direction and the shadow floor change only while both
+        // lights are 0.
+        double moonGate = 1.0 - smoothstep(FADE_LOW - 5.0, FADE_LOW, se);
+        moonStrength *= moonGate;
+        this.moon = se <= FADE_LOW && moonStrength > 0.0;
         double[] chosen = this.moon ? md : sd;
         this.elevation = this.moon ? me : se;
         double clamped = Math.max(this.elevation, MIN_TRACE_ELEVATION);

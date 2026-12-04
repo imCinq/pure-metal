@@ -301,6 +301,11 @@ public final class ShaderPasses {
         p.fog[2] = camera.fogData.renderDistanceStart;
         p.fog[3] = camera.fogData.renderDistanceEnd;
         p.fogAlpha = camera.fogData.color == null ? 1.0F : camera.fogData.color.w();
+        if (camera.fogData.color != null) {
+            p.fogColor[0] = camera.fogData.color.x();
+            p.fogColor[1] = camera.fogData.color.y();
+            p.fogColor[2] = camera.fogData.color.z();
+        }
         p.flags = SunPass.FLAG_TRACE | SunPass.FLAG_CONTACT | SunPass.FLAG_RELIGHT;
         p.debugMode = SUN_DEBUG;
         sunFrameReady = true;
@@ -338,6 +343,7 @@ public final class ShaderPasses {
         p.heightMinZ = VoxelDebugData.WINDOW[2] - 128;
         p.heightValid = true;
         boolean ok = p.fill(sunBlock);
+        sunAllocated |= ok;
         if (ok && !loggedSun) {
             loggedSun = true;
             LOGGER.info("Pure Metal: shaders sun pass active ({}x{}, {})", width, height, SUN_LIGHT.moon ? "moon" : "sun");
@@ -415,12 +421,24 @@ public final class ShaderPasses {
         LOGGER.warn("Pure Metal: shaders light packing is off until the preset changes: {}", why);
     }
 
+    private static boolean sunAllocated;
+
+    /** Frees the half resolution sun targets (shadows turned off while Shaders stays on, for example Medium to Low). One native call, then nothing per frame. */
+    public static void releaseSun() {
+        if (!sunAllocated) {
+            return;
+        }
+        sunAllocated = false;
+        MetalShaders.releaseSun();
+    }
+
     /** Frees the light texture on the native side (the HDR world target went away: Shaders off, no level). */
     public static void releaseLight() {
         if (!lightAllocated) {
             return; // Off: nothing was ever allocated, no native call per frame
         }
         lightAllocated = false;
+        sunAllocated = false;
         MetalShaders.releaseLight();
     }
 

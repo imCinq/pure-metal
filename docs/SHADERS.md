@@ -207,24 +207,36 @@ tools/TestSunModel.java (a full day, tilt, fades, moon, weather, parameter layou
   0.6 with a yellow green tint.
 - No light data (entities, block entities, hand later): the shadow from the trace and the neutral relight, with the sky exposure estimated from the
   heightmap column (open when the pixel is within 0.25 blocks of the stored height, unknown outside the heightmap means unchanged).
+- Review fixes (second round): (1) the upsample never falls back to samples of another surface: when every tap is rejected, the nearest tap on the pixel's own
+  plane (within 1.5 tolerances, normal agreeing) is used, otherwise that pixel is traced at full resolution (about 1.2 ms in the dense benchmark scene). (2) The
+  sun/moon switch happens only while both lights are exactly 0: the moon is gated by the sun's elevation (0 above -3 degrees, full 5 degrees lower), weather cannot
+  move the switch, so no direction or shadow floor pop at dusk and dawn. (3) The heightmap stores the first free layer + 1 (VoxelFeed: getHeight is the highest
+  occupied block, so +1 for the top face; the extra +1 keeps 0 as the unknown sentinel and an empty loaded column reads 1); the shader subtracts 1. (4) The heightmap
+  lookups floor the window-local coordinate first and add the integer window origin afterwards (tested at X 29,999,872). (5) The relight corrects the surface part
+  of the framebuffer only (surface = color - fog color x fog factor; the fog color is in the parameter block, 320 bytes): the fog contribution is untouched, tested.
+  (6) A heightmap hit before the volume reports its real distance (blur radius follows it). (7) WorldHdr.prepareFrame releases the sun targets when Shaders stays on
+  but shadows turn off (Medium to Low), with the deferred native release.
 - Soft shoulder: values above 0.92 compress with 0.08 (1 - exp(-over / 0.08)) in the relight pass itself (never darker than the input); the resolve stays
   a clamp.
-- Constants (SunModel): tilt 30 degrees (-Dpuremetal.sunTilt), minimum trace elevation 2, fade -3..+5 degrees, sun intensity 1.05 (sunlit top face about 1.1
+- Constants (SunModel): tilt 0 degrees by default (design value 30, test it with -Dpuremetal.sunTilt=30; see the tilt note below), minimum trace elevation 2, fade -3..+5 degrees, sun intensity 1.05 (sunlit top face about 1.1
   with the fill, about 4 to 5x the sky fill), moon 0.12 x phase brightness (0.25..1), moon shadow floor 0.75, cool moon color (0.55, 0.68, 1.0), sun color
   from (1.0, 0.52, 0.24) near the horizon to (1.0, 0.94, 0.82) above 35 degrees, extinction 0.45..1 over 0..25 degrees, weather (1 - 0.85 rain)(1 - 0.4 thunder).
-- Known mismatch: the vanilla sun sprite stays on the untilted path until the analytic sky of phase 6, so the disc and the shadows disagree by up to 30
-  degrees at noon (nothing at sunrise and sunset). -Dpuremetal.sunTilt=0 removes the tilt.
+- Tilt: the vanilla sun sprite stays on the untilted path until the analytic sky of phase 6 draws the disc itself, so a tilted shadow path would disagree with
+  the visible sun by up to 30 degrees at noon. The default tilt is therefore 0 for now. Phase 6 must raise SunModel.DEFAULT_TILT_DEGREES to 30 when it draws the
+  sun from SunModel (same direction as the shadows).
 - Temporal stability: no temporal accumulation (not needed). The shadow depends on world position only (the leaf hash is world locked, contact
   jitter is per world cell), so under projection jitter the edge stays put (tested offline with 4 sub-pixel jitters: edge spread 0.03 blocks).
 - Debug views: -Dpuremetal.shadersDebug=shadow (visibility, white lit), normals (rgb = n * 0.5 + 0.5), relight (R x 0.5).
 - GPU timing: each pass has its own label ("Pure Metal sun trace", "sun filter", "sun relight") in the pass timing path (-Dpuremetal.passTiming); a debug
   only once per second line logs the encode cost.
-- Measured on an Apple M5 at 2560 x 1440 on a dense synthetic terrain with 400 trees, everything lit by the sun: trace 1.6 ms (voxel trace and contact),
-  filter 0.9 ms (two passes), relight 2.7 ms, together about 5.3 ms. The design target of about 2 ms is not met in this worst case: the half resolution
-  texture reads of the bilateral upsample (12 reads per full resolution pixel) cost about 1.5 ms of the relight; packing the half resolution targets into one
-  RGBA32Uint texture, or skipping the bilateral where the 3x3 neighborhood is flat, are the next levers. Real scenes with sky, caves and shaded sides should
-  cost less (pixels without sun or without light data return early), but this is not measured.
-- Memory at 1440p: four half resolution targets (RGBA16F x3, RGBA8Snorm) about 26 MB.
+- Measured on an Apple M5 at 2560 x 1440 on a dense synthetic terrain with 400 trees, sky light 15 everywhere (corrected benchmark: the packed light alpha is restored
+  before every sample; the first version measured the no-light-data path by mistake and reported 5.3 ms): trace 1.8 ms (voxel trace and contact), filter 0.9 ms
+  (two passes), relight 4.5 to 4.8 ms, about 7.3 ms in total on Metal 3 and 4. The target of about 2 ms is NOT met. As built after the review: the final filter pass
+  writes one 128 bit texel per half resolution pixel (visibility, sky, half float position, octahedral normal, leaf and valid bits) so the upsample does 4 reads
+  instead of 12 (saves about 1.2 ms, which the full resolution fallback of fix (1) takes back in this scene); identity results return before the upsample (sky
+  light 0, fully fogged, untagged pixels below the heightmap's open sky, relight flag off); the contact march rejects steps with the depth already read and only
+  reconstructs a position for a step that passes the depth test. No look changing shortcut was taken.
+- Memory at 1440p: five half resolution targets (RGBA16F x3, RGBA8Snorm, RGBA32Uint) about 41 MB, all released when shadows turn off.
 - Not verified without the game: the look (constants are tuned by reasoning and the offline scenes only), MetalFX Temporal ghosting on shadow edges, behavior
   with real chunks loading (flicker of the unknown flag), rain and thunder values from the real level, the cost on real scenes and on a base M-series GPU, the
   OIT standalone path, Sodium and Distant Horizons together.

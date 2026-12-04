@@ -166,6 +166,8 @@ public final class WorldHdr {
         // off or there is no level. A resize reallocates it in the native pass.
         if (!hasLevel || !ShaderPasses.enabled()) {
             ShaderPasses.releaseLight();
+        } else if (!Shaders.shadows()) {
+            ShaderPasses.releaseSun(); // Medium to Low: the sun targets (tens of MB) go, the light texture stays
         }
     }
 
