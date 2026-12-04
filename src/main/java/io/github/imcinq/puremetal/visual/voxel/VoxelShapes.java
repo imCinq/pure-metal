@@ -42,6 +42,7 @@ import org.slf4j.LoggerFactory;
  *   58..61   side panel 4/16 thick, full height: 58 = at -x, 59 = +x, 60 = -z, 61 = +z. Doors, open trapdoors, shelves against a wall
  *   62       small object: 8/16 x 8/16 wide, 8/16 high, centered (flower pots, candles, lanterns, narrow short things)
  *   63       unused
+ *   64..94   leaf variants (a leaf block with its own texture mask, see LeafMasks; 2 is the generic leaf of any other leaf block)
  * </pre>
  *
  * Classification uses the state's collision shape in an empty world (EmptyBlockGetter, no context), the same query vanilla's chunk-meshing
@@ -187,7 +188,7 @@ public final class VoxelShapes {
             return EMPTY;
         }
         if (block instanceof LeavesBlock || state.is(BlockTags.LEAVES)) {
-            return LEAVES;
+            return io.github.imcinq.puremetal.visual.LeafMasks.variantOf(block);
         }
         if ((block instanceof TransparentBlock && !(block instanceof TintedGlassBlock)) || block == Blocks.GLASS_PANE || block instanceof StainedGlassPaneBlock) {
             return EMPTY;

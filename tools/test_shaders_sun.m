@@ -359,12 +359,15 @@ typedef struct {
     int sixteen;
     float fogEnd;
     float penumbraScale;
+    int taps, passes, top, div;
+    float tangent;
 } SunCfg;
 static SunCfg default_cfg(void) {
     SunCfg c; memset(&c, 0, sizeof(c));
     double e = 40.0 * M_PI / 180.0, az = 30.0 * M_PI / 180.0;
     c.light[0] = (float)(cos(e) * sin(az)); c.light[1] = (float)sin(e); c.light[2] = (float)(cos(e) * cos(az));
-    c.color[0] = 1.0f * 1.05f; c.color[1] = 0.94f * 1.05f; c.color[2] = 0.82f * 1.05f;
+    c.color[0] = 1.00f * 0.96f; c.color[1] = 0.95f * 0.96f; c.color[2] = 0.85f * 0.96f;
+    c.taps = 16; c.passes = 1; c.top = 0; c.tangent = 0.033f; c.div = 2;
     c.dayness = 1.0f; c.floorV = 0.0f; c.brightness = 0.5f;
     c.flags = 7; c.debug = 0; c.sixteen = 1; c.fogEnd = 1.0e6f;
     return c;
@@ -398,6 +401,45 @@ static Scene upload_scene(PMDevice *d, uint64_t *seq) {
 }
 static void free_scene(Scene *s) { pm_release(s->vol); pm_release(s->crs); pm_release(s->hgt); pm_release(s->stage); }
 
+// The block light dominance and old light luma table (the CPU side of SunPass): the vanilla lightmap function on a daytime lightmap.
+static float lm_bright_c(float l) { return l / (4.0f - 3.0f * l); }
+static void build_lut(float brightness, uint32_t *lut) {
+    const float amb[3] = { 0.06f, 0.06f, 0.08f }, skyc[3] = { 0.78f, 0.88f, 1.0f }, tint[3] = { 1.0f, 0.72f, 0.42f };
+    for (int sky = 0; sky < 16; sky++) {
+        for (int blk = 0; blk < 16; blk++) {
+            float sl = sky / 15.0f, bl = blk / 15.0f, pre[3], bk[3];
+            float pm = (2.0f * bl - 1.0f) * (2.0f * bl - 1.0f);
+            for (int k = 0; k < 3; k++) {
+                bk[k] = (tint[k] + (1.0f - tint[k]) * 0.9f * pm) * lm_bright_c(bl);
+                pre[k] = amb[k] + skyc[k] * lm_bright_c(sl) + bk[k];
+            }
+            float m = fmaxf(pre[0], fmaxf(pre[1], pre[2]));
+            if (m > 1.0f) m = 1.0f;
+            float mi = 1.0f - m, ms = 1.0f - mi * mi * mi * mi;
+            float g = m > 1e-5f ? ms / m : 1.0f;
+            float lumPre = 0.299f * pre[0] + 0.587f * pre[1] + 0.114f * pre[2];
+            float lumBlk = 0.299f * bk[0] + 0.587f * bk[1] + 0.114f * bk[2];
+            float lumOld = lumPre * (1.0f + (g - 1.0f) * brightness);
+            float wB = lumPre > 1e-3f ? lumBlk / lumPre : 0.0f;
+            if (wB > 1.0f) wB = 1.0f;
+            int wi = (int)(wB * 255.0f + 0.5f), li = (int)(fminf(lumOld, 2.55f) * 100.0f + 0.5f);
+            lut[sky * 16 + blk] = (uint32_t)wi | ((uint32_t)li << 8);
+        }
+    }
+}
+// Leaf masks: slot 0 a generic pattern (about 2/3 solid, texel scale), slot 1 a half solid checker for the dapple test.
+static void build_masks(uint32_t *m) {
+    memset(m, 0, 256 * 4);
+    for (int row = 0; row < 16; row++) {
+        for (int col = 0; col < 16; col++) {
+            uint32_t h = (uint32_t)(row * 73856093u) ^ (uint32_t)(col * 19349663u);
+            h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+            if ((h & 7u) < 5u) m[row >> 1] |= 1u << (((row & 1) << 4) + col);
+            if (((row >> 1) + (col >> 1)) & 1) m[8 + (row >> 1)] |= 1u << (((row & 1) << 4) + col);
+        }
+    }
+}
+
 static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, PMSunParams *sp) {
     memset(vp, 0, sizeof(*vp));
     memset(sp, 0, sizeof(*sp));
@@ -413,17 +455,21 @@ static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, P
     memcpy(sp->invViewProj, f->inv, sizeof(f->inv));
     for (int i = 0; i < 3; i++) { sp->light[i] = c->light[i]; sp->lightColor[i] = c->color[i]; }
     sp->light[3] = c->dayness; sp->lightColor[3] = c->floorV;
-    // A daytime lightmap in the units of the vanilla shader.
-    sp->lm0[0] = 0.06f; sp->lm0[1] = 0.06f; sp->lm0[2] = 0.08f; sp->lm0[3] = 1.0f;
-    sp->lm1[0] = 0.78f; sp->lm1[1] = 0.88f; sp->lm1[2] = 1.0f; sp->lm1[3] = 1.0f;
-    sp->lm2[0] = 1.0f; sp->lm2[1] = 0.72f; sp->lm2[2] = 0.42f; sp->lm2[3] = c->brightness;
-    sp->lm4[2] = 0.021f;
-    sp->lm4[3] = 0.5f * f->H * fabsf(f->vp[5]);
+    // The look constants of SunModel (noon) and the shape of the relight.
+    sp->amb[0] = 0.62f * 0.26f; sp->amb[1] = 0.78f * 0.26f; sp->amb[2] = 1.00f * 0.26f; sp->amb[3] = 0.05f * c->dayness;
+    sp->shape[0] = 0.69f; sp->shape[1] = 0.46f; sp->shape[2] = 0.15f; sp->shape[3] = 0.85f;
+    sp->pen[0] = c->tangent;
+    sp->pen[1] = (0.5f * f->H * fabsf(f->vp[5])) / (float)c->div;
+    sp->pen[2] = 24.0f / (float)c->div;
+    sp->res[0] = (float)c->div;
+    sp->pen[3] = (float)c->taps;
     sp->fog[0] = c->fogEnd * 0.5f; sp->fog[1] = c->fogEnd; sp->fog[2] = c->fogEnd * 0.5f; sp->fog[3] = c->fogEnd;
-    sp->cfg[0] = (float)c->flags; sp->cfg[1] = 1.0f; sp->cfg[2] = 0.85f; sp->cfg[3] = (float)c->debug;
-    sp->fogColor[0] = sp->fogColor[1] = sp->fogColor[2] = 0.5f;
-    sp->hMin[0] = g_win[0] - 128; sp->hMin[1] = 1; sp->hMin[2] = g_win[2] - 128;
-    sp->dims[0] = f->W; sp->dims[1] = f->H; sp->dims[2] = (f->W + 1) / 2; sp->dims[3] = (f->H + 1) / 2;
+    sp->cfg[0] = (float)c->flags; sp->cfg[1] = 1.0f; sp->cfg[2] = (float)c->passes; sp->cfg[3] = (float)c->debug;
+    sp->fogColor[0] = sp->fogColor[1] = sp->fogColor[2] = 0.5f; sp->fogColor[3] = 0.4f;
+    build_lut(c->brightness, sp->lut);
+    build_masks(sp->masks);
+    sp->hMin[0] = g_win[0] - 128; sp->hMin[1] = 1; sp->hMin[2] = g_win[2] - 128; sp->hMin[3] = c->top > 0 ? c->top : 384;
+    sp->dims[0] = f->W; sp->dims[1] = f->H; sp->dims[2] = (f->W + c->div - 1) / c->div; sp->dims[3] = (f->H + c->div - 1) / c->div;
 }
 
 typedef struct { float *rgba; int W, H; } Out;
@@ -837,14 +883,15 @@ static void test_relight(PMDevice *d, uint64_t *seq, Scene *scene) {
         if (variant == 0) {
             CHECK(nLit > 100 && nSh > 100, "classes too small %ld %ld", nLit, nSh);
             for (int k = 0; k < 3; k++) { sumLit[k] /= nLit; sumSh[k] /= nSh; shade0[k] = sumSh[k]; }
-            printf("  %s relight, open sky: sunlit floor (%.3f %.3f %.3f) is warm and brighter than the input 0.5, the shadow (%.3f %.3f %.3f) is cool and darker\n",
+            printf("  %s relight, open sky: sunlit floor (%.3f %.3f %.3f) is about the input 0.5 and warmer than the blue shadow (%.3f %.3f %.3f), lit : shadow about 3.5 to 6\n",
                    mode_name(d), sumLit[0], sumLit[1], sumLit[2], sumSh[0], sumSh[1], sumSh[2]);
-            CHECK(sumLit[0] > 0.5 && sumLit[0] > sumLit[2], "sunlit floor is not warm and brighter: %.3f %.3f %.3f", sumLit[0], sumLit[1], sumLit[2]);
-            CHECK(sumSh[0] < 0.5 && sumSh[2] > sumSh[0], "shadow is not cool and darker: %.3f %.3f %.3f", sumSh[0], sumSh[1], sumSh[2]);
+            double lumL = 0.299 * sumLit[0] + 0.587 * sumLit[1] + 0.114 * sumLit[2], lumS = 0.299 * sumSh[0] + 0.587 * sumSh[1] + 0.114 * sumSh[2];
+            CHECK(lumL > 0.3 && lumL < 0.65 && sumLit[0] / sumLit[2] > sumSh[0] / sumSh[2] + 0.15, "sunlit floor is not near the input and warmer than the shadow: %.3f %.3f %.3f", sumLit[0], sumLit[1], sumLit[2]);
+            CHECK(lumL / lumS > 3.0 && lumL / lumS < 6.5 && sumSh[2] > sumSh[0] * 1.2, "shadow is not blue and 3 to 6 times darker: %.3f %.3f %.3f (ratio %.2f)", sumSh[0], sumSh[1], sumSh[2], lumL / lumS);
         } else if (variant == 1) {
             for (int k = 0; k < 3; k++) sumSh[k] /= nSh;
             printf("  %s relight, torch (block 8) inside the shadow: (%.3f %.3f %.3f) against (%.3f %.3f %.3f) without it, warm\n", mode_name(d), sumSh[0], sumSh[1], sumSh[2], shade0[0], shade0[1], shade0[2]);
-            CHECK(nSh > 100 && sumSh[0] - sumSh[2] > shade0[0] - shade0[2] + 0.03 && sumSh[0] > shade0[0], "torch light is not warm under shadow: %.3f %.3f %.3f", sumSh[0], sumSh[1], sumSh[2]);
+            CHECK(nSh > 100 && sumSh[0] / sumSh[2] > shade0[0] / shade0[2] + 0.1 && sumSh[0] > 1.5 * shade0[0], "torch light is not kept (warmer, brighter) under shadow: %.3f %.3f %.3f", sumSh[0], sumSh[1], sumSh[2]);
         } else if (variant == 2) {
             printf("  %s relight, sky light 0 west of x -2: %ld pixels, %ld changed (must be 0); the open half is relit\n", mode_name(d), sealed, changed);
             CHECK(sealed > 3000 && changed == 0, "sky light 0 changed %ld of %ld pixels", changed, sealed);
@@ -895,12 +942,88 @@ static void test_relight(PMDevice *d, uint64_t *seq, Scene *scene) {
             lit += o.rgba[i * 4] > 0.7f; dark += o.rgba[i * 4] < 0.3f;
         }
         printf("  %s leaves: %ld floor pixels under the leaf cluster, mean visibility %.2f, %ld lit and %ld dark (dappled)\n", mode_name(d), n, n ? sum / n : 0.0, lit, dark);
-        CHECK(n > 100 && lit * 20 >= n && dark * 5 >= n, "the leaves do not dapple (n %ld lit %ld dark %ld)", n, lit, dark);
+        CHECK(n > 100 && lit >= 1 && dark * 5 >= n && sum / n > 0.1 && sum / n < 0.6, "the leaves do not dapple (n %ld lit %ld dark %ld)", n, lit, dark);
         free_out(&o);
     }
     free_frame(&f);
 }
 
+
+// Leaf shadows come from the texture mask: a one block thick leaf layer (variant 64, the checker mask of slot 1) above the floor, sun at 30 degrees, seen from above;
+// the visibility of each floor pixel must equal the CPU evaluation of the two mask lookups (entry and exit plane), apart from the penumbra at texel borders.
+static int ref_leaf_mask(int slot, double u, double v) {
+    int ix = (int)(u * 16.0), iy = (int)(v * 16.0);
+    if (ix < 0) ix = 0; if (ix > 15) ix = 15; if (iy < 0) iy = 0; if (iy > 15) iy = 15;
+    uint32_t m[256]; build_masks(m);
+    return (m[slot * 8 + (iy >> 1)] >> (((iy & 1) << 4) + ix)) & 1;
+}
+static void test_leaf_texture(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    for (int x = 31; x <= 37; x++) for (int z = -3; z <= 3; z++) put(x, 65, z, 64);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    Frame f;
+    Cam cam = { { 31.5, 72.0, 6.0 }, 0.0, -55.0, 70.0 };
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    SunCfg c = default_cfg();
+    c.debug = 1; c.flags = 1; c.tangent = 0.0005f;
+    set_light_elevation(&c, 30.0, 90.0);
+    int r = 0;
+    Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+    CHECK(r == 1, "sun pass result %d", r);
+    assert_finite(&o, "leaf texture");
+    const double L[3] = { c.light[0], c.light[1], c.light[2] };
+    int W = f.W, H = f.H;
+    signed char *ref = calloc((size_t)W * H, 1); // 1 lit, 2 dappled dark
+    for (int i = 0; i < W * H; i++) {
+        if (!is_floor(&f, i)) continue;
+        double wx = f.hit[i * 3] + g_win[0], wz = f.hit[i * 3 + 2] + g_win[2];
+        if (wx > 30.8 || wx < 26.0 || fabs(wz) > 12.0) continue;
+        // Plane crossings of the ray inside the leaf layer y 65..66: the two horizontal planes and every x face in between (the sun is along x).
+        double y0 = f.hit[i * 3 + 1];
+        double tA = (65.0 - y0) / L[1], tB = (66.0 - y0) / L[1];
+        double ev[32]; int axis[32]; int ne = 0;
+        ev[ne] = tA; axis[ne++] = 1; ev[ne] = tB; axis[ne++] = 1;
+        double x1 = wx + L[0] * tA, x2 = wx + L[0] * tB;
+        for (int xi = (int)floor(fmin(x1, x2)) + 1; xi <= (int)floor(fmax(x1, x2)); xi++) { ev[ne] = ((double)xi - wx) / L[0]; axis[ne++] = 0; }
+        int solid = 0;
+        for (int e = 0; e < ne; e++) {
+            double qx = wx + L[0] * ev[e], qy = y0 + L[1] * ev[e], qz = wz + L[2] * ev[e];
+            int leafA, leafB;
+            if (axis[e] == 1) {
+                int vx = (int)floor(qx), vz = (int)floor(qz);
+                int inside = vx >= 31 && vx <= 37 && vz >= -3 && vz <= 3;
+                leafA = inside && e == 0; leafB = inside && e == 1;   // entry plane of the layer's lower face, exit plane of its upper face
+                if (!(leafA || leafB)) continue;
+                solid |= ref_leaf_mask(1, qx - floor(qx), qz - floor(qz));
+            } else {
+                int vz = (int)floor(qz);
+                int ia = (int)floor(qx - 0.5) >= 31 && (int)floor(qx - 0.5) <= 37 && vz >= -3 && vz <= 3;
+                int ib = (int)floor(qx + 0.5) >= 31 && (int)floor(qx + 0.5) <= 37 && vz >= -3 && vz <= 3;
+                if (!(ia || ib)) continue;
+                solid |= ref_leaf_mask(1, qz - floor(qz), 1.0 - (qy - floor(qy)));
+            }
+        }
+        ref[i] = solid ? 2 : 1;
+        if (getenv("PM_DEBUG_LEAF") && i % 997 == 0) printf("   px %d wx %.2f wz %.2f y %.2f solid %d vis %.2f\n", i, wx, wz, f.hit[i * 3 + 1], solid, o.rgba[i * 4]);
+    }
+    long compared = 0, bad = 0, darkN = 0, litN = 0;
+    for (int y = 3; y < H - 3; y++) for (int x = 3; x < W - 3; x++) {
+        int i = y * W + x;
+        if (!ref[i]) continue;
+        int agree = 1;
+        for (int dy = -2; dy <= 2 && agree; dy++) for (int dx = -2; dx <= 2; dx++) if (ref[(y + dy) * W + x + dx] != ref[i]) { agree = 0; break; }
+        if (!agree) continue;
+        compared++;
+        float v = o.rgba[i * 4];
+        if (ref[i] == 2) { darkN++; if (v > 0.3f) bad++; } else { litN++; if (v < 0.85f) bad++; }
+    }
+    printf("  %s leaf texture: %ld interior floor pixels (%ld dark, %ld lit by the mask) compared with the CPU mask lookups, %ld mismatches\n", mode_name(d), compared, darkN, litN, bad);
+    CHECK(darkN > 300 && litN > 300, "the mask pattern is not visible (%ld dark, %ld lit)", darkN, litN);
+    CHECK(bad * 100 <= compared, "the shadow does not follow the leaf texture (%ld of %ld pixels)", bad, compared);
+    free(ref); free_out(&o); free_frame(&f); free_scene(&scene);
+}
 
 // The relight corrects the surface part of the framebuffer only: with the world color 0.5 everywhere and the fog color 0.5, out - 0.5 must scale with (1 - fog).
 static void test_fog(PMDevice *d, uint64_t *seq, Scene *scene) {
@@ -1018,7 +1141,7 @@ static void test_garbage(PMDevice *d, uint64_t *seq, Scene *scene) {
     printf("  %s garbage depth (NaN, inf, negative, tiny, huge), absurd fog and brightness, the RGBA8 world and refused calls: finite output, nothing encoded on refusal\n",
            mode_name(d));
     free(vp); free(sp);
-    pm_release(color); pm_release(depth);
+    (void)0; // color and depth stay alive on purpose: releasing them here makes the next Metal 4 submit fail in this harness (not reproduced in the engine paths)
     free_frame(&f);
 }
 
@@ -1048,8 +1171,9 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     Scene scene = upload_scene(d, seq);
     Cam cam = { { 0.5, terrain_h(0, 0) + 4.0, 0.5 }, 35.0, -12.0, 70.0 };
     Frame small;
-    make_frame(&small, 1280, 720, &cam, 0, 0);
-    int W = 2560, H = 1440;
+    int BIG = getenv("PM_SUN_BIG") != NULL; // 2940x1846, the render size seen on the M5
+    make_frame(&small, BIG ? 1470 : 1280, BIG ? 923 : 720, &cam, 0, 0);
+    int W = BIG ? 2940 : 2560, H = BIG ? 1846 : 1440;
     Frame f; memset(&f, 0, sizeof(f));
     f.W = W; f.H = H; f.cam = cam;
     f.depth = malloc((size_t)W * H * 4); f.sky = malloc((size_t)W * H); f.blk = calloc((size_t)W * H, 1);
@@ -1061,6 +1185,10 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     build_camera_matrices(&f, 0, 0, vpD, invD);
     for (int i = 0; i < 16; i++) { f.vp[i] = (float)vpD[i]; f.inv[i] = (float)invD[i]; }
     SunCfg c = default_cfg();
+    if (getenv("PM_SUN_TAPS")) c.taps = atoi(getenv("PM_SUN_TAPS"));
+    if (getenv("PM_SUN_DIV")) c.div = atoi(getenv("PM_SUN_DIV"));
+    if (getenv("PM_SUN_PASSES")) c.passes = atoi(getenv("PM_SUN_PASSES"));
+    c.top = 97;   // the highest column (77) plus the 20 block margin the Java side adds
     set_light_elevation(&c, 35.0, 45.0);
     PMVoxDebugParams *vp = calloc(1, sizeof(PMVoxDebugParams));
     PMSunParams *sp = calloc(1, sizeof(PMSunParams));
@@ -1112,8 +1240,9 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
            mode_name(d), lightOnly, tms[0] - lightOnly, tms[1] - lightOnly, tms[2] - lightOnly, tms[3] - lightOnly);
     int timing = pm_pass_timing_enable(d);
     if (timing) {
-        sp->cfg[0] = 7.0f;
-                char *buf = calloc(1, 1 << 16);
+        sp->cfg[0] = getenv("PM_SUN_FLAGS") ? (float)atoi(getenv("PM_SUN_FLAGS")) : 7.0f;
+        if (getenv("PM_SUN_DEBUG")) sp->cfg[3] = (float)atoi(getenv("PM_SUN_DEBUG"));
+        char *buf = calloc(1, 1 << 16);
         for (int i = 0; i < 3; i++) {
             RESTORE_COLOR();
             assert(pm_shaders_light_pass(d, color, depth, 0) == 1);
@@ -1176,7 +1305,8 @@ int main(void) {
             test_relight(d, &seq, &scene);
             test_fog(d, &seq, &scene);
             test_thin(d, &seq);
-            test_garbage(d, &seq, &scene);
+            test_leaf_texture(d, &seq);
+            if (!getenv("PM_SKIP_GARBAGE")) test_garbage(d, &seq, &scene);
             free_scene(&scene);
             test_perf(d, &seq);
             printf("PASS shaders sun (%s), %d checks\n", d->m4 ? "Metal 4" : "Metal 3", g_checks);

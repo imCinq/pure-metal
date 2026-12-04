@@ -46,7 +46,7 @@ public final class TestVoxelVolume {
         check("air is 0", id(Blocks.AIR.defaultBlockState()) == 0);
         check("stone is 1", id(Blocks.STONE.defaultBlockState()) == 1);
         check("dirt, grass block, bedrock are 1", id(Blocks.DIRT.defaultBlockState()) == 1 && id(Blocks.GRASS_BLOCK.defaultBlockState()) == 1 && id(Blocks.BEDROCK.defaultBlockState()) == 1);
-        check("oak leaves are 2", id(Blocks.OAK_LEAVES.defaultBlockState()) == 2);
+        check("oak leaves are the oak leaf variant 64", id(Blocks.OAK_LEAVES.defaultBlockState()) == 64 && id(Blocks.BIRCH_LEAVES.defaultBlockState()) == 66 && id(Blocks.PALE_OAK_LEAVES.defaultBlockState()) == 74);
         check("glass is 0 (no sun shadow)", id(Blocks.GLASS.defaultBlockState()) == 0);
         check("glass pane is 0", id(Blocks.GLASS_PANE.defaultBlockState()) == 0);
         check("water and lava are 0", id(Blocks.WATER.defaultBlockState()) == 0 && id(Blocks.LAVA.defaultBlockState()) == 0);

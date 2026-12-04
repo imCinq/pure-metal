@@ -7,30 +7,37 @@ package io.github.imcinq.puremetal.visual;
  * <p>Geometry. Vanilla's sky draws the sun at the local direction (0, 1, 0), rotated about X by {@code sunAngle} after a -90 degree turn about Y (SkyRenderer), which in
  * world axes (east +X, up +Y, south +Z) is {@code (-sin a, cos a, 0)}: noon is straight up, a = -90 degrees is the sunrise in the east. The design tilts that path
  * about the east-west axis by {@link #TILT_DEGREES} so noon shadows are not straight down: {@code (-sin a, cos a cos t, cos a sin t)}; the noon sun then stands in
- * the south at 60 degrees. The moon uses the same construction with {@code moonAngle}. Until the analytic sky of phase 6 draws the sun at the tilted place the
- * vanilla sun sprite stays on the untilted path (the sun and its shadows disagree by up to 30 degrees at noon, nothing at sunrise and sunset); -Dpuremetal.sunTilt=0
- * removes the tilt.
+ * the south at 60 degrees. The moon uses the same construction with {@code moonAngle}. The sky renderer applies the same tilt to the vanilla sun and moon sprites
+ * (SkyRendererTiltMixin, Medium and High only) so the visible sun and the shadows agree; -Dpuremetal.sunTilt=0 removes the tilt.
  *
  * <p>Rules (design, "Relight model"): the tracing elevation is clamped to at least {@link #MIN_TRACE_ELEVATION} degrees so a ray never runs along the ground;
  * the light fades over elevation -3 to +5 degrees (a smoothstep); the moon is a cool, weak light whose shadows only darken down to {@link #MOON_SHADOW_FLOOR};
  * rain and thunder dim the sun.
  */
 public final class SunModel {
-    /**
-     * Default tilt of the sun path. 0 until phase 6 draws the sun disc itself: the vanilla sprite stays on the untilted path, so a tilt would make shadows disagree
-     * with the visible sun (up to 30 degrees at noon). The design value is 30 (test it with -Dpuremetal.sunTilt=30); phase 6 raises this default.
-     */
-    public static final double DEFAULT_TILT_DEGREES = 0.0;
+    /** Default tilt of the sun path in degrees (design: the noon sun stands at 60 degrees in the south). */
+    public static final double DEFAULT_TILT_DEGREES = 30.0;
     public static final double TILT_DEGREES = readTilt();
     public static final double MIN_TRACE_ELEVATION = 2.0;
     public static final double FADE_LOW = -3.0;
     public static final double FADE_HIGH = 5.0;
-    /** Direct light of the noon sun on a surface facing it, in units of the vanilla sky light contribution at sky level 15 (sunlit top face about 1.1 with the fill). */
-    public static final double SUN_INTENSITY = 1.05;
+    /** Direct light of the sun at noon and at the golden hour, times the color (the framebuffer already holds vanilla's sky light, the relight adds only the difference). */
+    public static final double SUN_INTENSITY_NOON = 0.96;
+    public static final double SUN_INTENSITY_LOW = 0.70;
     public static final double MOON_INTENSITY = 0.12;
     public static final double MOON_SHADOW_FLOOR = 0.75;
-    private static final double[] SUN_LOW = {1.00, 0.52, 0.24};
-    private static final double[] SUN_HIGH = {1.00, 0.94, 0.82};
+    /** Elevation range (degrees) over which the look goes from the golden hour to the noon values. */
+    public static final double LOOK_LOW = 4.0;
+    public static final double LOOK_HIGH = 40.0;
+    /** Sun color, sky ambient color and level facing up, at the golden hour (low) and at noon (high); ambient is blue and scaled by the level. */
+    private static final double[] SUN_LOW = {1.00, 0.55, 0.25};
+    private static final double[] SUN_HIGH = {1.00, 0.95, 0.85};
+    private static final double[] AMB_LOW = {0.50, 0.52, 0.75};
+    private static final double[] AMB_HIGH = {0.62, 0.78, 1.00};
+    private static final double AMB_LEVEL_LOW = 0.16;
+    private static final double AMB_LEVEL_HIGH = 0.26;
+    /** Strength of the warm ground bounce (the ground bounces some of the sun back to faces that look down or sideways). */
+    public static final double BOUNCE = 0.05;
     private static final double[] MOON_COLOR = {0.55, 0.68, 1.00};
 
     /** Unit direction TO the light (world axes), elevation clamped to at least {@link #MIN_TRACE_ELEVATION}. */
@@ -45,6 +52,9 @@ public final class SunModel {
     public double shadowFloor;
     /** How much the direct light is present, 0..1 (the sun's fade times the weather): the relight lowers the sky fill and undoes the face shade by this much. */
     public double dayness;
+    /** Sky ambient facing up (color times level, before the dayness blend) and the bounce strength (already times dayness). */
+    public final double[] ambient = new double[3];
+    public double bounce;
     /** True when some body gives a usable light (intensity above a small threshold). */
     public boolean active;
 
@@ -100,17 +110,31 @@ public final class SunModel {
         return 0.25 + 0.75 * (1.0 + Math.cos(x)) * 0.5;
     }
 
-    /** Sun color by elevation: orange near the horizon, near white high up (a smooth blend over 0..35 degrees). */
+    /** Look blend by elevation: 0 at the golden hour (4 degrees and below), 1 at noon (40 degrees and above). */
+    static double lookBlend(final double elevationDegrees) {
+        return smoothstep(LOOK_LOW, LOOK_HIGH, elevationDegrees);
+    }
+
+    /** Sun color by elevation: orange near the horizon, near white high up. */
     static void sunColor(final double elevationDegrees, final double[] out) {
-        double t = smoothstep(0.0, 35.0, elevationDegrees);
+        double t = lookBlend(elevationDegrees);
         for (int i = 0; i < 3; i++) {
             out[i] = SUN_LOW[i] + (SUN_HIGH[i] - SUN_LOW[i]) * t;
         }
     }
 
     /** The sun's strength by elevation, besides the fade: the low sun crosses more air. */
-    static double sunExtinction(final double elevationDegrees) {
-        return 0.45 + 0.55 * smoothstep(0.0, 25.0, elevationDegrees);
+    static double sunIntensity(final double elevationDegrees) {
+        return SUN_INTENSITY_LOW + (SUN_INTENSITY_NOON - SUN_INTENSITY_LOW) * lookBlend(elevationDegrees);
+    }
+
+    /** Sky ambient facing up (color times level) by elevation. */
+    static void ambient(final double elevationDegrees, final double[] out) {
+        double t = lookBlend(elevationDegrees);
+        double level = AMB_LEVEL_LOW + (AMB_LEVEL_HIGH - AMB_LEVEL_LOW) * t;
+        for (int i = 0; i < 3; i++) {
+            out[i] = (AMB_LOW[i] + (AMB_HIGH[i] - AMB_LOW[i]) * t) * level;
+        }
     }
 
     /** Computes the light for the given angles (radians), moon phase index, rain and thunder levels. */
@@ -122,7 +146,7 @@ public final class SunModel {
         double se = elevationOf(sd);
         double me = elevationOf(md);
         double weather = weather(rain, thunder);
-        double sunStrength = SUN_INTENSITY * fade(se) * sunExtinction(se) * weather;
+        double sunStrength = sunIntensity(se) * fade(se) * weather;
         double moonStrength = MOON_INTENSITY * moonPhaseBrightness(moonPhase) * fade(me);
         // No pop at dusk and dawn: the sun's light is exactly 0 at elevation -3 (fade) and the moon is held at 0 until then and ramps in over the next 5 degrees
         // below (weather cannot move the switch, it is decided by the sun's elevation alone), so the trace direction and the shadow floor change only while both
@@ -150,6 +174,8 @@ public final class SunModel {
             }
             this.shadowFloor = MOON_SHADOW_FLOOR;
             this.dayness = 0.0;
+            this.ambient[0] = this.ambient[1] = this.ambient[2] = 0.0;
+            this.bounce = 0.0;
         } else {
             double[] c = new double[3];
             sunColor(se, c);
@@ -158,6 +184,8 @@ public final class SunModel {
             }
             this.shadowFloor = 0.0;
             this.dayness = fade(se) * weather;
+            ambient(se, this.ambient);
+            this.bounce = BOUNCE * this.dayness;
         }
         this.active = Math.max(Math.max(this.color[0], this.color[1]), this.color[2]) > 0.002;
     }

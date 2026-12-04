@@ -17,7 +17,8 @@
     "LevelRendererAccessor",
     "FrontendRenderPassAccessor",
     "FrontendRenderPassFormatMixin",
-    "LevelRendererReactiveMixin"
+    "LevelRendererReactiveMixin",
+    "SkyRendererTiltMixin"
   ],
   "injectors": {
     "defaultRequire": 1

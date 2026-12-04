@@ -143,8 +143,8 @@ public final class TestSunModel {
             check(near(Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), 1.0, 1.0e-12), "tilted direction is not a unit vector");
             check(near(d[2], Math.cos(a) * Math.sin(Math.toRadians(tilt)), 1.0e-12), "tilted z");
         }
-        // Parameter block layout (offsets are shared with PMSunParams in puremetal.m).
-        check(SunPass.PARAM_BYTES == 320, "PARAM_BYTES " + SunPass.PARAM_BYTES);
+        // Parameter block layout (offsets are shared with PMSunParams in puremetal.m): 2 matrices, 11 vec4, lut, masks.
+        check(SunPass.PARAM_BYTES == 128 + 16 * 11 + 1024 + 1024, "PARAM_BYTES " + SunPass.PARAM_BYTES);
         SunPass p = new SunPass();
         for (int i = 0; i < 16; i++) {
             p.viewProjection[i] = 1.0F + i;
@@ -152,31 +152,51 @@ public final class TestSunModel {
         }
         p.lightDir[0] = 0.25F; p.lightDir[1] = 0.5F; p.lightDir[2] = 0.75F; p.dayness = 0.9F;
         p.lightColor[0] = 1.5F; p.lightColor[1] = 1.4F; p.lightColor[2] = 1.3F; p.shadowFloor = 0.75F;
-        p.ambientColor[0] = 0.01F; p.skyFactor = 0.8F;
-        p.skyLightColor[2] = 0.7F; p.blockFactor = 0.6F;
-        p.blockLightTint[1] = 0.5F; p.brightness = 0.4F;
-        p.nightVisionColor[0] = 0.3F; p.nightVisionFactor = 0.2F;
-        p.darknessScale = 0.11F; p.bossDarkening = 0.12F; p.pixelsPerUnit = 777.0F;
+        p.ambient[0] = 0.2F; p.ambient[1] = 0.3F; p.ambient[2] = 0.4F; p.bounce = 0.05F;
+        p.ambientColor[0] = 0.06F; p.ambientColor[1] = 0.06F; p.ambientColor[2] = 0.08F;
+        p.skyLightColor[0] = 0.78F; p.skyLightColor[1] = 0.88F; p.skyLightColor[2] = 1.0F;
+        p.blockLightTint[0] = 1.0F; p.blockLightTint[1] = 0.72F; p.blockLightTint[2] = 0.42F; p.brightness = 0.5F;
+        p.pixelsPerUnit = 800.0F; p.divisor = 4; p.taps = 12; p.passes = 1;
         p.fog[0] = 1.0F; p.fog[1] = 2.0F; p.fog[2] = 3.0F; p.fog[3] = 4.0F;
         p.fogAlpha = 0.95F; p.flags = SunPass.FLAG_TRACE | SunPass.FLAG_RELIGHT; p.debugMode = SunPass.DEBUG_NORMALS;
-        p.heightMinX = -256; p.heightMinZ = 300; p.heightValid = true;
+        p.heightMinX = -256; p.heightMinZ = 300; p.heightValid = true; p.heightTop = 200;
         p.fogColor[0] = 0.6F; p.fogColor[1] = 0.7F; p.fogColor[2] = 0.8F;
         p.width = 2559; p.height = 1439;
+        p.masks[0] = 0x12345678; p.masks[255] = 0x0FEDCBA9;
         ByteBuffer b = ByteBuffer.allocate(SunPass.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
         check(p.fill(b), "fill refused valid input");
         check(b.getFloat(0) == 1.0F && b.getFloat(60) == 16.0F && b.getFloat(64) == 101.0F && b.getFloat(124) == 116.0F, "matrices");
         check(b.getFloat(128) == 0.25F && b.getFloat(136) == 0.75F && b.getFloat(140) == 0.9F, "light");
         check(b.getFloat(144) == 1.5F && b.getFloat(156) == 0.75F, "light color and floor");
-        check(b.getFloat(160) == 0.01F && b.getFloat(172) == 0.8F, "lm0");
-        check(b.getFloat(184) == 0.7F && b.getFloat(188) == 0.6F, "lm1");
-        check(b.getFloat(196) == 0.5F && b.getFloat(204) == 0.4F, "lm2");
-        check(b.getFloat(208) == 0.3F && b.getFloat(220) == 0.2F, "lm3");
-        check(b.getFloat(224) == 0.11F && b.getFloat(228) == 0.12F && b.getFloat(232) == SunPass.PENUMBRA_TAN && b.getFloat(236) == 777.0F, "lm4");
-        check(b.getFloat(240) == 1.0F && b.getFloat(252) == 4.0F, "fog");
-        check(b.getFloat(256) == 5.0F && b.getFloat(260) == 0.95F && b.getFloat(264) == SunPass.CONTACT_STRENGTH && b.getFloat(268) == 2.0F, "cfg");
-        check(b.getInt(272) == -256 && b.getInt(276) == 1 && b.getInt(280) == 300, "height window");
-        check(b.getFloat(304) == 0.6F && b.getFloat(308) == 0.7F && b.getFloat(312) == 0.8F, "fog color");
-        check(b.getInt(288) == 2559 && b.getInt(292) == 1439 && b.getInt(296) == 1280 && b.getInt(300) == 720, "dims");
+        check(b.getFloat(160) == 0.2F && b.getFloat(168) == 0.4F && b.getFloat(172) == 0.05F, "ambient and bounce");
+        check(b.getFloat(176) == SunPass.SIDE_RATIO && b.getFloat(180) == SunPass.DOWN_RATIO && b.getFloat(184) == SunPass.LEAF_FLOOR && b.getFloat(188) == SunPass.CONTACT_STRENGTH, "shape");
+        check(b.getFloat(192) == SunPass.PENUMBRA_TAN && b.getFloat(196) == 200.0F && b.getFloat(200) == 6.0F && b.getFloat(204) == 12.0F, "penumbra (quarter resolution)");
+        check(b.getFloat(208) == 1.0F && b.getFloat(220) == 4.0F, "fog");
+        check(b.getFloat(224) == 5.0F && b.getFloat(228) == 0.95F && b.getFloat(232) == 1.0F && b.getFloat(236) == 2.0F, "cfg");
+        check(b.getInt(240) == -256 && b.getInt(244) == 1 && b.getInt(248) == 300 && b.getInt(252) == 200, "height window and top");
+        check(b.getInt(256) == 2559 && b.getInt(260) == 1439 && b.getInt(264) == 640 && b.getInt(268) == 360, "dims (quarter resolution)");
+        check(b.getFloat(272) == 0.6F && b.getFloat(276) == 0.7F && b.getFloat(280) == 0.8F && b.getFloat(284) == SunPass.CANOPY_LIFT, "fog color and canopy lift");
+        check(b.getFloat(288) == 4.0F, "resolution divisor");
+        check(b.getInt(1328) == 0x12345678 && b.getInt(1328 + 255 * 4) == 0x0FEDCBA9, "masks");
+        // The light table: no block light means no block dominance, full block light at sky 0 means all block, the old luma grows with the light.
+        int[] lut = p.lut();
+        check((lut[15 * 16] & 255) == 0 || (lut[15 * 16] & 255) < 10, "sky only light has block share " + (lut[15 * 16] & 255));
+        check((lut[15] & 255) > 200, "block only light has block share " + (lut[15] & 255));
+        check(((lut[15 * 16 + 15] >> 8) & 255) > ((lut[8 * 16] >> 8) & 255) && ((lut[8 * 16] >> 8) & 255) > ((lut[0] >> 8) & 255), "old light luma is not monotonic");
+        check(b.getInt(304 + 4 * 15) == lut[15], "lut in the block");
+        // Half resolution layout.
+        p.divisor = 2;
+        check(p.fill(b) && b.getFloat(196) == 400.0F && b.getFloat(200) == 12.0F && b.getInt(264) == 1280 && b.getInt(268) == 720 && b.getFloat(288) == 2.0F, "half resolution block");
+        // Sun look: golden hour is warmer and weaker than noon, the ambient is blue, the moon has none.
+        SunModel look = new SunModel();
+        look.compute(0.0, Math.PI, 0, 0.0, 0.0);
+        double noonLuma = look.color[0] + look.color[1] + look.color[2];
+        check(look.ambient[2] > look.ambient[0] && look.ambient[2] > 0.2 && look.ambient[2] < 0.3, "noon ambient is not blue 0.26 (" + look.ambient[2] + ")");
+        check(near(look.bounce, SunModel.BOUNCE, 1.0e-9), "noon bounce");
+        look.compute(Math.toRadians(-90.0 + 10.0 + (30.0 * 0.0)), Math.PI, 0, 0.0, 0.0);
+        check(look.color[0] > look.color[2] * 1.5 && look.color[0] + look.color[1] + look.color[2] < noonLuma, "golden hour is not warmer and weaker than noon");
+        look.compute(Math.PI, 0.0, 0, 0.0, 0.0);
+        check(look.moon && look.ambient[2] == 0.0 && look.bounce == 0.0, "the moon has no sky ambient");
         // Garbage in: nothing is written, non-finite lighting scalars are zeroed.
         SunPass bad = new SunPass();
         bad.width = 0; bad.height = 10;
@@ -185,9 +205,9 @@ public final class TestSunModel {
         bad.viewProjection[3] = Float.NaN;
         check(!bad.fill(ByteBuffer.allocate(SunPass.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN)), "NaN matrix accepted");
         bad.viewProjection[3] = 0.0F;
-        bad.skyFactor = Float.POSITIVE_INFINITY;
+        bad.bounce = Float.POSITIVE_INFINITY;
         ByteBuffer c = ByteBuffer.allocate(SunPass.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
-        check(bad.fill(c) && c.getFloat(172) == 0.0F, "non-finite scalar not zeroed");
+        check(bad.fill(c) && c.getFloat(288) == 4.0F && c.getFloat(172) == 0.0F, "non-finite scalar not zeroed");
         System.out.printf("PASS sun model (tilt %.0f): %d checks; day of 2400 steps: %d sun, %d moon, %d without usable light; true elevation range %.1f..%.1f degrees%n",
             tilt, checks, sunSteps, moonSteps, inactive, minElevation, maxElevation);
     }

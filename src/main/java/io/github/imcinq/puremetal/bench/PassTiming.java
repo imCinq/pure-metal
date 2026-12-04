@@ -44,6 +44,45 @@ public final class PassTiming {
         }
     }
 
+    private static long liveLastNs;
+
+    /** True when the live (gameplay) log is due: passTiming on, no benchmark running, and at least a second since the last one. Called once per submit. */
+    public static boolean liveDue() {
+        if (!ENABLED || Bench.SECONDS > 0) return false;
+        long now = System.nanoTime();
+        if (liveLastNs == 0L) {
+            liveLastNs = now;
+            return false;
+        }
+        if (now - liveLastNs < 1_000_000_000L) return false;
+        liveLastNs = now;
+        return true;
+    }
+
+    /**
+     * Logs the native pass timing lines taken since the last live log (the whole drain, so the counters restart): one line per second with the Shaders sun passes
+     * (trace, filter, relight), each as GPU ms per execution and executions in the window, plus the sum. Other passes are not printed.
+     */
+    public static void logLive(final Logger log, final String text) {
+        StringBuilder sb = new StringBuilder();
+        double sum = 0.0;
+        for (String line : text.split("\n")) {
+            String[] f = line.split("\t");
+            if (f.length != 5 || !f[0].startsWith("Pure Metal sun")) continue;
+            try {
+                long count = Long.parseLong(f[1]);
+                double ms = Long.parseLong(f[4]) / 1e6 / Math.max(1L, count);
+                sum += ms * count;
+                sb.append(" [").append(f[0].substring("Pure Metal ".length())).append(": ").append(fmt(ms)).append(" ms x").append(count).append("]");
+            } catch (NumberFormatException ignored) {
+                // a damaged line is skipped
+            }
+        }
+        if (sb.length() > 0) {
+            log.info("PASS-TIMING sun GPU per pass (last second):{} total {} ms", sb, fmt(sum));
+        }
+    }
+
     /** Prints the summary and one BENCH-PASS line per pass (top 25 by span, the rest as "other"). */
     public static void report(final Logger log, final int frames, final long gpuNs, final long gpuFrames, final long blitNs) {
         if (!ENABLED || frames <= 0) return;

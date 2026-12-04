@@ -220,6 +220,18 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
             // Early uploads commit on their own and count separately; they share the GPU with the frame, so they count toward its budget.
             io.github.imcinq.puremetal.scale.AutoScale.addGpuNs(MetalNative.takeGpuNs(this.handle()) + MetalNative.takeUploadGpuNs(this.handle()));
         }
+        if (io.github.imcinq.puremetal.bench.PassTiming.liveDue()) {
+            // Gameplay (no benchmark): once per second drain the native per-pass keys and log the Shaders sun passes.
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                ByteBuffer timing = stack.calloc(16384);
+                int length = MetalNative.takePassTiming(this.handle(), MemoryUtil.memAddress(timing), timing.capacity());
+                if (length > 0) {
+                    byte[] bytes = new byte[length];
+                    timing.get(0, bytes);
+                    io.github.imcinq.puremetal.bench.PassTiming.logLive(org.slf4j.LoggerFactory.getLogger("Pure Metal"), new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
+        }
         this.runCompleted();
         this.device.sweepBufferPool();
     }

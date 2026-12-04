@@ -259,6 +259,7 @@ public final class ShaderPasses {
      */
     public static void captureFrame(final GameRenderState state) {
         sunFrameReady = false;
+        skyTilt = false;
         if (!enabled() || !Shaders.shadows()) {
             return;
         }
@@ -276,6 +277,8 @@ public final class ShaderPasses {
         }
         float partial = state.levelRenderState.worldPartialTicks;
         SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), level.getRainLevel(partial), level.getThunderLevel(partial));
+        // The sky renderer tilts the sun and moon sprites the same way the shadows are traced, whenever the sun pass can run (even at night, the moon follows too).
+        skyTilt = SunModel.TILT_DEGREES != 0.0;
         if (!SUN_LIGHT.active && SUN_DEBUG == SunPass.DEBUG_NONE) {
             return;
         }
@@ -292,10 +295,15 @@ public final class ShaderPasses {
         p.blockFactor = lm.blockFactor;
         set3(p.blockLightTint, lm.blockLightTint);
         p.brightness = lm.brightness;
-        set3(p.nightVisionColor, lm.nightVisionColor);
-        p.nightVisionFactor = lm.nightVisionEffectIntensity;
-        p.darknessScale = lm.darknessEffectScale;
-        p.bossDarkening = lm.bossOverlayWorldDarkening;
+        for (int i = 0; i < 3; i++) {
+            p.ambient[i] = (float)SUN_LIGHT.ambient[i];
+        }
+        p.bounce = (float)SUN_LIGHT.bounce;
+        boolean high = Shaders.preset() == Shaders.Preset.HIGH;
+        p.divisor = high ? 2 : 4;
+        p.taps = high ? 16 : 12;
+        p.passes = high ? 2 : 1;
+        LeafMasks.fill(p.masks);
         p.fog[0] = camera.fogData.environmentalStart;
         p.fog[1] = camera.fogData.environmentalEnd;
         p.fog[2] = camera.fogData.renderDistanceStart;
@@ -309,6 +317,13 @@ public final class ShaderPasses {
         p.flags = SunPass.FLAG_TRACE | SunPass.FLAG_CONTACT | SunPass.FLAG_RELIGHT;
         p.debugMode = SUN_DEBUG;
         sunFrameReady = true;
+    }
+
+    /** True while the sky of this frame is drawn with the shadows' tilt (Medium and High, overworld sky): read by the sky renderer mixin. */
+    private static boolean skyTilt;
+
+    public static boolean skyTiltActive() {
+        return skyTilt;
     }
 
     private static void set3(final float[] out, final org.joml.Vector3fc v) {
