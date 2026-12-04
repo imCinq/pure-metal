@@ -64,6 +64,8 @@ public final class LeafMasks {
     private static volatile int[] masks;
     /** Bit (slot - 32) set when the plant block of that slot has vanilla's XZ offset function (see {@link #computeOffsetFlags}); published with the masks. */
     private static volatile int offsetFlags;
+    /** The subset of {@link #offsetFlags} that also moves down (OffsetType.XYZ: short grass, ferns and similar). */
+    private static volatile int offsetYFlags;
     private static boolean listening;
 
     private LeafMasks() {
@@ -141,7 +143,7 @@ public final class LeafMasks {
             ResourceManager manager = Minecraft.getInstance().getResourceManager();
             current = build(manager, true);
             masks = current;
-            offsetFlags = computeOffsetFlags();
+            computeOffsetFlags();
             if (!listening && manager instanceof ReloadableResourceManager reloadable) {
                 listening = true;
                 reloadable.registerReloadListener((ResourceManagerReloadListener)LeafMasks::onReload);
@@ -157,7 +159,7 @@ public final class LeafMasks {
             LOGGER.info("Pure Metal: leaf shadow masks rebuilt after a resource reload");
         }
         masks = fresh;
-        offsetFlags = computeOffsetFlags();
+        computeOffsetFlags();
     }
 
     /** Which plant slots (bit = slot - 32) shift per block like vanilla's XZ offset: asked of the registry's default states, so modded or changed blocks follow. Render thread. */
@@ -165,8 +167,13 @@ public final class LeafMasks {
         return offsetFlags;
     }
 
-    private static int computeOffsetFlags() {
+    public static int plantOffsetYFlags() {
+        return offsetYFlags;
+    }
+
+    private static void computeOffsetFlags() {
         int flags = 0;
+        int yFlags = 0;
         for (int i = 0; i < PLANT_PATHS.length; i++) {
             String name = PLANT_PATHS[i];
             if (name.endsWith("_bottom") || name.endsWith("_top")) {
@@ -176,12 +183,19 @@ public final class LeafMasks {
                 java.util.Optional<Block> block = BuiltInRegistries.BLOCK.getOptional(Identifier.fromNamespaceAndPath("minecraft", name));
                 if (block.isPresent() && block.get().defaultBlockState().hasOffsetFunction()) {
                     flags |= 1 << i;
+                    for (int k = 0; k < 16; k++) {
+                        if (block.get().defaultBlockState().getOffset(new net.minecraft.core.BlockPos(k * 7 + 1, 0, k * 13 + 2)).y != 0.0) {
+                            yFlags |= 1 << i;
+                            break;
+                        }
+                    }
                 }
             } catch (RuntimeException error) {
                 // no offset for this one
             }
         }
-        return flags;
+        offsetFlags = flags;
+        offsetYFlags = yFlags;
     }
 
     private static int[] build(final ResourceManager manager, final boolean log) {
