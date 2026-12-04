@@ -6,7 +6,9 @@ import java.util.HashMap;
 import java.util.Map;
 import net.minecraft.client.Minecraft;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.packs.resources.ReloadableResourceManager;
 import net.minecraft.server.packs.resources.Resource;
+import net.minecraft.server.packs.resources.ResourceManagerReloadListener;
 import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -43,11 +45,9 @@ public final class LeafMasks {
         }
     }
 
-    /** The published masks (replaced as a whole when a re-read finds a change). */
+    /** The published masks (replaced as a whole after each resource reload). */
     private static volatile int[] masks;
-    private static long lastCheckNs;
-    /** How often the leaf textures are re-read to notice a resource reload or a pack change (F3+T), in nanoseconds. */
-    private static final long RECHECK_NS = 1_000_000_000L;
+    private static boolean listening;
 
     private LeafMasks() {
     }
@@ -99,25 +99,37 @@ public final class LeafMasks {
     }
 
     /**
-     * Copies the 256 mask ints into {@code out}. The textures are read on the first call and re-read about once a second (a few tiny PNGs), so a resource reload
-     * or a pack change shows within a second without depending on pack ids or reload ordering; a changed result replaces the published masks. Render thread.
+     * Copies the 256 mask ints into {@code out}. The masks are built once at first use and then rebuilt by a reload listener registered on the client's
+     * ReloadableResourceManager: every resource reload (F3+T, a pack selection change, a language or server pack reload) goes through createReload and runs the listener
+     * with the new resources, on the apply executor, then the result is published atomically. No polling, no file reads per frame. Render thread.
      */
     public static void fill(final int[] out) {
-        long now = System.nanoTime();
         int[] current = masks;
-        if (current == null || now - lastCheckNs >= RECHECK_NS) {
-            lastCheckNs = now;
-            int[] fresh = new int[256];
-            load(Minecraft.getInstance().getResourceManager(), fresh, current == null);
-            if (current == null || !java.util.Arrays.equals(current, fresh)) {
-                if (current != null) {
-                    LOGGER.info("Pure Metal: leaf shadow masks changed (resource reload or pack change)");
-                }
-                masks = fresh;
-                current = fresh;
+        if (current == null) {
+            ResourceManager manager = Minecraft.getInstance().getResourceManager();
+            current = build(manager, true);
+            masks = current;
+            if (!listening && manager instanceof ReloadableResourceManager reloadable) {
+                listening = true;
+                reloadable.registerReloadListener((ResourceManagerReloadListener)LeafMasks::onReload);
             }
         }
         System.arraycopy(current, 0, out, 0, 256);
+    }
+
+    private static void onReload(final ResourceManager manager) {
+        int[] fresh = build(manager, false);
+        int[] old = masks;
+        if (old != null && !java.util.Arrays.equals(old, fresh)) {
+            LOGGER.info("Pure Metal: leaf shadow masks rebuilt after a resource reload");
+        }
+        masks = fresh;
+    }
+
+    private static int[] build(final ResourceManager manager, final boolean log) {
+        int[] fresh = new int[256];
+        load(manager, fresh, log);
+        return fresh;
     }
 
     private static void load(final ResourceManager manager, final int[] masks, final boolean log) {

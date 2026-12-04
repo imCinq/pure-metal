@@ -210,8 +210,8 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
   0.7 ms over the 2 ms target. Phase 4 measured 7.3 ms at 2560 x 1440 in the same kind of scene.
 - GPU timing: -Dpuremetal.passTiming (Gradle -PpassTiming) now logs one PASS-TIMING line per second in gameplay with the GPU time of "sun trace", "sun filter" and
   "sun relight" (the sun passes have size-less key names and a reserved tail of the 96 slot table, so resizes cannot push them into "(more passes)"; MetalCommandEncoder drains the native keys once per second when no benchmark runs; before only the benchmark path drained them).
-- Leaf masks: 16 x 16 per texture from textures/block/<leaf>.png alpha (above 26 of 255 is opaque), sampled at cell centers, re-read about once a second (a reload or pack change shows within a second;
-  animated strips use the first square frame); vanilla leaves have voxel ids 64..74, any other leaf block keeps id 2 and a generic pattern. The mask lookup uses the plane crossing point, not the voxel center.
+- Leaf masks: 16 x 16 per texture from textures/block/<leaf>.png alpha (above 26 of 255 is opaque), sampled at cell centers, built at first use and rebuilt by a ResourceManagerReloadListener registered on the client's ReloadableResourceManager (every reload: F3+T, pack changes; published
+  atomically, no polling; animated strips use the first square frame); vanilla leaves have voxel ids 64..74, any other leaf block keeps id 2 and a generic pattern. The mask lookup uses the plane crossing point, not the voxel center.
 - Debug views: -Dpuremetal.shadersDebug=shadow, normals, relight.
 - Not verified without the game: the look and the constants (tuned offline), the sky mixin injection, MetalFX Temporal behavior on shadow edges, chunk loading, real
   weather values, cost on real scenes and base M-series GPUs, the OIT standalone path, Sodium and Distant Horizons together, resource packs with other leaf textures.
