@@ -165,7 +165,7 @@ Bug reports go to the [issue tracker](https://github.com/imCinq/Pure-Metal/issue
 
 Apache License 2.0, see [LICENSE](LICENSE).
 
-## Coming in 1.0.0 (estimated mid-December 2026)
+## Coming in 1.0.0 (estimated before December 14, 2026)
 
 **Shaders** (optional, built in, Off / Low / Medium / High)
 - Real sun shadows with warm sunlight and cool shade
