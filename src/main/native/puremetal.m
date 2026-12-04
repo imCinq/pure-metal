@@ -7326,8 +7326,8 @@ VoxHit vox_trace_ex(constant VoxP &p, texture3d<uint, access::read> vol, texture
             float3 nv = nrm;
             for (int j = 0; j < 40; j++) {
                 uint id = vox_read(vol, p, v);
-                if (id != 0u) {
-                    if (id <= 2u || id >= 64u) {
+                if (id != 0u && id < 95u) { // plant ids (96 and up) are no solid for this march
+                    if (id <= 2u || (id >= 64u && id <= 94u)) {
                         if (tv >= tMin) {
                             r.hit = true; r.t = tv; r.n = nv; r.id = id; return r;
                         }
@@ -7358,7 +7358,8 @@ VoxHit vox_trace(constant VoxP &p, texture3d<uint, access::read> vol, texture3d<
 }
 float3 vox_class_color(uint id) {
     if (id == 1u) return float3(0.72, 0.72, 0.72);
-    if (id == 2u || id >= 64u) return float3(0.25, 0.65, 0.2);
+    if (id == 2u || (id >= 64u && id <= 94u)) return float3(0.25, 0.65, 0.2);
+    if (id >= 96u && id <= 126u) return float3(0.75, 0.3, 0.8);
     if (id <= 10u) return float3(0.95, 0.55 + 0.04 * float(id - 3u), 0.15);
     if (id == 11u) return float3(0.2, 0.8, 0.85);
     if (id <= 27u) return float3(0.75, 0.3, 0.8);
@@ -7527,7 +7528,7 @@ struct SunP {
     float4 fogColor;
     float4 res;
     uint4 lut[64];
-    uint4 masks[64];
+    uint4 masks[128];
 };
 struct SunV { float4 pos [[position]]; };
 vertex SunV pm_sh_sun_vs(uint vid [[vertex_id]]) {
@@ -7589,7 +7590,9 @@ float sun_face_shade(uint face) {
     if (face <= 5u) return 0.8;
     return 1.0;
 }
-bool sun_is_leaf(uint id) { return id == 2u || (id >= 64u && id != 255u); }
+bool sun_is_leaf(uint id) { return id == 2u || (id >= 64u && id <= 94u); }
+bool sun_is_plant(uint id) { return id == 26u || (id >= 96u && id <= 126u); }
+uint sun_plant_slot(uint id) { return id == 26u ? 63u : 32u + (id - 96u); }
 uint sun_probe(constant VoxP &p, texture3d<uint, access::read> vol, float3 q) {
     int3 v = int3(floor(q));
     if (v.x < 0 || v.y < 0 || v.z < 0 || v.x > 255 || v.y > 383 || v.z > 255) return 255u;
@@ -7614,7 +7617,7 @@ SunCls sun_classify(constant VoxP &p, constant SunP &s, texture2d<float, access:
     // Empty at the surface: a plant. Except when the pixel's own normal is axis aligned (leaf litter, petals, flat cutouts lying on the ground, a vine on a wall): those are flat
     // surfaces and keep their face, so they take the visibility of the ground under them (a tuft's crossed quads never read as axis aligned).
     // Block ids decide first: 26 upright plant (plant lighting), 27 flat ground cover (shades like the ground), both empty for every shadow trace.
-    if (id == 26u) { face = 6u; an = float3(0.0, 1.0, 0.0); }
+    if (sun_is_plant(id)) { face = 6u; an = float3(0.0, 1.0, 0.0); }
     else if (id == 27u) { face = 2u; an = float3(0.0, 1.0, 0.0); }
     else if (id == 0u && max(a.x, max(a.y, a.z)) < 0.92) { face = 6u; an = float3(0.0, 1.0, 0.0); }
     r.n = an;
@@ -7628,15 +7631,9 @@ bool sun_mbit(constant SunP &s, uint slot, int x, int y) {
 }
 // Coverage of a leaf texture at a point of an entry or exit plane: the texel (0 or 1) close up, the average of an aligned 2x2 or 4x4 block of texels when the footprint
 // of a shadow texel at this distance spans several texels (fp in blocks), so distant leaves give a stable soft coverage instead of aliased texel noise.
-float sun_leaf_cov(constant SunP &s, uint id, float3 f, float3 n, float fp) {
-    float3 g = clamp(f, 0.0, 0.9999);
-    float u = g.x;
-    float v = g.z;
-    if (n.x != 0.0) { u = g.z; v = min(1.0 - g.y, 0.9999); }
-    else if (n.z != 0.0) { u = g.x; v = min(1.0 - g.y, 0.9999); }
+float sun_cov_uv(constant SunP &s, uint slot, float u, float v, float fp) {
     int ix = int(u * 16.0);
     int iy = int(v * 16.0);
-    uint slot = id == 2u ? 0u : ((id - 63u) & 31u);
     float c0 = sun_mbit(s, slot, ix, iy) ? 1.0 : 0.0;
     float cells = fp * 16.0;
     if (s.res.y < 0.5 || cells < 0.9) return c0;
@@ -7651,9 +7648,19 @@ float sun_leaf_cov(constant SunP &s, uint id, float3 f, float3 n, float fp) {
     float sum = float(cnt);
     return mix(c0, sum / float(B * B), smoothstep(0.9, 2.0, cells));
 }
+float sun_leaf_cov(constant SunP &s, uint id, float3 f, float3 n, float fp) {
+    float3 g = clamp(f, 0.0, 0.9999);
+    float u = g.x;
+    float v = g.z;
+    if (n.x != 0.0) { u = g.z; v = min(1.0 - g.y, 0.9999); }
+    else if (n.z != 0.0) { u = g.x; v = min(1.0 - g.y, 0.9999); }
+    uint slot = id == 2u ? 0u : ((id - 63u) & 31u);
+    return sun_cov_uv(s, slot, u, v, fp);
+}
 struct SunHit { bool hit; bool leaf; float t; float trans; };
 SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse, float3 o, float3 d, float tMax, float tMin,
                      thread float &tBeg, thread float &tEnd, float fpBase) {
+    float3 camV = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz;
     SunHit r; r.hit = false; r.leaf = false; r.t = tMax; r.trans = 1.0;
     float trans = 1.0;
     bool haveLeaf = false;
@@ -7692,10 +7699,31 @@ SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access:
             float3 nv = nrm;
             for (int j = 0; j < 40; j++) {
                 uint id = vox_read(vol, p, v);
-                if (id != 0u && id != 26u && id != 27u) {
+                if (id != 0u && id != 27u) {
                     if (id == 1u) {
                         if (tv >= tMin) { r.hit = true; r.t = tv; return r; }
-                    } else if (id == 2u || id >= 64u) {
+                    } else if (sun_is_plant(id)) {
+                        // Two crossed diagonal planes through the block (vanilla cross model: 0.9 wide), the texture's cutout as soft coverage, near the camera only.
+                        float dc = length(float3(v) + 0.5 - camV);
+                        float fade = 1.0 - smoothstep(s.res.w - 4.0, s.res.w, dc);
+                        if (s.res.w > 0.5 && fade > 0.0) {
+                            float tex = min(min(tn2.x, tn2.y), tn2.z);
+                            float3 ol = o - float3(v);
+                            uint slot = sun_plant_slot(id);
+                            float tLo = max(tv, tMin);
+                            float tA = abs(dd.x - dd.z) > 1.0e-5 ? (ol.z - ol.x) / (dd.x - dd.z) : -1.0;
+                            float tB = abs(dd.x + dd.z) > 1.0e-5 ? (1.0 - ol.x - ol.z) / (dd.x + dd.z) : -1.0;
+                            for (int k = 0; k < 2; k++) {
+                                float tp = k == 0 ? tA : tB;
+                                if (tp < tLo || tp > tex) continue;
+                                float3 q = ol + dd * tp;
+                                float u = ((q.x - 0.5) * 1.41421356 + 0.45) * (1.0 / 0.9);
+                                if (q.y < 0.0 || q.y >= 1.0 || u < 0.0 || u >= 1.0) continue;
+                                float cv = sun_cov_uv(s, slot, u, min(1.0 - q.y, 0.9999), fpBase + tp * s.pen.x * 0.3) * 0.55 * fade;
+                                if (cv > 0.0) { trans *= 1.0 - cv; if (!haveLeaf && cv > 0.02) { haveLeaf = true; leafT = tp; } }
+                            }
+                        }
+                    } else if (id == 2u || (id >= 64u && id <= 94u)) {
                         float tex = min(min(tn2.x, tn2.y), tn2.z);
                         if (tv >= tMin && trans > 0.001) { // below 0.001 further leaves cannot change the 8 bit visibility
                             float cv = sun_leaf_cov(s, id, o + dd * tv - float3(v), nv, fpBase + tv * s.pen.x * 0.3);
@@ -7706,7 +7734,7 @@ SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access:
                             float cv = sun_leaf_cov(s, id, o + dd * tex - float3(v), ne, fpBase + tex * s.pen.x * 0.3);
                             if (cv > 0.0) { trans *= 1.0 - cv; if (!haveLeaf && cv > 0.02) { haveLeaf = true; leafT = tex; } }
                         }
-                    } else {
+                    } else if (id < 64u) {
                         float th; float3 nh;
                         if (vox_box_hit(p, id, o - float3(v), inv, dd, tv, tMin, nv, th, nh)) { r.hit = true; r.t = th; return r; }
                     }
@@ -7744,16 +7772,16 @@ float sun_height(constant VoxP &p, constant SunP &s, texture2d<uint, access::rea
     return -1.0;
 }
 float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse, texture2d<uint, access::read> hmap,
-                  float3 vb, float3 N, float3 L, float dist, bool leaf) {
+                  float3 vb, float3 N, float3 L, float dist, bool leaf, bool plantRecv) {
     float3 inside = vb - N * 0.02;
     float3 o0 = vb + N * (0.015 + 0.0006 * dist) + L * (0.005 + 0.0003 * dist);
     float tMin = 0.004;
-    if (leaf) {
-        o0 = inside;
+    if (leaf || plantRecv) {
+        if (leaf) o0 = inside;
         float3 dd = select(L, float3(1.0e-8), abs(L) < 1.0e-8);
         float3 inv = 1.0 / dd;
-        int3 vv = int3(floor(inside));
-        float3 tn = (float3(vv + select(int3(0), int3(1), dd > 0.0)) - inside) * inv;
+        int3 vv = int3(floor(o0));
+        float3 tn = (float3(vv + select(int3(0), int3(1), dd > 0.0)) - o0) * inv;
         tMin = min(min(tn.x, tn.y), tn.z) - 1.0e-3;
     }
     // Two caps: the voxel volume ends at its own highest block, the 512 wide heightmap (hills beyond the volume) at its own, higher one.
@@ -7841,7 +7869,7 @@ fragment SunTraceOut pm_sh_sun_trace_fs(SunV in [[stage_in]], texture2d<float, a
     if (receives) {
         // A plant (cross model, face 6) takes ONE visibility per block, traced from the block's base centre: all its pixels agree (no smudges, no shimmer).
         float3 vbS = cl.face == 6u ? float3(floor(vb.x) + 0.5, floor(vb.y) + 0.08, floor(vb.z) + 0.5) : vb;
-        float2 sh = sun_shadow(p, s, vol, coarse, hmap, vbS, cl.n, L, c0.w, cl.leaf);
+        float2 sh = sun_shadow(p, s, vol, coarse, hmap, vbS, cl.n, L, c0.w, cl.leaf, cl.face == 6u);
         vis = sh.x;
         blocker = sh.y;
         if (cl.face == 6u) {
@@ -7850,7 +7878,7 @@ fragment SunTraceOut pm_sh_sun_trace_fs(SunV in [[stage_in]], texture2d<float, a
             int3 cell2 = int3(floor(vbS2));
             // The second origin must not start inside a solid block (a wall beside the tuft toward the sun): that ray would walk out of it and read 50 % at the wall foot.
             if (cell2.y >= 0 && cell2.y < 384 && vox_read(vol, p, cell2) != 1u) {
-                float2 sh2 = sun_shadow(p, s, vol, coarse, hmap, vbS2, cl.n, L, c0.w, false);
+                float2 sh2 = sun_shadow(p, s, vol, coarse, hmap, vbS2, cl.n, L, c0.w, false, true);
                 vis = 0.5 * (vis + sh2.x);
                 blocker = max(blocker, sh2.y);
             }
@@ -8005,7 +8033,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         float3 ar = abs(raw);
         uint fc = (ar.x >= ar.y && ar.x >= ar.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((ar.y >= ar.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
         uint pidv = sun_probe(p, vol, vb - sun_face_n(fc) * (0.02 + 0.0006 * c0.w));
-        wallPix = !(pidv == 26u || (pidv == 0u && max(ar.x, max(ar.y, ar.z)) < 0.92));
+        wallPix = !(sun_is_plant(pidv) || (pidv == 0u && max(ar.x, max(ar.y, ar.z)) < 0.92));
     }
     int kn = (fr.x >= 0.5 ? 1 : 0) + (fr.y >= 0.5 ? 2 : 0);
     uint4 un = kn == 0 ? u0 : (kn == 1 ? u1 : (kn == 2 ? u2 : u3));
@@ -8157,11 +8185,11 @@ typedef struct {
     int32_t hMin[4];       // heightmap window minimum block x, valid, minimum block z, top of everything in volume units
     uint32_t dims[4];      // full width, full height, shadow texel width, shadow texel height
     float fogColor[4];     // vanilla fog color rgb (the relight keeps the fog contribution as it was), canopy ambient lift exponent
-    float res[4];          // x: full pixels per shadow texel (2 or 4)
+    float res[4];          // x: full pixels per shadow texel (2 or 4), y: leaf coverage flag, z: heightmap cap, w: plant shadow range in blocks (0 off)
     uint32_t lut[256];     // [sky * 16 + block]: block light dominance (0..255) | (old light luma x 100) << 8
-    uint32_t masks[256];   // 32 leaf masks of 8 words (16 rows of 16 bits, two rows per word); slot 0 is the generic leaf, slot k the leaf variant with id 63 + k
+    uint32_t masks[512];   // 64 masks of 8 words (16 rows of 16 bits, two rows per word): slot 0 the generic leaf, slot k the leaf variant with id 63 + k, slots 32..62 the plant variants (id 96 + k), slot 63 the generic plant (id 26)
 } PMSunParams;
-_Static_assert(sizeof(PMSunParams) == 64 + 64 + 16 * 11 + 1024 + 1024, "PMSunParams layout is shared with the shader and the Java side");
+_Static_assert(sizeof(PMSunParams) == 64 + 64 + 16 * 11 + 1024 + 2048, "PMSunParams layout is shared with the shader and the Java side");
 
 static void sun_release_textures(PMDevice *d) {
     pm_release(d->shSunT0); pm_release(d->shSunT1); pm_release(d->shSunD);

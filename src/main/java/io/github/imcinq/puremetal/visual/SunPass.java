@@ -11,7 +11,7 @@ import java.nio.ByteBuffer;
  */
 public final class SunPass {
     /** Bytes of the native parameter block: two matrices, eleven vec4, the light dominance table and the leaf masks. */
-    public static final int PARAM_BYTES = 64 + 64 + 16 * 11 + 1024 + 1024;
+    public static final int PARAM_BYTES = 64 + 64 + 16 * 11 + 1024 + 2048;
 
     /** Switches in {@link #flags}. */
     public static final int FLAG_TRACE = 1;
@@ -82,7 +82,9 @@ public final class SunPass {
     public int width;
     public int height;
     /** Leaf texture masks (see {@link LeafMasks}): 32 slots of 8 words; slot 0 the generic leaf. */
-    public final int[] masks = new int[256];
+    public final int[] masks = new int[512];
+    /** Plant shadow range in blocks from the camera (0 off); the last 4 blocks fade out. */
+    public float plantRange;
 
     private final int[] lut = new int[256];
     private final float[] lutKey = new float[18];
@@ -125,13 +127,13 @@ public final class SunPass {
         out.putInt(o + 12, (this.height + div - 1) / div);
         o += 16;
         o = vec4(out, o, this.fogColor[0], this.fogColor[1], this.fogColor[2], CANOPY_LIFT);
-        o = vec4(out, o, div, 1.0F, Math.max(this.heightTop, this.heightmapTop), 0.0F);
+        o = vec4(out, o, div, 1.0F, Math.max(this.heightTop, this.heightmapTop), this.plantRange);
         buildLut();
         for (int i = 0; i < 256; i++) {
             out.putInt(o + i * 4, this.lut[i]);
         }
         o += 1024;
-        for (int i = 0; i < 256; i++) {
+        for (int i = 0; i < 512; i++) {
             out.putInt(o + i * 4, this.masks[i]);
         }
         return true;

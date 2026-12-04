@@ -195,8 +195,10 @@ static RefHit ref_trace(const double o[3], const double d[3], double tMax) {
         int id = g_vox[tex_index(v[0], v[1], v[2])];
         if (id) {
             if (id <= 2) { r.hit = 1; r.t = t; memcpy(r.n, nrm, sizeof(nrm)); r.id = id; return r; }
+            if (id < 63) {
             double ro[3] = { o[0] - v[0], o[1] - v[1], o[2] - v[2] }, th, nh[3];
             if (ref_box(id, ro, inv, dd, t, nrm, &th, nh)) { r.hit = 1; r.t = th; memcpy(r.n, nh, sizeof(nh)); r.id = id; return r; }
+            }
         }
         int ax = (tn[0] <= tn[1] && tn[0] <= tn[2]) ? 0 : (tn[1] <= tn[2] ? 1 : 2);
         if (tn[ax] >= tOut) break;
@@ -216,6 +218,7 @@ static int point_solid(const double q[3]) {
     int id = g_vox[tex_index(v[0], v[1], v[2])];
     if (!id) return 0;
     if (id <= 2) return 1;
+    if (id >= 63) return 0;
     double f[3] = { q[0] - v[0], q[1] - v[1], q[2] - v[2] };
     for (int i = 0; i < 3; i++) {
         const uint8_t *b = &g_boxes[(id * 3 + i) * 6];
@@ -361,6 +364,7 @@ typedef struct {
     float penumbraScale;
     int taps, passes, top, div, htop;
     float tangent;
+    float plant;             // plant shadow range in blocks (0 off)
 } SunCfg;
 static SunCfg default_cfg(void) {
     SunCfg c; memset(&c, 0, sizeof(c));
@@ -429,13 +433,16 @@ static void build_lut(float brightness, uint32_t *lut) {
 }
 // Leaf masks: slot 0 a generic pattern (about 2/3 solid, texel scale), slot 1 a half solid checker for the dapple test.
 static void build_masks(uint32_t *m) {
-    memset(m, 0, 256 * 4);
+    memset(m, 0, 512 * 4);
     for (int row = 0; row < 16; row++) {
         for (int col = 0; col < 16; col++) {
             uint32_t h = (uint32_t)(row * 73856093u) ^ (uint32_t)(col * 19349663u);
             h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
             if ((h & 7u) < 5u) m[row >> 1] |= 1u << (((row & 1) << 4) + col);
             if (((row >> 1) + (col >> 1)) & 1) m[8 + (row >> 1)] |= 1u << (((row & 1) << 4) + col);
+            // plant slots: 32 (id 96) bands 4 texels wide in the lower three quarters, 63 (id 26) a sparse hash
+            if (((col >> 2) & 1) == 0 && row < 12) m[32 * 8 + (row >> 1)] |= 1u << (((row & 1) << 4) + col);
+            if ((h & 7u) < 3u) m[63 * 8 + (row >> 1)] |= 1u << (((row & 1) << 4) + col);
         }
     }
 }
@@ -463,6 +470,7 @@ static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, P
     sp->pen[2] = 24.0f / (float)c->div;
     sp->res[0] = (float)c->div;
     sp->res[1] = getenv("PM_SUN_MIP") ? 1.0f : 0.0f;
+    sp->res[3] = c->plant;
     sp->res[2] = (float)c->htop;
     sp->pen[3] = (float)c->taps;
     sp->fog[0] = c->fogEnd * 0.5f; sp->fog[1] = c->fogEnd; sp->fog[2] = c->fogEnd * 0.5f; sp->fog[3] = c->fogEnd;
@@ -960,8 +968,70 @@ static void test_relight(PMDevice *d, uint64_t *seq, Scene *scene) {
 static int ref_leaf_mask(int slot, double u, double v) {
     int ix = (int)(u * 16.0), iy = (int)(v * 16.0);
     if (ix < 0) ix = 0; if (ix > 15) ix = 15; if (iy < 0) iy = 0; if (iy > 15) iy = 15;
-    uint32_t m[256]; build_masks(m);
+    uint32_t m[512]; build_masks(m);
     return (m[slot * 8 + (iy >> 1)] >> (((iy & 1) << 4) + ix)) & 1;
+}
+// Crossed plant planes: a patch of plant blocks (id 96, slot 32) on the floor, sun along x; the floor shadow must follow the CPU intersection of the two diagonal
+// planes (x = z and x + z = 1, 0.9 wide, texture u along x) with the mask, 0.55 coverage per hit, visibility = 0.15 + 0.85 * transmittance.
+static int ref_plant_mask(int slot, double u, double v) { return ref_leaf_mask(slot, u, v); }
+static void test_plant_shadow(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    for (int x = 31; x <= 37; x++) for (int z = -3; z <= 3; z++) put(x, 65, z, 96);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    Frame f;
+    Cam cam = { { 31.5, 72.0, 6.0 }, 0.0, -55.0, 70.0 };
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    SunCfg c = default_cfg();
+    c.debug = 1; c.flags = 1; c.tangent = 0.0005f; c.plant = 48.0f;
+    set_light_elevation(&c, 30.0, 90.0);
+    int r = 0;
+    Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+    CHECK(r == 1, "sun pass result %d", r);
+    assert_finite(&o, "plant shadow");
+    const double L[3] = { c.light[0], c.light[1], c.light[2] };
+    if (getenv("PM_DEBUG_PLANT")) printf("   L %.3f %.3f %.3f\n", L[0], L[1], L[2]);
+    int W = f.W, H = f.H;
+    float *ref = calloc((size_t)W * H, sizeof(float));
+    for (int i = 0; i < W * H; i++) {
+        if (!is_floor(&f, i)) continue;
+        double wx = f.hit[i * 3] + g_win[0], wz = f.hit[i * 3 + 2] + g_win[2], y0 = f.hit[i * 3 + 1];
+        if (wx > 30.8 || wx < 26.0 || fabs(wz) > 12.0) continue;
+        double trans = 1.0;
+        for (int cx = 31; cx <= 37; cx++) for (int cz = -3; cz <= 3; cz++) {
+            double ol[3] = { wx - cx, y0 - 65.0, wz - cz };
+            for (int k = 0; k < 2; k++) {
+                double den = k == 0 ? L[0] - L[2] : L[0] + L[2];
+                if (fabs(den) < 1e-5) continue;
+                double t = k == 0 ? (ol[2] - ol[0]) / den : (1.0 - ol[0] - ol[2]) / den;
+                if (t < 0.004) continue;
+                double qx = ol[0] + L[0] * t, qy = ol[1] + L[1] * t;
+                double u = ((qx - 0.5) * 1.41421356 + 0.45) / 0.9;
+                if (qy < 0.0 || qy >= 1.0 || u < 0.0 || u >= 1.0) continue;
+                if (ref_plant_mask(32, u, fmin(1.0 - qy, 0.9999))) trans *= 1.0 - 0.55;
+            }
+        }
+        ref[i] = (float)(0.15 + 0.85 * trans);
+    }
+    if (getenv("PM_DEBUG_PLANT")) { long rs = 0, gs = 0, rn = 0; for (int i = 0; i < W * H; i++) { if (ref[i] != 0.0f) { rn++; rs += ref[i] < 0.9f; gs += o.rgba[i * 4] < 0.9f; } } printf("   ref pixels %ld ref shaded %ld gpu shaded %ld\n", rn, rs, gs); }
+    long compared = 0, bad = 0; double worst = 0.0; long shaded = 0;
+    for (int y = 3; y < H - 3; y++) for (int x = 3; x < W - 3; x++) {
+        int i = y * W + x;
+        if (ref[i] == 0.0f) continue;
+        int agree = 1;
+        for (int dy = -1; dy <= 1 && agree; dy++) for (int dx = -1; dx <= 1; dx++) if (fabsf(ref[(y + dy) * W + x + dx] - ref[i]) > 0.01f) { agree = 0; break; }
+        if (!agree) continue;
+        compared++;
+        double err = fabs((double)o.rgba[i * 4] - ref[i]);
+        if (err > worst) worst = err;
+        if (ref[i] < 0.9f) shaded++;
+        if (err > 0.12) bad++;
+    }
+    printf("  %s plant planes: %ld interior floor pixels (%ld shaded) compared with the CPU plane intersection, %ld off by more than 0.12 (worst %.2f)\n", mode_name(d), compared, shaded, bad, worst);
+    CHECK(shaded > 200 && compared - shaded > 200, "the plant pattern is not visible (%ld shaded of %ld)", shaded, compared);
+    CHECK(bad * 50 <= compared, "the shadow does not follow the crossed planes (%ld of %ld pixels)", bad, compared);
+    free(ref); free_out(&o); free_frame(&f); free_scene(&scene);
 }
 static void test_leaf_texture(PMDevice *d, uint64_t *seq) {
     build_flat_floor();
@@ -1285,7 +1355,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
         for (int wz = -125; wz < 125; wz++) for (int wx = -125; wx < 125; wx++) {
             if ((int)(rnd() % 100) >= pct) continue;
             int h = (int)terrain_h(wx, wz);
-            if (!get(wx, h + 1, wz)) put(wx, h + 1, wz, 62);
+            if (!get(wx, h + 1, wz)) put(wx, h + 1, wz, getenv("PM_SUN_GRASSID") ? atoi(getenv("PM_SUN_GRASSID")) : 62);
         }
     }
     finish_scene();
@@ -1329,7 +1399,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     PMVoxDebugParams *vp = calloc(1, sizeof(PMVoxDebugParams));
     PMSunParams *sp = calloc(1, sizeof(PMSunParams));
     fill_params(&f, &c, vp, sp);
-    sp->res[1] = 1.0f; sp->res[2] = (float)c.top; // leaf coverage on and the heightmap cut as the game sends them
+    sp->res[1] = 1.0f; sp->res[2] = (float)c.top; sp->res[3] = getenv("PM_SUN_PLANTS") ? (float)atof(getenv("PM_SUN_PLANTS")) : 0.0f; // leaf coverage on and the heightmap cut as the game sends them
     MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
     cd.storageMode = MTLStorageModePrivate; cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
@@ -1458,6 +1528,7 @@ int main(void) {
             test_thin(d, &seq);
             test_leaf_behind_solid(d, &seq);
             test_leaf_texture(d, &seq);
+            test_plant_shadow(d, &seq);
             test_tone_presets(d, &seq, &scene);
             if (!getenv("PM_SKIP_GARBAGE")) test_garbage(d, &seq, &scene);
             free_scene(&scene);
