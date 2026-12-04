@@ -1056,9 +1056,44 @@ static void test_fog(PMDevice *d, uint64_t *seq, Scene *scene) {
 }
 
 // A thin sunlit pillar in front of a shaded floor: its pixels never inherit the shadow of the floor behind them.
+// A thin lit pillar in front of a shadowed background, at every shadow resolution and at a frame size where the pillar is narrower than a shadow texel group:
+// its face must keep the sunlit value (no borrowed shadow of the background).
 static void test_thin(PMDevice *d, uint64_t *seq) {
     build_stage();
     for (int y = 64; y <= 80; y++) put(-6, y, 0, 1);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    Cam cam = stage_cam();
+    static const int sizes[3][2] = { { 480, 320 }, { 240, 160 }, { 160, 96 } };
+    for (int div = 2; div <= 4; div += 2) {
+        for (int k = 0; k < 3; k++) {
+            Frame f;
+            make_frame(&f, sizes[k][0], sizes[k][1], &cam, 0, 0);
+            SunCfg c = default_cfg();
+            c.debug = 1; c.flags = 1; c.div = div;
+            set_light_elevation(&c, 35.0, 20.0); // from the camera side: the pillar's +z face is lit
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            long n = 0, bad = 0;
+            for (int i = 0; i < f.W * f.H; i++) {
+                if (f.depth[i] <= 0.0f) continue;
+                double hx = f.hit[i * 3] + g_win[0], hy = f.hit[i * 3 + 1], hz = f.hit[i * 3 + 2] + g_win[2];
+                if (hy > 66.0 && hx > -6.01 && hx < -4.99 && fabs(hz - 1.0) < 0.01 && f.nrm[i * 3 + 2] > 0.5) { n++; bad += o.rgba[i * 4] < 0.9f; }
+            }
+            printf("  %s thin pillar (%dx%d, shadow divisor %d): %ld pixels on its sunlit face, %ld darkened\n", mode_name(d), f.W, f.H, div, n, bad);
+            CHECK(n > 10 && bad == 0, "the pillar inherits a shadow (%ld of %ld, %dx%d divisor %d)", bad, n, f.W, f.H, div);
+            free_out(&o); free_frame(&f);
+        }
+    }
+    free_scene(&scene);
+}
+
+// A leaf layer above a solid slab: the floor under the slab stays fully dark whatever the leaf texture lets through (the leaf floor applies to foliage alone).
+static void test_leaf_behind_solid(PMDevice *d, uint64_t *seq) {
+    build_stage();
+    for (int z = -12; z <= 2; z++) for (int x = -8; x <= 8; x++) put(x, 67, z, 2);
+    for (int z = -12; z <= -2; z++) for (int x = -4; x <= 4; x++) put(x, 69, z, 1);
     finish_scene();
     fill_heightmap();
     Scene scene = upload_scene(d, seq);
@@ -1066,17 +1101,23 @@ static void test_thin(PMDevice *d, uint64_t *seq) {
     make_frame(&f, 480, 320, &cam, 0, 0);
     SunCfg c = default_cfg();
     c.debug = 1; c.flags = 1;
-    set_light_elevation(&c, 35.0, 20.0); // from the camera side: the pillar's +z face is lit
+    set_light_elevation(&c, 35.0, 200.0); // from behind the blockers (seen from the camera), so the shadowed floor stays visible
+    float L[3] = { c.light[0], c.light[1], c.light[2] };
     int r = 0;
     Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
     long n = 0, bad = 0;
     for (int i = 0; i < f.W * f.H; i++) {
-        if (f.depth[i] <= 0.0f) continue;
+        if (f.depth[i] <= 0.0f || f.nrm[i * 3 + 1] < 0.5f) continue;
         double hx = f.hit[i * 3] + g_win[0], hy = f.hit[i * 3 + 1], hz = f.hit[i * 3 + 2] + g_win[2];
-        if (hy > 66.0 && hx > -6.01 && hx < -4.99 && fabs(hz - 1.0) < 0.01 && f.nrm[i * 3 + 2] > 0.5) { n++; bad += o.rgba[i * 4] < 0.9f; }
+        if (hy > 66.0) continue;
+        double t = (69.5 - hy) / L[1];
+        double qx = hx + L[0] * t, qz = hz + L[2] * t;
+        double t2 = (67.5 - hy) / L[1];
+        double lx = hx + L[0] * t2, lz = hz + L[2] * t2;
+        if (qx > -3.0 && qx < 4.0 && qz > -11.0 && qz < -2.0 && lx > -7.0 && lx < 8.0 && lz > -11.0 && lz < 2.0) { n++; bad += o.rgba[i * 4] > 0.03f; }
     }
-    printf("  %s thin pillar: %ld pixels on its sunlit face, %ld darkened\n", mode_name(d), n, bad);
-    CHECK(n > 100 && bad == 0, "the pillar inherits a shadow (%ld of %ld)", bad, n);
+    printf("  %s leaf layer above a solid slab: %ld floor pixels behind both, %ld not fully dark\n", mode_name(d), n, bad);
+    CHECK(n > 100 && bad == 0, "foliage hides a solid blocker (%ld of %ld)", bad, n);
     free_out(&o); free_frame(&f); free_scene(&scene);
 }
 
@@ -1305,6 +1346,7 @@ int main(void) {
             test_relight(d, &seq, &scene);
             test_fog(d, &seq, &scene);
             test_thin(d, &seq);
+            test_leaf_behind_solid(d, &seq);
             test_leaf_texture(d, &seq);
             if (!getenv("PM_SKIP_GARBAGE")) test_garbage(d, &seq, &scene);
             free_scene(&scene);

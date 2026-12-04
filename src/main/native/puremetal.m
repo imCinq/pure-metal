@@ -2481,19 +2481,24 @@ static int pass_time_key(PMDevice *d, const char *label, int width, int height, 
         clean[n] = c < 32 || c == 127 || c == '|' ? '_' : (char)c;
     }
     clean[n] = 0;
-    snprintf(name, sizeof(name), "%s %dx%d%s", clean, width, height, depth ? "+d" : "");
+    // The Shaders sun passes get size-less names and a reserved tail of the table, so window resizes (new sizes make new keys) can never push them into "(more passes)".
+    bool sun = strncmp(clean, "Pure Metal sun", 14) == 0;
+    if (sun) snprintf(name, sizeof(name), "%s", clean);
+    else snprintf(name, sizeof(name), "%s %dx%d%s", clean, width, height, depth ? "+d" : "");
     int count = atomic_load(&d->passKeyCount);
     for (int i = 0; i < count; i++) if (strcmp(d->passKeys[i].name, name) == 0) return i;
-    if (count < PM_PASS_KEYS - 1) {
+    int limit = sun ? PM_PASS_KEYS - 1 : PM_PASS_KEYS - 8;
+    if (count < limit) {
         snprintf(d->passKeys[count].name, sizeof(d->passKeys[count].name), "%s", name);
         atomic_store(&d->passKeyCount, count + 1);
         return count;
     }
-    if (count == PM_PASS_KEYS - 1) {
+    if (sun) return PM_PASS_KEYS - 1;
+    if (count == limit) {
         snprintf(d->passKeys[count].name, sizeof(d->passKeys[count].name), "(more passes)");
         atomic_store(&d->passKeyCount, count + 1);
     }
-    return PM_PASS_KEYS - 1;
+    return limit;
 }
 
 // Attaches this encoder's four stage-boundary samples to `rp`. Returns whether a sample slot was taken; if the encoder then fails
@@ -7603,6 +7608,8 @@ struct SunHit { bool hit; bool leaf; float t; };
 SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse, float3 o, float3 d, float tMax, float tMin,
                      thread float &tBeg, thread float &tEnd) {
     SunHit r; r.hit = false; r.leaf = false; r.t = tMax;
+    bool haveLeaf = false;
+    float leafT = tMax;
     float3 dd = select(d, float3(1.0e-8), abs(d) < 1.0e-8);
     float3 inv = 1.0 / dd;
     float3 ta = (float3(0.0) - o) * inv;
@@ -7642,10 +7649,10 @@ SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access:
                         if (tv >= tMin) { r.hit = true; r.t = tv; return r; }
                     } else if (id == 2u || id >= 64u) {
                         float tex = min(min(tn2.x, tn2.y), tn2.z);
-                        if (tv >= tMin && sun_leaf_opaque(s, id, o + dd * tv - float3(v), nv)) { r.hit = true; r.leaf = true; r.t = tv; return r; }
+                        if (!haveLeaf && tv >= tMin && sun_leaf_opaque(s, id, o + dd * tv - float3(v), nv)) { haveLeaf = true; leafT = tv; }
                         if (tex > tMin + 0.002 && tex <= tOut) {
                             float3 ne = (tn2.x <= tn2.y && tn2.x <= tn2.z) ? float3(float(stp.x), 0.0, 0.0) : ((tn2.y <= tn2.z) ? float3(0.0, float(stp.y), 0.0) : float3(0.0, 0.0, float(stp.z)));
-                            if (sun_leaf_opaque(s, id, o + dd * tex - float3(v), ne)) { r.hit = true; r.leaf = true; r.t = tex; return r; }
+                            if (!haveLeaf && sun_leaf_opaque(s, id, o + dd * tex - float3(v), ne)) { haveLeaf = true; leafT = tex; }
                         }
                     } else {
                         float th; float3 nh;
@@ -7665,6 +7672,7 @@ SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access:
         else if (tNext.y <= tNext.z) { cc.y += stp.y; t = tNext.y; tNext.y += tDelta.y; nrm = float3(0.0, -float(stp.y), 0.0); }
         else { cc.z += stp.z; t = tNext.z; tNext.z += tDelta.z; nrm = float3(0.0, 0.0, -float(stp.z)); }
     }
+    if (haveLeaf) { r.hit = true; r.leaf = true; r.t = leafT; }
     return r;
 }
 float sun_height(constant VoxP &p, constant SunP &s, texture2d<uint, access::read> hmap, float3 o, float3 d, float t0, float t1) {
@@ -7701,7 +7709,7 @@ float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::re
     float tMax = min(4096.0, (hTop - o0.y) / max(L.y, 1.0e-3));
     float tBeg; float tEnd;
     SunHit r = sun_vox_trace(p, s, vol, coarse, o0, L, tMax, tMin, tBeg, tEnd);
-    if (r.hit) return float2(r.leaf ? s.shape.z : 0.0, max(r.t, 0.05));
+    if (r.hit && !r.leaf) return float2(0.0, max(r.t, 0.05));
     if (s.hMin.y != 0) {
         float ts = 2.5 + 0.02 * dist;
         bool crosses = tBeg < tEnd;
@@ -7714,6 +7722,7 @@ float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::re
         }
         if (hT >= 0.0) return float2(0.0, max(hT, 0.05));
     }
+    if (r.hit) return float2(s.shape.z, max(r.t, 0.05));
     return float2(1.0, 0.0);
 }
 float sun_contact(constant SunP &s, constant VoxP &p, texture2d<float, access::read> depth, texture2d<uint, access::read> light, texture3d<uint, access::read> vol,
@@ -7913,6 +7922,36 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     bool leafPix = false;
     bool uni = (u0.z & 64u) != 0u && all(u1 == u0) && all(u2 == u0) && all(u3 == u0) && (u0.z & 7u) != 7u;
     if (uni) {
+        // Four equal texels still have to describe this pixel's surface: the receiver plane of the nearest texel must agree (a thin silhouette between texels does not).
+        int2 tn = min(h0 + int2(fr.x >= 0.5 ? 1 : 0, fr.y >= 0.5 ? 1 : 0), lim - 1);
+        float2 tdv = td.read(uint2(tn)).xy;
+        uint tf = u0.z & 7u;
+        uint ax = tf >> 1;
+        float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
+        float pd = tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5;
+        uni = pd <= (tf < 6u ? 0.05 + 0.01 * c0.w : 0.2 + 0.03 * c0.w);
+    }
+    bool cop = false;
+    if (!uni && (u0.z & 64u) != 0u && (u0.z & 7u) != 7u && u1.z == u0.z && u2.z == u0.z && u3.z == u0.z && u1.w == u0.w && u2.w == u0.w && u3.w == u0.w) {
+        // Same face, flags and sky light but different visibility (a penumbra on one surface): when all four texels lie on this pixel's plane, plain bilinear visibility.
+        uint tf = u0.z & 7u;
+        uint ax = tf >> 1;
+        float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
+        float tol = tf < 6u ? 0.05 + 0.01 * c0.w : 0.2 + 0.03 * c0.w;
+        float pd = 0.0;
+        for (int k = 0; k < 4; k++) {
+            float2 tdv = td.read(uint2(min(h0 + int2(k & 1, k >> 1), lim - 1))).xy;
+            pd = max(pd, tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5);
+        }
+        cop = pd <= tol;
+    }
+    if (cop) {
+        float vt = mix(float(u0.x), float(u1.x), fr.x);
+        float vb2 = mix(float(u2.x), float(u3.x), fr.x);
+        vis = mix(vt, vb2, fr.y) * (1.0 / 255.0);
+        face = u0.z & 7u;
+        leafPix = (u0.z & 8u) != 0u;
+    } else if (uni) {
         vis = float(u0.x) * (1.0 / 255.0);
         face = u0.z & 7u;
         leafPix = (u0.z & 8u) != 0u;
@@ -7952,6 +7991,12 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
             vis = sw2 > 1.0e-3 ? sv / sw2 * (1.0 / 255.0) : float(bu.x) * (1.0 / 255.0);
             face = bu.z & 7u;
             leafPix = (bu.z & 8u) != 0u;
+            if (bestScore > 2.5) {
+                // No texel lies on this pixel's plane (a thin silhouette between texels): keep the nearest texel's visibility and take the face from the full resolution normal.
+                float3 raw = sun_normal_raw(s, depth, f, c0);
+                float3 ar = abs(raw);
+                face = (ar.x >= ar.y && ar.x >= ar.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((ar.y >= ar.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
+            }
         }
     }
     float3 N = face == 7u ? sun_normal_raw(s, depth, f, c0) : sun_face_n(face);

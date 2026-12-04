@@ -55,6 +55,10 @@ public final class SunPass {
     public float blockFactor = 1.0F;
     public final float[] blockLightTint = new float[3];
     public float brightness;
+    public final float[] nightVisionColor = new float[3];
+    public float nightVisionFactor;
+    public float darknessScale;
+    public float bossDarkening;
     /** Pixels per world unit at distance 1 at the full render size (half the height times the projection's focal scale). */
     public float pixelsPerUnit;
     /** Shadow resolution divisor (2 half, 4 quarter), filter taps (12..32) and filter passes (1 or 2). */
@@ -79,7 +83,7 @@ public final class SunPass {
     public final int[] masks = new int[256];
 
     private final int[] lut = new int[256];
-    private final float[] lutKey = new float[12];
+    private final float[] lutKey = new float[18];
     private boolean lutValid;
 
     /**
@@ -141,21 +145,38 @@ public final class SunPass {
         return l / (4.0F - 3.0F * l);
     }
 
+    private static float[] notGamma(final float[] c) {
+        float m = Math.max(Math.max(c[0], c[1]), c[2]);
+        float mi = 1.0F - m;
+        float ms = 1.0F - mi * mi * mi * mi;
+        if (m <= 1.0e-5F) {
+            return c;
+        }
+        return new float[] {c[0] * ms / m, c[1] * ms / m, c[2] * ms / m};
+    }
+
     /**
-     * The block light dominance and the old light luma of every (sky, block) pair, from the vanilla lightmap inputs (a port of the lightmap function on a daytime map).
-     * Entry: dominance 0..255 in bits 0..7 (the share of the block light in the old light), old light luma times 100 in bits 8..15. Rebuilt only when an input
-     * changed. The Brightness option enters the old luma (gamma) only, so the relight itself does not depend on it.
+     * The block light dominance and the old light luma of every (sky, block) pair, from the vanilla lightmap inputs, in vanilla's own order: ambient (or night vision
+     * when stronger) plus sky plus block light, boss darkening tint, darkness subtraction, a per channel clamp to 0..1, then the gamma mix by Brightness. Entry:
+     * dominance 0..255 in bits 0..7 (the share of the block light before the finish), old light luma times 100 in bits 8..15. Rebuilt only when an input changed.
+     * The Brightness option only shapes the old luma, so the relight itself does not depend on it.
      */
     private void buildLut() {
         float[] key = this.lutKey;
         float[] now = {this.ambientColor[0], this.ambientColor[1], this.ambientColor[2], this.skyLightColor[0], this.skyLightColor[1], this.skyLightColor[2],
-            this.blockLightTint[0], this.blockLightTint[1], this.blockLightTint[2], this.brightness, this.skyFactor, this.blockFactor};
+            this.blockLightTint[0], this.blockLightTint[1], this.blockLightTint[2], this.brightness, this.skyFactor, this.blockFactor,
+            this.nightVisionColor[0] * this.nightVisionFactor, this.nightVisionColor[1] * this.nightVisionFactor, this.nightVisionColor[2] * this.nightVisionFactor,
+            this.darknessScale, this.bossDarkening, 0.0F};
         if (this.lutValid && java.util.Arrays.equals(key, now)) {
             return;
         }
         System.arraycopy(now, 0, key, 0, now.length);
         this.lutValid = true;
         float bright = Math.max(0.0F, Math.min(1.0F, this.brightness));
+        float[] boss = new float[3];
+        boss[1] = 1.0F + (0.6F - 1.0F) * this.bossDarkening;
+        boss[2] = boss[1];
+        boss[0] = 1.0F + (0.7F - 1.0F) * this.bossDarkening;
         for (int sky = 0; sky < 16; sky++) {
             for (int blk = 0; blk < 16; blk++) {
                 float sl = sky / 15.0F;
@@ -166,15 +187,20 @@ public final class SunPass {
                 for (int k = 0; k < 3; k++) {
                     float tint = this.blockLightTint[k];
                     bk[k] = (tint + (1.0F - tint) * 0.9F * pm) * lmBright(bl) * this.blockFactor;
-                    pre[k] = this.ambientColor[k] + this.skyLightColor[k] * lmBright(sl) * this.skyFactor + bk[k];
+                    pre[k] = Math.max(this.ambientColor[k], now[12 + k]) + this.skyLightColor[k] * lmBright(sl) * this.skyFactor + bk[k];
                 }
-                float m = Math.min(1.0F, Math.max(pre[0], Math.max(pre[1], pre[2])));
-                float mi = 1.0F - m;
-                float ms = 1.0F - mi * mi * mi * mi;
-                float g = m > 1.0e-5F ? ms / m : 1.0F;
+                float[] fin = new float[3];
+                for (int k = 0; k < 3; k++) {
+                    fin[k] = Math.max(0.0F, Math.min(1.0F, pre[k] * boss[k] - this.darknessScale));
+                }
+                float[] ng = notGamma(fin);
                 float lumPre = 0.299F * pre[0] + 0.587F * pre[1] + 0.114F * pre[2];
                 float lumBlk = 0.299F * bk[0] + 0.587F * bk[1] + 0.114F * bk[2];
-                float lumOld = lumPre * (1.0F + (g - 1.0F) * bright);
+                float lumOld = 0.0F;
+                float[] w = {0.299F, 0.587F, 0.114F};
+                for (int k = 0; k < 3; k++) {
+                    lumOld += w[k] * (fin[k] + (ng[k] - fin[k]) * bright);
+                }
                 float wB = lumPre > 1.0e-3F ? Math.min(1.0F, lumBlk / lumPre) : 0.0F;
                 int wi = (int)(wB * 255.0F + 0.5F);
                 int li = (int)(Math.min(lumOld, 2.55F) * 100.0F + 0.5F);

@@ -43,8 +43,11 @@ public final class LeafMasks {
         }
     }
 
-    private static final int[] MASKS = new int[256];
-    private static String loadedKey;
+    /** The published masks (replaced as a whole when a re-read finds a change). */
+    private static volatile int[] masks;
+    private static long lastCheckNs;
+    /** How often the leaf textures are re-read to notice a resource reload or a pack change (F3+T), in nanoseconds. */
+    private static final long RECHECK_NS = 1_000_000_000L;
 
     private LeafMasks() {
     }
@@ -83,7 +86,8 @@ public final class LeafMasks {
     /** Builds the mask of one texture image into {@code masks}; the image is sampled at the cell centers. */
     static void fromImage(final int[] masks, final int slot, final NativeImage image) {
         int w = image.getWidth();
-        int h = image.getHeight();
+        // Animated sheets are a vertical strip of frames: the first frame is the square at the top (width x width).
+        int h = Math.min(image.getHeight(), w);
         for (int y = 0; y < 16; y++) {
             for (int x = 0; x < 16; x++) {
                 int px = Math.min(w - 1, (x * 2 + 1) * w / 32);
@@ -94,27 +98,32 @@ public final class LeafMasks {
         }
     }
 
-    /** Copies the 256 mask ints into {@code out}, (re)loading them from the resource packs first when the selected packs changed. Render thread. */
+    /**
+     * Copies the 256 mask ints into {@code out}. The textures are read on the first call and re-read about once a second (a few tiny PNGs), so a resource reload
+     * or a pack change shows within a second without depending on pack ids or reload ordering; a changed result replaces the published masks. Render thread.
+     */
     public static void fill(final int[] out) {
-        Minecraft mc = Minecraft.getInstance();
-        String key;
-        try {
-            key = String.join(",", mc.getResourcePackRepository().getSelectedIds());
-        } catch (RuntimeException error) {
-            key = "?";
+        long now = System.nanoTime();
+        int[] current = masks;
+        if (current == null || now - lastCheckNs >= RECHECK_NS) {
+            lastCheckNs = now;
+            int[] fresh = new int[256];
+            load(Minecraft.getInstance().getResourceManager(), fresh, current == null);
+            if (current == null || !java.util.Arrays.equals(current, fresh)) {
+                if (current != null) {
+                    LOGGER.info("Pure Metal: leaf shadow masks changed (resource reload or pack change)");
+                }
+                masks = fresh;
+                current = fresh;
+            }
         }
-        if (!key.equals(loadedKey)) {
-            load(mc.getResourceManager());
-            loadedKey = key;
-        }
-        System.arraycopy(MASKS, 0, out, 0, 256);
+        System.arraycopy(current, 0, out, 0, 256);
     }
 
-    private static void load(final ResourceManager manager) {
-        java.util.Arrays.fill(MASKS, 0);
+    private static void load(final ResourceManager manager, final int[] masks, final boolean log) {
         for (int y = 0; y < 16; y++) {
             for (int x = 0; x < 16; x++) {
-                set(MASKS, 0, x, y, genericBit(x, y) != 0);
+                set(masks, 0, x, y, genericBit(x, y) != 0);
             }
         }
         int loaded = 0;
@@ -124,21 +133,23 @@ public final class LeafMasks {
             java.util.Optional<Resource> resource = manager.getResource(Identifier.fromNamespaceAndPath("minecraft", "textures/block/" + PATHS[i] + ".png"));
             if (resource.isPresent()) {
                 try (InputStream in = resource.get().open(); NativeImage image = NativeImage.read(in)) {
-                    fromImage(MASKS, slot, image);
+                    fromImage(masks, slot, image);
                     ok = true;
                     loaded++;
                 } catch (java.io.IOException | RuntimeException error) {
-                    LOGGER.warn("Pure Metal: leaf mask of {} could not be read ({}); using the generic pattern", PATHS[i], error.toString());
+                    if (log) LOGGER.warn("Pure Metal: leaf mask of {} could not be read ({}); using the generic pattern", PATHS[i], error.toString());
                 }
             }
             if (!ok) {
                 for (int y = 0; y < 16; y++) {
                     for (int x = 0; x < 16; x++) {
-                        set(MASKS, slot, x, y, genericBit(x, y) != 0);
+                        set(masks, slot, x, y, genericBit(x, y) != 0);
                     }
                 }
             }
         }
-        LOGGER.info("Pure Metal: leaf shadow masks loaded for {} of {} leaf textures", loaded, PATHS.length);
+        if (log) {
+            LOGGER.info("Pure Metal: leaf shadow masks loaded for {} of {} leaf textures", loaded, PATHS.length);
+        }
     }
 }

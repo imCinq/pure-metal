@@ -178,7 +178,7 @@ nothing and run one volatile read per frame. Tests: tools/test_shaders_voxel.m (
 Code: visual/SunModel.java (direction, colors, ambient, fades), visual/SunPass.java (native parameter block, 2352 bytes, plus the CPU light table),
 visual/LeafMasks.java (leaf texture bitmasks), mixin/SkyRendererTiltMixin.java (sun, moon and star tilt), ShaderPasses.captureFrame / prepareSun, native
 pm_shaders_sun_pass in puremetal.m (trace, one or two filter passes, relight). Medium and High only (Shaders.shadows() is false at Off and Low: no capture, no
-native call, the sky mixin is one static flag read). Overworld only. Tests: tools/test_shaders_sun.m (Metal 3 and 4, debug layer), tools/TestSunModel.java.
+native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low never tilt). Overworld only. Tests: tools/test_shaders_sun.m (Metal 3 and 4, debug layer), tools/TestSunModel.java.
 - Tilt 30 degrees by default (-Dpuremetal.sunTilt=0 removes it). The sky mixin applies the same rotation about world X before vanilla's turn about Y, so the sprites
   stand at (-sin a, cos a cos t, cos a sin t), exactly the traced direction. Not verifiable offline: whether the injection point applies in the game.
 - Normals (item 4): the light attachment has NO spare bits (flag + 4 sky + 3 block fill the alpha), so no face id is carried. The depth normal is made stable
@@ -186,8 +186,8 @@ native call, the sky mixin is one static flag read). Overworld only. Tests: tool
   axis decides: empty means a plant or cross model (face id 6, up normal), a leaf id marks foliage. No snap threshold, no ndl > 0 hard test on a noisy normal; a
   wrong face needs a tilted depth difference across a corner, and then the ratio falls back to the neighbors' agreeing face in the plane-matched upsample.
 - Trace (half or quarter resolution, one MRT pass: visibility, blocker distance, face, flags; plane coordinate and view depth in an RG16F target): the shared voxel
-  trace with the leaf texture mask tested on the entry and exit planes of every leaf voxel (flat cutout, world locked; visibility floor 0.15 for the leaf alone), then the
-  heightmap beyond the volume (a ray starting above SunPass.heightTop, now the volume top 384, exits at once). Unknown columns are empty and flagged, never a hard switch. Contact shadows: 8 depth steps
+  trace with the leaf texture mask tested on the entry and exit planes of every leaf voxel (flat cutout, world locked; visibility floor 0.15 for the leaf alone), the first opaque leaf texel is only recorded and the trace goes on: a solid block or the heightmap further along the ray still gives full shadow, the leaf floor applies
+  only when every blocker is foliage; then the heightmap beyond the volume (a ray starting above SunPass.heightTop, now the volume top 384, exits at once). Unknown columns are empty and flagged, never a hard switch. Contact shadows: 8 depth steps
   over 1 block toward the sun, soft (penetration smoothstep), faded out between 16 and 24 blocks, strength 0.85, no binary drop.
 - Penumbra and filter: radius from the blocker distance (world units) x tangent 0.033 x pixels per unit / distance, clamped to 0.5..12 half resolution pixels (24 full
   pixels at any resolution divisor), a golden angle disc of 12 (Medium) or 16 (High) taps rotated per pixel by interleaved gradient noise and weighted by plane
@@ -195,21 +195,23 @@ native call, the sky mixin is one static flag read). Overworld only. Tests: tool
 - Relight (no lightmap evaluation; a ratio on the framebuffer): sky ambient up (0.62, 0.78, 1.0) x 0.26 at noon (0.50, 0.52, 0.75) x 0.16 at golden hour, side 0.69 and
   down 0.46 of it, warm bounce (1, 0.9, 0.7) x 0.05, sun (1.0, 0.95, 0.85) x 0.96 at noon to (1.0, 0.55, 0.25) x 0.70 low (blended over 4..40 degrees of elevation).
   R = (ambient + bounce + sun x vis x max(N.L, 0)) / (the same with vis 1) in the shadow, and against the old light for a lit pixel: the old light luma and the
-  block light dominance come from a 256 entry CPU table (SunPass.buildLut, a port of the vanilla lightmap function from the live lightmap inputs, indexed by the
-  pixel's sky and block level), so the Brightness option only enters the old luma and the relight is independent of it. The vanilla face shade is fully undone
+  block light dominance come from a 256 entry CPU table (SunPass.buildLut, vanilla's lightmap order from the live inputs: ambient or night vision, sky, block, boss
+  tint, darkness, per channel clamp, gamma mix; indexed by the pixel's sky and block level), so the Brightness option only enters the old luma and the relight is independent of it. The vanilla face shade is fully undone
   under open sky (weighted by sky exposure and 1 - block dominance); there is no shoulder. Under a canopy the sky ambient is lifted by (old luma)^-0.4. Foliage and
   plants use wrap (n.l + 0.5) / 1.5 and a yellow green backlit scatter. Sky light 0 returns the input untouched (sealed rooms get no sun, tested); the fog part of the
   color is kept (tested to 0.0002).
-- No per pixel binary path switches: the relight takes a uniform fast path only when all four shadow texels are identical (same result as the general path), the other
-  pixels blend 4 texels with plane, face and sky weights and never fall back to a retrace. The unknown column flag only weights, it never switches.
+- No per pixel binary path switches: the relight takes a fast path only when the shadow texels agree AND lie on the pixel's receiver plane (all four identical: the nearest
+  texel is checked; same face and sky with different visibility: all four are checked, bilinear visibility); other pixels blend 4 texels with plane, face and sky weights.
+  When no texel is on the pixel's plane (a thin silhouette between quarter resolution texels) the nearest visibility is kept and the face comes from the full resolution
+  normal; there is never a retrace.
 - Cost (item 6), measured on this Mac (Apple M-series, Metal 3 and 4 agree within noise) at 2940 x 1846, dense synthetic terrain with 400 trees, real packed light in
-  every sample, GPU time per pass: Medium (quarter resolution, 12 taps, one filter pass) trace 0.61 ms, filter 0.22 ms, relight 2.03 ms, about 2.9 ms in total; High (half
-  resolution, 16 taps, two filter passes) trace 1.70 ms, filters 0.91 + 0.95 ms, relight 2.06 ms, about 5.6 ms. The light pass (about 0.5 ms) is separate. Medium is about
-  0.9 ms over the 2 ms target (the relight's plane-matched blend of four shadow texels dominates). Phase 4 measured 7.3 ms at 2560 x 1440 in the same kind of scene.
+  every sample, GPU time per pass: Medium (quarter resolution, 12 taps, one filter pass) trace 0.69 ms, filter 0.19 ms, relight 1.81 ms, about 2.7 ms in total; High (half
+  resolution, 16 taps, two filter passes) trace 1.92 ms, filters 0.91 + 0.98 ms, relight 1.87 ms, about 5.7 ms. The light pass (about 0.5 ms) is separate. Medium is about
+  0.7 ms over the 2 ms target. Phase 4 measured 7.3 ms at 2560 x 1440 in the same kind of scene.
 - GPU timing: -Dpuremetal.passTiming (Gradle -PpassTiming) now logs one PASS-TIMING line per second in gameplay with the GPU time of "sun trace", "sun filter" and
-  "sun relight" (MetalCommandEncoder drains the native keys once per second when no benchmark runs; before only the benchmark path drained them).
-- Leaf masks: 16 x 16 per texture from textures/block/<leaf>.png alpha (above 26 of 255 is opaque), sampled at cell centers, reloaded when the selected resource packs
-  change; vanilla leaves have voxel ids 64..74, any other leaf block keeps id 2 and a generic pattern. The mask lookup uses the plane crossing point, not the voxel center.
+  "sun relight" (the sun passes have size-less key names and a reserved tail of the 96 slot table, so resizes cannot push them into "(more passes)"; MetalCommandEncoder drains the native keys once per second when no benchmark runs; before only the benchmark path drained them).
+- Leaf masks: 16 x 16 per texture from textures/block/<leaf>.png alpha (above 26 of 255 is opaque), sampled at cell centers, re-read about once a second (a reload or pack change shows within a second;
+  animated strips use the first square frame); vanilla leaves have voxel ids 64..74, any other leaf block keeps id 2 and a generic pattern. The mask lookup uses the plane crossing point, not the voxel center.
 - Debug views: -Dpuremetal.shadersDebug=shadow, normals, relight.
 - Not verified without the game: the look and the constants (tuned offline), the sky mixin injection, MetalFX Temporal behavior on shadow edges, chunk loading, real
   weather values, cost on real scenes and base M-series GPUs, the OIT standalone path, Sodium and Distant Horizons together, resource packs with other leaf textures.

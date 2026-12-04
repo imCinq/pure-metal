@@ -184,6 +184,16 @@ public final class TestSunModel {
         check((lut[15] & 255) > 200, "block only light has block share " + (lut[15] & 255));
         check(((lut[15 * 16 + 15] >> 8) & 255) > ((lut[8 * 16] >> 8) & 255) && ((lut[8 * 16] >> 8) & 255) > ((lut[0] >> 8) & 255), "old light luma is not monotonic");
         check(b.getInt(304 + 4 * 15) == lut[15], "lut in the block");
+        // Lightmap effects enter the old luma in vanilla's order: night vision lifts a dark pixel, the darkness effect and the boss tint lower a lit one.
+        int[] base = p.lut().clone();
+        p.nightVisionColor[0] = 0.3F; p.nightVisionColor[1] = 0.3F; p.nightVisionColor[2] = 0.4F; p.nightVisionFactor = 1.0F;
+        check(((p.lut()[0] >> 8) & 255) > ((base[0] >> 8) & 255), "night vision does not lift the old luma of a dark pixel");
+        p.nightVisionFactor = 0.0F; p.darknessScale = 0.3F;
+        check(((p.lut()[15 * 16] >> 8) & 255) < ((base[15 * 16] >> 8) & 255), "the darkness effect does not lower the old luma");
+        p.darknessScale = 0.0F; p.bossDarkening = 0.5F;
+        check(((p.lut()[15 * 16] >> 8) & 255) < ((base[15 * 16] >> 8) & 255), "the boss darkening does not lower the old luma");
+        p.bossDarkening = 0.0F;
+        check(java.util.Arrays.equals(p.lut(), base), "the table does not return to the base when the effects end");
         // Half resolution layout.
         p.divisor = 2;
         check(p.fill(b) && b.getFloat(196) == 400.0F && b.getFloat(200) == 12.0F && b.getInt(264) == 1280 && b.getInt(268) == 720 && b.getFloat(288) == 2.0F, "half resolution block");

@@ -295,6 +295,10 @@ public final class ShaderPasses {
         p.blockFactor = lm.blockFactor;
         set3(p.blockLightTint, lm.blockLightTint);
         p.brightness = lm.brightness;
+        set3(p.nightVisionColor, lm.nightVisionColor);
+        p.nightVisionFactor = lm.nightVisionEffectIntensity;
+        p.darknessScale = lm.darknessEffectScale;
+        p.bossDarkening = lm.bossOverlayWorldDarkening;
         for (int i = 0; i < 3; i++) {
             p.ambient[i] = (float)SUN_LIGHT.ambient[i];
         }
@@ -323,7 +327,8 @@ public final class ShaderPasses {
     private static boolean skyTilt;
 
     public static boolean skyTiltActive() {
-        return skyTilt;
+        // captureFrame stops running when Shaders is Off, so the flag alone would stay true: gate it on the current preset too.
+        return skyTilt && Shaders.shadows();
     }
 
     private static void set3(final float[] out, final org.joml.Vector3fc v) {
