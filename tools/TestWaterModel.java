@@ -41,6 +41,11 @@ public final class TestWaterModel {
         SunModel.direction(s.sunAngle + Math.PI, SunModel.TILT_DEGREES, m.moonDir);
         m.moonPhase = s.moonPhase;
         m.rain = s.rain;
+        // vanilla's lightmap at full sky light: about 1 by day, 0.22 at night, 0.6 in full rain (the native test's vanilla water uses the same)
+        double day = Math.max(0.0, Math.cos(s.sunAngle));
+        for (int i = 0; i < 3; i++) {
+            m.vanillaSky[i] = (0.22 + 0.78 * day) * (1.0 - 0.4 * s.rain);
+        }
         m.width = 960;
         m.height = 540;
         m.projectionY = 1.0 / Math.tan(Math.toRadians(35.0));
@@ -110,7 +115,7 @@ public final class TestWaterModel {
         // Glint rules.
         WaterModel night = model(SCENES[3]);
         check(night.sunGlint == 0.0 && night.moonGlint > 0.0, "night: no sun glint, moon glint at full moon");
-        check(night.moonGlint < 0.2 * noon.sunGlint, "the moon glint is weaker than the sun's");
+        check(night.moonGlint < 0.35 * noon.sunGlint, "the moon glint is weaker than the sun's");
         WaterModel newMoon = model(SCENES[5]);
         check(newMoon.sunGlint == 0.0 && newMoon.moonGlint == 0.0, "new moon night: no glint at all");
         WaterModel rain = model(SCENES[4]);

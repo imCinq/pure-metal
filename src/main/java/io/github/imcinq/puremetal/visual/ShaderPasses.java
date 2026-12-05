@@ -365,6 +365,17 @@ public final class ShaderPasses {
             WATER.fogColor[1] = camera.fogData.color.y();
             WATER.fogColor[2] = camera.fogData.color.z();
             WATER.fogColor[3] = camera.fogData.color.w();
+            // vanilla's lightmap at full sky light (ambient or night vision, sky, darkness), the floor the water never goes under
+            for (int i = 0; i < 3; i++) {
+                double v = 1.0;
+                if (lmOk) {
+                    float[] amb = {lm.ambientColor.x(), lm.ambientColor.y(), lm.ambientColor.z()};
+                    float[] nv = {lm.nightVisionColor.x(), lm.nightVisionColor.y(), lm.nightVisionColor.z()};
+                    float[] sl = {lm.skyLightColor.x(), lm.skyLightColor.y(), lm.skyLightColor.z()};
+                    v = Math.max(amb[i], nv[i] * lm.nightVisionEffectIntensity) + sl[i] * lm.skyFactor - lm.darknessEffectScale;
+                }
+                WATER.vanillaSky[i] = Math.max(0.0, Math.min(1.0, v));
+            }
         } else if (!Shaders.water()) {
             releaseWater();
         }

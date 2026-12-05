@@ -10493,7 +10493,7 @@ float3 wa_hemi_dir(float2 uv) {
 // the same phase, ambient and haze as the trace). rgb: radiance, a: cloud transmittance (1 without clouds).
 fragment float4 pm_wa_hemi_fs(ClV in [[stage_in]], texture3d<float> shape [[texture(0)]], texture2d<float> weather [[texture(1)]],
                               constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant WaterP &w [[buffer(2)]]) {
-    float2 uv = in.pos.xy * (1.0 / 96.0);
+    float2 uv = in.pos.xy * (1.0 / 256.0); // PM_WATER_HEMI
     float3 dir = wa_hemi_dir(uv);
     float3 sky = pm_sky_color(dir, k);
     if (!wa_clouds_c) return pm_sky_finite(sky) ? float4(max(sky, 0.0), 1.0) : float4(0.0, 0.0, 0.0, 1.0);
@@ -10595,7 +10595,7 @@ float wa_linfog(float d, float s, float e) { return d <= s ? 0.0 : d >= e ? 1.0 
 // RMS slope of each layer at amplitude 1.
 constant float2 WA_K[6] = { float2(24.0, 7.0), float2(-33.0, 56.0), float2(-117.0, -44.0), float2(300.0, -125.0), float2(680.0, 420.0), float2(-1300.0, 1330.0) };
 constant float WA_SLOPE[6] = { 0.20, 0.15, 0.10, 0.07, 0.05, 0.035 };
-struct WaWave { float2 slope; float lost; };
+struct WaWave { float2 slope; float lost; float drawn; };
 // Slope of the water surface at world position x z (blocks), with the screen footprint gradients gx gy (blocks per pixel along x and y, on the plane) and the isotropic
 // footprint fp. The tile holds unit RMS slopes of a band of sinusoids (4 to 12 cycles per tile); each layer is faded out before its shortest wave gets under about 3
 // pixels, and the slope variance it loses is returned (the glint widens by it instead of sparkling).
@@ -10603,14 +10603,17 @@ WaWave wa_waves(constant WaterP &w, texture2d<float> tile, float2 x, float2 gx, 
     WaWave o;
     o.slope = float2(0.0);
     o.lost = 0.0;
-    for (int i = 0; i < 6; i++) {
+    o.drawn = 0.0;
+    // the two finest layers are not drawn (a calmer, more readable mirror); their slope variance still widens the glint
+    o.lost = (WA_SLOPE[4] * WA_SLOPE[4] + WA_SLOPE[5] * WA_SLOPE[5]) * ripple * ripple;
+    for (int i = 0; i < 4; i++) {
         float2 r = WA_K[i] * (1.0 / 1024.0);
         float kl = length(WA_K[i]);
         float2 off = (i & 1) == 0 ? w.offs[i >> 1].xy : w.offs[i >> 1].zw;
         float2 u = float2(r.x * x.x - r.y * x.y, r.y * x.x + r.x * x.y) + off;
         float2 ux = float2(r.x * gx.x - r.y * gx.y, r.y * gx.x + r.x * gx.y);
         float2 uy = float2(r.x * gy.x - r.y * gy.y, r.y * gy.x + r.x * gy.y);
-        float s = WA_SLOPE[i] * (i >= 4 ? ripple : amp);
+        float s = WA_SLOPE[i] * (i >= 3 ? ripple : amp);
         float lmin = 1024.0 / kl / 12.0;
         float f = saturate((lmin / max(fp, 1e-6) - 3.0) / 3.0);
         // the slope variance this layer loses: all of it as it fades out, and the part inside the pixel while it is visible (Toksvig style), so the glint
@@ -10623,6 +10626,7 @@ WaWave wa_waves(constant WaterP &w, texture2d<float> tile, float2 x, float2 gx, 
         float2 rn = WA_K[i] / kl;
         float2 gw = float2(rn.x * g.x + rn.y * g.y, -rn.y * g.x + rn.x * g.y);
         o.slope += gw * (s * f);
+        o.drawn += s * s * f * f;
     }
     return o;
 }
@@ -10658,7 +10662,7 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     int level = 0;
     bool hit = false;
     float hitT = 0.0;
-    for (int it = 0; it < 48 && t < n; it++) {
+    for (int it = 0; it < 96 && t < n; it++) {
         float3 p = s0 + st * t;
         if (p.x < 0.0 || p.y < 0.0 || p.x >= w.size.x || p.y >= w.size.y) break;
         float cell = float(1 << level);
@@ -10705,7 +10709,9 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     float2 e = min(ph.xy, w.size.xy - ph.xy) * w.size.zw;
     float edge = saturate(min(e.x, e.y) / 0.06);
     float along = 1.0 - smoothstep(0.7, 1.0, hi / n);
-    float conf = edge * along * smoothstep(0.0, 0.15, R.y + 0.05);
+    // rays heading back toward the camera leave the screen's information (what they would hit is behind what the camera sees): faded by the angle to the view
+    // direction (P is camera relative). Not by R.y: near-horizontal rays are the reflections of the pillar bases and shores, the ones that must hit.
+    float conf = edge * along * smoothstep(-0.25, 0.05, dot(R, normalize(P)));
     if (!cl_fin4(col)) return float4(0.0);
     return float4(max(col.rgb, 0.0), conf);
 }
@@ -10752,7 +10758,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float amp = (flow ? w.wave.y : w.wave.x) * (1.0 + w.wave.w * rain);
     float ripple = w.wave.z * (1.0 + 2.0 * w.wave.w * rain) * (flow ? 1.4 : 1.0);
     float3 N = Ng;
-    float lost = 0.0;
+    float lost = 0.0, drawn = 0.0;
+    float2 slope = float2(0.0);
     float fp = dist * w.cam.w;
     if (flat && -V.y > 0.0) {
         // footprint on the plane: the rays of the next pixel in x and y hit the surface's plane
@@ -10766,6 +10773,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         gy = glen > 64.0 * fp ? gy * (64.0 * fp / glen) : gy;
         WaWave wv = wa_waves(w, tile, P.xz + w.cam.xz, gx, gy, fp, amp, ripple);
         lost = wv.lost;
+        drawn = wv.drawn;
+        slope = wv.slope;
         N = normalize(float3(-wv.slope.x, 1.0, -wv.slope.y));
     }
     float3 vv = -V;
@@ -10777,27 +10786,39 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     }
     float3 R = reflect(V, N);
     if (flat && R.y < 0.01) { R.y = 0.01; R = normalize(R); }
-    float F = 0.02 + 0.98 * pow(1.0 - saturate(ndv), 5.0);
+    float F = 0.02 + 0.98 * pow(1.0 - saturate(ndv), 4.0);
     // reflection: sky and clouds, shaded by the water's sky light (no bright sky reflected in caves or under trees)
     float skyVis = smoothstep(0.30, 1.0, sky);
     skyVis *= skyVis;
     float4 hm = hemi.sample(wa_lin, wa_hemi_uv(R));
+    if (rain > 0.01) {
+        // rain roughens the surface below what the waves resolve: the overcast sky is reflected blurred (four more taps around R), not as the sharp light and
+        // dark cloud patches the wave normals would scatter across the water
+        float3 t1 = normalize(cross(R, float3(0.0, 1.0, 0.0)) + float3(1e-4, 0.0, 0.0));
+        float3 t2 = cross(R, t1);
+        float sp = 0.18 * rain;
+        hm.rgb += hemi.sample(wa_lin, wa_hemi_uv(normalize(R + t1 * sp))).rgb + hemi.sample(wa_lin, wa_hemi_uv(normalize(R - t1 * sp))).rgb
+            + hemi.sample(wa_lin, wa_hemi_uv(normalize(R + t2 * sp))).rgb + hemi.sample(wa_lin, wa_hemi_uv(normalize(R - t2 * sp))).rgb;
+        hm.rgb *= 0.2;
+    }
     float3 refl = max(hm.rgb, 0.0) * skyVis;
-    // SSR only where the reflection is strong enough to show it (near normal incidence F is 0.02 and the reflected scene barely shows)
-    float ssrW = smoothstep(0.035, 0.07, F);
-    if (wa_ssr_c && flat && w.misc.w > 0.0 && ssrW > 0.0) {
+    if (wa_ssr_c && flat && w.misc.w > 0.0) {
         float4 ss = wa_ssr(w, hzOdd, hzEven, hizLevels, snapD, snapC, P, R);
-        refl = mix(refl, ss.rgb, saturate(ss.a) * ssrW);
+        refl = mix(refl, ss.rgb, saturate(ss.a));
     }
     // glint: GGX, the roughness widening at grazing angles and by the wave detail the footprint lost; the sun under a cloud (cloud shadow map, else the hemisphere's
     // cloud transmittance toward it) or below the horizon gives none; the moon by its phase
-    float a = 0.035 + 0.10 * pow(1.0 - ndv, 4.0);
+    float a = 0.06 + 0.10 * pow(1.0 - ndv, 4.0);
     float a2 = min(a * a + 2.0 * lost, 0.5);
+    // The glint sees the resolved waves at 0.3 of their slope, the rest of their variance as roughness: a narrow lobe on the full wave normal lights only
+    // where a swell facet hits the mirror angle exactly, which breaks a low sun's column into separate hard blobs along the swell crests.
+    float3 Nw = flat ? normalize(float3(-slope.x * 0.3, 1.0, -slope.y * 0.3)) : N;
+    float a2w = min(a2 + 2.0 * (1.0 - 0.3 * 0.3) * drawn, 0.5);
     float3 glint = float3(0.0);
     if (w.sun.w > 0.0 && flat) {
         float3 L = w.sun.xyz;
         float3 H = normalize(L + vv);
-        float ndl = dot(N, L), ndh = saturate(dot(N, H));
+        float ndl = dot(Ng, L), ndh = saturate(dot(Nw, H));
         if (ndl > 0.0) {
             float cloudT = hemi.sample(wa_lin, wa_hemi_uv(L)).a;
             if (w.sunCol.w > 0.5) {
@@ -10807,7 +10828,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                 float tr = cloudSh.sample(wa_lin, suv).x;
                 cloudT = mix(cloudT, saturate(tr), 1.0 - smoothstep(0.75, 1.0, max(e.x, e.y)));
             }
-            float spec = wa_ggx(ndh, max(a2, 1e-4)) * wa_vis(ndl, ndv, sqrt(max(a2, 1e-4))) * ndl;
+            float spec = wa_ggx(ndh, max(a2w, 1e-4)) * wa_vis(ndl, ndv, sqrt(max(a2w, 1e-4))) * ndl;
             float Fh = 0.02 + 0.98 * pow(1.0 - saturate(dot(H, vv)), 5.0);
             glint += w.sunCol.rgb * (min(spec, 400.0) * Fh * w.sun.w * cloudT * cloudT * skyVis);
         }
@@ -10815,9 +10836,9 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     if (w.moon.w > 0.0 && flat) {
         float3 L = w.moon.xyz;
         float3 H = normalize(L + vv);
-        float ndl = dot(N, L), ndh = saturate(dot(N, H));
+        float ndl = dot(Ng, L), ndh = saturate(dot(Nw, H));
         if (ndl > 0.0) {
-            float a2m = min(a2 * 1.5 + 0.001, 0.5);
+            float a2m = min(a2w * 1.5 + 0.001, 0.5);
             float cloudT = hemi.sample(wa_lin, wa_hemi_uv(L)).a;
             float spec = wa_ggx(ndh, a2m) * wa_vis(ndl, ndv, sqrt(a2m)) * ndl;
             float Fh = 0.02 + 0.98 * pow(1.0 - saturate(dot(H, vv)), 5.0);
@@ -10849,11 +10870,24 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float3 Td = exp(-sigma * below * 0.5);
     float sunBody = max(w.sun.y, 0.0) * w.amb.w * smoothstep(-0.05, 0.1, w.sun.y);
     // sky light on the water body: the hemisphere map straight up (sky, clouds, the time of day and the weather in one sample)
-    float3 skyAmb = max(hemi.sample(wa_lin, float2(0.5)).rgb, 0.0);
+    // plus one sample toward the sun low over the horizon, so the near water warms up under a sunset sky
+    float2 sh = w.sun.xz;
+    sh = dot(sh, sh) > 1e-6 ? normalize(sh) : float2(1.0, 0.0);
+    float3 skyUp = max(hemi.sample(wa_lin, float2(0.5)).rgb, 0.0);
+    float3 skySun = max(hemi.sample(wa_lin, wa_hemi_uv(normalize(float3(sh.x * 0.96, 0.27, sh.y * 0.96)))).rgb, 0.0);
+    // the zenith's color mostly neutralized (the tint already makes the body blue; a blue sky times a blue tint reads as ultramarine), the sun side's kept
+    skyUp = mix(float3(dot(skyUp, float3(0.2126, 0.7152, 0.0722))), skyUp, 0.35);
+    float3 skyAmb = 0.5 * (skyUp + skySun);
     float3 light = skyAmb * w.amb.rgb * (sky * sky) + w.sunCol.rgb * sunBody * sky + w.blk.rgb * (blk * blk);
-    float3 scatter = tint * w.absorb.z * light;
+    // softened tint: the biome color through a thick body is less saturated than the texture's multiplier
+    // a low sun lights the water body from the side with its own (orange) color, through a less tinted body: the near water warms up at sunset
+    float lowSun = smoothstep(-0.02, 0.04, w.sun.y) * (1.0 - smoothstep(0.08, 0.35, w.sun.y));
+    float3 scatter = pow(tint, float3(0.75, 0.5, 0.5)) * w.absorb.z * light + sqrt(tint) * w.sunCol.rgb * (0.3 * lowSun * sky);
     float3 body = S * Tv * Td + scatter * (1.0 - Tv);
     if (face == 1u) refl = float3(0.0);
+    // the body never darker than vanilla's water under the same sky light: vanilla's translucent texture over the seabed (offs[3].rgb: vanilla's lightmap at
+    // full sky light times the texture's average and alpha, w: 1 - alpha, the share of the seabed vanilla lets through at any depth)
+    body = max(body, tint * w.offs[3].rgb * (sky * sky) + max(snapC.read(px).rgb, 0.0) * w.offs[3].w);
     float3 rgb = mix(body, refl, F) + glint;
     // vanilla's fog over the water (the same distances as the terrain shader: spherical and cylindrical, camera relative)
     float fogv = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
@@ -10866,6 +10900,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     else if (dbg == 2u) rgb = N * 0.5 + 0.5;
     else if (dbg == 3u) rgb = refl + glint;
     else if (dbg == 4u) rgb = body; // tests only: the water body alone
+    else if (dbg == 5u) rgb = glint; // tests only: the glint alone
+
     if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
     float alpha = dst.a;
     if (w.misc.y > 0.0) {
@@ -10895,7 +10931,7 @@ fragment WaOut pm_wa_shade_fs(ClV in [[stage_in]], float4 dst [[color(0)]], devi
 }
 );
 
-#define PM_WATER_HEMI 96
+#define PM_WATER_HEMI 256
 #define PM_WATER_TILE 256
 #define PM_WATER_HIZ_LEVELS 7
 // Pipelines: [0] hemisphere, [1] hemisphere with clouds, [2] prep, [3] prep with the mark clear, [4] Hi-Z, [5..20] the shading, drawn inside the open world pass:

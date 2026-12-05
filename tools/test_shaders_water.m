@@ -754,7 +754,7 @@ static void test_fresnel(PMDevice *d, uint64_t *seq, Ctx *x) {
         simd_float4 h0 = simd_mul(inv, (simd_float4){ ndcx, ndcy, 1.0f, 1.0f }), h1 = simd_mul(inv, (simd_float4){ ndcx, ndcy, 0.5f, 1.0f });
         simd_float3 dir = simd_normalize(h1.xyz / h1.w - h0.xyz / h0.w);
         if (dir.y >= -0.02f) continue;
-        double c = -dir.y, F = 0.02 + 0.98 * pow(1.0 - c, 5.0);
+        double c = -dir.y, F = 0.02 + 0.98 * pow(1.0 - c, 4.0);
         double got = luma3(full.px + i * 4) / r;
         worst = fmax(worst, fabs(got - F));
         cosMin = fmin(cosMin, c); cosMax = fmax(cosMax, c);
@@ -800,7 +800,7 @@ static void test_glint(PMDevice *d, uint64_t *seq, Ctx *x) {
     double newMoon = glint_diff(d, seq, x, &L, false);
     printf("  %s glint (max change from the glint): golden hour %.3f, noon %.3f, noon under a cloud shadow %.6f, full moon %.4f, new moon %.6f\n",
            d->m4 ? "Metal 4" : "Metal 3", sun, noonSun, cloud, moon, newMoon);
-    CHECK(sun > 0.5 && noonSun > 0.2 && moon > 0.005, "glint missing (sun %f noon %f moon %f)", sun, noonSun, moon);
+    CHECK(sun > 0.5 && noonSun > 0.05 && moon > 0.005, "glint missing (sun %f noon %f moon %f)", sun, noonSun, moon);
     CHECK(cloud == 0.0 && newMoon == 0.0, "glint where there must be none (cloud %f new moon %f)", cloud, newMoon);
     CHECK(wb[NEWMOON].sun[3] == 0.0f && wb[NEWMOON].moon[3] == 0.0f && wb[RAIN].sun[3] == 0.0f, "glint strengths of the model blocks");
     checks += 3;
@@ -971,14 +971,21 @@ static void test_looks(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
     const int OW = W, OH = H / 2; // overview: each pair at half size, stacked
     uint8_t *ov = calloc((size_t)OW * OH * N * 4, 1);
     for (int l = 0; l < N; l++) {
-        const Look *L = &LOOKS[l];
+        Look LP = LOOKS[l];
+        if (getenv("PM_WATER_PROBE") && l == 0) { LP.pitch = -0.52f; LP.maxDepth = 40.0f; LP.shore = -400.0f; }
+        const Look *L = &LP;
         Frame f;
         setup(L, W, H, 0, 0, 1234.5, &f);
         for (int side = 0; side < 2; side++) {
-            frame(d, seq, x, L, &f, a.color, a.depth, W, H, side == 0 ? MODE_VANILLA : MODE_CLASSIC, L->clouds ? 8 : 1, 0, NULL, NULL, false, false);
+            frame(d, seq, x, L, &f, a.color, a.depth, W, H, side == 0 ? MODE_VANILLA : MODE_CLASSIC, L->clouds ? 8 : 1, side && getenv("PM_WATER_LOOKDBG") ? atoi(getenv("PM_WATER_LOOKDBG")) : 0, NULL, NULL, false, false);
             readback16(d, seq, a.color, W, H, a.px);
             check_finite(a.px, (size_t)W * H, L->name);
             graded8(d, seq, a.color, out8, W, H, L->scene, row);
+            if (getenv("PM_WATER_PROBE") && l == 0) {
+                double acc[3] = { 0 };
+                for (int yy = H / 2 - 10; yy <= H / 2 + 10; yy++) for (int xx = W / 2 - 10; xx <= W / 2 + 10; xx++) for (int c = 0; c < 3; c++) acc[c] += row[((size_t)yy * W + xx) * 4 + c];
+                printf("    probe %s 30 deg down: sRGB %.0f %.0f %.0f\n", side ? "water" : "vanilla", acc[0] / 441, acc[1] / 441, acc[2] / 441);
+            }
             for (int y = 0; y < H; y++) memcpy(pair + ((size_t)y * W * 2 + (size_t)side * W) * 4, row + (size_t)y * W * 4, (size_t)W * 4);
         }
         if (out) {

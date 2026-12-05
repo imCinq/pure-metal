@@ -447,27 +447,39 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   draws it first in the composite pass); they are used only when every one of them was built in the previous OIT frame, so no frame mixes the two. DH water is
   not marked (vanilla look).
 - P1 (classic segment and OIT standalone): after the sun pass a snapshot of color and depth (seabed and SSR source, without the clouds) and the mark clear when
-  needed ("water mark"); after the clouds the 96x96 sky and cloud hemisphere map ("water sky", 24 cloud steps) and on High the Hi-Z max pyramid at half size in
+  needed ("water mark"); after the clouds the 256x256 sky and cloud hemisphere map ("water sky", 24 cloud steps) and on High the Hi-Z max pyramid at half size in
   two alternating R32F textures, up to 7 levels ("water ssr").
 - P1.5 is drawn inside the open world pass (classic: right after the translucent terrain and the reactive alpha clear; OIT: first in the composite pass), as a
   fullscreen triangle with programmable blending, depth out = the water's depth and test greater-or-equal, so glass, boats and anything nearer keep their pixel
   with no depth texture read. It clears the mark words it reads. The pass state is replayed afterwards (MetalRenderPass.inPass). A separate pass cost 0.75 ms of
   load and store alone; in the pass it is 0.08 ms.
-- Waves: 6 layers of one baked 256^2 slope tile (|k| 4..12, 1/k^2 spectrum, mipped), each mapped by an integer matrix (k from (24,7) to (-1300,1330), slopes
-  0.20 to 0.035) so the camera wrap at 1024 blocks is seamless; drift on a real-time clock kept as fractional offsets. Layers fade by footprint (3 to 6 texels per
-  wavelength), and the lost slope variance widens the glint (Toksvig style) instead of sparkling. Still 0.55, flowing 0.9, ripple layers 0.6, rain adds 0.8.
+- Waves: 4 drawn layers of one baked 256^2 slope tile (|k| 4..12, 1/k^2 spectrum, mipped), each mapped by an integer matrix (k from (24,7) to (300,-125),
+  slopes 0.20 to 0.07) so the camera wrap at 1024 blocks is seamless; drift on a real-time clock kept as fractional offsets. Layers fade by footprint (3 to 6
+  texels per wavelength), and the lost slope variance widens the glint (Toksvig style) instead of sparkling; the two finest layers of the first build ((680,420),
+  (-1300,1330)) are not drawn, only counted as lost variance (a calmer, readable mirror). Still 0.32, flowing 0.7, the finest drawn layer 0.35, rain adds 0.45.
   Waves only on upward faces (face up or sloped). The flow direction is not used (the mark has no direction): flowing water only gets rougher.
-- Light: Schlick Fresnel (F0 0.02); reflection = hemisphere map times sky visibility from the sky light (no bright sky in caves); High mixes in Hi-Z SSR (48
-  steps, thickness 0.6 + 0.03 per block, 5 bisection steps, edge, length and grazing fades, only where F > 0.035, 96 blocks). GGX glint (a = 0.035 widening at
-  grazing angles) from the sun color at the ground (orange at sunset), zero below the horizon, in rain and under the cloud shadow map (else the hemisphere's
-  cloud transmittance); moon 0.12 by phase, zero at new moon. Body: Beer-Lambert with sigma = 0.22 * -ln(biome tint) + 0.012 per block over the snapshot
-  depth, refraction 0.35 blocks per unit slope (bilinear), scatter 0.22 of the sky and sun light. Vanilla fog on top, then the clouds are recomposited over the
-  water. MetalFX reactive alpha = max(alpha, min(1, 1.5 F + 0.25 glint) * 0.6), classic path only (OIT keeps the mask zero).
-- Cost at 2940x1846 (M5, standalone bench with a large water area, Metal 3 and 4 alike): Medium 1.8 ms (snapshot 0.22, sky 0.03, T marking 0.30, P1.5 1.24),
-  High 5.0 ms (Hi-Z 0.47, P1.5 4.0). Over the 0.6 and 1.5 ms targets: SSR costs about 0.1 ms per march step over that much water; the next steps would be a
-  half resolution SSR pass, fewer wave layers (3 layers saved 0.12 ms) and a half resolution snapshot. P1.5 has no pass timing label of its own (it is part of the
+- Light: Fresnel 0.02 + 0.98 (1 - cos)^4 (exponent 4: mid angles reflect more, straight down stays see-through); reflection = hemisphere map times sky
+  visibility from the sky light (no bright sky in caves), blurred by four extra taps in rain (overcast sheen, no cloud blotches); High mixes in Hi-Z SSR (96
+  steps, thickness 0.6 + 0.03 per block, 5 bisection steps, edge and length fades, rays back toward the camera fade out, 96 blocks). GGX glint (a = 0.06
+  widening at grazing angles) from the sun color at the ground (orange at sunset), zero below the horizon, in rain and under the cloud shadow map (else the
+  hemisphere's cloud transmittance); the glint sees the resolved waves at 0.3 of their slope and the rest of their variance as roughness, and the macro surface
+  for its light angle (a continuous soft sun column); moon 0.30 by phase, zero at new moon. Body: Beer-Lambert with sigma = 0.22 * -ln(biome tint) + 0.03 per
+  block over the snapshot depth, refraction 0.35 blocks per unit slope (bilinear), scatter 1.0 of the light through a softened tint (tint^(0.75, 0.5, 0.5));
+  the light is the zenith (its color mostly neutralized) plus the sky toward the sun low over the horizon, plus 0.3 of the sun color when the sun is low (the
+  near water warms at sunset). Deep noon ocean at 30 degrees down: sRGB (39, 92, 176) on the test scene (target about 40, 95, 165). Floor at night and in rain:
+  the body never darker than vanilla's water (0.66 of vanilla's lightmap at full sky light per tint, plus 0.27 of the seabed, the share vanilla's alpha lets
+  through); test night water mean sRGB (19, 28, 56) vs vanilla (19, 28, 55). Vanilla fog on top, then the clouds are recomposited over the water. MetalFX reactive alpha = max(alpha, min(1, 1.5 F + 0.25 glint) * 0.6), classic path only (OIT keeps the mask zero).
+- Cost at 2940x1846 (M5, standalone bench with a large water area): Medium 1.8 ms (snapshot 0.22 to 0.27, sky 0.07 (Metal 4 0.15; 0.03 and 0.06 with the
+  96^2 map), T marking 0.30, P1.5 1.2), High 5.9 ms (Hi-Z 0.47, P1.5 4.8 with the full 96 step SSR). Over the 0.6 and 1.5 ms targets; all optimization waits
+  for the final pass after the last shader phase (candidates: half resolution SSR with 24 steps, 4 bisection steps, 64 blocks; a half resolution snapshot). P1.5 has no pass timing label of its own (it is part of the
   world pass).
-- Known limits: under OIT, translucents behind the water are composited over it; the sun glint's cloud gate only covers the 1024 block cloud shadow map.
+- Look pass fixes (root causes): the sunset glint broke into hard blobs because the narrow lobe on the full wave normal lit only where a long swell facet hit the
+  mirror angle (cloud gate and sky visibility measured uniform there); the bright shoreline line, the white patch by the pillar base and the short pillar
+  reflection came from the SSR confidence fade by R.y, which handed every near-horizontal ray (exactly the reflections of banks and bases) to the bright horizon
+  of the hemisphere map, and from the speed round's F > 0.035 gate and 48 steps, which dropped SSR on the near water; night was darker because nothing kept the
+  body at vanilla's brightness; the rain blotches were the wave normals scattering sharp light and dark patches of the overcast hemisphere.
+- Known limits: under OIT, translucents behind the water are composited over it; the sun glint's cloud gate only covers the 1024 block cloud shadow map; on
+  Medium (no SSR) a grazing view of a low bank still reflects the hemisphere's horizon.
 
 ## Atmosphere (P2a)
 

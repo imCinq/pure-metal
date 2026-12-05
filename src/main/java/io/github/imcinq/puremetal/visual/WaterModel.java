@@ -16,27 +16,31 @@ public final class WaterModel {
     /** The camera position is sent modulo this many blocks (the wave layers' integer matrices make it seamless). */
     public static final double WRAP = 1024.0;
     /** RMS slope scale of still and flowing water, the ripple layers, and the extra roughness at full rain. */
-    public static final double STILL_AMPLITUDE = 0.55;
-    public static final double FLOW_AMPLITUDE = 0.9;
-    public static final double RIPPLE_AMPLITUDE = 0.6;
-    public static final double RAIN_BOOST = 0.8;
+    public static final double STILL_AMPLITUDE = 0.32;
+    public static final double FLOW_AMPLITUDE = 0.7;
+    public static final double RIPPLE_AMPLITUDE = 0.35;
+    public static final double RAIN_BOOST = 0.45;
     /** Layer drift speeds (tile units per second) and directions; the long swell moves slowest. */
     private static final double[] SPEED = {0.010, 0.022, 0.040, 0.075, 0.16, 0.30};
     private static final double[] ANGLE = {0.3, 2.1, 4.0, 5.6, 1.2, 3.3};
     /** Absorption per block per unit of -ln(tint), the turbidity floor per block, the scatter albedo and the refraction offset (blocks per unit slope). */
     public static final double ABSORPTION = 0.22;
-    public static final double TURBIDITY = 0.012;
-    public static final double SCATTER = 0.22;
+    public static final double TURBIDITY = 0.03;
+    public static final double SCATTER = 1.0;
     public static final double REFRACTION = 0.35;
     /** Glint strengths: the sun, and the moon at full moon (0 at new moon). */
     public static final double SUN_GLINT = 1.0;
-    public static final double MOON_GLINT = 0.12;
+    public static final double MOON_GLINT = 0.30;
     private static final double[] MOON_COLOR = {0.55, 0.68, 1.00};
     /** Sky light on the water body (times the hemisphere map's zenith), and the direct sun on it. */
     private static final double[] BODY_SKY = {0.55, 0.60, 0.65};
     public static final double BODY_SUN = 0.12;
     private static final double[] BLOCK_LIGHT = {1.00, 0.70, 0.42};
     public static final double BLOCK_LIGHT_LEVEL = 0.45;
+    /** The water texture's average brightness (about 0.85) times vanilla's water alpha (about 0.7): the night floor is this times vanilla's sky light, per tint channel. */
+    public static final double FLOOR = 0.66;
+    /** The share of the seabed vanilla's water lets through at any depth (1 - the texture's alpha): part of the floor. */
+    public static final double FLOOR_SEABED = 0.27;
     /** SSR ray length in blocks (High). */
     public static final double SSR_DISTANCE = 96.0;
     /** Reactive weight cap: the water's own MetalFX reactive value never exceeds this (more would drop temporal accumulation and shimmer). */
@@ -59,6 +63,8 @@ public final class WaterModel {
     public int moonPhase;
     public double rain;
     public double thunder;
+    /** Vanilla's lightmap color at full sky light and no block light (0..1), the floor the water never goes under. */
+    public final double[] vanillaSky = {1.0, 1.0, 1.0};
     /** Seconds on a real-time clock (any origin). */
     public double seconds;
     public boolean high;
@@ -78,6 +84,8 @@ public final class WaterModel {
     public final double[] offsets = new double[12];
     public double sunGlint;
     public double moonGlint;
+    /** The weight of the vanilla floor: 1 at night and in full rain, 0 on a clear day (then the deep water is meant to be darker than vanilla's). */
+    public double night;
     public final double[] sunColor = new double[3];
     private final double[] depthScratch = new double[3];
     private final double[] zenithScratch = new double[3];
@@ -97,6 +105,7 @@ public final class WaterModel {
         SkyModel.sunDepth(0.0, cz, depthScratch);
         SkyModel.sunDepth(0.0, 1.0, zenithScratch);
         double sunFade = SunModel.fade(se);
+        night = Math.max(1.0 - sunFade, r);
         for (int i = 0; i < 3; i++) {
             double d = depthScratch[i] - zenithScratch[i];
             sunColor[i] = Double.isFinite(d) ? Math.exp(-d) * sunFade : 0.0;
@@ -132,7 +141,7 @@ public final class WaterModel {
         for (int i = 0; i < 3; i++) {
             vec4(out, o + 144 + i * 16, offsets[4 * i], offsets[4 * i + 1], offsets[4 * i + 2], offsets[4 * i + 3]);
         }
-        vec4(out, o + 192, 0.0, 0.0, 0.0, 0.0);
+        vec4(out, o + 192, vanillaSky[0] * FLOOR * night, vanillaSky[1] * FLOOR * night, vanillaSky[2] * FLOOR * night, FLOOR_SEABED * night);
         vec4(out, o + 208, ABSORPTION, TURBIDITY, SCATTER, REFRACTION);
         vec4(out, o + 224, debugView, reactive ? REACTIVE_CAP : 0.0, 0.0, high ? SSR_DISTANCE : 0.0);
         vec4(out, o + 240, fog[0], fog[1], fog[2], fog[3]);
