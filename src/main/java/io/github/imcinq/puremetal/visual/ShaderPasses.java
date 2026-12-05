@@ -247,8 +247,13 @@ public final class ShaderPasses {
     /** After the level (GameRenderer): a window still open here means the P1 hook never ran after the opaque draws. */
     public static void endLevel() {
         if (waterOpen) {
-            // P1.5 never ran (no translucent stage this frame): the native prep stays open and the next prep clears the marks.
+            // P1.5 never ran (no translucent stage this frame): the native prep stays open and the next prep clears the marks. Water this frame's OIT stages
+            // discarded went unshaded: not armed again until a frame shades.
             waterOpen = false;
+            if (waterArmed) {
+                waterArmNext = false;
+            }
+            waterArmed = false;
         }
         if (packOpen || packedPipelines > 0) {
             if (closeWindow()) {
@@ -587,12 +592,15 @@ public final class ShaderPasses {
     private static java.nio.@Nullable ByteBuffer waterBlock;
     /**
      * The water window (render thread only): open from the P1 prep to P1.5, while terrain pipelines draw through their water mark variant. Variants that
-     * discard (OIT stages) are used only when armed: the previous OIT frame had every discarding variant ready, so one frame never mixes discarded and
-     * vanilla water inside the OIT stages (the first frames, while the variants build on a worker, stay vanilla).
+     * discard (OIT stages) are used only when armed, decided once per frame as the window opens (openWaterWindow): the previous OIT frame had no miss and
+     * shaded, every discarding variant requested so far is built and this frame's P1.5 shading pipelines exist. So one frame never mixes discarded and
+     * vanilla water inside the OIT stages, and discarded water is always shaded (the first frames, while the variants build on a worker, stay vanilla).
      */
     private static boolean waterOpen;
     private static boolean waterOit;
     private static boolean waterArmed;
+    /** The last OIT frame drew every discarding candidate through its variant and shaded P1.5: the next one may arm (if waterOitReady holds then). */
+    private static boolean waterArmNext;
     private static boolean waterDiscardMiss;
     private static boolean loggedWater;
     private static boolean warnedWater;
@@ -628,8 +636,6 @@ public final class ShaderPasses {
         m.high = Shaders.waterSsr();
         int view = ShadersIsolate.waterView();
         m.debugView = view != 0 ? view : DEBUG_WATER ? 1 : 0;
-        // The reactive mask of MetalFX Temporal: only on the classic path, where the alpha clear before P1.5 ran last frame (OIT keeps the mask zero).
-        m.reactive = !oit && io.github.imcinq.puremetal.scale.TemporalUpscaler.reactiveMarked();
         m.compute();
         java.nio.ByteBuffer block = waterBlock;
         if (block == null) {
@@ -671,6 +677,9 @@ public final class ShaderPasses {
         waterOpen = staged && MetalShaders.waterReady();
         waterOit = oit;
         waterDiscardMiss = false;
+        // OIT: one discard decision for all stages of this frame, frozen here: the last OIT frame had no miss and shaded, every discarding variant drawn so
+        // far is built now, and this frame's P1.5 pipelines and depth state exist (a discarded water is always shaded)
+        waterArmed = waterOpen && oit && waterArmNext && MetalShaders.waterOitReady();
         if (waterOpen && !loggedWater) {
             loggedWater = true;
             LOGGER.info("Pure Metal: shaders water active ({}{})", Shaders.waterSsr() ? "with SSR" : "without SSR", oit ? ", OIT" : "");
@@ -707,11 +716,12 @@ public final class ShaderPasses {
             return;
         }
         waterOpen = false;
+        // classic: the reactive alpha clear (RenderScale.afterTranslucentTerrain) ran right before this, in this frame
+        boolean shaded = pass instanceof FrontendRenderPassAccessor accessor
+            && MetalShaders.waterInPass(accessor.puremetal$backend(), !oit && io.github.imcinq.puremetal.scale.TemporalUpscaler.reactiveMarked());
         if (oit) {
-            waterArmed = !waterDiscardMiss;
-        }
-        if (pass instanceof FrontendRenderPassAccessor accessor) {
-            MetalShaders.waterInPass(accessor.puremetal$backend());
+            waterArmNext = !waterDiscardMiss && shaded;
+            waterArmed = false;
         }
     }
 
@@ -719,6 +729,7 @@ public final class ShaderPasses {
     private static void releaseWater() {
         waterOpen = false;
         waterArmed = false;
+        waterArmNext = false;
         if (waterAllocated) {
             waterAllocated = false;
             MetalShaders.releaseWater();

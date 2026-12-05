@@ -16,6 +16,12 @@ import org.jspecify.annotations.Nullable;
  * water) and, when it holds the max, the packed info word (tint, light, face, flow). With {@code discard} (the OIT stage pipelines) a water fragment is
  * then discarded: the P1.5 pass draws the water before the OIT composite instead.
  *
+ * <p>The sideband buffer is in raster order group 0 (as is the P1.5 read): the accesses of overlapping fragments at one pixel run in draw order, across draws
+ * and with the P1.5 read in the same pass, so the info word always belongs to the fragment that holds the depth max (no two fragments interleave between
+ * the max and the info store) and P1.5 sees every mark drawn before it. With {@code earlyTests} (OIT stages without depth writes) the depth test runs
+ * before the shader, so a water fragment the stage's depth hides (the boat water mask lives only in the OIT stages' depth, not in the depth P1.5 tests
+ * against) never marks.
+ *
  * <p>Info word: bits 0..5 tint red (x63), 6..12 green (x127), 13..18 blue (x63), 19..22 sky light, 23..26 block light, 27..29 face (0 up, 1 down,
  * 2 +x, 3 -x, 4 +z, 5 -z, 6 other), 30 flowing (flow or overlay sprite), 31 always set (a written info word is never 0).
  */
@@ -101,6 +107,11 @@ public final class WaterMarkPatch {
 
     /** The patched fragment stage, or null when the text is not the expected shape. {@code discard}: water fragments are discarded after marking (OIT). */
     public static @Nullable String fragment(final String msl, final boolean discard) {
+        return fragment(msl, discard, false);
+    }
+
+    /** As {@link #fragment(String, boolean)}; {@code earlyTests}: the depth test before the shader (only for a pipeline that writes no depth). */
+    public static @Nullable String fragment(final String msl, final boolean discard, final boolean earlyTests) {
         if (msl.contains(MARKER) || LOCATION.matcher(msl).find()) {
             return null;
         }
@@ -126,7 +137,7 @@ public final class WaterMarkPatch {
         String params = msl.substring(fn, open);
         Matcher fc = FRAG_COORD.matcher(params);
         String coord;
-        String extra = ", device atomic_uint* pmWaterMark [[buffer(" + MARK_INDEX + ")]], constant PmWaterInfo& pmWaterInfo [[buffer(" + INFO_INDEX + ")]]";
+        String extra = ", device atomic_uint* pmWaterMark [[buffer(" + MARK_INDEX + "), raster_order_group(0)]], constant PmWaterInfo& pmWaterInfo [[buffer(" + INFO_INDEX + ")]]";
         if (fc.find()) {
             coord = fc.group(1);
         } else {
@@ -143,7 +154,8 @@ public final class WaterMarkPatch {
             + ", in.pmWaterTint, in.pmWaterLight, in.pmWaterPos, pmWaterDx, pmWaterDy);\n"
             + (discard ? "    if (pmWater) discard_fragment();\n" : "    (void)pmWater;\n");
         int bodyStart = open + ")\n{\n".length();
-        return msl.substring(0, inEnd) + members + msl.substring(inEnd, fn) + HELPER + "\n" + msl.substring(fn, open) + extra + ")\n{\n" + prologue
+        return msl.substring(0, inEnd) + members + msl.substring(inEnd, fn) + HELPER + "\n" + (earlyTests ? "[[early_fragment_tests]] " : "")
+            + msl.substring(fn, open) + extra + ")\n{\n" + prologue
             + msl.substring(bodyStart, ret) + epilogue + msl.substring(ret);
     }
 

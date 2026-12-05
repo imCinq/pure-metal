@@ -443,9 +443,14 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
 - T: WaterMarkPatch patches the MSL of vanilla core/terrain and Sodium block_layer_opaque in every non-opaque shape (classic translucent, the three OIT
   stages; Fast Terrain math kept). The variant is built on a worker on first use and drawn only inside the water window (P1 prep to P1.5). A fragment whose UV is
   in the still, flow or overlay water sprite does an atomic max of its depth bits into a 2-word-per-pixel buffer (buffer 28) and, when it holds the max, writes
-  an info word (biome tint, sky and block light, face, flowing). LOD water tops go through the same pipelines. OIT stage variants also discard the water (P1.5
-  draws it first in the composite pass); they are used only when every one of them was built in the previous OIT frame, so no frame mixes the two. DH water is
-  not marked (vanilla look).
+  an info word (biome tint, sky and block light, face, flowing). The buffer is in raster order group 0 in the terrain variants and in P1.5, so overlapping
+  fragments at one pixel access it in draw order: the info word always belongs to the depth winner, and the classic P1.5 (same encoder as the marking draws)
+  sees every mark without a barrier (measured: no cost). LOD water tops go through the same pipelines. OIT stage variants also discard the water (P1.5 draws it
+  first in the composite pass) and run the depth test before the shader (the stages write no depth): the boat water mask lives only in the OIT stages' depth,
+  not in the main depth P1.5 tests against, so masked water must never mark. The discard decision is made once per frame when the water window opens, for all
+  three stages: the last OIT frame had no miss and shaded, every discarding variant requested so far is built, and this frame's P1.5 shading pipelines (both
+  color and depth formats) and depth state exist; a frame whose P1.5 does not run disarms the next. Residual: a pipeline first seen after arming draws its
+  water plain for one frame while the others discard.
 - P1 (classic segment and OIT standalone): after the sun pass a snapshot of color and depth (seabed and SSR source, without the clouds) and the mark clear when
   needed ("water mark"); after the clouds the 256x256 sky and cloud hemisphere map ("water sky", 24 cloud steps) and on High the Hi-Z max pyramid at half size in
   two alternating R32F textures, up to 7 levels ("water ssr").
@@ -468,7 +473,9 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   the light is the zenith (its color mostly neutralized) plus the sky toward the sun low over the horizon, plus 0.3 of the sun color when the sun is low (the
   near water warms at sunset). Deep noon ocean at 30 degrees down: sRGB (39, 92, 176) on the test scene (target about 40, 95, 165). Floor at night and in rain:
   the body never darker than vanilla's water (0.66 of vanilla's lightmap at full sky light per tint, plus 0.27 of the seabed, the share vanilla's alpha lets
-  through); test night water mean sRGB (19, 28, 56) vs vanilla (19, 28, 55). Vanilla fog on top, then the clouds are recomposited over the water. MetalFX reactive alpha = max(alpha, min(1, 1.5 F + 0.25 glint) * 0.6), classic path only (OIT keeps the mask zero).
+  through); test night water mean sRGB (19, 28, 56) vs vanilla (19, 28, 55). Vanilla fog on top, then the clouds are recomposited over the water. MetalFX reactive alpha = max(alpha, min(1, 1.5 F + 0.25 glint) * 0.6), classic path only (OIT keeps the mask zero); the weight is decided at P1.5,
+  after this frame's alpha clear (it was read at frame start before, when the clear had not run yet, so it was always zero). Only the up facing surface
+  reflects: vertical and downward faces are the body alone, at full weight.
 - Cost at 2940x1846 (M5, standalone bench with a large water area): Medium 1.8 ms (snapshot 0.22 to 0.27, sky 0.07 (Metal 4 0.15; 0.03 and 0.06 with the
   96^2 map), T marking 0.30, P1.5 1.2), High 5.9 ms (Hi-Z 0.47, P1.5 4.8 with the full 96 step SSR). Over the 0.6 and 1.5 ms targets; all optimization waits
   for the final pass after the last shader phase (candidates: half resolution SSR with 24 steps, 4 bisection steps, 64 blocks; a half resolution snapshot). P1.5 has no pass timing label of its own (it is part of the
@@ -479,7 +486,12 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   of the hemisphere map, and from the speed round's F > 0.035 gate and 48 steps, which dropped SSR on the near water; night was darker because nothing kept the
   body at vanilla's brightness; the rain blotches were the wave normals scattering sharp light and dark patches of the overcast hemisphere.
 - Known limits: under OIT, translucents behind the water are composited over it; the sun glint's cloud gate only covers the 1024 block cloud shadow map; on
-  Medium (no SSR) a grazing view of a low bank still reflects the hemisphere's horizon.
+  Medium (no SSR) a grazing view of a low bank still reflects the hemisphere's horizon. Classic path: translucent entities drawn before the translucent terrain
+  without depth writes (executeTranslucent, for example ENTITY_TRANSLUCENT_EMISSIVE) are replaced where they overlap water in front of it (vanilla blends its
+  water over them, P1.5 replaces the pixel). The refraction's single validity tap lets the bilinear sample bleed one texel of a foreground silhouette (four
+  per-tap tests cost 0.09 to 0.2 ms on Medium, deferred to the optimization pass). Distant Horizons water keeps the DH look: DH draws into its own targets
+  before the world pass, and its default fade blends raw DH colour back in at the MC/DH border after our water pass. Shading it needs DH-internal hooks (its
+  uniform layout and fade shader), so it is not done.
 
 ## Atmosphere (P2a)
 

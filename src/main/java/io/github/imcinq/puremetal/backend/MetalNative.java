@@ -241,7 +241,7 @@ public final class MetalNative {
         H_shadersWaterPrep = fn("pm_shaders_water_prep", false, I, L, L, L);
         H_passBindWater = fn("pm_pass_bind_water", false, I, L);
         H_shadersWaterSky = fn("pm_shaders_water_sky", false, I, L);
-        H_shadersWaterInpass = fn("pm_shaders_water_inpass", false, I, L);
+        H_shadersWaterInpass = fn("pm_shaders_water_inpass", false, I, L, I);
         H_shadersWaterRelease = fn("pm_shaders_water_release", false, null, L);
     }
 
@@ -1096,9 +1096,9 @@ public final class MetalNative {
     }
 
     /** Phase 8, P1.5 in the open world pass: shades the marked water. 1 = drawn. The encoder state is unknown afterwards (the caller replays its own). */
-    static int shadersWaterInpass(final long device) {
+    static int shadersWaterInpass(final long device, final int flags) {
         try {
-            return (int) H_shadersWaterInpass.invokeExact(device);
+            return (int) H_shadersWaterInpass.invokeExact(device, flags);
         } catch (Throwable t) {
             throw rethrow(t);
         }

@@ -10884,11 +10884,12 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float lowSun = smoothstep(-0.02, 0.04, w.sun.y) * (1.0 - smoothstep(0.08, 0.35, w.sun.y));
     float3 scatter = pow(tint, float3(0.75, 0.5, 0.5)) * w.absorb.z * light + sqrt(tint) * w.sunCol.rgb * (0.3 * lowSun * sky);
     float3 body = S * Tv * Td + scatter * (1.0 - Tv);
-    if (face == 1u) refl = float3(0.0);
     // the body never darker than vanilla's water under the same sky light: vanilla's translucent texture over the seabed (offs[3].rgb: vanilla's lightmap at
     // full sky light times the texture's average and alpha, w: 1 - alpha, the share of the seabed vanilla lets through at any depth)
     body = max(body, tint * w.offs[3].rgb * (sky * sky) + max(snapC.read(px).rgb, 0.0) * w.offs[3].w);
-    float3 rgb = mix(body, refl, F) + glint;
+    // only the up facing surface reflects: a vertical or downward face (a waterfall's side, the underside seen from below) is the body alone, at full weight
+    float Fr = flat ? F : 0.0;
+    float3 rgb = mix(body, refl, Fr) + glint;
     // vanilla's fog over the water (the same distances as the terrain shader: spherical and cylindrical, camera relative)
     float fogv = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
     rgb = mix(rgb, w.fogCol.rgb, saturate(fogv));
@@ -10914,9 +10915,10 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     return o;
 }
 // Drawn inside the world pass (pm_shaders_water_inpass): the world color through programmable blending, the water depth as the fragment depth (the pass's
-// depth test, greater or equal, keeps whatever is nearer); pixels without water are discarded after their mark words are cleared.
+// depth test, greater or equal, keeps whatever is nearer); pixels without water are discarded after their mark words are cleared. The mark buffer is in raster
+// order group 0, as in the marking terrain variants: on the classic path they draw in this same encoder, and the group orders their writes before this read.
 struct WaOut { float4 color [[color(0)]]; float depth [[depth(any)]]; };
-fragment WaOut pm_wa_shade_fs(ClV in [[stage_in]], float4 dst [[color(0)]], device uint *mark [[buffer(3)]],
+fragment WaOut pm_wa_shade_fs(ClV in [[stage_in]], float4 dst [[color(0)]], device uint *mark [[buffer(3), raster_order_group(0)]],
                               texture2d<float> snapC [[texture(1)]], texture2d<float, access::read> snapD [[texture(2)]],
                               texture2d<float> hemi [[texture(3)]], texture2d<float> tile [[texture(4)]], texture2d<float> cloudSh [[texture(5)]],
                               texture2d<float, access::read> hzOdd [[texture(6)]], texture2d<float, access::read> hzEven [[texture(9)]], texture2d<float> hc [[texture(7)]],
@@ -11314,10 +11316,32 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
 // glass, boats, entities, particles or terrain nearer than the water keep their pixel), and clears the mark words it reads. The pass's first color attachment
 // must be the world color the prep snapshot (RGBA8Unorm or RGBA16Float, single sample) and its depth Depth32Float(_Stencil8). The encoder's state is left
 // unknown to the binding cache (the caller replays its own). Always closes the prep. 1 when drawn.
-PM_EXPORT int pm_shaders_water_inpass(PMDevice *d) {
+// flags: 1 the MetalFX reactive mask was cleared before this pass (classic path, known only now): the water writes its reactive weight (params misc.y, else 0).
+// 2 check only (no pass needed, nothing drawn, the prep stays open): builds the shading pipelines for both color and both depth formats of this frame's
+// variant and the depth state; 1 when all exist (the OIT path arms its discarding water variants only then, so a discarded water is always shaded).
+static id<MTLDepthStencilState> water_depth_state(PMDevice *d) {
+    if (!d->shWaterDepthState) {
+        MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+        dd.depthCompareFunction = MTLCompareFunctionGreaterEqual;
+        dd.depthWriteEnabled = YES;
+        id<MTLDepthStencilState> ds = [DEV_MTL(d) newDepthStencilStateWithDescriptor:dd];
+        if (!ds) return nil;
+        d->shWaterDepthState = pm_retain(ds);
+    }
+    return PM_OBJ(id<MTLDepthStencilState>, d->shWaterDepthState);
+}
+
+PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
         if (!d) return 0;
+        if (flags & 2) {
+            if (!d->shWaterPrepared || !d->shWaterSkyDone || !d->shWaterMark) return 0;
+            bool ssr = d->shWater.misc[3] > 0.0f && d->shWaterHizBuilt;
+            bool clouds = d->shWaterClouds && d->shCloudShape && d->shCloudHistC[d->shCloudCur] && d->shCloudHistD[d->shCloudCur];
+            for (int f = 0; f < 4; f++) if (!ensure_water_pipeline(d, 5 + ((f << 2) | (ssr ? 2 : 0) | (clouds ? 1 : 0)))) return 0;
+            return water_depth_state(d) ? 1 : 0;
+        }
         int prepared = d->shWaterPrepared, sky = d->shWaterSkyDone;
         d->shWaterPrepared = 0;
         d->shWaterSkyDone = 0;
@@ -11340,16 +11364,9 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d) {
         int v = (depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? 8 : 0) | (color.pixelFormat == MTLPixelFormatRGBA16Float ? 4 : 0)
             | (ssr ? 2 : 0) | (clouds ? 1 : 0);
         id<MTLRenderPipelineState> shade = ensure_water_pipeline(d, 5 + v);
-        if (!shade) return 0;
-        if (!d->shWaterDepthState) {
-            MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
-            dd.depthCompareFunction = MTLCompareFunctionGreaterEqual;
-            dd.depthWriteEnabled = YES;
-            id<MTLDepthStencilState> ds = [DEV_MTL(d) newDepthStencilStateWithDescriptor:dd];
-            if (!ds) return 0;
-            d->shWaterDepthState = pm_retain(ds);
-        }
+        if (!shade || !water_depth_state(d)) return 0;
         PMWaterParams wp = d->shWater;
+        if (!(flags & 1)) wp.misc[1] = 0.0f;
         if (!(d->shWaterCloudSh && d->shCloudShadowMap)) wp.sunCol[3] = 0.0f;
         id<MTLTexture> snapC = PM_OBJ(id<MTLTexture>, d->shWaterSnapC), snapD = PM_OBJ(id<MTLTexture>, d->shWaterSnapD);
         id<MTLTexture> hemi = PM_OBJ(id<MTLTexture>, d->shWaterHemi);

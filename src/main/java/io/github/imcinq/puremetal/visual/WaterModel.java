@@ -43,7 +43,10 @@ public final class WaterModel {
     public static final double FLOOR_SEABED = 0.27;
     /** SSR ray length in blocks (High). */
     public static final double SSR_DISTANCE = 96.0;
-    /** Reactive weight cap: the water's own MetalFX reactive value never exceeds this (more would drop temporal accumulation and shimmer). */
+    /**
+     * Reactive weight cap: the water's own MetalFX reactive value never exceeds this (more would drop temporal accumulation and shimmer). Always written; the
+     * native P1.5 zeroes it unless the reactive mask was cleared before it this frame (classic path, known only at P1.5).
+     */
     public static final double REACTIVE_CAP = 0.6;
 
     // ---- inputs, set by the caller each frame ----
@@ -70,8 +73,6 @@ public final class WaterModel {
     public boolean high;
     /** 0 off, 1 the mark view (-Dpuremetal.shadersDebug=water), 2 normals, 3 reflection (F3+K). */
     public int debugView;
-    /** The reactive mask of MetalFX Temporal was cleared this frame (classic path): the water writes its weight into alpha. */
-    public boolean reactive;
     /** Vanilla's fog: environmental start and end, render distance start and end, color (rgb, a). */
     public final float[] fog = new float[4];
     public final float[] fogColor = {0.0F, 0.0F, 0.0F, 0.0F};
@@ -143,7 +144,7 @@ public final class WaterModel {
         }
         vec4(out, o + 192, vanillaSky[0] * FLOOR * night, vanillaSky[1] * FLOOR * night, vanillaSky[2] * FLOOR * night, FLOOR_SEABED * night);
         vec4(out, o + 208, ABSORPTION, TURBIDITY, SCATTER, REFRACTION);
-        vec4(out, o + 224, debugView, reactive ? REACTIVE_CAP : 0.0, 0.0, high ? SSR_DISTANCE : 0.0);
+        vec4(out, o + 224, debugView, REACTIVE_CAP, 0.0, high ? SSR_DISTANCE : 0.0);
         vec4(out, o + 240, fog[0], fog[1], fog[2], fog[3]);
         vec4(out, o + 256, fogColor[0], fogColor[1], fogColor[2], fogColor[3]);
         vec4(out, o + 272, still[0], still[1], still[2], still[3]);

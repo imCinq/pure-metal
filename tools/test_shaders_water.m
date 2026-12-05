@@ -333,11 +333,11 @@ static NSString *scene_source(void) {
      "  return o;\n"
      "}\n"
      "fragment WO water_fs(V in [[stage_in]], float4 dst [[color(0)]], constant PMSky &k [[buffer(0)]], constant Scn &s [[buffer(1)]],\n"
-     "                     device atomic_uint *mark [[buffer(28)]], constant PmWaterInfo *info [[buffer(29)]]) {\n"
+     "                     device atomic_uint *mark [[buffer(28), raster_order_group(0)]], constant PmWaterInfo *info [[buffer(29)]]) {\n"
      "  WO o = water_any(in.pos.xy, dst, k, s, mark, info, 0); if (o.depth < 0.0) discard_fragment(); return o;\n"
      "}\n"
      "fragment WO water_oit_fs(V in [[stage_in]], float4 dst [[color(0)]], constant PMSky &k [[buffer(0)]], constant Scn &s [[buffer(1)]],\n"
-     "                     device atomic_uint *mark [[buffer(28)]], constant PmWaterInfo *info [[buffer(29)]]) {\n"
+     "                     device atomic_uint *mark [[buffer(28), raster_order_group(0)]], constant PmWaterInfo *info [[buffer(29)]]) {\n"
      "  WO o = water_any(in.pos.xy, dst, k, s, mark, info, 1); if (o.depth < 0.0) discard_fragment(); return o;\n"
      "}\n"
      "fragment WO water_vanilla_fs(V in [[stage_in]], float4 dst [[color(0)]], constant PMSky &k [[buffer(0)]], constant Scn &s [[buffer(1)]]) {\n"
@@ -482,7 +482,7 @@ static void draw(PMDevice *d, id<MTLRenderPipelineState> pipe, void *ds, void *c
     void *colors[1] = { color };
     int ld[1] = { load ? 0 : 1 };
     CHECK(pm_pass_begin(d, 1, colors, ld, clear, depth, load ? 0 : 1, 0.0, w, h, 0, 0, w, h, label) == 1, "pass");
-    if (inpass == 2) inpassResult = pm_shaders_water_inpass(d);
+    if (inpass == 2) inpassResult = pm_shaders_water_inpass(d, 0);
     if (pipe) {
         pm_pass_set_pipeline(d, (__bridge void *)pipe, ds, 0, 0, 0.0f, 0.0f);
         pm_pass_set_viewport(d, 0, 0, w, h);
@@ -491,7 +491,7 @@ static void draw(PMDevice *d, id<MTLRenderPipelineState> pipe, void *ds, void *c
         if (bindWater) CHECK(pm_pass_bind_water(d) == 1, "water binding (prep open)");
         pm_pass_draw(d, 0, 3, 1, 0, 0);
     }
-    if (inpass == 1) inpassResult = pm_shaders_water_inpass(d);
+    if (inpass == 1) inpassResult = pm_shaders_water_inpass(d, 0);
     pm_pass_end(d);
 }
 
@@ -538,6 +538,8 @@ static int frame(PMDevice *d, uint64_t *seq, Ctx *x, const Look *L, Frame *f, vo
         else if (mode == MODE_CLASSIC) draw(d, x->water, x->dsGe, color, depth, w, h, f->clear, f, true, true, "water draw marked", 1);
         else if (mode == MODE_MARKONLY) draw(d, x->water, x->dsGe, color, depth, w, h, f->clear, f, true, true, "water draw markonly", 0);
         else {
+            // the OIT arming check: every shading pipeline and the depth state exist before any water is discarded (the prep stays open)
+            CHECK(pm_shaders_water_inpass(d, 2) == 1 && d->shWaterPrepared, "OIT shading ready before discard");
             draw(d, x->waterOit, x->dsGe, color, depth, w, h, f->clear, f, true, true, "water draw marked", 0);
             draw(d, L->glass ? x->glass : nil, x->dsGe, color, depth, w, h, f->clear, f, true, false, "composite", 2);
         }
@@ -587,8 +589,8 @@ static const Look BASE = { "base", NOON, 0.9f, -0.30f, 3.0f, { 0.25f, 0.46f, 0.8
 // ---- 2, 3: untouched pixels and OIT ------------------------------------------------------------------------------------------------------------------------
 static void test_front(PMDevice *d, uint64_t *seq, Ctx *x) {
     const int W = 480, H = 270;
-    Img van, cls, oit;
-    img_init(d, &van, W, H); img_init(d, &cls, W, H); img_init(d, &oit, W, H);
+    Img van, cls, oit, bare;
+    img_init(d, &van, W, H); img_init(d, &cls, W, H); img_init(d, &oit, W, H); img_init(d, &bare, W, H);
     for (int high = 0; high <= 1; high++) {
         Look L = BASE;
         L.high = high; L.floater = 1;
@@ -599,10 +601,16 @@ static void test_front(PMDevice *d, uint64_t *seq, Ctx *x) {
         int dv = getenv("PM_WATER_DBG") ? atoi(getenv("PM_WATER_DBG")) : 0;
         CHECK(frame(d, seq, x, &L, &f, cls.color, cls.depth, W, H, MODE_CLASSIC, 1, dv, NULL, NULL, true, false) == 1, "classic water pass");
         CHECK(frame(d, seq, x, &L, &f, oit.color, oit.depth, W, H, MODE_OIT, 1, dv, NULL, NULL, true, false) == 1, "OIT water pass");
-        img_read(d, seq, &van); img_read(d, seq, &cls); img_read(d, seq, &oit);
+        // the OIT foreground reference: the same frame without the glass pane (classic), the pane then composited over it as the OIT composite does
+        Look Lb = L;
+        Lb.glass = 0;
+        Frame fb;
+        setup(&Lb, W, H, 0, 0, 1234.5, &fb);
+        CHECK(frame(d, seq, x, &Lb, &fb, bare.color, bare.depth, W, H, MODE_CLASSIC, 1, dv, NULL, NULL, true, false) == 1, "classic water pass, no glass");
+        img_read(d, seq, &van); img_read(d, seq, &cls); img_read(d, seq, &oit); img_read(d, seq, &bare);
         check_finite(cls.px, (size_t)W * H, "classic"); check_finite(oit.px, (size_t)W * H, "OIT");
-        int water = 0, same = 0, glassFront = 0;
-        double oitDiff = 0.0;
+        int water = 0, same = 0, glassFront = 0, oitGlass = 0, oitOther = 0;
+        double oitDiff = 0.0, oitGlassDiff = 0.0, oitOtherDiff = 0.0;
         for (int i = 0; i < W * H; i++) {
             // The analytic classification: water nearest (the pixel's depth is the water plane's), or not.
             float *a = van.px + i * 4, *b = cls.px + i * 4, *c = oit.px + i * 4;
@@ -619,6 +627,29 @@ static void test_front(PMDevice *d, uint64_t *seq, Ctx *x) {
                 CHECK(memcmp(a, b, 16) == 0, "High %d: non-water pixel %d,%d changed (%f %f %f %f -> %f %f %f %f)", high, px, py, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
                 same++;
                 if (van.z[i] > zw * 1.00001f && tw < 500.0f) glassFront++;
+                // OIT foreground: the glass pane nearest (glass_fs's analytic hit) over shaded water (the no-glass frame's water there) is the pane composited
+                // over that water; every other foreground pixel is vanilla's
+                float zg = -1.0f;
+                if (f.s.d[1] > 0.0f && dir.z * f.s.d[0] > 0.0f) {
+                    float t = f.s.d[0] / dir.z;
+                    simd_float3 q = dir * t;
+                    if (fabsf(q.x) < f.s.d[1] && q.y > f.s.a[0] - 1.0f && q.y < f.s.a[0] + 4.0f) {
+                        simd_float4 cg = simd_mul(f.s.vp, (simd_float4){ q.x, q.y, q.z, 1.0f });
+                        zg = cg.z / cg.w;
+                    }
+                }
+                bool glassNearest = zg > 0.0f && fabsf(van.z[i] - zg) < 1e-6f * zg + 1e-9f;
+                bool waterBehind = tw < 500.0f && fabsf(bare.z[i] - zw) < 1e-6f * fmaxf(zw, 1e-6f) + 1e-9f;
+                for (int k = 0; k < 3; k++) {
+                    if (glassNearest && waterBehind) {
+                        float gc = k == 0 ? 0.80f : k == 1 ? 0.90f : 0.95f;
+                        float ref = bare.px[i * 4 + k] + (gc - bare.px[i * 4 + k]) * 0.30f;
+                        oitGlassDiff = fmax(oitGlassDiff, fabs(c[k] - ref) / fmax(1.0, ref));
+                    } else {
+                        oitOtherDiff = fmax(oitOtherDiff, fabs(c[k] - a[k]) / fmax(1.0, a[k]));
+                    }
+                }
+                if (glassNearest && waterBehind) oitGlass++; else oitOther++;
             } else {
                 water++;
                 // OIT against classic: the same water (the alpha differs: no reactive mask on either here)
@@ -632,11 +663,14 @@ static void test_front(PMDevice *d, uint64_t *seq, Ctx *x) {
         }
         CHECK(water > W * H / 4 && glassFront > 500, "coverage (water %d, in front of water %d)", water, glassFront);
         CHECK(oitDiff < 2e-3, "OIT water differs from classic by %f", oitDiff);
-        checks += 4;
-        printf("  %s %s: %d water pixels shaded, %d other pixels bit-identical (%d of them in front of water), OIT matches classic (max %.5f)\n",
-               d->m4 ? "Metal 4" : "Metal 3", high ? "High" : "Medium", water, same, glassFront, oitDiff);
+        CHECK(oitGlass > 500, "OIT glass over water coverage %d", oitGlass);
+        CHECK(oitGlassDiff < 2e-3, "OIT glass over water differs from the reference by %f", oitGlassDiff);
+        CHECK(oitOtherDiff < 1e-3, "OIT foreground (not glass over water) differs from vanilla by %f", oitOtherDiff);
+        checks += 7;
+        printf("  %s %s: %d water pixels shaded, %d other pixels bit-identical (%d of them in front of water), OIT matches classic (max %.5f); OIT foreground: %d glass over water (max %.5f), %d other (max %.5f)\n",
+               d->m4 ? "Metal 4" : "Metal 3", high ? "High" : "Medium", water, same, glassFront, oitDiff, oitGlass, oitGlassDiff, oitOther, oitOtherDiff);
     }
-    img_free(&van); img_free(&cls); img_free(&oit);
+    img_free(&van); img_free(&cls); img_free(&oit); img_free(&bare);
 }
 
 // ---- 4: wave stability ----------------------------------------------------------------------------------------------------------------------------------

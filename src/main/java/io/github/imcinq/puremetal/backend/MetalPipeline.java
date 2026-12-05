@@ -127,6 +127,8 @@ final class MetalPipeline implements BackendRenderPipeline {
     private volatile @Nullable List<StageSource> waterSources;
     /** The variant also discards water fragments (OIT stage pipelines: P1.5 draws the water before the OIT composite instead). */
     private boolean waterDiscards;
+    /** The discarding variant runs the depth test before the shader (the pipeline writes no depth), so a hidden water fragment never marks. */
+    private boolean waterEarlyTests;
     private final Object waterLock = new Object();
     private long vertexFunctionWater;
     private long fragmentFunctionWater;
@@ -328,6 +330,7 @@ final class MetalPipeline implements BackendRenderPipeline {
                 && !ab && !mathAb && fragmentFunctionOff == 0L && fragmentFunctionFast == 0L && !io.github.imcinq.puremetal.bench.Bench.abRequested()) {
                 pipeline.waterSources = waterList;
                 pipeline.waterDiscards = waterDiscards(info);
+                pipeline.waterEarlyTests = pipeline.waterDiscards && info.depthStencilState() != null && !info.depthStencilState().writeDepth();
             }
             if (relaxedBase) {
                 LOGGER.info("Pure Metal: relaxed terrain math (vertex and fragment) compiled for {}", info.name());
@@ -419,9 +422,38 @@ final class MetalPipeline implements BackendRenderPipeline {
         }
         if (state == 0L && !this.waterStateQueued[slot]) {
             this.waterStateQueued[slot] = true;
+            if (this.waterDiscards) {
+                OIT_WATER.add(this);
+                OIT_WATER_SLOTS.add(slot);
+            }
             STRICT_WORKERS.execute(() -> this.buildWaterState(key));
         }
         return 0L;
+    }
+
+    /** Every discarding (OIT stage) water variant ever requested, with its state slot (render thread only). */
+    private static final java.util.ArrayList<MetalPipeline> OIT_WATER = new java.util.ArrayList<>();
+    private static final java.util.ArrayList<Integer> OIT_WATER_SLOTS = new java.util.ArrayList<>();
+
+    /**
+     * Phase 8, OIT: every discarding water variant a draw has asked for so far is built (closed pipelines are dropped). Read once per frame when the water
+     * window opens: the discard decision is then frozen for all OIT stages of the frame, so no stage discards its water while another draws it plain.
+     * Render thread only.
+     */
+    static boolean oitWaterReady() {
+        for (int i = OIT_WATER.size() - 1; i >= 0; i--) {
+            MetalPipeline p = OIT_WATER.get(i);
+            if (p.closed) {
+                OIT_WATER.remove(i);
+                OIT_WATER_SLOTS.remove(i);
+                continue;
+            }
+            java.util.concurrent.atomic.AtomicLongArray states = p.waterStates;
+            if (states == null || states.get(OIT_WATER_SLOTS.get(i)) <= 0L) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Worker thread: patches and compiles the water functions once, then builds the state for one state key and publishes it. */
@@ -461,7 +493,7 @@ final class MetalPipeline implements BackendRenderPipeline {
             try {
                 for (StageSource stage : sources) {
                     String text = stage.fragment()
-                        ? io.github.imcinq.puremetal.visual.WaterMarkPatch.fragment(stage.msl().source(), this.waterDiscards)
+                        ? io.github.imcinq.puremetal.visual.WaterMarkPatch.fragment(stage.msl().source(), this.waterDiscards, this.waterEarlyTests)
                         : io.github.imcinq.puremetal.visual.WaterMarkPatch.vertex(stage.msl().source());
                     if (text == null) {
                         this.waterFunctionsFailed = true;

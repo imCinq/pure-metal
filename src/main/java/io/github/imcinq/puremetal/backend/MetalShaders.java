@@ -160,11 +160,21 @@ public final class MetalShaders {
 
     /**
      * Phase 8, P1.5: shades the marked water inside the open pass behind {@code backend} (classic: after the translucent terrain; OIT: first thing in the
-     * composite pass), then replays the frontend's state. Always closes the native prep. False when nothing was drawn.
+     * composite pass), then replays the frontend's state. Always closes the native prep. False when nothing was drawn. {@code reactive}: the MetalFX reactive
+     * mask was cleared before this pass (classic), the water writes its reactive weight.
      */
-    public static boolean waterInPass(final RenderPassBackend backend) {
+    public static boolean waterInPass(final RenderPassBackend backend, final boolean reactive) {
         waterReady = false;
-        return backend instanceof MetalRenderPass pass && pass.inPass(device -> MetalNative.shadersWaterInpass(device) == 1);
+        return backend instanceof MetalRenderPass pass && pass.inPass(device -> MetalNative.shadersWaterInpass(device, reactive ? 1 : 0) == 1);
+    }
+
+    /**
+     * Phase 8, OIT: right after the P1 step, before any water is discarded: the P1.5 shading pipelines (every target format) and depth state of this frame
+     * exist, and every discarding water variant drawn so far is built. Builds what is missing on first use. The prep stays open.
+     */
+    public static boolean waterOitReady() {
+        MetalDevice device = MetalDevice.current;
+        return waterReady && device != null && MetalPipeline.oitWaterReady() && MetalNative.shadersWaterInpass(device.handle(), 2) == 1;
     }
 
     /** Phase 8: frees the water targets (water turned off). */
