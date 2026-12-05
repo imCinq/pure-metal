@@ -86,9 +86,8 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         .setElementNameProvider(io.github.imcinq.puremetal.visual.ShadersOptions::label)
                         .setDefaultValue(io.github.imcinq.puremetal.visual.Shaders.Preset.OFF)
                         .setEnabled(!io.github.imcinq.puremetal.visual.Shaders.forced())
-                        .setStorageHandler(() -> {
-                        })
-                        .setBinding(io.github.imcinq.puremetal.visual.Shaders::setPreset, io.github.imcinq.puremetal.visual.Shaders::preset))
+                        .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
+                        .setBinding(io.github.imcinq.puremetal.visual.Shaders::stagePreset, io.github.imcinq.puremetal.visual.Shaders::preset))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.SHADOWS, "shaders_shadows"))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.CLOUDS, "shaders_clouds"))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.WATER, "shaders_water"))
@@ -160,10 +159,9 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                 state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)), presetId)
             .setEnabledProvider(state -> io.github.imcinq.puremetal.visual.Shaders.blocked(toggle,
                 state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)) == io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE,
-                presetId)
-            .setStorageHandler(() -> {
-            })
-            .setBinding(value -> io.github.imcinq.puremetal.visual.Shaders.setToggle(toggle, value),
+                presetId, ConfigState.UPDATE_ON_REBUILD)
+            .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
+            .setBinding(value -> io.github.imcinq.puremetal.visual.Shaders.stageToggle(toggle, value),
                 () -> io.github.imcinq.puremetal.visual.Shaders.isOn(toggle));
     }
 

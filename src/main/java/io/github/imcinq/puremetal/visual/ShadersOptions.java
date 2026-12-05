@@ -34,9 +34,14 @@ public final class ShadersOptions {
         return Lang.text("puremetal.options.shaders." + key(toggle));
     }
 
-    /** The one-line tooltip, plus the reason when the toggle is greyed out. Built on each call so it follows the live preset. */
+    /** The one-line tooltip only. Sodium's tooltip cannot see its pending preset, so it never shows a reason. */
     public static Component toggleTooltip(final Shaders.Toggle toggle) {
-        Component base = Lang.text("puremetal.options.shaders." + key(toggle) + ".tooltip");
+        return Lang.text("puremetal.options.shaders." + key(toggle) + ".tooltip");
+    }
+
+    /** The one-line tooltip, plus the reason when the toggle is greyed out, for the live preset (vanilla screen). */
+    public static Component toggleTooltipWithReason(final Shaders.Toggle toggle) {
+        Component base = toggleTooltip(toggle);
         Shaders.Blocked reason = Shaders.blocked(toggle);
         if (reason == Shaders.Blocked.NONE) {
             return base;
@@ -49,15 +54,15 @@ public final class ShadersOptions {
     public static OptionInstance<Boolean> toggleVanilla(final Shaders.Toggle toggle) {
         return Lang.withCaption(OptionInstance.createBoolean(
             "puremetal.options.shaders." + key(toggle),
-            value -> Tooltip.create(toggleTooltip(toggle)),
+            value -> Tooltip.create(toggleTooltipWithReason(toggle)),
             (caption, value) -> value ? CommonComponents.OPTION_ON : CommonComponents.OPTION_OFF,
             Shaders.isOn(toggle),
             value -> Shaders.setToggle(toggle, value)
         ), toggleName(toggle));
     }
 
-    /** Built on each call so the initial value is read from the live setting. */
-    public static OptionInstance<Shaders.Preset> vanilla() {
+    /** Built on each call so the initial value is read from the live setting. {@code afterChange} runs after a preset change (the toggles refresh). */
+    public static OptionInstance<Shaders.Preset> vanilla(final Runnable afterChange) {
         return Lang.withCaption(new OptionInstance<>(
             "puremetal.options.shaders",
             value -> Tooltip.create(tooltip()),
@@ -67,7 +72,10 @@ public final class ShadersOptions {
                 Codec.STRING.xmap(name -> Shaders.Preset.valueOf(name), Shaders.Preset::name)
             ),
             Shaders.preset(),
-            Shaders::setPreset
+            value -> {
+                Shaders.setPreset(value);
+                afterChange.run();
+            }
         ), name());
     }
 }

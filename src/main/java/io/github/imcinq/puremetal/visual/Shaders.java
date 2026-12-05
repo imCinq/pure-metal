@@ -1,6 +1,7 @@
 package io.github.imcinq.puremetal.visual;
 
 import io.github.imcinq.puremetal.scale.ScaleConfig;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.function.Consumer;
@@ -94,6 +95,11 @@ public final class Shaders {
     /** Writes the preset and the four toggles into {@code p}, the way the settings file keeps them. */
     static void store(final Properties p, final Preset value, final int bits) {
         p.setProperty("shaders", value.name().toLowerCase(Locale.ROOT));
+        storeToggles(p, bits);
+    }
+
+    /** Writes only the toggle keys. A dev flag may force the preset, so a toggle change must not rewrite the saved preset. */
+    static void storeToggles(final Properties p, final int bits) {
         for (Toggle toggle : Toggle.values()) {
             p.setProperty(toggle.key, onIn(bits, toggle) ? "on" : "off");
         }
@@ -101,6 +107,48 @@ public final class Shaders {
 
     private static void persist(final Preset value, final int bits) {
         writer.accept(p -> store(p, value, bits));
+    }
+
+    /** Sodium Apply: the preset and toggle edits of one Apply, saved together by {@link #commitStaged()} after every setter has run. */
+    private static Preset stagedPreset;
+    private static final Boolean[] STAGED_TOGGLES = new Boolean[Toggle.values().length];
+
+    /** Sodium's preset setter: staged until {@link #commitStaged()}. */
+    public static void stagePreset(final Preset value) {
+        synchronized (Shaders.class) {
+            stagedPreset = value;
+        }
+    }
+
+    /** Sodium's toggle setter: staged until {@link #commitStaged()}. */
+    public static void stageToggle(final Toggle toggle, final boolean on) {
+        synchronized (Shaders.class) {
+            STAGED_TOGGLES[toggle.ordinal()] = on;
+        }
+    }
+
+    /**
+     * Sodium calls this once per Apply, after all option setters (its storage handler's afterSave). The preset reset runs first, then the
+     * explicit toggle edits, so one Apply saves exactly what the player chose, whatever order the setters ran in.
+     */
+    public static void commitStaged() {
+        final Preset preset;
+        final Boolean[] toggles;
+        synchronized (Shaders.class) {
+            preset = stagedPreset;
+            stagedPreset = null;
+            toggles = STAGED_TOGGLES.clone();
+            Arrays.fill(STAGED_TOGGLES, null);
+        }
+        if (preset != null) {
+            setPreset(preset);
+        }
+        for (Toggle toggle : Toggle.values()) {
+            Boolean on = toggles[toggle.ordinal()];
+            if (on != null) {
+                setToggle(toggle, on);
+            }
+        }
     }
 
     private static Preset readPreset() {
@@ -159,7 +207,6 @@ public final class Shaders {
         if (ScaleConfig.benchLocked()) {
             return;
         }
-        final Preset current;
         final int bits;
         synchronized (Shaders.class) {
             int next = on ? toggleBits | bit(toggle) : toggleBits & ~bit(toggle);
@@ -168,10 +215,9 @@ public final class Shaders {
             }
             toggleBits = next;
             generation++;
-            current = preset;
             bits = next;
         }
-        persist(current, bits);
+        writer.accept(p -> storeToggles(p, bits));
     }
 
     /** Why the toggle is greyed out with {@code value} as the preset, or NONE. */
@@ -180,10 +226,10 @@ public final class Shaders {
             return Blocked.PRESET;
         }
         boolean forcedOff = switch (toggle) {
-            case SHADOWS -> SHADOWS_FORCED_OFF || AO_FORCED_OFF;
+            case SHADOWS -> SHADOWS_FORCED_OFF && AO_FORCED_OFF;
             case CLOUDS -> CLOUDS_FORCED_OFF;
             case WATER -> WATER_FORCED_OFF;
-            case GLOW -> BLOOM_FORCED_OFF || HAZE_FORCED_OFF || SHAFTS_FORCED_OFF;
+            case GLOW -> BLOOM_FORCED_OFF && HAZE_FORCED_OFF && SHAFTS_FORCED_OFF;
         };
         if (forcedOff) {
             return Blocked.DEBUG;

@@ -60,10 +60,10 @@ public final class TestShaderToggles {
 
     static boolean forcedBy(final Shaders.Toggle t) {
         return switch (t) {
-            case SHADOWS -> flagFalse("puremetal.shadersShadows") || flagFalse("puremetal.shadersAo");
+            case SHADOWS -> flagFalse("puremetal.shadersShadows") && flagFalse("puremetal.shadersAo");
             case CLOUDS -> flagFalse("puremetal.shadersClouds");
             case WATER -> flagFalse("puremetal.shadersWater");
-            case GLOW -> flagFalse("puremetal.shadersBloom") || flagFalse("puremetal.shadersHaze") || flagFalse("puremetal.shadersShafts");
+            case GLOW -> flagFalse("puremetal.shadersBloom") && flagFalse("puremetal.shadersHaze") && flagFalse("puremetal.shadersShafts");
         };
     }
 
@@ -117,7 +117,7 @@ public final class TestShaderToggles {
         setPreset(Shaders.Preset.MEDIUM);
         allToggles(true);
         if (!forcedBy(Shaders.Toggle.SHADOWS)) {
-            check("Medium all on: shadows() true", Shaders.shadows());
+            check("Medium all on: shadows() true", flagFalse("puremetal.shadersShadows") || Shaders.shadows());
         }
         if (!forcedBy(Shaders.Toggle.CLOUDS)) {
             check("Medium all on: clouds() true", Shaders.clouds());
@@ -126,7 +126,7 @@ public final class TestShaderToggles {
             check("Medium all on: water() true", Shaders.water());
         }
         if (!forcedBy(Shaders.Toggle.GLOW)) {
-            check("Medium all on: bloom() true", Shaders.bloom());
+            check("Medium all on: bloom() true", flagFalse("puremetal.shadersBloom") || Shaders.bloom());
         }
         for (Shaders.Toggle off : Shaders.Toggle.values()) {
             allToggles(true);
@@ -146,7 +146,6 @@ public final class TestShaderToggles {
                 }
                 case WATER -> {
                     check("Medium: WATER off turns off water()", !Shaders.water());
-                    check("Medium: WATER off turns off waterSsr()", !Shaders.waterSsr());
                 }
                 case GLOW -> {
                     check("Medium: GLOW off turns off bloom()", !Shaders.bloom());
@@ -156,8 +155,35 @@ public final class TestShaderToggles {
             }
         }
 
+        // 3b. SSR is High only: it follows Water Reflections at High.
+        setPreset(Shaders.Preset.HIGH);
+        allToggles(true);
+        if (!flagFalse("puremetal.shadersWater")) {
+            check("High all on: waterSsr() true", Shaders.waterSsr());
+            Shaders.setToggle(Shaders.Toggle.WATER, false);
+            check("High: WATER off turns off waterSsr()", !Shaders.waterSsr());
+            Shaders.setToggle(Shaders.Toggle.WATER, true);
+        }
+
+        // 3c. One Apply: the preset reset runs first, then the explicit toggle edits, whatever the setter order.
+        setPreset(Shaders.Preset.MEDIUM);
+        allToggles(true);
+        Shaders.stageToggle(Shaders.Toggle.CLOUDS, false);
+        Shaders.stagePreset(Shaders.Preset.HIGH);
+        Shaders.commitStaged();
+        check("one Apply saves preset High", "high".equals(store.getProperty("shaders")));
+        check("one Apply keeps explicit Clouds OFF", !Shaders.isOn(Shaders.Toggle.CLOUDS));
+        check("one Apply resets the other toggles to High", Shaders.isOn(Shaders.Toggle.WATER));
+
+        // 3d. A toggle save never rewrites the preset key (a dev flag may force the preset).
+        Properties keep = new Properties();
+        keep.setProperty("shaders", "low");
+        Shaders.storeToggles(keep, 0);
+        check("toggle save keeps the shaders key", "low".equals(keep.getProperty("shaders")));
+
         // 4. Persistence: the saved text, and a reload from it, keep the toggles.
         setPreset(Shaders.Preset.HIGH);
+        Shaders.setToggle(Shaders.Toggle.CLOUDS, true);
         Shaders.setToggle(Shaders.Toggle.WATER, false);
         Shaders.setToggle(Shaders.Toggle.GLOW, false);
         check("saved shaders=high", "high".equals(store.getProperty("shaders")));

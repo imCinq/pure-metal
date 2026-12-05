@@ -33,7 +33,7 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         this.list.addSmall(LodOptions.vanilla());
         this.list.addHeader(Lang.text("puremetal.options.section.visuals"));
         // Waving Leaves and Wind Strength go here later.
-        var shaders = io.github.imcinq.puremetal.visual.ShadersOptions.vanilla();
+        var shaders = io.github.imcinq.puremetal.visual.ShadersOptions.vanilla(this::rebuildWidgets);
         this.list.addSmall(shaders);
         if (io.github.imcinq.puremetal.visual.Shaders.forced()) {
             var shadersWidget = this.list.findOption(shaders);
