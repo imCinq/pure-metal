@@ -28,7 +28,7 @@ public final class CloudModel {
     public static final double MAX_DISTANCE = 9000.0;
     /** Distance haze: far clouds fade into the sky behind them, 1 - exp(-(d / D)^2). */
     public static final double HAZE_DISTANCE = 5000.0;
-    public static final double COVERAGE_CLEAR = 0.30;
+    public static final double COVERAGE_CLEAR = 0.27;
     public static final double COVERAGE_RAIN = 0.94;
     public static final double COVERAGE_THUNDER = 1.0;
     public static final double WEATHER_SPREAD = 0.75;

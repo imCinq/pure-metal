@@ -605,7 +605,7 @@ per-time grading) was applied with these changes from its starting numbers, each
   while the clouds were paused.
 - Look pass and moving shadows (after the first in-game test; values above are superseded where they differ): many small puffs instead of a few large
   blobs: shape 512 / 256 blocks, edge ramp x24 (shadow map x10: a shadow has a penumbra), flat base profile `saturate(hn x 14) x (1 - smoothstep(0.30, 0.95,
-  hn))`, coverage clear 0.30 / rain 0.94 / thunder 1.0, weather spread 0.75, detail 1.0 eroding edges harder plus top erosion above 30 % of the slab (relief
+  hn))`, coverage clear 0.27 (0.30 before the second in-game check: puffs overlapped) / rain 0.94 / thunder 1.0, weather spread 0.75, detail 1.0 eroding edges harder plus top erosion above 30 % of the slab (relief
   seen from above). Light: sun 1.05, ambient 0.8 x (1 - 0.45 rain - 0.2 thunder) and 0.6 at the horizon to 1 at 20 degrees, low sun boost x(1 + 0.6) below 5
   degrees fading out by 30, bottom ambient 0.35 (0.5 in rain), powder 0.8, ambient desaturation 0.65, silver lobe g 0.90 weight 0.05, phase cap 8, first
   light step at most 12 blocks; moon 0.08 {0.55, 0.68, 1.0}. Horizon: haze 5000, max distance 9000, far coverage x(1 - 0.35 smoothstep(3000, 8000)).
