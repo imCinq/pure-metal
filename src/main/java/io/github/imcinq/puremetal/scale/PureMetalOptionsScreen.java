@@ -3,7 +3,9 @@ package io.github.imcinq.puremetal.scale;
 import io.github.imcinq.puremetal.Lang;
 import io.github.imcinq.puremetal.lod.LodOptions;
 import io.github.imcinq.puremetal.perf.GenerationCapOptions;
+import java.util.ArrayList;
 import net.minecraft.client.Options;
+import net.minecraft.client.OptionInstance;
 import net.minecraft.client.gui.components.FocusableTextWidget;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.OptionsSubScreen;
@@ -37,6 +39,20 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
             var shadersWidget = this.list.findOption(shaders);
             if (shadersWidget != null) {
                 shadersWidget.active = false;
+            }
+        }
+        var toggles = new ArrayList<OptionInstance<Boolean>>();
+        for (var toggle : io.github.imcinq.puremetal.visual.Shaders.Toggle.values()) {
+            toggles.add(io.github.imcinq.puremetal.visual.ShadersOptions.toggleVanilla(toggle));
+        }
+        this.list.addSmall(toggles.get(0), toggles.get(1));
+        this.list.addSmall(toggles.get(2), toggles.get(3));
+        for (var toggle : io.github.imcinq.puremetal.visual.Shaders.Toggle.values()) {
+            if (io.github.imcinq.puremetal.visual.Shaders.blocked(toggle) != io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE) {
+                var toggleWidget = this.list.findOption(toggles.get(toggle.ordinal()));
+                if (toggleWidget != null) {
+                    toggleWidget.active = false;
+                }
             }
         }
         this.list.addHeader(Lang.text("puremetal.options.section.misc"));

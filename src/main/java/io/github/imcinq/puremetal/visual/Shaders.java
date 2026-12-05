@@ -3,13 +3,15 @@ package io.github.imcinq.puremetal.visual;
 import io.github.imcinq.puremetal.scale.ScaleConfig;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * The Shaders preset: how much extra depth the world gets on top of the vanilla look (Off costs nothing). Settings only here;
  * renderers read {@link #preset()} or the convenience flags and watch {@link #generation()} to reset any history on a change.
- * Persisted as {@code shaders=off|low|medium|high} in config/puremetal.properties, forced with
+ * Persisted as {@code shaders=off|low|medium|high} and the toggles {@code shadersShadows|shadersClouds|shadersWater|shadersGlow=on|off} in
+ * config/puremetal.properties, forced with
  * -Dpuremetal.shaders=off|low|medium|high (then the option is shown but greyed out). Changes apply live.
  */
 public final class Shaders {
@@ -21,10 +23,81 @@ public final class Shaders {
     private static final String PROPERTY = "puremetal.shaders";
     private static final boolean FORCED = System.getProperty(PROPERTY) != null;
 
+    /** The four toggles under the preset. Each is on or off; Off and Low ignore them. */
+    public enum Toggle {
+        SHADOWS("shadersShadows"), CLOUDS("shadersClouds"), WATER("shadersWater"), GLOW("shadersGlow");
+
+        final String key;
+
+        Toggle(final String key) {
+            this.key = key;
+        }
+    }
+
+    /** Why a toggle is greyed out: the preset is Off or Low, a -Dpuremetal.shaders* flag forces it off, or water needs MetalFX Temporal. */
+    public enum Blocked {
+        NONE, PRESET, DEBUG, UPSCALER
+    }
+
     private static volatile Preset preset = readPreset();
+    private static volatile int toggleBits = bitsFrom(ScaleConfig.readProperties(), preset);
     private static volatile long generation;
 
+    /** Where settings are written. Tests replace it so they never touch the real settings file. */
+    static Consumer<Consumer<Properties>> writer = ScaleConfig::writeProperties;
+
     private Shaders() {
+    }
+
+    /** What a preset sets the toggles to: Medium and High on, Off and Low off. */
+    public static boolean presetDefault(final Preset value) {
+        return value == Preset.MEDIUM || value == Preset.HIGH;
+    }
+
+    private static int bit(final Toggle toggle) {
+        return 1 << toggle.ordinal();
+    }
+
+    private static int defaultBits(final Preset value) {
+        return presetDefault(value) ? (1 << Toggle.values().length) - 1 : 0;
+    }
+
+    /** The toggle bits saved in {@code p} for {@code value}; a missing or bad toggle key takes the preset default. */
+    static int bitsFrom(final Properties p, final Preset value) {
+        int bits = defaultBits(value);
+        if (p == null) {
+            return bits;
+        }
+        for (Toggle toggle : Toggle.values()) {
+            String saved = p.getProperty(toggle.key);
+            if (saved == null) {
+                continue;
+            }
+            String v = saved.trim().toLowerCase(Locale.ROOT);
+            if (v.equals("on")) {
+                bits |= bit(toggle);
+            } else if (v.equals("off")) {
+                bits &= ~bit(toggle);
+            }
+        }
+        return bits;
+    }
+
+    /** True if the toggle is on in {@code bits}, as built by {@link #bitsFrom}. */
+    static boolean onIn(final int bits, final Toggle toggle) {
+        return (bits & bit(toggle)) != 0;
+    }
+
+    /** Writes the preset and the four toggles into {@code p}, the way the settings file keeps them. */
+    static void store(final Properties p, final Preset value, final int bits) {
+        p.setProperty("shaders", value.name().toLowerCase(Locale.ROOT));
+        for (Toggle toggle : Toggle.values()) {
+            p.setProperty(toggle.key, onIn(bits, toggle) ? "on" : "off");
+        }
+    }
+
+    private static void persist(final Preset value, final int bits) {
+        writer.accept(p -> store(p, value, bits));
     }
 
     private static Preset readPreset() {
@@ -51,22 +124,76 @@ public final class Shaders {
         return preset;
     }
 
+    /** Choosing a different preset also sets the four toggles to that preset's defaults. Choosing the same preset changes nothing. */
     public static void setPreset(final Preset value) {
         if (value == null || FORCED || ScaleConfig.benchLocked()) {
             return;
         }
+        final int bits;
         synchronized (Shaders.class) {
             if (value == preset) {
                 return;
             }
             preset = value;
+            toggleBits = defaultBits(value);
             generation++;
+            bits = toggleBits;
         }
-        ScaleConfig.writeProperties(p -> p.setProperty("shaders", value.name().toLowerCase(Locale.ROOT)));
+        persist(value, bits);
     }
 
     public static boolean forced() {
         return FORCED;
+    }
+
+    /** The saved state of one toggle. Only read by the effects while the preset is Medium or High. */
+    public static boolean isOn(final Toggle toggle) {
+        return (toggleBits & bit(toggle)) != 0;
+    }
+
+    /** Turns one toggle on or off, saves it and bumps {@link #generation()}. */
+    public static void setToggle(final Toggle toggle, final boolean on) {
+        if (ScaleConfig.benchLocked()) {
+            return;
+        }
+        final Preset current;
+        final int bits;
+        synchronized (Shaders.class) {
+            int next = on ? toggleBits | bit(toggle) : toggleBits & ~bit(toggle);
+            if (next == toggleBits) {
+                return;
+            }
+            toggleBits = next;
+            generation++;
+            current = preset;
+            bits = next;
+        }
+        persist(current, bits);
+    }
+
+    /** Why the toggle is greyed out with {@code value} as the preset, or NONE. */
+    public static Blocked blocked(final Toggle toggle, final Preset value) {
+        if (value == Preset.OFF || value == Preset.LOW) {
+            return Blocked.PRESET;
+        }
+        boolean forcedOff = switch (toggle) {
+            case SHADOWS -> SHADOWS_FORCED_OFF || AO_FORCED_OFF;
+            case CLOUDS -> CLOUDS_FORCED_OFF;
+            case WATER -> WATER_FORCED_OFF;
+            case GLOW -> BLOOM_FORCED_OFF || HAZE_FORCED_OFF || SHAFTS_FORCED_OFF;
+        };
+        if (forcedOff) {
+            return Blocked.DEBUG;
+        }
+        if (toggle == Toggle.WATER && ScaleConfig.effectiveUpscaler() != ScaleConfig.Upscaler.TEMPORAL) {
+            return Blocked.UPSCALER;
+        }
+        return Blocked.NONE;
+    }
+
+    /** {@link #blocked(Toggle, Preset)} for the live preset. */
+    public static Blocked blocked(final Toggle toggle) {
+        return blocked(toggle, preset);
     }
 
     /** Increments on every change so renderers can reset their history. */
@@ -74,9 +201,10 @@ public final class Shaders {
         return generation;
     }
 
-    /** Corner shadows (ambient occlusion). */
+    /** Corner shadows (ambient occlusion). Low always; Medium and High follow the Shader Shadows toggle. */
     public static boolean ao() {
-        return preset != Preset.OFF;
+        Preset p = preset;
+        return p == Preset.LOW || (p != Preset.OFF && isOn(Toggle.SHADOWS));
     }
 
     private static final boolean HAZE_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersHaze"));
@@ -88,7 +216,7 @@ public final class Shaders {
      */
     public static boolean bloom() {
         Preset p = preset;
-        return !BLOOM_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && !ShadersIsolate.bloomOff();
+        return !BLOOM_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && isOn(Toggle.GLOW) && !ShadersIsolate.bloomOff();
     }
 
     /**
@@ -97,7 +225,7 @@ public final class Shaders {
      */
     public static boolean haze() {
         Preset p = preset;
-        return !HAZE_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && !ShadersIsolate.hazeOff();
+        return !HAZE_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && isOn(Toggle.GLOW) && !ShadersIsolate.hazeOff();
     }
 
     private static final boolean SHADOWS_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersShadows"));
@@ -108,7 +236,7 @@ public final class Shaders {
      */
     public static boolean shadows() {
         Preset p = preset;
-        return !SHADOWS_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH);
+        return !SHADOWS_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && isOn(Toggle.SHADOWS);
     }
 
     private static final boolean AO_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersAo"));
@@ -144,12 +272,12 @@ public final class Shaders {
      * false (the vanilla clouds stay, nothing is allocated).
      */
     public static boolean clouds() {
-        return !CLOUDS_FORCED_OFF && (preset == Preset.MEDIUM || preset == Preset.HIGH) && !ShadersIsolate.cloudsOff();
+        return !CLOUDS_FORCED_OFF && (preset == Preset.MEDIUM || preset == Preset.HIGH) && isOn(Toggle.CLOUDS) && !ShadersIsolate.cloudsOff();
     }
 
     /** Phase 7 cloud shadows in the relight: with {@link #clouds()}, unless the F3+K "cloud shadows off" mode. */
     public static boolean cloudShadows() {
-        return clouds() && !ShadersIsolate.cloudShadowsOff();
+        return clouds() && isOn(Toggle.SHADOWS) && !ShadersIsolate.cloudShadowsOff();
     }
 
     private static final boolean WATER_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersWater"));
@@ -159,7 +287,7 @@ public final class Shaders {
      * F3+K "water off" mode (A/B). Off and Low: false (vanilla water, nothing is allocated, no terrain variant is used).
      */
     public static boolean water() {
-        return !WATER_FORCED_OFF && (preset == Preset.MEDIUM || preset == Preset.HIGH) && !ShadersIsolate.waterOff();
+        return !WATER_FORCED_OFF && (preset == Preset.MEDIUM || preset == Preset.HIGH) && isOn(Toggle.WATER) && !ShadersIsolate.waterOff();
     }
 
     /** Phase 8 screen space reflections on the water: High only. */
@@ -170,7 +298,7 @@ public final class Shaders {
     /** Phase 9 light shafts (P2a, overworld sun): Medium and High, unless -Dpuremetal.shadersShafts=false or the F3+K "shafts off" mode. */
     public static boolean shafts() {
         Preset p = preset;
-        return !SHAFTS_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && !ShadersIsolate.shaftsOff();
+        return !SHAFTS_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && isOn(Toggle.GLOW) && !ShadersIsolate.shaftsOff();
     }
 
     public static String label(final Preset value) {

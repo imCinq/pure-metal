@@ -6,9 +6,10 @@ import java.util.List;
 import java.util.Locale;
 import net.minecraft.client.OptionInstance;
 import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 
-/** Name, tooltip and the vanilla Pure Metal screen entry for Shaders (Sodium's page reuses the text). */
+/** Name, tooltip and the vanilla Pure Metal screen entry for Shaders and its four toggles (Sodium's page reuses the text). */
 public final class ShadersOptions {
     private ShadersOptions() {
     }
@@ -23,6 +24,36 @@ public final class ShadersOptions {
 
     public static Component label(final Shaders.Preset value) {
         return Lang.text("puremetal.options.shaders." + value.name().toLowerCase(Locale.ROOT));
+    }
+
+    private static String key(final Shaders.Toggle toggle) {
+        return toggle.name().toLowerCase(Locale.ROOT);
+    }
+
+    public static Component toggleName(final Shaders.Toggle toggle) {
+        return Lang.text("puremetal.options.shaders." + key(toggle));
+    }
+
+    /** The one-line tooltip, plus the reason when the toggle is greyed out. Built on each call so it follows the live preset. */
+    public static Component toggleTooltip(final Shaders.Toggle toggle) {
+        Component base = Lang.text("puremetal.options.shaders." + key(toggle) + ".tooltip");
+        Shaders.Blocked reason = Shaders.blocked(toggle);
+        if (reason == Shaders.Blocked.NONE) {
+            return base;
+        }
+        return Component.empty().append(base).append("\n")
+            .append(Lang.text("puremetal.options.shaders.blocked." + reason.name().toLowerCase(Locale.ROOT)));
+    }
+
+    /** Built on each call so the initial value is read from the live setting. */
+    public static OptionInstance<Boolean> toggleVanilla(final Shaders.Toggle toggle) {
+        return Lang.withCaption(OptionInstance.createBoolean(
+            "puremetal.options.shaders." + key(toggle),
+            value -> Tooltip.create(toggleTooltip(toggle)),
+            (caption, value) -> value ? CommonComponents.OPTION_ON : CommonComponents.OPTION_OFF,
+            Shaders.isOn(toggle),
+            value -> Shaders.setToggle(toggle, value)
+        ), toggleName(toggle));
     }
 
     /** Built on each call so the initial value is read from the live setting. */

@@ -88,7 +88,11 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         .setEnabled(!io.github.imcinq.puremetal.visual.Shaders.forced())
                         .setStorageHandler(() -> {
                         })
-                        .setBinding(io.github.imcinq.puremetal.visual.Shaders::setPreset, io.github.imcinq.puremetal.visual.Shaders::preset)))
+                        .setBinding(io.github.imcinq.puremetal.visual.Shaders::setPreset, io.github.imcinq.puremetal.visual.Shaders::preset))
+                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.SHADOWS, "shaders_shadows"))
+                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.CLOUDS, "shaders_clouds"))
+                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.WATER, "shaders_water"))
+                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.GLOW, "shaders_glow")))
                 .addOptionGroup(builder.createOptionGroup()
                     .setName(Lang.text("puremetal.options.section.misc"))
                     .addOption(builder.createBooleanOption(id("generation_fps_cap"))
@@ -142,6 +146,25 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
 
     private static Identifier id(final String path) {
         return Identifier.fromNamespaceAndPath("puremetal", path);
+    }
+
+    /** One of the four Shaders toggles: its default follows the preset, and it is greyed out while the preset is Off or Low (or it is blocked). */
+    private static BooleanOptionBuilder shaderToggle(final ConfigBuilder builder, final io.github.imcinq.puremetal.visual.Shaders.Toggle toggle,
+                                                     final String path) {
+        final var presetId = id("shaders");
+        return builder.createBooleanOption(id(path))
+            .setName(io.github.imcinq.puremetal.visual.ShadersOptions.toggleName(toggle))
+            .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.toggleTooltip(toggle))
+            .setImpact(OptionImpact.MEDIUM)
+            .setDefaultProvider(state -> io.github.imcinq.puremetal.visual.Shaders.presetDefault(
+                state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)), presetId)
+            .setEnabledProvider(state -> io.github.imcinq.puremetal.visual.Shaders.blocked(toggle,
+                state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)) == io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE,
+                presetId)
+            .setStorageHandler(() -> {
+            })
+            .setBinding(value -> io.github.imcinq.puremetal.visual.Shaders.setToggle(toggle, value),
+                () -> io.github.imcinq.puremetal.visual.Shaders.isOn(toggle));
     }
 
     /** The Metal 4 toggle: still bound to its saved value, but greyed out where Metal 4 cannot run. */
