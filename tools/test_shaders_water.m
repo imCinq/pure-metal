@@ -369,6 +369,7 @@ static NSString *scene_source(void) {
 
 typedef struct { simd_float4x4 vp; float a[4], b[4], c[4], d[4], e[4], f[4]; } Scn;
 
+#define PHASE_BLOCK_MAX 0.06
 typedef struct {
     const char *name;
     int scene;
@@ -1130,9 +1131,43 @@ static void test_under(PMDevice *d, uint64_t *seq, Ctx *x) {
     mean /= (double)(H / B * B) * (W / B * B);
     printf("  %s under water: half pixel camera move changes the luminance by %.3f max, %.3f worst 8x8 block, %.4f mean (relative)\n",
            d->m4 ? "Metal 4" : "Metal 3", worst, blockWorst, mean);
-    float rl = getenv("PM_WATER_RELAX") ? 10.0f : 1.0f;
+    const float rl = 1.0f;
     CHECK(worst < 0.05 * rl && blockWorst < 0.03 * rl && mean < 0.005 * rl, "the underside shimmers under a half pixel move (%.3f block, %.4f mean)", blockWorst, mean);
     free(p0);
+    // 3b. wave phases with the sun in the window: successive frames (1/60 s apart, 12 phases) looking straight at the sun's refracted image. The luminance of
+    // an 8x8 block may change by at most PHASE_BLOCK_MAX (relative) from one frame to the next, so the lobe (widened by the pixel footprint) does not flicker.
+    {
+        Look L = UNDER;
+        setup(&L, W, H, 0, 0, 1234.5, &f);
+        L.yaw = 0.0f;
+        L.pitch = asinf(f.k.sun[1]);
+        float *prev = malloc(n * 16);
+        double wblk = 0, peak = 0;
+        for (int ph = 0; ph < 12; ph++) {
+            Frame g2;
+            setup(&L, W, H, 0, 0, 1234.5 + ph / 60.0, &g2);
+            g2.w.blk[3] = wbUnder.blk[3];
+            memcpy(&g2.w.offs[12], &wbUnder.offs[12], 16);
+            for (int i = 0; i < 3; i++) g2.w.fogCol[i] = UNDER_FOG[i];
+            frame(d, seq, x, &L, &g2, a.color, a.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
+            readback16(d, seq, a.color, W, H, a.px);
+            for (size_t i = 0; i < n; i++) peak = fmax(peak, luma3(a.px + i * 4));
+            if (ph > 0) {
+                for (int by = 0; by < H / B; by++) for (int bx = 0; bx < W / B; bx++) {
+                    double l0 = 0, l1 = 0;
+                    for (int y = by * B; y < by * B + B; y++) for (int xx = bx * B; xx < bx * B + B; xx++) {
+                        size_t i = (size_t)y * W + xx;
+                        l0 += luma3(prev + i * 4); l1 += luma3(a.px + i * 4);
+                    }
+                    wblk = fmax(wblk, fabs(l1 - l0) / fmax(l0, 0.05 * B * B));
+                }
+            }
+            memcpy(prev, a.px, n * 16);
+        }
+        printf("  %s under water, sun in the window, 12 wave phases: peak luminance %.2f, worst 8x8 block change %.3f between frames\n", d->m4 ? "Metal 4" : "Metal 3", peak, wblk);
+        CHECK(peak > 1.0 && wblk < PHASE_BLOCK_MAX, "the sun's image flickers over the wave phases (peak %.2f, block change %.3f)", peak, wblk);
+        free(prev);
+    }
     // 4. look image (Metal 3): vanilla | slim pass, looking up
     const char *png = getenv("PM_WATER_UNDER_PNG");
     if (png && !d->m4) {

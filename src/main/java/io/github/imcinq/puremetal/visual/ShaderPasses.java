@@ -37,7 +37,7 @@ public final class ShaderPasses {
     private static final Logger LOGGER = LoggerFactory.getLogger("Pure Metal");
     /**
      * -Dpuremetal.shadersSegmentTest=true turns the phase 0 plumbing on without the Shaders setting (tests, A/B). The setting itself
-     * ({@link Shaders#ao()}) is the real switch.
+     * (any preset but Off, so Shader Shadows off keeps the shared plumbing) is the real switch.
      */
     private static final boolean SEGMENT_TEST = Boolean.getBoolean("puremetal.shadersSegmentTest");
 
@@ -116,7 +116,7 @@ public final class ShaderPasses {
 
     /** True when the Shaders plumbing must run. Cheap: a static boolean and a volatile read. */
     public static boolean enabled() {
-        return SEGMENT_TEST || Shaders.ao();
+        return SEGMENT_TEST || Shaders.preset() != Shaders.Preset.OFF;
     }
 
     /**
@@ -213,7 +213,7 @@ public final class ShaderPasses {
      */
     public static void beginOpaque(final @Nullable Object worldColor) {
         packedPipelines = 0;
-        if (!Shaders.ao() || worldColor == null || (packBroken && packBrokenGeneration == Shaders.generation())) {
+        if (!enabled() || worldColor == null || (packBroken && packBrokenGeneration == Shaders.generation())) {
             packOpen = false;
             packWorldColor = null;
             return;
@@ -1092,7 +1092,7 @@ public final class ShaderPasses {
     }
 
     private static void noteFrameWithoutPacked() {
-        if (Shaders.ao() && !packBroken && ++framesWithoutPacked == 600 && !warnedNoPacked) {
+        if (enabled() && !packBroken && ++framesWithoutPacked == 600 && !warnedNoPacked) {
             warnedNoPacked = true;
             LOGGER.info("Pure Metal: no opaque terrain draw wrote shaders light data in 600 frames (no patched terrain program is in use, or its pack variant is not built); light dependent effects stay neutral (logged once)");
         }

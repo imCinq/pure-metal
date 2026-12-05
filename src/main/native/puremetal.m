@@ -9934,7 +9934,8 @@ float cl_light_density(constant CloudP &c, texture3d<float> shape, float2 n, flo
     float prof = cv * cl_profile(hn);
     if (prof <= 0.0) return 0.0;
     float e = shape.sample(cl_rep, float3(n * c.scales.x, h * c.scales.y)).x - (1.0 - prof);
-    return saturate(0.5 + e * ramp) * (0.75 + 0.25 * hn);
+    // the density also fades continuously to zero as the slab profile does (no step at the profile boundary, whatever the sun angle)
+    return saturate(0.5 + e * ramp) * (0.75 + 0.25 * hn) * saturate(prof * 12.0);
 }
 // Transmittance toward the light from a sample: quadratic spacing over haze.z blocks, nl steps, the sample's own weather value.
 float cl_light_tau(constant CloudP &c, texture3d<float> shape, float3 p, float2 n, float cv, float jit, uint nl) {
@@ -10835,7 +10836,10 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                 win = max(hemi.sample(wa_lin, wa_hemi_uv(Tr)).rgb, 0.0) * (skyVis * skyVis);
                 // The sun's image through the facets: a narrow lobe (about 1 degree) of the refracted direction, so the ripples break the sun into a wobbling,
                 // glittering patch (the hemisphere's corona alone is too smooth to show them).
-                win += w.sunCol.rgb * (1.6 * w.sun.w * exp(-(1.0 - dot(Tr, w.sun.xyz)) * 6500.0) * skyVis * skyVis);
+                // The lobe is widened by the pixel's refracted footprint (about 1.5 wave-normal pixel steps) with its energy kept, so it cannot go sub-pixel and shimmer.
+                float tw = 1.5 * w.cam.w * (1.0 + 1.0 / max(ct, 0.15));
+                float lk = 1.0 / (1.0 / 6500.0 + 0.5 * tw * tw);
+                win += w.sunCol.rgb * (1.6 * w.sun.w * (lk * (1.0 / 6500.0)) * exp(-(1.0 - dot(Tr, w.sun.xyz)) * lk) * skyVis * skyVis);
                 // Facets tilted toward the sun pass more of the glow (a stand-in for the caustic network of the sky radiance): the window gets a soft, moving texture.
                 win *= clamp(1.0 + 1.8 * dot(sl, w.sun.xz * rsqrt(max(dot(w.sun.xz, w.sun.xz), 1e-4))), 0.7, 1.35);
             }
@@ -11633,6 +11637,8 @@ fragment float4 pm_at_bloom_pre_fs(AtV in [[stage_in]], texture2d<float> src [[t
     int2 base = int2(floor(in.pos.xy)) * 2;
     int2 lim = int2(p.size.xy) - 1;
     float3 extra = float3(0.0);
+    float3 exE = float3(0.0); // the emissive part of the boost
+    float emN = 0.0; // emissive pixels of the footprint
     for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
         uint2 q = uint2(min(base + int2(i, j), lim));
         float3 c = at_sane(src.read(q).rgb);
@@ -11642,10 +11648,14 @@ fragment float4 pm_at_bloom_pre_fs(AtV in [[stage_in]], texture2d<float> src [[t
             uint2 ld = light.read(q).xy;
             e = ld.y == 15u && ld.x <= 15u ? smoothstep(0.30, 0.75, l) : 0.0;
         }
-        float w = p.bloom.y * e + p.bloom.z * smoothstep(1.0, 2.0, l);
-        extra += c * (w * min(1.0, 4.0 / max(l, 1e-4)));
+        emN += e > 0.0 ? 1.0 : 0.0;
+        float cap = min(1.0, 4.0 / max(l, 1e-4));
+        exE += c * (p.bloom.y * e * cap);
+        extra += c * (p.bloom.z * smoothstep(1.0, 2.0, l) * cap);
     }
-    float3 o = col + extra * 0.25;
+    // The boost comes after the Karis average, so a lone emissive pixel (a torch, one lava block edge) would get the full gain: weight it by the footprint's share of
+    // emissive pixels (a flat emissive area, all four, keeps the full gain).
+    float3 o = col + (extra + exE * (0.15 + 0.85 * emN * 0.25)) * 0.25;
     return float4(at_fin3(o) ? o : float3(0.0), 1.0);
 }
 // Downsample: 13 taps of the previous level (st.xy its texel size, st.zw this level's).
@@ -11842,7 +11852,9 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
     float sh = 0.0;
     if ((fl & 2u) != 0u) {
         sh = shaftT.sample(at_lin, in.pos.xy * ex.zw).r;
-        float air = sky ? 0.6 : 1.0 - exp(-dist * (1.0 / 40.0)); // the sky is bright already: less veil on it, the rays show on the trees and the ground
+        // the sky is bright already: less veil on it, the rays show on the trees and the ground. Terrain converges to the sky's 0.6 as vanilla's fog takes over, so a fogged
+        // ridge and the sky behind it get the same share (no outline, no flicker at the silhouette).
+        float air = sky ? 0.6 : mix(1.0 - exp(-dist * (1.0 / 40.0)), 0.6, at_vfog(P, dist, p));
         float ph = 0.6 * at_lobe(dot(dir, p.sun.xyz), 0.70) + 0.4 * at_lobe(dot(dir, p.sun.xyz), 0.35);
         sh = sh * sh * (3.0 - 2.0 * sh); // contrast: partly blocked paths fade, open gaps stay lit, so the rays read against the veil
         c += p.sunCol.rgb * (p.sun.w * p.shaft.w * sh * ph * air);

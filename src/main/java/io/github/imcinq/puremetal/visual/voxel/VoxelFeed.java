@@ -64,7 +64,7 @@ public final class VoxelFeed {
 
     /** True for the presets that build the volume (Medium, High) unless -Dpuremetal.shadersVoxels=false. */
     public static boolean wanted() {
-        return wantedFor(Shaders.preset(), FORCED_OFF);
+        return wantedFor(Shaders.preset(), FORCED_OFF) && Shaders.shadows();
     }
 
     static boolean wantedFor(final Shaders.Preset preset, final boolean forcedOff) {

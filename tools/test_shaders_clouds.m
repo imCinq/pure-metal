@@ -27,8 +27,9 @@
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); exit(1); } } while (0)
 
-#define BAND_ERR_MAX 0.20
-#define BAND_STEP_EXTRA 0.015
+#define NBAND 5
+#define BAND_ERR_MAX 0.12
+#define BAND_STEP_EXTRA 0.0005
 enum { NOON, GOLDEN, SUNSET, NIGHT, RAIN, NEWMOON, DAY10000, RAIN10000, NSCENES };
 static const char *SCENES[NSCENES] = { "noon", "golden", "sunset", "night", "rain", "newmoon", "day10000", "rain10000" };
 typedef struct { PMSkyParams sky; float grade[12]; PMCloudParams cloud[2]; } SceneBlock;
@@ -1022,15 +1023,15 @@ static void bench(PMDevice *d, uint64_t *seq, Ctx *x) {
 // The sun low ahead (sunset, golden hour) at the game's size 2940 x 1846, Medium. The light march has 4 steps of up to 150 blocks; at a low sun the light path runs
 // along the slab and each step crosses many puff edges, so a hard (24 per unit) density edge sampled at one point per step made the light jump: hard contours
 // with dark and bright blotches (seen in game). Reference: 16 light steps of the same function (converged within a few percent). Checks, over the cloud pixels
-// (|image - cloud free image| > 0.01): the Medium image stays within a mean relative luminance error (0.20) of the reference and has no hard steps
-// (neighbouring pixels whose luminance differs by more than 12 %, a fraction of at most the reference's plus 1.5 %); the reference's own energy is kept
+// (|image - cloud free image| > 0.01): the Medium image stays within a mean relative luminance error (0.12, graded 8-bit; the pre-fix hard edge gives 0.17 at sunset) of the reference and has no hard steps
+// (neighbouring pixels whose luminance differs by more than 12 %, a fraction of at most the reference's plus 0.05 %); the reference's own energy is kept
 // (mean luminance within 12 % of the reference, the softer edges must not wash the clouds out or darken them).
 static void banding_render(PMDevice *d, uint64_t *seq, Ctx *x, const View *v, int W, int H, int lightSteps, int frames, bool clouds, float *px) {
     void *color = pm_retain(make_tex(d, MTLPixelFormatRGBA16Float, W, H));
     void *depth = pm_retain(make_tex(d, MTLPixelFormatDepth32Float, W, H));
     Frame f;
     setup_frame(v, W, H, view_dir(v, &blocks[v->scene].sky), &f);
-    if (lightSteps > 0) f.c.march[2] = (float)lightSteps;
+    f.c.march[2] = lightSteps > 0 ? (float)lightSteps : 4.0f; // Medium is pinned to its 4 light steps after setup_frame, so PM_CLOUD_X_LIGHT cannot turn the test into a self comparison
     if (clouds) {
         CHECK(render_clouds(d, seq, x, &f, color, depth, W, H, frames, 0, true) == 1, "%s: clouds not drawn", v->name);
     } else {
@@ -1039,16 +1040,22 @@ static void banding_render(PMDevice *d, uint64_t *seq, Ctx *x, const View *v, in
         CHECK(pm_shaders_light_pass(d, color, depth, 2) == 1, "light pass");
         submit_and_wait(d, seq);
     }
-    readback16(d, seq, color, W, H, px);
-    pm_release(color); pm_release(depth);
+    // The metric runs on what the player sees: the graded 8-bit output (rgb 0..1 in px).
+    void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+    uint8_t *q8 = malloc((size_t)W * H * 4);
+    graded8(d, seq, color, out8, W, H, v->scene, q8);
+    for (size_t i = 0; i < (size_t)W * H * 4; i++) px[i] = q8[i] * (1.0f / 255.0f);
+    free(q8);
+    pm_release(out8); pm_release(color); pm_release(depth);
 }
 
 static void test_banding(PMDevice *d, uint64_t *seq, Ctx *x, const char *outDir) {
     enum { W = 2940, H = 1846 };
-    static const View views[2] = { { "sunset", SUNSET, 0.0f, 0.08f, 72.0f, 0 }, { "golden", GOLDEN, 0.25f, 0.10f, 72.0f, 0 } };
+    static const View views[NBAND] = { { "sunset", SUNSET, 0.0f, 0.08f, 72.0f, 0 }, { "golden", GOLDEN, 0.25f, 0.10f, 72.0f, 0 }, { "golden side", GOLDEN, 1.6f, 0.10f, 72.0f, 0 },
+                                       { "sunset side", SUNSET, -1.2f, 0.10f, 72.0f, 0 }, { "day 10000", DAY10000, 0.0f, 0.12f, 72.0f, 0 } };
     size_t n = (size_t)W * H;
     float *sky = malloc(n * 16), *ref = malloc(n * 16), *med = malloc(n * 16);
-    for (int vi = 0; vi < 2; vi++) {
+    for (int vi = 0; vi < NBAND; vi++) {
         const View *v = &views[vi];
         banding_render(d, seq, x, v, W, H, 0, 1, false, sky);
         banding_render(d, seq, x, v, W, H, 16, 40, true, ref);

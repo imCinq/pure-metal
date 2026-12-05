@@ -311,6 +311,7 @@ static simd_float3 scene_forward(int scene, const PMAtmosParams *at) {
 // Fills the scene block and the atmosphere block for a w x h view (jx, jy: sub-pixel jitter in ndc), returns the effective view-projection.
 static const float g_netherFog[3] = { 0.20f, 0.031f, 0.031f }; // the Nether scene's vanilla fog color (TestAtmosModel), what the stand-in world draws; the haze color is derived from it
 #define NETHER_MIN_CHANGE 0.012
+#define LONE_EMISSIVE_MAX 1.35 // halo energy of a lone emissive pixel over its plain twin (measured below)
 #define SHAFT_MIN 0.06
 #define SHAFT_SHARE 0.30
 #define SHAFT_MAX 0.25
@@ -454,7 +455,7 @@ static void test_looks(PMDevice *d, uint64_t *seq, Pipes *P, const char *dir) {
             write_png(path, pair, VW * 2, VH);
             g_pairs[sc] = pair;
         }
-        CHECK(getenv("PM_ATMOS_MEASURE") || diff / (double)(n * 3) > (sc == NETHER ? NETHER_MIN_CHANGE : 0.004), "%s: the look barely changed (%.4f)", SCENES[sc], diff / (double)(n * 3));
+        CHECK(diff / (double)(n * 3) > (sc == NETHER ? NETHER_MIN_CHANGE : 0.004), "%s: the look barely changed (%.4f)", SCENES[sc], diff / (double)(n * 3));
     }
     if (dir) {
         // Overview: every pair at half size, one per row.
@@ -644,6 +645,26 @@ static void test_bloom(PMDevice *d, uint64_t *seq, Pipes *P) {
             double g = m / (double)(n * 3) / lvl[k];
             printf("  %s bloom boost: %s gain %.4f (intended %.4f)\n", d->m4 ? "Metal 4" : "Metal 3", k ? "emissive" : "HDR", g, want[k]);
             CHECK(fabs(g - want[k]) < 0.01, "boosted bloom gain %.4f, intended %.4f", g, want[k]);
+            CHECK(g < (k ? 1.90 : 1.40), "boosted bloom gain %.4f is over its absolute bound", g); // absolute, whatever the params say
+        }
+        // e. a lone emissive pixel (0.8 on black, light data 15 everywhere) must not get a larger halo than its plain twin: the halo energy gain over the same
+        // pixel with no light data stays under LONE_EMISSIVE_MAX (the boost is weighted by the footprint's emissive share), and the flat gain stays under FLAT_MAX.
+        {
+            double eh[2];
+            for (int k = 0; k < 2; k++) {
+                for (size_t i = 0; i < n * 3; i++) in[i] = 0.0f;
+                for (int j = 0; j < 3; j++) in[((size_t)192 * BW + 256) * 3 + j] = 0.8f;
+                upload16(d, seq, T.color, BW, BH, in);
+                if (k == 1) { d->shLight = lt; d->shLightW = BW; d->shLightH = BH; d->shLightFresh = 1; }
+                CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "bloom ran");
+                readback16(d, seq, T.color, BW, BH, out);
+                d->shLight = oldL; d->shLightW = oldW; d->shLightH = oldH; d->shLightFresh = 0;
+                double e = 0;
+                for (size_t i = 0; i < n; i++) e += out[i * 3 + 1];
+                eh[k] = e;
+            }
+            printf("  %s bloom lone emissive pixel: halo gain %.4f (max %.2f)\n", d->m4 ? "Metal 4" : "Metal 3", eh[1] / eh[0], LONE_EMISSIVE_MAX);
+            CHECK(eh[1] / eh[0] < LONE_EMISSIVE_MAX, "a lone emissive pixel's halo is %.3f times its plain twin", eh[1] / eh[0]);
         }
         pm_release(lb); pm_release(lt); free(lw);
     }
@@ -817,8 +838,8 @@ static void test_strength(PMDevice *d, uint64_t *seq, Pipes *P, const char *dir)
         write_png(path, pair, VW * 3, VH);
         free(pair); free(none);
     }
-    CHECK(getenv("PM_ATMOS_MEASURE") || (meanS > SHAFT_MIN && share > SHAFT_SHARE && meanS < SHAFT_MAX && blownShare < SHAFT_PEAK_SHARE), "shafts: mean +%.4f, changed share %.4f, over 1.6x %.4f", meanS, share, blownShare);
-    CHECK(getenv("PM_ATMOS_MEASURE") || (ringGain > BLOOM_SUN_MIN && fabs(terrGain) < BLOOM_TERRAIN_MAX), "bloom: sun ring %+.4f, terrain %+.4f", ringGain, terrGain);
+    CHECK((meanS > SHAFT_MIN && share > SHAFT_SHARE && meanS < SHAFT_MAX && blownShare < SHAFT_PEAK_SHARE), "shafts: mean +%.4f, changed share %.4f, over 1.6x %.4f", meanS, share, blownShare);
+    CHECK((ringGain > BLOOM_SUN_MIN && fabs(terrGain) < BLOOM_TERRAIN_MAX), "bloom: sun ring %+.4f, terrain %+.4f", ringGain, terrGain);
     pm_release(db);
     for (int k = 0; k < 3; k++) free(fx[k]);
     free_targets(d, &T);
