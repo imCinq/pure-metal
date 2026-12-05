@@ -34,14 +34,17 @@ public final class Shaders {
         }
     }
 
-    /** Why a toggle is greyed out: the preset is Off or Low, a -Dpuremetal.shaders* flag forces it off, or water needs MetalFX Temporal. */
+    /** Why a toggle is greyed out: the preset is Off or Low, a -Dpuremetal.shaders* flag forces it off, or water needs MetalFX on. */
     public enum Blocked {
-        NONE, PRESET, DEBUG, UPSCALER
+        NONE, PRESET, DEBUG, METALFX
     }
 
     private static volatile Preset preset = readPreset();
     private static volatile int toggleBits = bitsFrom(ScaleConfig.readProperties(), preset);
     private static volatile long generation;
+
+    /** The runtime water gate (ShaderPasses): MetalUpscaler.active(). A seam so the offline test can stub it. */
+    static java.util.function.BooleanSupplier metalFxActive = () -> io.github.imcinq.puremetal.backend.MetalUpscaler.active();
 
     /** Where settings are written. Tests replace it so they never touch the real settings file. */
     static Consumer<Consumer<Properties>> writer = ScaleConfig::writeProperties;
@@ -185,8 +188,8 @@ public final class Shaders {
         if (forcedOff) {
             return Blocked.DEBUG;
         }
-        if (toggle == Toggle.WATER && ScaleConfig.effectiveUpscaler() != ScaleConfig.Upscaler.TEMPORAL) {
-            return Blocked.UPSCALER;
+        if (toggle == Toggle.WATER && !metalFxActive.getAsBoolean()) {
+            return Blocked.METALFX;
         }
         return Blocked.NONE;
     }

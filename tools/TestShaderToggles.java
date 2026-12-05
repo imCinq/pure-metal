@@ -1,6 +1,5 @@
 package io.github.imcinq.puremetal.visual;
 
-import io.github.imcinq.puremetal.scale.ScaleConfig;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -71,6 +70,12 @@ public final class TestShaderToggles {
     public static void main(final String[] args) throws Exception {
         Properties store = new Properties();
         Shaders.writer = update -> update.accept(store);
+        Shaders.metalFxActive = () -> false;
+        check("water blocked by MetalFX off (or the debug flag first)", Shaders.blocked(Shaders.Toggle.WATER, Shaders.Preset.HIGH)
+            == (forcedBy(Shaders.Toggle.WATER) ? Shaders.Blocked.DEBUG : Shaders.Blocked.METALFX));
+        Shaders.metalFxActive = () -> true;
+        check("water enabled when MetalFX is on (no flag)", forcedBy(Shaders.Toggle.WATER) || Shaders.blocked(Shaders.Toggle.WATER, Shaders.Preset.HIGH) == Shaders.Blocked.NONE);
+        Shaders.metalFxActive = () -> false;
         check("test starts without -Dpuremetal.shaders", System.getProperty("puremetal.shaders") == null);
 
         // 1. Each preset sets the toggles.
@@ -178,8 +183,8 @@ public final class TestShaderToggles {
             Shaders.Blocked b = Shaders.blocked(t, Shaders.Preset.HIGH);
             if (forcedBy(t)) {
                 check("forced flag disables " + t, b == Shaders.Blocked.DEBUG);
-            } else if (t == Shaders.Toggle.WATER && ScaleConfig.effectiveUpscaler() != ScaleConfig.Upscaler.TEMPORAL) {
-                check("water needs Temporal (blocked UPSCALER)", b == Shaders.Blocked.UPSCALER);
+            } else if (t == Shaders.Toggle.WATER) {
+                check("water blocked METALFX while MetalFX is off", b == Shaders.Blocked.METALFX);
             } else {
                 check("unforced " + t + " is enabled", b == Shaders.Blocked.NONE);
             }
