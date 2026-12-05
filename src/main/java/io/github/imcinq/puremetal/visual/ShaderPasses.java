@@ -401,7 +401,8 @@ public final class ShaderPasses {
 
     /** The sky renderer mixin asks: leave out vanilla's sky disc and sunrise fan this frame (the P1 sky draws them). One static check with Shaders Off. */
     public static boolean skyReplaceActive() {
-        return skyWanted && enabled() && Shaders.sky();
+        // The preset applies on every backend; only Pure Metal draws the replacement (OpenGL or Vulkan keep vanilla's sky).
+        return skyWanted && enabled() && Shaders.sky() && io.github.imcinq.puremetal.backend.MetalUpscaler.active();
     }
 
     /** The sky renderer left the sky disc out this frame: P1 must draw the sky (even when no terrain was packed). */

@@ -440,7 +440,8 @@ static void test_grading(PMDevice *d, uint64_t *seq) {
     free(src); free(a); free(b);
 }
 
-// HDR Highlights: the weight is the pre-tonemap one, on the folded path (pending resolve) and on the separate pass, and they agree.
+// HDR Highlights: the weight is the pre-tonemap one, on the folded path (pending resolve) and on the separate pass, and they agree; with dither, the folded
+// weight of a steady pixel is steady (taken before the dither).
 static void test_hdr_weight(PMDevice *d, uint64_t *seq) {
     enum { HW = 64, HH = 16 };
     void *in = pm_retain(make_tex(d, MTLPixelFormatRGBA16Float, HW, HH));
@@ -471,6 +472,26 @@ static void test_hdr_weight(PMDevice *d, uint64_t *seq) {
            d->m4 ? "Metal 4" : "Metal 3", alpha[0], alpha[1], alpha[2]);
     CHECK(alpha[0] <= 3 && abs((int)alpha[0] - (int)alpha[1]) <= 1, "pre-tonemap weight on both paths");
     CHECK(alpha[2] > 100, "the ungraded weight differs (the test can fail)");
+    // Dither on: a steady near-white pixel (pre-curve 0.9591, on the steep part of the inverted shoulder) keeps its folded weight over frames.
+    for (int i = 0; i < HW * HH; i++) { p[i * 4] = p[i * 4 + 1] = p[i * 4 + 2] = f2h(0.9591f); p[i * 4 + 3] = f2h(1.0f); }
+    int lo = 255, hi = 0, rgbLo = 255, rgbHi = 0;
+    for (uint32_t f = 0; f < 16; f++) {
+        pm_copy_buffer_to_texture(d, up, 0, HW * 8, HH, in, 0, 0, 0, 0, HW, HH);
+        submit_and_wait(d, seq);
+        assert(pm_shaders_resolve_graded(d, in, out, frame, f, 1.0f / 255.0f, 0, neutral) == 1);
+        pm_clear_alpha_graded(d, out, 1);
+        pm_copy_texture_to_buffer(d, out, 0, 0, 0, 0, HW, HH, rb, 0, HW * 4);
+        submit_and_wait(d, seq);
+        const uint8_t *o = pm_buffer_contents(rb);
+        for (int i = 0; i < HW * HH; i++) {
+            lo = o[i * 4 + 3] < lo ? o[i * 4 + 3] : lo; hi = o[i * 4 + 3] > hi ? o[i * 4 + 3] : hi;
+            rgbLo = o[i * 4] < rgbLo ? o[i * 4] : rgbLo; rgbHi = o[i * 4] > rgbHi ? o[i * 4] : rgbHi;
+        }
+    }
+    printf("  %s HDR weight of a steady near-white pixel with dither: alpha %d..%d over 16 frames (color %d..%d, dithered)\n",
+           d->m4 ? "Metal 4" : "Metal 3", lo, hi, rgbLo, rgbHi);
+    CHECK(rgbHi > rgbLo, "the dither did not move the color (the test can fail)");
+    CHECK(hi - lo <= 1, "the folded HDR weight follows the dither: alpha %d..%d", lo, hi);
     pm_release(in); pm_release(out); pm_release(up); pm_release(rb);
 }
 

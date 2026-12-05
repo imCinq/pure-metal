@@ -13,7 +13,7 @@ public final class ShadersIsolate {
     public static final boolean ENABLED = System.getProperty("puremetal.shadersDebug") != null;
     private static final String[] NAMES = {
         "normal", "AO off", "sun shadows off", "AO and sun shadows off", "leaf face fixes off (exact face, far foliage)", "view sun visibility", "view AO",
-        "view relight face normal", "grading off", "view sky"
+        "view relight face normal", "grading off", "view sky (under relight, water, clouds)"
     };
     private static final int MODE_GRADING_OFF = 8;
     private static final int MODE_VIEW_SKY = 9;
@@ -48,7 +48,7 @@ public final class ShadersIsolate {
         return ENABLED && mode == MODE_GRADING_OFF;
     }
 
-    /** Phase 6: the bare analytic sky on every pixel (mode 9). */
+    /** Phase 6: the analytic sky on every pixel of the light pass (mode 9); the relight, water, clouds and other later passes still draw over it. */
     static boolean viewSky() {
         return ENABLED && mode == MODE_VIEW_SKY;
     }

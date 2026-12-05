@@ -485,7 +485,12 @@ Grading (P2b resolve, all presets, world only; the hand is in the world target, 
 - No auto exposure. The existing TPDF dither (+-1 LSB, shared across channels, not at exactly 0 or 1) is the only dither.
 - HDR Highlights: the weight is taken from the pre-tonemap value (pm_grade_uncurve of the stored 8-bit value), so folded and separate alpha passes agree.
 - -Dpuremetal.shadersGrading=false turns it off. PASS-TIMING "grading" = the whole graded resolve, which is not folded while pass timing is on.
-- F3+K adds isolate modes 8 "grading off" and 9 "view sky" (the sky alone on every pixel).
+- Both labels time whole passes, not only the new work: "sky" includes the light pass's own 16F load and store (its label without the sky is "Pure Metal
+  shaders light"), and "grading" includes the whole 16F read and 8-bit write of the resolve. The added cost is the difference to a run with
+  -Dpuremetal.shadersSky=false (compare to "shaders light") or -Dpuremetal.shadersGrading=false (the plain resolve is folded and not timed on its own).
+- HDR Highlights on the folded path (pending resolve) takes the weight from the graded value before the dither: inverting the shoulder amplifies the dither
+  near white, so a steady pixel would flicker between weights. The separate alpha pass and the render scale upscale fold only see the stored, dithered value.
+- F3+K adds isolate modes 8 "grading off" and 9 "view sky (under relight, water, clouds)" (the sky on every pixel of the light pass; later passes still draw over it).
 
 Low gets both: the sky is ALU in a pass that already runs, and the grading is ALU in the resolve. Off is byte-identical: tools/test_shaders_off_identity.m
 dumps every shared pass against the previous revision.

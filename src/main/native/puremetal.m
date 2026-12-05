@@ -9388,6 +9388,7 @@ static NSString *const SHADERS_RESOLVE_SHADER =
      "  float4 s = pm_sh_sanitize(src.read(c), r.grade != 0u ? 2.0 : 1.0);\n"
      "  float3 rgb = r.grade != 0u ? clamp(pm_grade(s.rgb, g), 0.0, 1.0) : clamp(s.rgb, 0.0, 1.0);\n"
      "  float a = clamp(s.a, 0.0, 1.0);\n"
+     "  float3 pre = rgb;\n"
      // One triangular value in (-amp, amp) per pixel and frame, shared by the three channels (no color speckle). Values already at
      // the ends of the range stay exactly there so black and white are never speckled.
      "  uint h = pm_pcg(c.x + pm_pcg(c.y + pm_pcg(r.frame)));\n"
@@ -9396,9 +9397,11 @@ static NSString *const SHADERS_RESOLVE_SHADER =
      "  float n = (u1 + u2 - 1.0) * r.amp;\n"
      "  float3 inner = float3(rgb.r > 0.0 && rgb.r < 1.0, rgb.g > 0.0 && rgb.g < 1.0, rgb.b > 0.0 && rgb.b < 1.0);\n"
      "  rgb = clamp(rgb + n * inner, 0.0, 1.0);\n"
-     // The weight is taken from the value the 8-bit store will hold, so it equals what a separate alpha pass over the stored target gives.
+     // The weight is taken from the value the 8-bit store will hold, so it equals what a separate alpha pass over the stored target gives. Graded: from the
+     // value before the dither (quantized the same way), because inverting the curve's shoulder amplifies the frame-varying dither near white (a steady
+     // pixel would flicker between weights); it still equals the separate pass whenever the dither is 0.
      "  if (r.zeroAlpha != 0u) {\n"
-     "    float3 q = round(rgb * 255.0) / 255.0;\n"
+     "    float3 q = round((r.grade != 0u ? pre : rgb) * 255.0) / 255.0;\n"
      "    a = 1.0 - (r.grade != 0u ? pm_hdr_world_weight_graded(q) : pm_hdr_world_weight(q));\n"
      "  }\n"
      "  return float4(rgb, a);\n"
