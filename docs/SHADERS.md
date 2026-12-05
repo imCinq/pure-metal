@@ -353,6 +353,11 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   2289 -> 108 / 72 of 3093; lone far leaves with a wrong face 48 -> 33 / 5 of 565 (the rest are block edges where both faces are exposed); the fixture must contain lit
   and shadowed foliage and at least one backend must run. Far foliage 8 x 8 change 0.0102 / 0.0079 -> 0.0079 / 0.0072. Cost against the first fix: relight +0.1 to
   +0.14 ms (Medium about 2.0 -> 2.1, High 2.0 -> 2.14; the 12 texel search is most of it, five texels saved nothing and lost quality), trace unchanged.
+- In-game isolation key (the fix did not remove the flicker in game; the offline test misses the real cause): with -Dpuremetal.shadersDebug set (any value), F3 + K
+  cycles 0 normal, 1 AO off, 2 sun shadows off (visibility 1, AO on), 3 both off, 4 leaf exact face off (sun flags bit 8: face from the depth normal, no world
+  locked leaf trace origin; close to, not exactly, the pre-48e1bc1 behavior), 5 sun visibility view, 6 AO view, 7 relight face normal view. Each change is logged
+  ("SHADERS-ISOLATE mode N: name"), shown as a debug chat line and on the F3 Shaders line. Mode 0 is bit identical to fd11d2e; modes 2 to 7 use the generic relight.
+  The key mixin is not applied without the property. Tests: the review cases now require 0 self-shadowed wall faces and at most 37 / 8 wrong lone leaf faces.
 
 ## Volumetric clouds (P1)
 

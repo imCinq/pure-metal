@@ -17,6 +17,8 @@ public final class SunPass {
     public static final int FLAG_TRACE = 1;
     public static final int FLAG_CONTACT = 2;
     public static final int FLAG_RELIGHT = 4;
+    /** Debug only ({@link ShadersIsolate}): leaf pixels take their face from the depth normal again (no exact leaf face, no world locked leaf trace origin). */
+    public static final int FLAG_NO_LEAF_FACE = 8;
 
     /** Debug views: 0 none, 1 shadow visibility, 2 normals, 3 relight factor, 4 ambient occlusion (white = unoccluded). */
     public static final int DEBUG_NONE = 0;

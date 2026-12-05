@@ -7678,7 +7678,7 @@ SunCls sun_classify_normal(constant VoxP &p, constant SunP &s, texture2d<float, 
     return r;
 }
 SunCls sun_classify(constant VoxP &p, constant SunP &s, texture2d<float, access::read> depth, texture3d<uint, access::read> vol, int2 f, Surf c0, bool has, float3 vb) {
-    if (has) {
+    if (has && (uint(s.cfg.x + 0.5) & 8u) == 0u) { // flags bit 8: the in-game isolation key's leaf exact face test off (debug only)
         uint lf = sun_leaf_face(p, vol, vb, c0.p, c0.w);
         if (lf < 6u) { SunCls r; r.n = sun_face_n(lf); r.face = lf; r.leaf = true; return r; }
     }
@@ -7906,7 +7906,7 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
     bool receives = (flags & 1u) != 0u && (!has || ld.x > 4u) && (foliage || ndl > (cl.face == 7u ? -0.15 : 0.0));
     if (receives) {
         // A plant (cross model, face 6) takes ONE visibility per block, traced from the block's base centre: all its pixels agree (no smudges, no shimmer).
-        float3 vbS = cl.face == 6u ? float3(floor(vb.x) + 0.5, floor(vb.y) + 0.08, floor(vb.z) + 0.5) : (cl.leaf ? sun_leaf_anchor(vb, cl.face, c0.w / max(s.pen.y, 1.0e-3)) : vb);
+        float3 vbS = cl.face == 6u ? float3(floor(vb.x) + 0.5, floor(vb.y) + 0.08, floor(vb.z) + 0.5) : (cl.leaf && (flags & 8u) == 0u ? sun_leaf_anchor(vb, cl.face, c0.w / max(s.pen.y, 1.0e-3)) : vb);
         float2 sh = sun_shadow(p, s, vol, coarse, hmap, vbS, cl.n, L, c0.w, cl.leaf);
         vis = sh.x;
         blocker = sh.y;
@@ -8346,7 +8346,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     // its face or value made light and shade speckles that moved with the camera. Matched leaf pixels skip the generic texel search below.
     uint lf = 9u; // 9: not tested, 8: not on a leaf face
     bool leafDone = false;
-    if (has && ((u0.z | u1.z | u2.z | u3.z) & 8u) != 0u) {
+    if (has && ((u0.z | u1.z | u2.z | u3.z) & 8u) != 0u && (flags & 8u) == 0u) {
         lf = sun_leaf_face(p, vol, vb, c0.p, c0.w);
         if (lf < 6u) {
             uint ax = lf >> 1;
@@ -8480,7 +8480,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                 vis = sw2 > 1.0e-3 ? sv / sw2 : sun_tv(s, bu);
                 face = bu.z & 7u;
                 leafPix = (bu.z & 8u) != 0u;
-                if (bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u && has && lf == 9u) lf = sun_leaf_face(p, vol, vb, c0.p, c0.w); // a thin canopy edge between non-leaf texels
+                if (bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u && has && lf == 9u && (flags & 8u) == 0u) lf = sun_leaf_face(p, vol, vb, c0.p, c0.w); // a thin canopy edge between non-leaf texels
                 if (bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u && lf >= 6u) { // plants and leaves keep the nearest texel's face (their depth normals are noise)
                     // No texel lies on this pixel's plane (a thin silhouette between texels): keep the nearest texel's visibility and take the face from the full resolution normal.
                     float3 raw = sun_normal_raw(s, depth, f, c0);

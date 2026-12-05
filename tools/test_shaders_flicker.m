@@ -259,9 +259,11 @@ static void test_review(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f
     printf("  %s %s review cases: wall face near block edges shadowed %ld of %ld; back leaf layer at 190 blocks lit %ld of %ld; lone leaves with a wrong face %ld of %ld\n",
            mode_name(d), pn, badA, nA, badB, nB, badC, nC);
     CHECK(nA > 2000 && nB > 300 && nC > 100, "%s: review scene too small (%ld %ld %ld)", pn, nA, nB, nC);
-    CHECK(badA <= nA / 100, "%s: a leaf face shadows itself at block edges (%ld of %ld)", pn, badA, nA);
+    CHECK(badA == 0, "%s: a leaf face shadows itself at block edges (%ld of %ld)", pn, badA, nA); // 23 of 2453 before the review fixes
     CHECK(badB <= nB / 10, "%s: the back leaf layer takes the front layer's light (%ld of %ld)", pn, badB, nB);
-    CHECK(badC <= nC * 8 / 100, "%s: lone far leaves get a wrong face (%ld of %ld)", pn, badC, nC);
+    // Today 33 (Medium) and 5 (High) of 565, 48 before the review fixes: a small headroom so a partial regression fails.
+    long maxC = preset == 2 ? 8 : 37;
+    CHECK(badC <= maxC, "%s: lone far leaves get a wrong face (%ld of %ld, at most %ld)", pn, badC, nC, maxC);
 }
 
 int main(void) {

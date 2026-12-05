@@ -125,6 +125,8 @@ public final class Shaders {
     /** The F3 line. */
     public static String debugLine() {
         String voxels = io.github.imcinq.puremetal.visual.voxel.VoxelFeed.debugText();
-        return voxels == null ? "Shaders: " + label(preset) : "Shaders: " + label(preset) + " | " + voxels;
+        String line = voxels == null ? "Shaders: " + label(preset) : "Shaders: " + label(preset) + " | " + voxels;
+        String isolate = ShadersIsolate.debugText();
+        return isolate == null ? line : line + " | " + isolate;
     }
 }

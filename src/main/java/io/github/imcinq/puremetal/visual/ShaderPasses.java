@@ -322,6 +322,7 @@ public final class ShaderPasses {
         }
         p.flags = SunPass.FLAG_TRACE | SunPass.FLAG_CONTACT | SunPass.FLAG_RELIGHT;
         p.debugMode = SUN_DEBUG;
+        ShadersIsolate.apply(p);
         sunFrameReady = true;
     }
 

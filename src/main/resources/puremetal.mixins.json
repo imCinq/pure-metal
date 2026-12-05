@@ -18,7 +18,8 @@
     "FrontendRenderPassAccessor",
     "FrontendRenderPassFormatMixin",
     "LevelRendererReactiveMixin",
-    "SkyRendererTiltMixin"
+    "SkyRendererTiltMixin",
+    "KeyboardShadersIsolateMixin"
   ],
   "injectors": {
     "defaultRequire": 1

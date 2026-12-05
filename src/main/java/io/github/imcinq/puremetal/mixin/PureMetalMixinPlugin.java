@@ -33,6 +33,9 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(final String targetClassName, final String mixinClassName) {
+        if (mixinClassName.endsWith(".KeyboardShadersIsolateMixin")) {
+            return System.getProperty("puremetal.shadersDebug") != null; // debug only (ShadersIsolate)
+        }
         if (mixinClassName.endsWith(".compat.DistantHorizonsApiMixin")) {
             return io.github.imcinq.puremetal.backend.DistantHorizonsExperiment.enabled();
         }
