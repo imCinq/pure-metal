@@ -465,6 +465,14 @@ typedef struct {
     float inverseProjection[16];
 } PMShFrame;
 
+// Shaders phase 6 sky parameter block (see PM_SKY_FN).
+typedef struct {
+    float invViewProj[16];
+    float size[4], sun[4], moon[4], zenith[4], fog[4], glow[4], sunCol[4], moonCol[4], misc[4];
+    float lut[128][4];
+} PMSkyParams;
+_Static_assert(sizeof(PMSkyParams) == 64 + 9 * 16 + 128 * 16, "PMSkyParams layout (SkyModel.PARAM_BYTES)");
+
 typedef struct PMDevice {
     void *device;            // id<MTLDevice>
     void *queue;             // id<MTLCommandQueue>
@@ -532,8 +540,17 @@ typedef struct PMDevice {
     // Shaders P1 light pass (pm_shaders_light_pass): decodes the light packed into the world color's alpha and restores the alpha, between the two
     // halves of a split world pass or standalone. Render thread only. The light texture is private RG8Uint in the world's size (R = sky 0..15, G = block
     // 0..15 with 15 = emissive, 255 in both = no data), allocated on first use, reallocated with the target and released with it.
-    // Pipelines: [color format: 0 RGBA8Unorm, 1 RGBA16Float][debug view].
-    void *shLightLibrary, *shLightPipeline[2][2], *shLight;
+    // Pipelines: [color format: 0 RGBA8Unorm, 1 RGBA16Float][mode: 0 plain, 1 debug view, 2 with the phase 6 sky, 3 sky view].
+    void *shLightLibrary, *shLightPipeline[2][4], *shLight;
+    // Phase 6: the sky parameter block of this frame (pm_shaders_sky_params; consumed by the next light pass with the sky flag) and the P2b grading
+    // parameters of the last resolve (pm_shaders_resolve_graded: wb rgb + saturation, cool tint rgb + strength). hdrGraded: the HDR Highlights weight of
+    // this frame is taken from the graded image (pm_clear_alpha_graded), so the passes that compute it undo the tone curve first.
+    PMSkyParams shSky;
+    int shSkyValid, shSkyDrawn;
+    float shGrade[8];
+    int shGradeOn, hdrGraded;
+    void *alphaZeroGradedPipelines[3];
+    MTLPixelFormat alphaZeroGradedColorFormats[3];
     NSUInteger shLightW, shLightH;
     NSUInteger shFailW, shFailH;   // sizes whose light texture allocation failed (retried when the size changes)
     // Shaders phase 3 voxel debug view (pm_shaders_voxel_debug): pipelines per world color format [RGBA8Unorm, RGBA16Float]. Render thread only.
@@ -550,7 +567,7 @@ typedef struct PMDevice {
     NSUInteger shSunW, shSunH, shSunFailW, shSunFailH;
     uint64_t shSunPasses, shSunEncodeNs, shSunLoggedMs;
     int shSunSpecUsed; // last sun pass: bit 0 the filter, bit 1 the relight ran a specialized pipeline (tests assert it, PM_SUN_SPEC_REPORT)
-    int shPipelineFailed[2][2], shSkipLogged;
+    int shPipelineFailed[2][4], shSkipLogged;
     uint64_t shProbes, shEncodeNs, shLoggedMs;
     // Shaders P2b (pm_shaders_resolve): the fullscreen resolve of the RGBA16F world into the 8-bit target, and the frame data.
     // Render thread only. The pipeline is keyed to the 8-bit target's format; a failed build is not retried for that format.
@@ -2508,8 +2525,9 @@ static int pass_time_key(PMDevice *d, const char *label, int width, int height, 
     }
     clean[n] = 0;
     // The Shaders sun and AO passes get size-less names and a reserved tail of the table, so window resizes (new sizes make new keys) can never push them into
-    // "(more passes)". Six keys today (sun trace, filter, filter 2, relight; ao, ao blur), ten reserved.
-    bool sun = strncmp(clean, "Pure Metal sun", 14) == 0 || strncmp(clean, "Pure Metal ao", 13) == 0;
+    // "(more passes)". Eight keys today (sun trace, filter, filter 2, relight; ao, ao blur; phase 6 sky, grading), ten reserved.
+    bool sun = strncmp(clean, "Pure Metal sun", 14) == 0 || strncmp(clean, "Pure Metal ao", 13) == 0 || strcmp(clean, "Pure Metal sky") == 0
+        || strcmp(clean, "Pure Metal grading") == 0;
     if (sun) snprintf(name, sizeof(name), "%s", clean);
     else snprintf(name, sizeof(name), "%s %dx%d%s", clean, width, height, depth ? "+d" : "");
     int count = atomic_load(&d->passKeyCount);
@@ -3963,6 +3981,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->alphaZeroLibrary);
         for (int i = 0; i < 3; i++) {
             pm_release(d->alphaZeroPipelines[i]);
+            pm_release(d->alphaZeroGradedPipelines[i]);
             pm_release(d->txAlphaClearPipelines[i]);
         }
         pm_release(d->alphaZeroDepthState);
@@ -3986,7 +4005,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->txHandReactivePipeline);
         pm_release(d->txHandCopyReactivePipeline);
         pm_release(d->shLight);
-        for (int f = 0; f < 2; f++) for (int g = 0; g < 2; g++) { pm_release(d->shLightPipeline[f][g]); d->shLightPipeline[f][g] = NULL; }
+        for (int f = 0; f < 2; f++) for (int g = 0; g < 4; g++) { pm_release(d->shLightPipeline[f][g]); d->shLightPipeline[f][g] = NULL; }
         pm_release(d->shLightLibrary);
         d->shLight = d->shLightLibrary = NULL;
         for (int f = 0; f < 2; f++) { pm_release(d->shVoxPipeline[f]); d->shVoxPipeline[f] = NULL; }
@@ -5659,6 +5678,21 @@ static NSString *const PRESENT_SHADER =
 // Shared world highlight weight (0..1): computed at the world/HUD boundary before HUD draws and stored in alpha as (1 - w),
 // so subsequent HUD alpha blending (dstA = srcA + dstA*(1-srcA)) multiplies w by (1 - hudCoverage) and translucent HUD pixels
 // over non-highlight world pixels can never create false highlights.
+// Shaders phase 6 tone curve (P2b grading), per channel: the identity up to the knee (the toe and the midtones are exactly vanilla's), then a quadratic shoulder
+// that reaches 1 with slope 0 at the white point 2 - knee (1.2): C1, monotonic, 0 stays 0, everything at or above the white point is exactly 1. Its inverse
+// lets the HDR Highlights weight be taken from the pre-tonemap value in every pass that computes it (pm_hdr_world_weight_graded).
+#define PM_GRADE_KNEE "0.8"
+#define PM_GRADE_CURVE_FN \
+    "float3 pm_grade_curve(float3 x) {\n" \
+    "  const float k = " PM_GRADE_KNEE ";\n" \
+    "  float3 t = clamp((x - k) * (0.5 / (1.0 - k)), 0.0, 1.0);\n" \
+    "  return select(x, k + (1.0 - k) * (1.0 - (1.0 - t) * (1.0 - t)), x > k);\n" \
+    "}\n" \
+    "float3 pm_grade_uncurve(float3 y) {\n" \
+    "  const float k = " PM_GRADE_KNEE ";\n" \
+    "  float3 u = clamp((y - k) * (1.0 / (1.0 - k)), 0.0, 1.0);\n" \
+    "  return select(y, k + 2.0 * (1.0 - k) * (1.0 - sqrt(1.0 - u)), y > k);\n" \
+    "}\n"
 #define PM_HDR_WORLD_WEIGHT_FN \
     "float pm_hdr_world_weight(float3 rgb) {\n" \
     "  float mx = max(rgb.r, max(rgb.g, rgb.b)), mn = min(rgb.r, min(rgb.g, rgb.b));\n" \
@@ -5669,7 +5703,9 @@ static NSString *const PRESENT_SHADER =
     "  float hue = smoothstep(-0.04, 0.0, rgb.r - rgb.g) * smoothstep(-0.02, 0.02, rgb.g - rgb.b) * smoothstep(0.08, 0.25, t);\n" \
     "  float warm = smoothstep(" HDR_WARM_START ", " HDR_WARM_END ", mx) * smoothstep(" HDR_WARM_SAT ", 0.55, sat) * hue;\n" \
     "  return max(white, warm);\n" \
-    "}\n"
+    "}\n" \
+    PM_GRADE_CURVE_FN \
+    "float pm_hdr_world_weight_graded(float3 rgb) { return pm_hdr_world_weight(pm_grade_uncurve(rgb)); }\n"
 // Appended to PRESENT_SHADER (same V and vertex function) only when the layer is HDR.
 static NSString *const PRESENT_HDR_SHADER =
     @"float3 pm_srgb_decode(float3 c) {\n"
@@ -5740,6 +5776,10 @@ static NSString *const ALPHA_ZERO_SHADER =
      "fragment float4 pm_alpha_zero_fs(float4 cur [[color(0)]]) {\n"
      "  return float4(0.0, 0.0, 0.0, 1.0 - pm_hdr_world_weight(cur.rgb));\n"
      "}\n"
+     // Shaders phase 6: the same weight from the pre-tonemap value (the world was graded by the P2b resolve this frame).
+     "fragment float4 pm_alpha_zero_graded_fs(float4 cur [[color(0)]]) {\n"
+     "  return float4(0.0, 0.0, 0.0, 1.0 - pm_hdr_world_weight_graded(cur.rgb));\n"
+     "}\n"
      // Zeroes world target alpha in-pass after opaque draws so translucent draws accumulate coverage into alpha cleanly.
      "fragment float4 pm_zero_alpha_only_fs() {\n"
      "  return float4(0.0);\n"
@@ -5809,6 +5849,13 @@ static id<MTLRenderPipelineState> ensure_alpha_zero_pipeline(PMDevice *d, MTLPix
     );
 }
 
+static id<MTLRenderPipelineState> ensure_alpha_zero_graded_pipeline(PMDevice *d, MTLPixelFormat colorFormat, MTLPixelFormat depthFormat) {
+    return ensure_alpha_write_pipeline(
+        d, d->alphaZeroGradedPipelines, d->alphaZeroGradedColorFormats,
+        colorFormat, depthFormat, @"pm_alpha_zero_graded_fs", @"Pure Metal HDR world mask (graded)", false
+    );
+}
+
 static id<MTLRenderPipelineState> ensure_tx_alpha_clear_pipeline(PMDevice *d, MTLPixelFormat colorFormat, MTLPixelFormat depthFormat) {
     if (d->txAlphaClearFailed) return nil;
     id<MTLRenderPipelineState> state = ensure_alpha_write_pipeline(
@@ -5845,10 +5892,18 @@ static bool same_texture_view(void *a, void *b) {
 // HDR Highlights: called at the world/HUD boundary (FogRenderer.endFrame) so world highlight weight is computed from pre-HUD
 // world RGB and stored in alpha as (1 - w) before GuiRenderer draws the 2D HUD and menus (whose alpha writes attenuate it).
 // Zero extra passes when folded into the RenderScale upscale draw or drawn directly into the parked world render pass.
+// `graded`: the Shaders P2b resolve graded the world this frame, so the weight is taken from the pre-tonemap value (pm_hdr_world_weight_graded) in whichever
+// pass computes it (the folded upscale reads d->hdrGraded). pm_clear_alpha is the ungraded call.
+PM_EXPORT void pm_clear_alpha_graded(PMDevice *d, void *colorView, int graded);
 PM_EXPORT void pm_clear_alpha(PMDevice *d, void *colorView) {
+    pm_clear_alpha_graded(d, colorView, 0);
+}
+
+PM_EXPORT void pm_clear_alpha_graded(PMDevice *d, void *colorView, int graded) {
     PM_ENC_SCOPE(PM_ENC_PASS);
     @autoreleasepool {
-        if (!colorView) return;
+        if (!colorView || !d) return;
+        d->hdrGraded = graded ? 1 : 0;
         if (d->bgDst && same_texture_view(d->bgDst, colorView)) {
             d->bgZeroAlpha = true;
             return;
@@ -5864,7 +5919,7 @@ PM_EXPORT void pm_clear_alpha(PMDevice *d, void *colorView) {
             if (singleColor) {
                 id<MTLTexture> c = PM_OBJ(id<MTLTexture>, d->parkedColors[0]);
                 MTLPixelFormat dfmt = d->parkedDepth ? PM_OBJ(id<MTLTexture>, d->parkedDepth).pixelFormat : MTLPixelFormatInvalid;
-                id<MTLRenderPipelineState> pipe = ensure_alpha_zero_pipeline(d, c.pixelFormat, dfmt);
+                id<MTLRenderPipelineState> pipe = graded ? ensure_alpha_zero_graded_pipeline(d, c.pixelFormat, dfmt) : ensure_alpha_zero_pipeline(d, c.pixelFormat, dfmt);
                 if (pipe) {
                     id<MTLRenderCommandEncoder> enc = PM_OBJ(id<MTLRenderCommandEncoder>, d->parked);
                     [enc setRenderPipelineState:pipe];
@@ -5885,7 +5940,8 @@ PM_EXPORT void pm_clear_alpha(PMDevice *d, void *colorView) {
         // Fallback (e.g. direct MetalFX Temporal, post-effect, or passTiming): alpha-only tile pass on colorView.
         end_parked(d);
         end_blit(d);
-        id<MTLRenderPipelineState> pipe = ensure_alpha_zero_pipeline(d, color.pixelFormat, MTLPixelFormatInvalid);
+        id<MTLRenderPipelineState> pipe = graded ? ensure_alpha_zero_graded_pipeline(d, color.pixelFormat, MTLPixelFormatInvalid)
+                                                 : ensure_alpha_zero_pipeline(d, color.pixelFormat, MTLPixelFormatInvalid);
         if (!pipe) return;
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return;
@@ -5940,7 +5996,7 @@ static NSString *const UPSCALE_SHADER =
      "    float3 k = -amp * mix(0.08, 0.2, p.z);\n"
      "    rgb = saturate((rgb + (n + s + w + e) * k) / (1.0 + 4.0 * k));\n"
      "  }\n"
-     "  float a = p.w > 0.5 ? (1.0 - pm_hdr_world_weight(rgb)) : c.a;\n"
+     "  float a = p.w > 0.5 ? (1.0 - (p.w > 1.5 ? pm_hdr_world_weight_graded(rgb) : pm_hdr_world_weight(rgb))) : c.a;\n"
      "  return float4(rgb, a);\n"
      "}\n";
 
@@ -6008,8 +6064,9 @@ static void draw_stretch(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTextu
         memcpy(&rp[0], &resolveAmp, sizeof(float));
         rp[1] = resolveFrame;
         rp[2] = zeroAlpha ? 1u : 0u;
-        rp[3] = 0;
+        rp[3] = d->shGradeOn ? 1u : 0u;
         bind_bytes(d, e, PM_STAGE_FRAGMENT, rp, sizeof(rp), 0);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, d->shGrade, sizeof(d->shGrade), 1);
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         return;
     }
@@ -6019,7 +6076,7 @@ static void draw_stretch(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTextu
     [e setCullMode:MTLCullModeNone];
     bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
     bind_sampler(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLSamplerState>, d->upscaleSampler), 0);
-    float params[4] = { 1.0f / (float)width, 1.0f / (float)height, sharpness, zeroAlpha ? 1.0f : 0.0f };
+    float params[4] = { 1.0f / (float)width, 1.0f / (float)height, sharpness, zeroAlpha ? (d->hdrGraded ? 2.0f : 1.0f) : 0.0f };
     bind_bytes(d, e, PM_STAGE_FRAGMENT, params, sizeof(params), 0);
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 }
@@ -6944,6 +7001,71 @@ static void dispatch_temporal(id<MTLComputeCommandEncoder> e, id<MTLComputePipel
 // a texture in the fragment stage, so the pass carries no depth attachment and costs the world no depth load or store.
 // Both entry points run on Metal 3 and Metal 4: the attachments get their barriers from the pass descriptor (m4_attachment), the depth read from
 // bind_texture (m4_read), and the encoder is the same kind every fullscreen pass uses.
+// Shaders phase 6: the analytic sky. The parameter block (PMSkyParams, filled per frame by visual/SkyModel.java; the byte layout is shared and checked on
+// both sides): the camera relative inverse view-projection of the level draw (camera rule: ShaderPasses.effectiveViewProjection), then vec4 rows
+//   size (render width, height), sun (direction, corona strength), moon (direction, corona strength), zenith (vanilla sky color, horizon band k),
+//   fog (vanilla fog = clear color, sunrise glow alpha), glow (vanilla sunrise color, desaturation), sunCol (corona color, brightness), moonCol, misc (xy: unit sun azimuth),
+// and a 64 bin table over the view elevation (u = 0.5 + 0.5 sign(s) sqrt(|s|), s = sin(elevation)): per bin the sky profile (Rayleigh + Mie single scattering
+// relative to the zenith, gamma 0.5, computed on the CPU from the sun or moon elevation) and the Mie profile (the corona brightness by elevation).
+// pm_sky_color(dir, k) is the reusable sky function (later: water reflections, cloud lighting): vanilla's sky color shaped by the profile, blended to the fog
+// color toward the horizon exactly like vanilla's sky disc fog (band k = 16 / sky fog end), plus the sun and moon corona and the sunrise glow on the sun side,
+// then the weather desaturation. Every term is a smooth function of the direction (no per pixel switch), the horizon is continuous (fog weight 1 at and
+// below it), and the result is finite for finite parameters.
+// (PMSkyParams is declared next to PMShFrame, before PMDevice.)
+
+#define PM_SKY_FN \
+    "struct PMSky { float4x4 invViewProj; float4 size; float4 sun; float4 moon; float4 zenith; float4 fog; float4 glow; float4 sunCol; float4 moonCol; float4 misc;\n" \
+    "  float4 lut[128]; };\n" \
+    "bool pm_sky_finite(float3 v) { return all((as_type<uint3>(v) & 0x7f800000u) != 0x7f800000u); }\n" \
+    /* Direction of the pixel's view ray (world axes, camera relative): two points of the ray, z 1 (near, reverse Z) and 0.5. */ \
+    "float3 pm_sky_view_dir(float2 pix, constant PMSky &k) {\n" \
+    "  float2 ndc = pix / k.size.xy * 2.0 - 1.0;\n" \
+    "  float4 a = k.invViewProj * float4(ndc, 1.0, 1.0), b = k.invViewProj * float4(ndc, 0.5, 1.0);\n" \
+    "  float3 d = b.xyz / b.w - a.xyz / a.w;\n" \
+    "  return d * rsqrt(max(dot(d, d), 1e-30));\n" \
+    "}\n" \
+    /* Normalized Henyey-Greenstein shape: 1 toward the body, falling off with the angle (g sets the width). */ \
+    /* ((1 - g)^2 / q)^1.5 written with one rsqrt (no divide, no sqrt: the library uses safe math, where those are slow). */ \
+    "float pm_sky_lobe(float c, float g) { float r = rsqrt(max(1.0 + g * g - 2.0 * g * c, 1e-6)); float a = 1.0 - g; return a * a * a * r * r * r; }\n" \
+    /* smoothstep with a constant reciprocal width (safe math keeps smoothstep's divide). */ \
+    "float pm_sky_ramp(float x, float e0, float inv) { float t = clamp((x - e0) * inv, 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }\n" \
+    /* The view ray from the two points the vertex stage interpolates (z 1 and 0.5 of the inverse view projection, homogeneous, both linear in the screen): */ \
+    /* b/b.w - a/a.w without the per pixel divides. Exact for any matrix; pm_sky_view_dir is the per pixel form. */ \
+    "float3 pm_sky_ray(float4 a, float4 b) {\n" \
+    "  float3 d = (b.xyz * a.w - a.xyz * b.w) * sign(a.w * b.w);\n" \
+    "  return d * rsqrt(max(dot(d, d), 1e-30));\n" \
+    "}\n" \
+    "float3 pm_sky_color(float3 dir, constant PMSky &k) {\n" \
+    "  float s = clamp(dir.y, -1.0, 1.0);\n" \
+    "  float fi = clamp((0.5 + 0.5 * sign(s) * sqrt(abs(s))) * 63.0, 0.0, 63.0);\n" \
+    "  int i0 = min(int(fi), 62);\n" \
+    "  float f = fi - float(i0);\n" \
+    "  float3 prof = mix(k.lut[2 * i0].rgb, k.lut[2 * i0 + 2].rgb, f);\n" \
+    "  float3 mie = mix(k.lut[2 * i0 + 1].rgb, k.lut[2 * i0 + 3].rgb, f);\n" \
+    /* Vanilla's sky disc fog, made smooth: weight min(1, k / s) becomes x / (1 + x^4)^(1/4), 1 at and below the horizon. */ \
+    /* x / (1 + x^4)^(1/4) with x = k / s is k / (s^4 + k^4)^(1/4): no divide. */ \
+    "  float s2 = s * s, k2 = k.zenith.w * k.zenith.w;\n" \
+    "  float fogW = s > 0.0 ? min(k.zenith.w * rsqrt(sqrt(s2 * s2 + k2 * k2)), 1.0) : 1.0;\n" \
+    "  float3 c = mix(k.zenith.rgb * prof, k.fog.rgb, fogW);\n" \
+    "  float above = pm_sky_ramp(s, -0.10, 1.0 / 0.12);\n" \
+    /* The terms below are skipped as a whole when their strength is 0 this frame (uniform branches, no divergence). */ \
+    "  if (k.sun.w > 0.0) {\n" \
+    "    float cs = dot(dir, k.sun.xyz);\n" \
+    "    c += k.sunCol.rgb * mie * ((0.55 * pm_sky_lobe(cs, 0.82) + 0.30 * pm_sky_lobe(cs, 0.45)) * k.sun.w * above * (1.0 - 0.6 * fogW));\n" \
+    "  }\n" \
+    "  if (k.moon.w > 0.0) c += k.moonCol.rgb * (pm_sky_lobe(dot(dir, k.moon.xyz), 0.86) * k.moon.w * above);\n" \
+    /* Sunrise and sunset glow (vanilla's sunrise color and alpha): around the sun's azimuth (misc.xy, unit), hugging the horizon. exp(3 (a - 1)) and */ \
+    /* exp(-6 s) as exp2. */ \
+    "  if (k.fog.w > 0.0) {\n" \
+    "    float2 hz = dir.xz * rsqrt(max(dot(dir.xz, dir.xz), 1e-12));\n" \
+    "    float wAz = exp2(4.3280851 * (dot(hz, k.misc.xy) - 1.0));\n" \
+    "    float wEl = exp2(-8.6561702 * max(s, 0.0)) * pm_sky_ramp(s, -0.06, 1.0 / 0.08);\n" \
+    "    c = mix(c, k.glow.rgb, clamp(k.fog.w * wAz * wEl, 0.0, 1.0));\n" \
+    "  }\n" \
+    "  if (k.glow.w > 0.0) c = mix(c, float3(dot(c, float3(0.2126, 0.7152, 0.0722))), k.glow.w);\n" \
+    "  return max(c * k.sunCol.w, 0.0);\n" \
+    "}\n"
+
 static NSString *const SHADERS_LIGHT_SHADER =
     @"#include <metal_stdlib>\n"
      "using namespace metal;\n"
@@ -6953,10 +7075,9 @@ static NSString *const SHADERS_LIGHT_SHADER =
      "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
      "  V o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;\n"
      "}\n"
-     "O pm_sh_light_core(float4 pos, float4 dst, texture2d<float, access::read> depth, bool debug) {\n"
-     "  uint2 c = uint2(pos.xy);\n"
+     "O pm_sh_light_core(float4 pos, float4 dst, float z, bool debug) {\n"
      "  float a = dst.a;\n"
-     "  bool packed = depth.read(c).r > 0.0 && a >= 0.0 && a < 0.5;\n"
+     "  bool packed = z > 0.0 && a >= 0.0 && a < 0.5;\n"
      "  uint code = packed ? uint(a * 255.0 + 0.5) : 0u;\n"
      "  uint sky = code >> 3u;\n"
      "  uint b3 = code & 7u;\n"
@@ -6971,10 +7092,35 @@ static NSString *const SHADERS_LIGHT_SHADER =
      "  return o;\n"
      "}\n"
      "fragment O pm_sh_light_fs(V in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]]) {\n"
-     "  return pm_sh_light_core(in.pos, dst, depth, false);\n"
+     "  return pm_sh_light_core(in.pos, dst, depth.read(uint2(in.pos.xy)).r, false);\n"
      "}\n"
      "fragment O pm_sh_light_debug_fs(V in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]]) {\n"
-     "  return pm_sh_light_core(in.pos, dst, depth, true);\n"
+     "  return pm_sh_light_core(in.pos, dst, depth.read(uint2(in.pos.xy)).r, true);\n"
+     "}\n"
+     PM_SKY_FN
+     // Phase 6: the light pass with the analytic sky folded in (its load and store of the world color are paid anyway). Sky pixels (depth exactly 0, the
+     // clear value) get the sky plus what vanilla added over its clear color there (sun, moon, stars, the dark disc; the sky disc and the sunrise fan are not
+     // drawn while this runs, SkyRendererSkyMixin), so out = sky + (pixel - clear). pm_sky_view (F3+K "view sky") paints the bare sky on every pixel.
+     "constant bool pm_sky_view [[function_constant(21)]];\n"
+     "struct VS { float4 pos [[position]]; float4 a [[center_no_perspective]]; float4 b [[center_no_perspective]]; };\n"
+     "vertex VS pm_sh_light_sky_vs(uint vid [[vertex_id]], constant PMSky &k [[buffer(0)]]) {\n"
+     "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
+     "  VS o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+     // The game's ndc has pixel row 0 at y -1 (pm_sky_view_dir): clip y flipped.
+     "  float2 ndc = float2(o.pos.x, -o.pos.y);\n"
+     "  o.a = k.invViewProj * float4(ndc, 1.0, 1.0); o.b = k.invViewProj * float4(ndc, 0.5, 1.0);\n"
+     "  return o;\n"
+     "}\n"
+     "fragment O pm_sh_light_sky_fs(VS in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]], constant PMSky &k [[buffer(0)]]) {\n"
+     "  float z = depth.read(uint2(in.pos.xy)).r;\n"
+     "  O o = pm_sh_light_core(in.pos, dst, z, false);\n"
+     "  if (pm_sky_view || !(z > 0.0)) {\n"
+     "    float3 dir = pm_sky_ray(in.a, in.b);\n"
+     "    float3 sky = pm_sky_color(dir, k);\n"
+     "    float3 rgb = max(pm_sky_view ? sky : sky + (dst.rgb - k.fog.rgb), 0.0);\n"
+     "    o.color.rgb = pm_sky_finite(rgb) ? rgb : dst.rgb;\n"
+     "  }\n"
+     "  return o;\n"
      "}\n";
 
 static BOOL temporal_depth_ok(MTLPixelFormat f);
@@ -6987,9 +7133,10 @@ static void shaders_skip(PMDevice *d, const char *why) {
     NSLog(@"Pure Metal: the shaders light pass is skipped: %s (logged once)", why);
 }
 
-// The light pass pipeline for a world color format (RGBA8Unorm or RGBA16Float) and view mode; built once. Returns nil on failure (not retried).
-static id<MTLRenderPipelineState> ensure_shaders_light_pipeline(PMDevice *d, MTLPixelFormat format, int debug) {
-    int f = format == MTLPixelFormatRGBA16Float ? 1 : 0, g = debug ? 1 : 0;
+// The light pass pipeline for a world color format (RGBA8Unorm or RGBA16Float) and mode (0 plain, 1 debug view, 2 sky, 3 sky view); built once. Returns nil
+// on failure (not retried). Every fragment function is made with the library's function constant set (the API validation in the game requires it).
+static id<MTLRenderPipelineState> ensure_shaders_light_pipeline(PMDevice *d, MTLPixelFormat format, int mode) {
+    int f = format == MTLPixelFormatRGBA16Float ? 1 : 0, g = mode & 3;
     if (d->shLightPipeline[f][g]) return PM_OBJ(id<MTLRenderPipelineState>, d->shLightPipeline[f][g]);
     if (d->shPipelineFailed[f][g]) return nil;
     NSError *error = nil;
@@ -7004,14 +7151,17 @@ static id<MTLRenderPipelineState> ensure_shaders_light_pipeline(PMDevice *d, MTL
     }
     id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shLightLibrary);
     MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
-    p.label = debug ? @"Pure Metal shaders light (debug)" : @"Pure Metal shaders light";
-    p.vertexFunction = [lib newFunctionWithName:@"pm_sh_light_vs"];
-    p.fragmentFunction = [lib newFunctionWithName:debug ? @"pm_sh_light_debug_fs" : @"pm_sh_light_fs"];
+    p.label = g == 1 ? @"Pure Metal shaders light (debug)" : g >= 2 ? @"Pure Metal sky" : @"Pure Metal shaders light";
+    p.vertexFunction = [lib newFunctionWithName:g >= 2 ? @"pm_sh_light_sky_vs" : @"pm_sh_light_vs"];
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    bool skyView = g == 3;
+    [cv setConstantValue:&skyView type:MTLDataTypeBool atIndex:21];
+    p.fragmentFunction = [lib newFunctionWithName:g == 1 ? @"pm_sh_light_debug_fs" : g >= 2 ? @"pm_sh_light_sky_fs" : @"pm_sh_light_fs" constantValues:cv error:&error];
     p.colorAttachments[0].pixelFormat = format;
-    // Only the alpha channel is written (the framebuffer read gives the rest back unchanged); the debug view replaces the color too.
-    p.colorAttachments[0].writeMask = debug ? MTLColorWriteMaskAll : MTLColorWriteMaskAlpha;
+    // Only the alpha channel is written (the framebuffer read gives the rest back unchanged); the debug view and the sky replace the color too.
+    p.colorAttachments[0].writeMask = g == 0 ? MTLColorWriteMaskAlpha : MTLColorWriteMaskAll;
     p.colorAttachments[1].pixelFormat = MTLPixelFormatRG8Uint;
-    id<MTLRenderPipelineState> state = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error];
+    id<MTLRenderPipelineState> state = p.fragmentFunction ? [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error] : nil;
     if (!state) {
         d->shPipelineFailed[f][g] = 1;
         NSLog(@"Pure Metal: the shaders light pipeline failed to build (%@); the light pass is skipped", error.localizedDescription);
@@ -7040,6 +7190,21 @@ PM_EXPORT void pm_shaders_light_release(PMDevice *d) {
     d->shSunFailW = d->shSunFailH = 0;
 }
 
+// Stages the phase 6 sky parameter block (PMSkyParams) for the next pm_shaders_light_pass with flags bit 1. Refused (0, nothing staged) for a wrong size or a
+// non-finite value. The block is used by one light pass only.
+PM_EXPORT int pm_shaders_sky_params(PMDevice *d, const void *params, int bytes) {
+    if (!d) return 0;
+    d->shSkyValid = 0;
+    if (!params || bytes != (int)sizeof(PMSkyParams)) return 0;
+    const uint32_t *w = (const uint32_t *)params;
+    for (size_t i = 0; i < sizeof(PMSkyParams) / 4; i++) {
+        if ((w[i] & 0x7f800000u) == 0x7f800000u) return 0;
+    }
+    memcpy(&d->shSky, params, sizeof(PMSkyParams));
+    d->shSkyValid = 1;
+    return 1;
+}
+
 // Runs the P1 light pass over the world: `colorView` (RGBA8Unorm or RGBA16Float render target, its alpha holds the packed light) is loaded and
 // stored with only its alpha written (all channels for flags bit 0, the debug view), `depthView` (Depth32Float or Depth32Float_Stencil8, same size)
 // is read as a texture. Called between pm_pass_end and the pass's reopening (Load on every attachment), or standalone. Returns 1 when the pass was
@@ -7063,7 +7228,14 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
             return 0;
         }
         int debug = (flags & 1) ? 1 : 0;
-        id<MTLRenderPipelineState> pipe = ensure_shaders_light_pipeline(d, color.pixelFormat, debug);
+        // Phase 6: flags bit 1 folds the analytic sky into this pass (bit 2: the sky view), with the block staged by pm_shaders_sky_params. Without a valid
+        // block, or if the sky pipeline fails, the plain light pass runs (the caller then sees the sky as not drawn: pm_shaders_light_pass returns 1 only).
+        int sky = !debug && (flags & 2) && d->shSkyValid && d->shSky.size[0] == (float)color.width && d->shSky.size[1] == (float)color.height;
+        d->shSkyValid = 0;
+        id<MTLRenderPipelineState> pipe = sky ? ensure_shaders_light_pipeline(d, color.pixelFormat, (flags & 4) ? 3 : 2) : nil;
+        if (!pipe) sky = 0;
+        d->shSkyDrawn = 0;
+        if (!pipe) pipe = ensure_shaders_light_pipeline(d, color.pixelFormat, debug);
         if (!pipe) return 0;
         // The light texture: allocated on first use, reallocated when the size changes. pm_release defers the old one past any frame still
         // using it (Metal 4) and Metal 3 command buffers retain what their encoders were given.
@@ -7105,15 +7277,16 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
         rp.colorAttachments[1].texture = light;
         rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
         rp.colorAttachments[1].storeAction = MTLStoreActionStore;
-        bool timed = !d->m4 && d->passTiming && pass_time_begin(d, cb, rp, "Pure Metal shaders light", (int)color.width, (int)color.height, false);
-        int m4Key = d->m4 && d->passTiming ? pass_time_key(d, "Pure Metal shaders light", (int)color.width, (int)color.height, false) : -1;
-        id<MTLRenderCommandEncoder> e = new_render_encoder(d, cb, rp, "Pure Metal shaders light", m4Key);
+        const char *label = sky ? "Pure Metal sky" : "Pure Metal shaders light";
+        bool timed = !d->m4 && d->passTiming && pass_time_begin(d, cb, rp, label, (int)color.width, (int)color.height, false);
+        int m4Key = d->m4 && d->passTiming ? pass_time_key(d, label, (int)color.width, (int)color.height, false) : -1;
+        id<MTLRenderCommandEncoder> e = new_render_encoder(d, cb, rp, label, m4Key);
         if (!e && timed) pass_time_undo(d);
         if (!e) {
             shaders_skip(d, "the render encoder could not be created");
             return 0;
         }
-        e.label = @"Pure Metal shaders light";
+        e.label = sky ? @"Pure Metal sky" : @"Pure Metal shaders light";
         d->stats[0]++;
         PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
         d->stats[5] += color.allocatedSize;
@@ -7122,9 +7295,11 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
         [e setScissorRect:(MTLScissorRect){ 0, 0, color.width, color.height }];
         [e setCullMode:MTLCullModeNone];
         bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+        if (sky) bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &d->shSky, sizeof(PMSkyParams), 0);
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
         [e endEncoding];
+        d->shSkyDrawn = sky;
         // Debug mode only (device labels on): one line per second, never per frame.
         if (d->debugLabels) {
             d->shProbes++;
@@ -9171,7 +9346,23 @@ static NSString *const SHADERS_RESOLVE_SHADER =
      PM_HDR_WORLD_WEIGHT_FN
      "struct V { float4 pos [[position]]; };\n"
      // zeroAlpha: HDR Highlights asked for its weight in alpha (the same replacement the folded upscale draw makes).
-     "struct R { float amp; uint frame; uint zeroAlpha; uint pad1; };\n"
+     "struct R { float amp; uint frame; uint zeroAlpha; uint grade; };\n"
+     // Phase 6 grading (grade != 0): white balance (luma normalized gains) and saturation, the cool tint of the shade, then the tone curve.
+     "struct G { float4 wb; float4 cool; };\n"
+     "float pm_ramp(float x, float e0, float inv) { float t = clamp((x - e0) * inv, 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }\n"
+     "float3 pm_grade(float3 x, constant G &g) {\n"
+     "  const float3 lw = float3(0.2126, 0.7152, 0.0722);\n"
+     "  x = max(x, 0.0) * g.wb.rgb;\n"
+     "  float l = dot(x, lw);\n"
+     "  x = max(l + (x - l) * g.wb.w, 0.0);\n"
+     // The shade: darker than mid grey, not black, and not warm (torch light keeps its amber); smooth weights only, no per pixel switch.
+     // Safe math keeps every divide (smoothstep's too): constant reciprocals and one rsqrt instead.
+     "  float il = rsqrt(max(l, 1e-3));\n"
+     "  float warm = (x.r - x.b) * (il * il);\n"
+     "  float shade = (1.0 - pm_ramp(l, 0.10, 1.0 / 0.40)) * pm_ramp(l, 0.005, 1.0 / 0.035) * (1.0 - pm_ramp(warm, 0.05, 1.0 / 0.30));\n"
+     "  x *= 1.0 + (g.cool.w * shade) * (g.cool.rgb - 1.0);\n"
+     "  return pm_grade_curve(x);\n"
+     "}\n"
      "vertex V pm_sh_resolve_vs(uint vid [[vertex_id]]) {\n"
      "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
      "  V o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;\n"
@@ -9181,19 +9372,21 @@ static NSString *const SHADERS_RESOLVE_SHADER =
      "  uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;\n"
      "  return (w >> 22u) ^ w;\n"
      "}\n"
-     "float4 pm_sh_sanitize(float4 s) {\n"
+     "float4 pm_sh_sanitize(float4 s, float white) {\n"
      "  uint4 bits = as_type<uint4>(s);\n"
      "  uint4 mag = bits & 0x7fffffffu;\n"
      "  bool4 isNan = mag > 0x7f800000u;\n"
      "  bool4 isInf = mag == 0x7f800000u;\n"
      "  bool4 neg = (bits & 0x80000000u) != 0u;\n"
      "  float4 v = select(s, float4(0.0, 0.0, 0.0, 1.0), isNan);\n"
-     "  return select(v, select(float4(1.0), float4(0.0), neg), isInf);\n"
+     "  return select(v, select(float4(white), float4(0.0), neg), isInf);\n"
      "}\n"
-     "fragment float4 pm_sh_resolve_fs(V in [[stage_in]], texture2d<float, access::read> src [[texture(0)]], constant R &r [[buffer(0)]]) {\n"
+     "fragment float4 pm_sh_resolve_fs(V in [[stage_in]], texture2d<float, access::read> src [[texture(0)]], constant R &r [[buffer(0)]],\n"
+     "                                 constant G &g [[buffer(1)]]) {\n"
      "  uint2 c = uint2(in.pos.xy);\n"
-     "  float4 s = pm_sh_sanitize(src.read(c));\n"
-     "  float3 rgb = clamp(s.rgb, 0.0, 1.0);\n"
+     // +inf is white: 1 for the plain clamp, above the curve's white point when graded.
+     "  float4 s = pm_sh_sanitize(src.read(c), r.grade != 0u ? 2.0 : 1.0);\n"
+     "  float3 rgb = r.grade != 0u ? clamp(pm_grade(s.rgb, g), 0.0, 1.0) : clamp(s.rgb, 0.0, 1.0);\n"
      "  float a = clamp(s.a, 0.0, 1.0);\n"
      // One triangular value in (-amp, amp) per pixel and frame, shared by the three channels (no color speckle). Values already at
      // the ends of the range stay exactly there so black and white are never speckled.
@@ -9204,7 +9397,10 @@ static NSString *const SHADERS_RESOLVE_SHADER =
      "  float3 inner = float3(rgb.r > 0.0 && rgb.r < 1.0, rgb.g > 0.0 && rgb.g < 1.0, rgb.b > 0.0 && rgb.b < 1.0);\n"
      "  rgb = clamp(rgb + n * inner, 0.0, 1.0);\n"
      // The weight is taken from the value the 8-bit store will hold, so it equals what a separate alpha pass over the stored target gives.
-     "  if (r.zeroAlpha != 0u) a = 1.0 - pm_hdr_world_weight(round(rgb * 255.0) / 255.0);\n"
+     "  if (r.zeroAlpha != 0u) {\n"
+     "    float3 q = round(rgb * 255.0) / 255.0;\n"
+     "    a = 1.0 - (r.grade != 0u ? pm_hdr_world_weight_graded(q) : pm_hdr_world_weight(q));\n"
+     "  }\n"
      "  return float4(rgb, a);\n"
      "}\n";
 
@@ -9298,10 +9494,29 @@ PM_EXPORT int pm_shaders_resolve_prepare(PMDevice *d) {
 // upscale stretch it stays pending and becomes the first draw of the next pass that loads the 8-bit target (the post effects or the HUD),
 // so that target is never stored and reloaded in between; anything else lands it as a pass of its own. Returns 1 when encoded or pending,
 // 0 when refused (nothing was encoded: the caller must not use the 8-bit target's contents).
+PM_EXPORT int pm_shaders_resolve_graded(PMDevice *d, void *srcView, void *dstView, const float *frame, uint32_t frameIndex, float ditherAmp, int keepDepth,
+                                         const float *grade);
 PM_EXPORT int pm_shaders_resolve(PMDevice *d, void *srcView, void *dstView, const float *frame, uint32_t frameIndex, float ditherAmp, int keepDepth) {
+    return pm_shaders_resolve_graded(d, srcView, dstView, frame, frameIndex, ditherAmp, keepDepth, NULL);
+}
+
+// As pm_shaders_resolve, with the phase 6 grading when `grade` is not NULL: 8 floats, white balance gains rgb + saturation, cool shade tint rgb + strength
+// (see pm_grade). Non-finite or absurd values turn the grading off for this resolve. Graded own passes are named "Pure Metal grading" (PASS-TIMING), and with
+// pass timing on the graded resolve is not folded, so its GPU time is measured on its own (timing runs only).
+PM_EXPORT int pm_shaders_resolve_graded(PMDevice *d, void *srcView, void *dstView, const float *frame, uint32_t frameIndex, float ditherAmp, int keepDepth,
+                                         const float *grade) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
         if (!d || !srcView || !dstView) return 0;
+        d->shGradeOn = 0;
+        if (grade) {
+            bool ok = true;
+            for (int i = 0; i < 8; i++) ok = ok && isfinite(grade[i]) && grade[i] >= 0.0f && grade[i] <= 4.0f;
+            if (ok) {
+                memcpy(d->shGrade, grade, sizeof(d->shGrade));
+                d->shGradeOn = 1;
+            }
+        }
         if (d->shDeferredResolveFailed) {
             d->shDeferredResolveFailed = 0;
             return 0;
@@ -9334,7 +9549,7 @@ PM_EXPORT int pm_shaders_resolve(PMDevice *d, void *srcView, void *dstView, cons
         }
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
-        if (d->foldUpscale && !d->bgDst && dst.textureType == MTLTextureType2D && dst.mipmapLevelCount == 1
+        if (d->foldUpscale && !(d->passTiming && d->shGradeOn) && !d->bgDst && dst.textureType == MTLTextureType2D && dst.mipmapLevelCount == 1
                 && (!dst.parentTexture || (dst.parentTexture.width == dst.width && dst.parentTexture.height == dst.height
                     && dst.parentTexture.pixelFormat == dst.pixelFormat && dst.parentTexture.mipmapLevelCount == 1))
                 && ensure_shaders_resolve_depth_pipeline(d, dst.pixelFormat)) {
@@ -9351,12 +9566,13 @@ PM_EXPORT int pm_shaders_resolve(PMDevice *d, void *srcView, void *dstView, cons
         rp.colorAttachments[0].texture = dst;
         rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        bool timed = !d->m4 && d->passTiming && pass_time_begin(d, cb, rp, "Pure Metal shaders resolve", (int)dst.width, (int)dst.height, false);
-        int m4Key = d->m4 && d->passTiming ? pass_time_key(d, "Pure Metal shaders resolve", (int)dst.width, (int)dst.height, false) : -1;
-        id<MTLRenderCommandEncoder> e = new_render_encoder(d, cb, rp, "Pure Metal shaders resolve", m4Key);
+        const char *label = d->shGradeOn ? "Pure Metal grading" : "Pure Metal shaders resolve";
+        bool timed = !d->m4 && d->passTiming && pass_time_begin(d, cb, rp, label, (int)dst.width, (int)dst.height, false);
+        int m4Key = d->m4 && d->passTiming ? pass_time_key(d, label, (int)dst.width, (int)dst.height, false) : -1;
+        id<MTLRenderCommandEncoder> e = new_render_encoder(d, cb, rp, label, m4Key);
         if (!e && timed) pass_time_undo(d);
         if (!e) { NSLog(@"Pure Metal: could not create the shaders resolve encoder; the HDR world target turns off"); return 0; } // soft: the device stays healthy
-        e.label = @"Pure Metal shaders resolve";
+        e.label = d->shGradeOn ? @"Pure Metal grading" : @"Pure Metal shaders resolve";
         d->stats[0]++;
         PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
         d->stats[5] += dst.allocatedSize;

@@ -51,12 +51,14 @@ public final class HdrHighlights {
      */
     public static void endWorld(final RenderTarget main, final boolean renderedLevel) {
         worldRendered = renderedLevel;
+        // Shaders phase 6: the P2b resolve graded this frame's world, so the weight is the pre-tonemap one (one static read; false with Shaders Off).
+        boolean graded = io.github.imcinq.puremetal.visual.ShaderPasses.consumeGradedFrame();
         if (!renderedLevel || !enabled || !MetalUpscaler.active()) {
             return;
         }
         GpuTextureView color = main.getColorTextureView();
         if (color != null) {
-            MetalUpscaler.clearHdrWorldAlpha(color);
+            MetalUpscaler.clearHdrWorldAlpha(color, graded);
         }
     }
 

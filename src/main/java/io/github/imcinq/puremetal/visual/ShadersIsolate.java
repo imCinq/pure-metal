@@ -4,7 +4,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Debug aid for isolating the sun pass effects in game (for example the far foliage flicker): F3 + K cycles the modes below live. Only when the game runs with
+ * Debug aid for isolating the Shaders effects in game (for example the far foliage flicker; phase 6: grading off, the bare sky): F3 + K cycles the modes below live. Only when the game runs with
  * -Dpuremetal.shadersDebug set (any value; the key mixin is not even applied otherwise), so normal players never see it. Mode 0 leaves every setting as it is.
  */
 public final class ShadersIsolate {
@@ -13,8 +13,10 @@ public final class ShadersIsolate {
     public static final boolean ENABLED = System.getProperty("puremetal.shadersDebug") != null;
     private static final String[] NAMES = {
         "normal", "AO off", "sun shadows off", "AO and sun shadows off", "leaf face fixes off (exact face, far foliage)", "view sun visibility", "view AO",
-        "view relight face normal"
+        "view relight face normal", "grading off", "view sky"
     };
+    private static final int MODE_GRADING_OFF = 8;
+    private static final int MODE_VIEW_SKY = 9;
     private static volatile int mode;
 
     private ShadersIsolate() {
@@ -35,9 +37,20 @@ public final class ShadersIsolate {
         return !ENABLED || m == 0 ? null : "isolate " + m + ": " + NAMES[m];
     }
 
-    /** A debug view (modes 5 to 7) is shown: the sun pass must run even when neither the sun nor the moon gives light (sundown). */
+    /** A debug view of the sun pass (modes 5 to 7) is shown: the sun pass must run even when neither the sun nor the moon gives light (sundown). */
     static boolean viewActive() {
-        return ENABLED && mode >= 5;
+        int m = mode;
+        return ENABLED && m >= 5 && m <= 7;
+    }
+
+    /** Phase 6 A/B: the P2b resolve runs without the grading (mode 8). */
+    static boolean gradingOff() {
+        return ENABLED && mode == MODE_GRADING_OFF;
+    }
+
+    /** Phase 6: the bare analytic sky on every pixel (mode 9). */
+    static boolean viewSky() {
+        return ENABLED && mode == MODE_VIEW_SKY;
     }
 
     /** Applies the active mode to the sun pass parameters, after the game's own settings were filled. */

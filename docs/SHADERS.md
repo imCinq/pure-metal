@@ -452,6 +452,65 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
 - Filmic curve with toe preserved, white balance per time of day (warm sunrise/sunset, neutral noon, cool night), gentle
   saturation, optional slow auto exposure; triangular dither once into 8 bits.
 
+### Phase 6 as built (analytic sky and grading)
+
+Sky (all presets, overworld only):
+- Where: folded into the P1 light pass (its 16F load and store are paid anyway), on sky pixels (depth exactly 0). Pass label "Pure Metal sky" (PASS-TIMING
+  "sky" = the light pass with the sky in it).
+- Vanilla's sky disc and sunrise fan are cancelled (SkyRendererSkyMixin). Stars, sun, moon, the dark disc and clouds stay vanilla. A sky pixel becomes
+  analytic sky + (pixel - clear color): vanilla's additive sprites and the dark disc survive exactly, and the sun and moon sprites stay where the tilt puts them.
+- Model (visual/SkyModel.java, CPU, 0.7 us per frame): a 64-bin table over the view elevation (u = 0.5 + 0.5 sign(s) sqrt|s|).
+  - Single scattering: Rayleigh + Mie, Chapman optical depth, ozone and planet shadow.
+  - Stored relative to the zenith as hue^0.3 x luma^0.06 (luma 0.3 for the Mie profile), so vanilla's sky color stays the zenith color and only the shape
+    is physical (the raw profiles were too bright and pale). Tables are cached per whole degree of light elevation (-4..90) and lerped.
+  - Night uses the moon table, blended over a sun elevation of -10..-4.
+- Shader pm_sky_color(dir, k) (reusable for reflections and cloud lighting):
+  - zenith color x profile, blended to the fog color with vanilla's sky disc fog made smooth: weight k / (s^4 + k^4)^(1/4), where k = 16 / sky fog end
+    clamped to 0.015..0.15. It is 1 at and below the horizon, so the horizon is seamless.
+  - Sun corona: 0.55 HG(0.82) + 0.30 HG(0.45), strength 0.35, fading in over sun elevation -6..4 and dimmed by weather. Moon: HG(0.86), 0.10 x phase.
+  - Sunrise and sunset glow: vanilla's sunrise color and alpha, around the sun azimuth (exp(3 (cos - 1))), hugging the horizon (exp(-6 s)).
+  - Rain: desaturates 0.35 (thunder +0.2) and dims the corona and glow; thunder darkens 15 %.
+- Vanilla sky is kept underwater, in lava and powder snow, with blindness or darkness, and in the Nether and End (logged once).
+- -Dpuremetal.shadersSky=false turns the sky off.
+- Cost work: the view ray comes from two homogeneous points the vertex stage interpolates (no per-pixel matrix or divides). The lobes use one rsqrt. The
+  ramps use constant reciprocals: the library is safe math, which keeps every divide. The corona, moon, glow and desaturation terms sit behind uniform
+  branches. Together this cut the all-sky cost from about +1.0 ms to +0.3 ms. Fast math and half-precision lobes measured no further gain.
+
+Grading (P2b resolve, all presets, world only; the hand is in the world target, while GUI, F1 and the pause menu are drawn after the resolve):
+- White balance: luma-normalized gains (luminance kept). Warm {1.07, 1.00, 0.88} at sunrise and sunset, neutral at noon, cool {0.90, 0.97, 1.12} at night.
+  Rain pulls it toward neutral. Outside the overworld it is neutral.
+- Saturation: 1.08 day, 0.88 night, 0.92 rain, 1.04 other dimensions.
+- Cool shade tint {0.86, 0.97, 1.22} x 0.55, only on dark (luma below about 0.5), not black and not warm pixels, so torch light keeps its amber.
+- Filmic shoulder: identity up to the knee 0.8 (toe and midtones untouched), then a quadratic shoulder to the white point 1.2 (curve(1.0) = 0.95).
+- No auto exposure. The existing TPDF dither (+-1 LSB, shared across channels, not at exactly 0 or 1) is the only dither.
+- HDR Highlights: the weight is taken from the pre-tonemap value (pm_grade_uncurve of the stored 8-bit value), so folded and separate alpha passes agree.
+- -Dpuremetal.shadersGrading=false turns it off. PASS-TIMING "grading" = the whole graded resolve, which is not folded while pass timing is on.
+- F3+K adds isolate modes 8 "grading off" and 9 "view sky" (the sky alone on every pixel).
+
+Low gets both: the sky is ALU in a pass that already runs, and the grading is ALU in the resolve. Off is byte-identical: tools/test_shaders_off_identity.m
+dumps every shared pass against the previous revision.
+
+Tests:
+- tools/TestSkyModel.java: layout, continuity over the day and the elevation, corona and glow inputs, and the grading block.
+- tools/test_shaders_sky.m (Metal 3 and 4, API validation, 0 messages):
+  - Colors at noon, sunset, night and rain, continuous across the horizon and the sun.
+  - The real light pass: sky + vanilla residual, ground unchanged.
+  - No banding: local-mean step 0.14 LSB.
+  - Grading: monotonic, finite, stable black and white.
+  - HDR weight, cost bench and look PNGs.
+
+Cost at 2940 x 1846, all sky (worst case), clean GPU, interleaved medians:
+- Sky: +0.29 ms at noon, +0.35 ms at sunset (light pass 0.19 -> 0.48 / 0.54 ms).
+- Grading: +0.10 ms (resolve 0.20 -> 0.30 ms).
+- The cost scales with the sky fraction; about 0.25 ms in total at half sky. That is over the 0.2 ms Low target at half sky and over 0.3 ms looking up.
+  The next lever would be a lighter Low sky (one sun lobe) or a texture-filtered table.
+
+Needs the game:
+- Mixin points (disc and fan suppression), tilted sprites against the analytic sun, and real vanilla colors across biomes, weather and sunrise.
+- Distant Horizons pixels must have depth > 0 at P1.
+- The pop when blindness or darkness switches to the vanilla sky.
+- OIT path, MetalFX, HDR Highlights on an HDR screen, and in-game cost.
+
 ## MetalFX Temporal
 
 A shader reactive texture (R8) collects water (Fresnel and glint weighted), cloud parallax, shafts and bloom; the motion /
@@ -487,7 +546,7 @@ approves each feature visually. Performance with pass timing and whole-frame GPU
 2. P0 light packing patch (vanilla + Sodium, Fast Terrain proof) and the neutral relight.
 3. Voxel volume (3D textures, feed, uploads, coarse grid, heightmap). Built, offline tests pass; in-game check of the debug views pending.
 4. Sun shadows (trace, contact, filter) and full relight; moon; foliage. Built, offline tests pass; in-game check and the 2 ms target pending.
-5. GTAO (built, offline tests pass; in-game check pending). 6. Analytic sky and grading. 7. Volumetric clouds and cloud shadows. 8. Water (sideband, P1.5, SSR).
+5. GTAO (built, offline tests pass; in-game check pending). 6. Analytic sky and grading (built, offline tests pass; in-game check pending). 7. Volumetric clouds and cloud shadows. 8. Water (sideband, P1.5, SSR).
 9. Haze, shafts, bloom, dimension looks. 10. Presets, tooltip (rewritten from what ships and short enough to fit Sodium's
 tooltip box; the phase 0 text is cut off there and still says colors stay vanilla), tuning, performance, full review, owner sign-off.
 Phase 1 also adds a one-time Java log line when the segment first runs (the phase 0 stats line needs device labels and NSLog,

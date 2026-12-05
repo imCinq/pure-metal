@@ -77,6 +77,12 @@ public final class MetalShaders {
         return ((long)d.getWidth(0) << 32) | (d.getHeight(0) & 0xFFFFFFFFL);
     }
 
+    /** Stages the phase 6 sky parameter block for the next light pass with the sky flag (it is copied). False: refused (nothing staged). */
+    public static boolean skyParams(final java.nio.ByteBuffer block, final int bytes) {
+        MetalDevice device = MetalDevice.current;
+        return device != null && block.isDirect() && MetalNative.shadersSkyParams(device.handle(), MemoryUtil.memAddress(block), bytes) == 1;
+    }
+
     /** Releases the half resolution sun targets (reallocated on demand). */
     public static void releaseSun() {
         MetalDevice device = MetalDevice.current;
@@ -113,6 +119,14 @@ public final class MetalShaders {
         final GpuTextureView source, final GpuTextureView destination, final float[] frame, final int frameIndex, final float dither,
         final boolean keepDepth
     ) {
+        return resolve(source, destination, frame, frameIndex, dither, keepDepth, null);
+    }
+
+    /** As above with the phase 6 grading ({@code grade}: 8 floats, see SkyModel.grading; null: no grading, the plain resolve). */
+    public static boolean resolve(
+        final GpuTextureView source, final GpuTextureView destination, final float[] frame, final int frameIndex, final float dither,
+        final boolean keepDepth, final float @org.jspecify.annotations.Nullable [] grade
+    ) {
         MetalDevice device = MetalDevice.current;
         if (device == null || !(source instanceof MetalTextureView src) || !(destination instanceof MetalTextureView dst) || frame.length < FRAME_FLOATS) {
             return false;
@@ -121,7 +135,13 @@ public final class MetalShaders {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             FloatBuffer data = stack.mallocFloat(FRAME_FLOATS);
             data.put(frame, 0, FRAME_FLOATS).flip();
-            return MetalNative.shadersResolve(device.handle(), src.handle(), dst.handle(), MemoryUtil.memAddress(data), frameIndex, dither, keepDepth ? 1 : 0) == 1;
+            if (grade == null || grade.length < 8) {
+                return MetalNative.shadersResolve(device.handle(), src.handle(), dst.handle(), MemoryUtil.memAddress(data), frameIndex, dither, keepDepth ? 1 : 0) == 1;
+            }
+            FloatBuffer g = stack.mallocFloat(8);
+            g.put(grade, 0, 8).flip();
+            return MetalNative.shadersResolveGraded(device.handle(), src.handle(), dst.handle(), MemoryUtil.memAddress(data), frameIndex, dither, keepDepth ? 1 : 0,
+                MemoryUtil.memAddress(g)) == 1;
         }
     }
 }

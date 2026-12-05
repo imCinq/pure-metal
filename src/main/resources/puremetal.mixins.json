@@ -19,6 +19,7 @@
     "FrontendRenderPassFormatMixin",
     "LevelRendererReactiveMixin",
     "SkyRendererTiltMixin",
+    "SkyRendererSkyMixin",
     "KeyboardShadersIsolateMixin"
   ],
   "injectors": {

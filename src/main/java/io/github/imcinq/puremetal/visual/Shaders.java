@@ -109,6 +109,22 @@ public final class Shaders {
         return !AO_FORCED_OFF && shadows();
     }
 
+    private static final boolean SKY_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersSky"));
+    private static final boolean GRADING_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersGrading"));
+
+    /** The analytic sky of phase 6 (P1, folded into the light pass): Low, Medium and High, unless -Dpuremetal.shadersSky=false (A/B). Off: false. */
+    public static boolean sky() {
+        return !SKY_FORCED_OFF && preset != Preset.OFF;
+    }
+
+    /**
+     * The phase 6 grading of the P2b resolve (white balance, saturation, shade tint, tone curve): Low, Medium and High, unless -Dpuremetal.shadersGrading=false or the
+     * F3+K "grading off" mode (A/B). Off: false (and the resolve does not run at all).
+     */
+    public static boolean grading() {
+        return !GRADING_FORCED_OFF && preset != Preset.OFF && !ShadersIsolate.gradingOff();
+    }
+
     public static boolean shafts() {
         return preset == Preset.HIGH;
     }

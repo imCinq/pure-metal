@@ -56,7 +56,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded;
 
     private MetalNative() {
     }
@@ -229,6 +229,9 @@ public final class MetalNative {
         H_copy3dBatch = fn("pm_copy_buffer_to_texture3d_batch", false, I, L, L, L, I, L);
         H_shadersVoxelDebug = fn("pm_shaders_voxel_debug", false, I, L, L, L, L, L, L, I);
         H_shadersSunPass = fn("pm_shaders_sun_pass", false, I, L, L, L, L, L, L, L, I, L, I);
+        H_shadersSkyParams = fn("pm_shaders_sky_params", false, I, L, L, I);
+        H_shadersResolveGraded = fn("pm_shaders_resolve_graded", false, I, L, L, L, L, I, F, I, L);
+        H_clearAlphaGraded = fn("pm_clear_alpha_graded", false, null, L, L, I);
     }
 
     /**
@@ -748,6 +751,15 @@ public final class MetalNative {
         }
     }
 
+    /** HDR Highlights weight into alpha; {@code graded} 1: the world was graded by the Shaders P2b resolve this frame (the pre-tonemap weight is used). */
+    static void clearAlphaGraded(final long device, final long colorView, final int graded) {
+        try {
+            H_clearAlphaGraded.invokeExact(device, colorView, graded);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
     static void clearAlpha(final long device, final long colorView) {
         try {
             H_clearAlpha.invokeExact(device, colorView);
@@ -929,9 +941,29 @@ public final class MetalNative {
         }
     }
 
+    /** As {@link #shadersResolve} with the phase 6 grading block ({@code grade}: address of 8 floats, or 0 for no grading). */
+    static int shadersResolveGraded(final long device, final long source, final long destination, final long frame, final int frameIndex, final float dither, final int keepDepth,
+        final long grade) {
+        try {
+            return (int) H_shadersResolveGraded.invokeExact(device, source, destination, frame, frameIndex, dither, keepDepth, grade);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Stages the phase 6 sky parameter block ({@code bytes} at {@code params}) for the next light pass with flags bit 1. 1 = staged. */
+    static int shadersSkyParams(final long device, final long params, final int bytes) {
+        try {
+            return (int) H_shadersSkyParams.invokeExact(device, params, bytes);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
     /**
      * The Shaders P1 light pass (a render pass of its own, between the halves of a split world pass or standalone): decodes the packed alpha of the
-     * color view into the private light texture and restores the alpha. {@code flags} bit 0: debug view. 1 = encoded, 0 = skipped.
+     * color view into the private light texture and restores the alpha. {@code flags} bit 0: debug view; bit 1: the phase 6 sky (staged block); bit 2: the sky view.
+     * 1 = encoded, 0 = skipped.
      */
     static int shadersLightPass(final long device, final long colorView, final long depthView, final int flags) {
         try {

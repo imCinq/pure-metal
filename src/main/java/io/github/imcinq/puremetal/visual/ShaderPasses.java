@@ -134,6 +134,8 @@ public final class ShaderPasses {
             return;
         }
         lightAllocated = true;
+        long worldSize = pass instanceof FrontendRenderPassAccessor sizedPass ? MetalShaders.passSize(sizedPass.puremetal$backend()) : 0L;
+        boolean skyStaged = worldSize != 0L && prepareSky((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL));
         boolean voxelDebug = false;
         if (voxelDebugWanted()) {
             long passSize = pass instanceof FrontendRenderPassAccessor sized ? MetalShaders.passSize(sized.puremetal$backend()) : 0L;
@@ -144,7 +146,9 @@ public final class ShaderPasses {
             long passSize = pass instanceof FrontendRenderPassAccessor sized ? MetalShaders.passSize(sized.puremetal$backend()) : 0L;
             sun = passSize != 0L && prepareSun((int)(passSize >>> 32), (int)(passSize & 0xFFFFFFFFL));
         }
-        boolean done = pass instanceof FrontendRenderPassAccessor accessor && MetalShaders.segmentLight(accessor.puremetal$backend(), lightFlags(), voxelDebug, sun);
+        boolean done = pass instanceof FrontendRenderPassAccessor accessor
+            && MetalShaders.segmentLight(accessor.puremetal$backend(), lightFlags() | skyFlags(skyStaged), voxelDebug, sun);
+        noteSkyResult(skyStaged, done);
         if (done && !loggedSegment) {
             loggedSegment = true;
             long size = MetalShaders.passSize(((FrontendRenderPassAccessor)pass).puremetal$backend());
@@ -173,9 +177,11 @@ public final class ShaderPasses {
             return;
         }
         lightAllocated = true;
+        boolean skyStaged = prepareSky(depth.getWidth(0), depth.getHeight(0));
         boolean voxelDebug = voxelDebugWanted() && prepareVoxelDebug(depth.getWidth(0), depth.getHeight(0));
         boolean sun = !voxelDebug && sunWanted() && prepareSun(depth.getWidth(0), depth.getHeight(0));
-        long size = MetalShaders.standaloneLight(color, depth, lightFlags(), voxelDebug, sun);
+        long size = MetalShaders.standaloneLight(color, depth, lightFlags() | skyFlags(skyStaged), voxelDebug, sun);
+        noteSkyResult(skyStaged, size != 0);
         if (size != 0 && !loggedSegmentOit) {
             loggedSegmentOit = true;
             LOGGER.info("Pure Metal: shaders segment active ({}x{}) (OIT)", size >>> 32, size & 0xFFFFFFFFL);
@@ -245,7 +251,7 @@ public final class ShaderPasses {
     }
 
     private static boolean forceLightPass() {
-        return SEGMENT_TEST || DEBUG_LIGHT || voxelDebugWanted() || (SUN_DEBUG != SunPass.DEBUG_NONE && sunWanted());
+        return SEGMENT_TEST || skySuppressed || DEBUG_LIGHT || voxelDebugWanted() || (SUN_DEBUG != SunPass.DEBUG_NONE && sunWanted());
     }
 
     /** The sun pass has something to do this frame: Medium or High, a captured frame with a usable overworld light (or a sun debug view asked for). Flag checks only. */
@@ -261,25 +267,60 @@ public final class ShaderPasses {
     public static void captureFrame(final GameRenderState state) {
         sunFrameReady = false;
         skyTilt = false;
-        if (!enabled() || !Shaders.shadows()) {
+        skyWanted = false;
+        skySuppressed = false;
+        gradeOverworld = false;
+        if (!enabled()) {
             return;
         }
+        boolean shadows = Shaders.shadows();
         ClientLevel level = Minecraft.getInstance().level;
         CameraRenderState camera = state.levelRenderState.cameraRenderState;
         SkyRenderState sky = state.levelRenderState.skyRenderState;
         LightmapRenderState lm = state.lightmapRenderState;
-        if (level == null || camera == null || sky == null || lm == null || camera.fogData == null || camera.fogType != FogType.ATMOSPHERIC && camera.fogType != FogType.NONE) {
+        if (level == null || camera == null || sky == null || camera.fogData == null) {
             return;
         }
         DimensionType dimension = level.dimensionType();
-        if (dimension.skybox() != DimensionType.Skybox.OVERWORLD || !dimension.hasSkyLight() || lm.blockLightTint == null || lm.skyLightColor == null
-            || lm.ambientColor == null || lm.nightVisionColor == null) {
+        boolean overworldSky = dimension.skybox() == DimensionType.Skybox.OVERWORLD && dimension.hasSkyLight();
+        boolean atmospheric = camera.fogType == FogType.ATMOSPHERIC || camera.fogType == FogType.NONE;
+        float partial = state.levelRenderState.worldPartialTicks;
+        float rain = level.getRainLevel(partial);
+        float thunder = level.getThunderLevel(partial);
+        boolean lmOk = lm != null && lm.blockLightTint != null && lm.skyLightColor != null && lm.ambientColor != null && lm.nightVisionColor != null;
+        // The sky renderer tilts the sun and moon sprites the same way the shadows are traced, whenever the sun pass can run (even at night, the moon follows too).
+        skyTilt = shadows && atmospheric && overworldSky && lmOk && SunModel.TILT_DEGREES != 0.0;
+        // Phase 6: the grading's time of day comes from the sun as the sky draws it; the analytic sky replaces vanilla's sky disc and sunrise fan (Low and up).
+        gradeOverworld = overworldSky;
+        gradeRain = rain;
+        double tilt = skyTilt ? SunModel.TILT_DEGREES : 0.0;
+        SunModel.direction(sky.sunAngle, tilt, SKY.sunDir);
+        gradeSunElevation = SunModel.elevationOf(SKY.sunDir);
+        if (Shaders.sky() && overworldSky && atmospheric && sky.skybox == DimensionType.Skybox.OVERWORLD && sky.skyColor != null && camera.fogData.color != null
+            && !blindOrDark()) {
+            SkyModel m = SKY;
+            SunModel.direction(sky.moonAngle, tilt, m.moonDir);
+            m.moonPhase = sky.moonPhase == null ? 0 : sky.moonPhase.index();
+            m.rain = rain;
+            m.thunder = thunder;
+            m.skyColor[0] = sky.skyColor.x();
+            m.skyColor[1] = sky.skyColor.y();
+            m.skyColor[2] = sky.skyColor.z();
+            org.joml.Vector4fc sr = sky.sunriseAndSunsetColor;
+            m.sunriseColor[0] = sr == null ? 0.0 : sr.x();
+            m.sunriseColor[1] = sr == null ? 0.0 : sr.y();
+            m.sunriseColor[2] = sr == null ? 0.0 : sr.z();
+            m.sunriseColor[3] = sr == null ? 0.0 : sr.w();
+            m.skyEnd = camera.fogData.skyEnd;
+            m.viewSky = ShadersIsolate.viewSky();
+            m.compute();
+            skyFogData = camera.fogData;
+            skyWanted = true;
+        }
+        if (!shadows || !atmospheric || !overworldSky || !lmOk) {
             return;
         }
-        float partial = state.levelRenderState.worldPartialTicks;
-        SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), level.getRainLevel(partial), level.getThunderLevel(partial));
-        // The sky renderer tilts the sun and moon sprites the same way the shadows are traced, whenever the sun pass can run (even at night, the moon follows too).
-        skyTilt = SunModel.TILT_DEGREES != 0.0;
+        SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), rain, thunder);
         if (!SUN_LIGHT.active && SUN_DEBUG == SunPass.DEBUG_NONE && !ShadersIsolate.viewActive()) {
             return;
         }
@@ -328,6 +369,92 @@ public final class ShaderPasses {
 
     /** True while the sky of this frame is drawn with the shadows' tilt (Medium and High, overworld sky): read by the sky renderer mixin. */
     private static boolean skyTilt;
+
+    // ---- Phase 6: analytic sky (P1) and grading (P2b) --------------------------------------------------------------------------------------------------
+
+    private static final SkyModel SKY = new SkyModel();
+    private static final float[] SKY_VIEW_PROJECTION = new float[16];
+    private static final float[] SKY_INVERSE = new float[16];
+    /** The sky parameter block (direct, allocated on the first frame that draws the sky; never with Shaders Off). */
+    private static java.nio.@Nullable ByteBuffer skyBlock;
+    /** The analytic sky replaces vanilla's sky disc and sunrise fan this frame (captureFrame), and the sky renderer did leave them out (the mixin). */
+    private static boolean skyWanted;
+    private static boolean skySuppressed;
+    private static net.minecraft.client.renderer.fog.@Nullable FogData skyFogData;
+    private static boolean warnedSky;
+    private static boolean loggedSky;
+    private static boolean gradeOverworld;
+    private static double gradeRain;
+    private static double gradeSunElevation;
+    private static boolean gradedFrame;
+    private static final float[] GRADE = new float[8];
+
+    /**
+     * Underwater, in lava and powder snow (fog type), with blindness or darkness, in the Nether and the End vanilla's sky stays: the dimension and effect looks are
+     * phase 9. Logged once when the sky first runs.
+     */
+    private static boolean blindOrDark() {
+        net.minecraft.world.entity.Entity e = Minecraft.getInstance().getCameraEntity();
+        return e instanceof net.minecraft.world.entity.LivingEntity living
+            && (living.hasEffect(net.minecraft.world.effect.MobEffects.BLINDNESS) || living.hasEffect(net.minecraft.world.effect.MobEffects.DARKNESS));
+    }
+
+    /** The sky renderer mixin asks: leave out vanilla's sky disc and sunrise fan this frame (the P1 sky draws them). One static check with Shaders Off. */
+    public static boolean skyReplaceActive() {
+        return skyWanted && enabled() && Shaders.sky();
+    }
+
+    /** The sky renderer left the sky disc out this frame: P1 must draw the sky (even when no terrain was packed). */
+    public static void noteSkySuppressed() {
+        skySuppressed = true;
+    }
+
+    /** Stages the sky block for a world of the given size; false when the sky does not run this frame (the light pass then runs without it). */
+    private static boolean prepareSky(final int width, final int height) {
+        if (!skySuppressed || !Shaders.sky() || width <= 0 || height <= 0 || !effectiveViewProjection(SKY_VIEW_PROJECTION)
+            || !EffectiveCamera.inverse(SKY_VIEW_PROJECTION, SKY_INVERSE)) {
+            return false;
+        }
+        net.minecraft.client.renderer.fog.FogData fog = skyFogData;
+        if (fog == null || fog.color == null) {
+            return false;
+        }
+        // The world's clear color is the fog color handed to LevelRenderer.render (the same FogData), read here when it is final.
+        SKY.fogColor[0] = fog.color.x();
+        SKY.fogColor[1] = fog.color.y();
+        SKY.fogColor[2] = fog.color.z();
+        java.nio.ByteBuffer block = skyBlock;
+        if (block == null) {
+            block = java.nio.ByteBuffer.allocateDirect(SkyModel.PARAM_BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            skyBlock = block;
+        }
+        boolean ok = SKY.fill(block, SKY_INVERSE, width, height) && MetalShaders.skyParams(block, SkyModel.PARAM_BYTES);
+        if (ok && !loggedSky) {
+            loggedSky = true;
+            LOGGER.info("Pure Metal: shaders analytic sky active ({}x{}); vanilla's sky stays underwater, in lava and powder snow, with blindness or darkness, and in the Nether and the End",
+                width, height);
+        }
+        return ok;
+    }
+
+    /** Light pass flags with the sky bits when the sky block was staged. */
+    private static int skyFlags(final boolean staged) {
+        return staged ? 2 | (SKY.viewSky ? 4 : 0) : 0;
+    }
+
+    private static void noteSkyResult(final boolean staged, final boolean done) {
+        if (staged && !done && !warnedSky) {
+            warnedSky = true;
+            LOGGER.warn("Pure Metal: the shaders sky could not be drawn this frame (the light pass did not run); the sky shows the fog color only (logged once)");
+        }
+    }
+
+    /** The resolve graded this frame's world (read once by HDR Highlights at the world/HUD boundary, which then takes the pre-tonemap weight). */
+    public static boolean consumeGradedFrame() {
+        boolean g = gradedFrame;
+        gradedFrame = false;
+        return g;
+    }
 
     public static boolean skyTiltActive() {
         // captureFrame stops running when Shaders is Off, so the flag alone would stay true: gate it on the current preset too.
@@ -495,7 +622,14 @@ public final class ShaderPasses {
      */
     static boolean resolveWorld(final GpuTextureView source, final GpuTextureView destination, final int width, final int height, final @Nullable Vec3 camera, final boolean keepDepth) {
         fillFrame(width, height, camera);
-        return MetalShaders.resolve(source, destination, FRAME, ++frameIndex, DITHER, keepDepth);
+        float[] grade = null;
+        if (Shaders.grading()) {
+            SkyModel.grading(gradeSunElevation, gradeRain, gradeOverworld, GRADE);
+            grade = GRADE;
+        }
+        boolean ok = MetalShaders.resolve(source, destination, FRAME, ++frameIndex, DITHER, keepDepth, grade);
+        gradedFrame = ok && grade != null;
+        return ok;
     }
 
     private static void fillFrame(final int width, final int height, final @Nullable Vec3 camera) {

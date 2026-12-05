@@ -31,9 +31,18 @@ public final class MetalUpscaler {
 
     /** HDR Highlights: zeroes the alpha channel of {@code colorView} at the world/HUD boundary before GuiRenderer draws. */
     public static void clearHdrWorldAlpha(final GpuTextureView colorView) {
+        clearHdrWorldAlpha(colorView, false);
+    }
+
+    /** {@code graded}: the Shaders P2b resolve graded the world this frame, so the weight is taken from the pre-tonemap value. */
+    public static void clearHdrWorldAlpha(final GpuTextureView colorView, final boolean graded) {
         MetalDevice device = MetalDevice.current;
         if (device != null && colorView instanceof MetalTextureView view) {
-            MetalNative.clearAlpha(device.handle(), view.handle());
+            if (graded) {
+                MetalNative.clearAlphaGraded(device.handle(), view.handle(), 1);
+            } else {
+                MetalNative.clearAlpha(device.handle(), view.handle());
+            }
         }
     }
 
