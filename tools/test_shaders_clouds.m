@@ -38,8 +38,11 @@ static uint8_t vanillaMask[256 * 256];
 static int haveVanilla;
 
 static void submit_and_wait(PMDevice *d, uint64_t *seq) {
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     pm_submit(d, ++(*seq));
-    assert(pm_wait(d, *seq, 10000000000LL) && !pm_device_failed(d));
+    int ok = pm_wait(d, *seq, 10000000000LL) && !pm_device_failed(d);
+    if (!ok) { char msg[512] = ""; pm_device_last_error(d, msg, sizeof(msg)); fprintf(stderr, "submit_and_wait failed after %.2f s: %s\n", CFAbsoluteTimeGetCurrent() - t0, msg[0] ? msg : "(timeout, no device error)"); }
+    assert(ok);
 }
 
 static id<MTLTexture> make_tex(PMDevice *d, MTLPixelFormat fmt, NSUInteger w, NSUInteger h) {
@@ -1047,6 +1050,7 @@ static void banding_render(PMDevice *d, uint64_t *seq, Ctx *x, const View *v, in
     for (size_t i = 0; i < (size_t)W * H * 4; i++) px[i] = q8[i] * (1.0f / 255.0f);
     free(q8);
     pm_release(out8); pm_release(color); pm_release(depth);
+    pm_wait_idle(d); // let the deferred releases of these 2940 x 1846 targets run before the next set is allocated
 }
 
 static void test_banding(PMDevice *d, uint64_t *seq, Ctx *x, const char *outDir) {

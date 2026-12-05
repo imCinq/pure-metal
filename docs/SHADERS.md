@@ -596,6 +596,13 @@ from the reflected clouds of item 3 (raw dumps compared with that item's change 
    wave amplitude, the sun's image through the facets (a lobe of 6500 per unit of 1 - cos, 1.6 x the sun color, breaks into a wobbling patch) and a soft caustic like
    modulation (1 + 1.8 slope toward the sun's azimuth, clamped 0.7..1.35). The edge of the window ripples, the interior has texture. Stability: half pixel move
    0.003 -> 0.035 max, 0.025 worst 8x8 block (bounds 0.05 and 0.03, mean 0.0013 against 0.005): a rippled edge is a real edge. Cost +0.04 ms (underside 0.716 -> 0.756 ms).
+Review fixes (one round): shafts on terrain converge to the sky's 0.6 share as vanilla's fog takes over (`mix(1 - exp(-d/40), 0.6, at_vfog)`), so a fogged
+ridge no longer outlines against the sky; the cloud light density fades to zero with the slab profile (`saturate(prof * 12)`), so no contour appears at the profile
+edge at other sun angles; the emissive bloom boost is weighted by the emissive share of the 2x2 footprint (0.15 + 0.85 x share), a lone emissive pixel's halo is
+1.30 x its plain twin (was 1.85 x), flat emissive and HDR gains unchanged; the underwater sun lobe is widened by the pixel's refracted footprint with its energy kept;
+turning Shader Shadows off no longer disables the pipeline (ShaderPasses.enabled() is any preset but Off, AO and shadows stay gated at their own passes), and the
+voxel feed is gated on effective shadows. Tests: the env switches no longer weaken any assertion, the banding test pins Medium to 4 steps, measures the graded
+8-bit output over 5 sun and view angles and fails on the old hard edge, the water test checks 12 wave phases with the sun in the window.
 Needs the game: the Nether in each biome (crimson, warped, soul sand valley, basalt deltas), real forest shafts and bloom on the real sun and glint, the sunset clouds
 at the owner's spot, shadowed sand and grass at a low sun, the underside's look and shimmer with the real water.
 
