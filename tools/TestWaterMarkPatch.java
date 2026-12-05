@@ -61,6 +61,13 @@ public final class TestWaterMarkPatch {
         check(vertex >= 4 && fragment >= 4, "expected the vanilla and Sodium dumps, found " + vertex + " vertex and " + fragment + " fragment stages");
         // Shapes that must be refused: no main0, two entry points, no texture coordinate.
         check(WaterMarkPatch.vertex("vertex float4 main1() {}") == null, "no main0 vertex");
+        // the OIT stages' explicit depth invariance: a pass-through depth output is demoted to a local under early tests, anything else refuses the patch
+        String depthOut = "struct main0_out\n{\n    float4 c [[color(0)]];\n    float gl_FragDepth [[depth(any)]];\n};\n";
+        String passThrough = depthOut + "void h(thread float& gl_FragDepth, thread float4& gl_FragCoord)\n{\n    gl_FragDepth = gl_FragCoord.z;\n}\n";
+        check(WaterMarkPatch.demoteDepthOutput(passThrough + "    h(out.gl_FragDepth, gl_FragCoord);\n") != null
+            && !WaterMarkPatch.demoteDepthOutput(passThrough + "    h(out.gl_FragDepth, gl_FragCoord);\n").contains("[[depth("), "pass-through depth demoted");
+        check(WaterMarkPatch.demoteDepthOutput(depthOut + "    out.gl_FragDepth = 0.5;\n") == null, "a real depth write refuses early tests");
+        check(WaterMarkPatch.demoteDepthOutput(passThrough + "    out.gl_FragDepth += 0.1;\n") == null, "a compound depth write refuses early tests");
         check(WaterMarkPatch.fragment("struct main0_in\n{\n    float4 c [[user(locn0)]];\n};\nfragment main0_out main0(main0_in in [[stage_in]])\n{\n    return out;\n}\n",
             false) == null, "no texture coordinate");
         System.out.println("TestWaterMarkPatch: " + checks + " checks passed (" + vertex + " vertex, " + fragment + " fragment stages)");

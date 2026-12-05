@@ -33,6 +33,7 @@ public final class WaterMarkPatch {
     static final String MARKER = "pmWaterTint";
     private static final Pattern POSITION = Pattern.compile("out\\.gl_Position = [^;\\n]*\\* float4\\(([A-Za-z_][A-Za-z0-9_]*), 1\\.0\\);");
     private static final Pattern FRAG_COORD = Pattern.compile("float4 ([A-Za-z_][A-Za-z0-9_]*) \\[\\[position\\]\\]");
+    private static final Pattern DEPTH_OUT = Pattern.compile("\n    float ([A-Za-z_][A-Za-z0-9_]*) \\[\\[depth\\((?:any|greater|less)\\)\\]\\];");
     private static final Pattern LOCATION = Pattern.compile("\\[\\[user\\(locn2[123]\\)\\]\\]|\\[\\[buffer\\(2[89]\\)\\]\\]");
 
     private static final String HELPER = """
@@ -110,11 +111,54 @@ public final class WaterMarkPatch {
         return fragment(msl, discard, false);
     }
 
-    /** As {@link #fragment(String, boolean)}; {@code earlyTests}: the depth test before the shader (only for a pipeline that writes no depth). */
+    /**
+     * As {@link #fragment(String, boolean)}; {@code earlyTests}: the depth test before the shader (only for a pipeline that writes no depth). Metal refuses a
+     * depth output with early fragment tests, and the OIT stages have one under the game's explicit depth invariance (gl_FragDepth = gl_FragCoord.z): with
+     * depth writes off that output only feeds the depth test the fragment's own depth, which the early test uses anyway, so it becomes a local. Any other
+     * depth write (or more than one depth output) refuses the patch (null: the pipeline keeps no water variant, so the OIT water never arms).
+     */
     public static @Nullable String fragment(final String msl, final boolean discard, final boolean earlyTests) {
         if (msl.contains(MARKER) || LOCATION.matcher(msl).find()) {
             return null;
         }
+        if (earlyTests) {
+            String demoted = demoteDepthOutput(msl);
+            if (demoted == null) {
+                return null;
+            }
+            return patchFragment(demoted, discard, true);
+        }
+        return patchFragment(msl, discard, false);
+    }
+
+    /** The text with its pass-through depth output turned into a local (pmWaterDepthOut), the text itself without one, or null when not provably a pass-through. */
+    public static @Nullable String demoteDepthOutput(final String msl) {
+        Matcher dm = DEPTH_OUT.matcher(msl);
+        if (!dm.find()) {
+            return msl;
+        }
+        String name = dm.group(1);
+        int start = dm.start(), end = dm.end();
+        if (dm.find()) {
+            return null;
+        }
+        // every write of the depth (in main or in a helper it is passed to by reference) is exactly the fragment's own depth
+        Matcher w = Pattern.compile("\\b" + Pattern.quote(name) + "\\s*([-+*/%&|^]?=)(?!=)\\s*([^;]*);").matcher(msl);
+        int writes = 0;
+        while (w.find()) {
+            if (!w.group(1).equals("=") || !w.group(2).equals("gl_FragCoord.z")) {
+                return null;
+            }
+            writes++;
+        }
+        if (writes == 0) {
+            return null;
+        }
+        String out = msl.substring(0, start) + msl.substring(end);
+        return out.replace("out." + name, "pmWaterDepthOut");
+    }
+
+    private static @Nullable String patchFragment(final String msl, final boolean discard, final boolean earlyTests) {
         String sig = "fragment main0_out main0(";
         int fn = msl.indexOf(sig);
         if (fn < 0 || msl.indexOf(sig, fn + 1) >= 0) {
@@ -149,7 +193,8 @@ public final class WaterMarkPatch {
             return null;
         }
         String members = "    float4 pmWaterTint [[user(locn21)]];\n    float2 pmWaterLight [[user(locn22)]];\n    float3 pmWaterPos [[user(locn23)]];\n";
-        String prologue = "    float3 pmWaterDx = dfdx(in.pmWaterPos);\n    float3 pmWaterDy = dfdy(in.pmWaterPos);\n";
+        String prologue = (msl.contains("pmWaterDepthOut") ? "    float pmWaterDepthOut = 0.0;\n" : "")
+            + "    float3 pmWaterDx = dfdx(in.pmWaterPos);\n    float3 pmWaterDy = dfdy(in.pmWaterPos);\n";
         String epilogue = "    bool pmWater = pm_wm_mark(pmWaterMark, pmWaterInfo, " + coord + ", " + uv
             + ", in.pmWaterTint, in.pmWaterLight, in.pmWaterPos, pmWaterDx, pmWaterDy);\n"
             + (discard ? "    if (pmWater) discard_fragment();\n" : "    (void)pmWater;\n");

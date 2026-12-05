@@ -42,7 +42,12 @@ public final class DumpTerrainMsl {
         String flags = "MULTIDRAW_TERRAIN,USE_FOG";
         List<Variant> variants = List.of(
             new Variant("vsolid", def(flags), false), new Variant("vsolid-eo", def(flags), true),
-            new Variant("vcutout", def(flags + ",ALPHA_CUTOUT=0.5"), false), new Variant("vcutout-eo", def(flags + ",ALPHA_CUTOUT=0.5"), true));
+            new Variant("vcutout", def(flags + ",ALPHA_CUTOUT=0.5"), false), new Variant("vcutout-eo", def(flags + ",ALPHA_CUTOUT=0.5"), true),
+            // the translucent shapes that draw water: classic, and the three OIT stages (RenderPipelines.OIT_*_SNIPPET defines)
+            new Variant("vtrans", def(flags + ",ALPHA_CUTOUT=0.1"), false),
+            new Variant("voit-bounds", def(flags + ",ALPHA_CUTOUT=0.1,OIT,OIT_WAVELET_RANK=2,OIT_COEFF_COUNT=8,OIT_COEFF_ATTACHMENT_COUNT=2,OIT_ALPHA_ONLY,OIT_DEPTH_BOUNDS"), false),
+            new Variant("voit-trans", def(flags + ",ALPHA_CUTOUT=0.1,OIT,OIT_WAVELET_RANK=2,OIT_COEFF_COUNT=8,OIT_COEFF_ATTACHMENT_COUNT=2,OIT_ALPHA_ONLY,OIT_TRANSMITTANCE"), false),
+            new Variant("voit-acc", def(flags + ",ALPHA_CUTOUT=0.1,OIT,OIT_WAVELET_RANK=2,OIT_COEFF_COUNT=8,OIT_COEFF_ATTACHMENT_COUNT=2,OIT_ACCUMULATE"), false));
         for (Variant v : variants) {
             for (boolean fragment : new boolean[] {false, true}) {
                 String source = inline(Files.readString(shaders.resolve("core/terrain." + (fragment ? "fsh" : "vsh"))), shaders, include);
@@ -79,7 +84,11 @@ public final class DumpTerrainMsl {
             new Variant("solid-fog-eo", def(flags + ",USE_FOG"), true),
             new Variant("cutout-fog", def(flags + ",USE_FOG,ALPHA_CUTOUT=0.5"), false),
             new Variant("cutout-fog-eo", def(flags + ",USE_FOG,ALPHA_CUTOUT=0.5"), true),
-            new Variant("cutout01-fog", def(flags + ",USE_FOG,ALPHA_CUTOUT=0.1"), false));
+            new Variant("cutout01-fog", def(flags + ",USE_FOG,ALPHA_CUTOUT=0.1"), false),
+            new Variant("trans-fog", def(flags + ",USE_FOG"), false),
+            new Variant("oit-bounds", def(flags + ",USE_FOG,OIT,OIT_WAVELET_RANK=2,OIT_COEFF_COUNT=8,OIT_COEFF_ATTACHMENT_COUNT=2,OIT_ALPHA_ONLY,OIT_DEPTH_BOUNDS"), false),
+            new Variant("oit-trans", def(flags + ",USE_FOG,OIT,OIT_WAVELET_RANK=2,OIT_COEFF_COUNT=8,OIT_COEFF_ATTACHMENT_COUNT=2,OIT_ALPHA_ONLY,OIT_TRANSMITTANCE"), false),
+            new Variant("oit-acc", def(flags + ",USE_FOG,OIT,OIT_WAVELET_RANK=2,OIT_COEFF_COUNT=8,OIT_COEFF_ATTACHMENT_COUNT=2,OIT_ACCUMULATE"), false));
         for (Variant v : variants) {
             for (boolean fragment : new boolean[] {false, true}) {
                 String path = "blocks/block_layer_opaque." + (fragment ? "fsh" : "vsh");
@@ -111,8 +120,11 @@ public final class DumpTerrainMsl {
         StringBuilder sb = new StringBuilder();
         while (m.find()) {
             Path file = m.group(1).equals("sodium") ? sodium.resolve("include").resolve(m.group(2)) : mc.resolve(m.group(2));
-            // Includes behind #ifdef OIT only exist for the OIT variants; those are not dumped, so a missing file is skipped.
-            String body = Files.exists(file) ? inline(Files.readString(file), sodium, mc) : "";
+            // Every include must exist: a skipped one silently drops code (the OIT stages' depth output was missed that way).
+            if (!Files.exists(file)) {
+                throw new IllegalStateException("missing include " + m.group(0).trim() + " (MC_INCLUDE_DIR must hold every minecraft include, oit*.glsl too)");
+            }
+            String body = inline(Files.readString(file), sodium, mc);
             m.appendReplacement(sb, Matcher.quoteReplacement(body));
         }
         m.appendTail(sb);
@@ -128,7 +140,11 @@ public final class DumpTerrainMsl {
         Shaderc.shaderc_compile_options_set_preserve_bindings(options, false);
         Shaderc.shaderc_compile_options_set_generate_debug_info(options);
         Shaderc.shaderc_compile_options_set_optimization_level(options, 0);
+        // The device macros GlslCompiler adds on the Metal device (CanonicalTerrainPins.TABLE_MACROS): explicit depth invariance makes the OIT stages
+        // write gl_FragDepth.
         Shaderc.shaderc_compile_options_add_macro_definition(options, "RENDERPEARL_DEPTH_IS_ZERO_TO_ONE", "");
+        Shaderc.shaderc_compile_options_add_macro_definition(options, "RENDERPEARL_EXPLICIT_DEPTH_INVARIANCE", "");
+        Shaderc.shaderc_compile_options_add_macro_definition(options, "RENDERPEARL_INSTANCE_INDEX_INCLUDES_BASE_INSTANCE", "");
         for (var e : defines.entrySet()) {
             Shaderc.shaderc_compile_options_add_macro_definition(options, e.getKey(), e.getValue());
         }
@@ -186,7 +202,7 @@ public final class DumpTerrainMsl {
                     int glslangBinding = Spvc.spvc_compiler_get_decoration(compiler, r.id(), 33);
                     if (vanilla) {
                         System.out.println("  " + (fragment ? "fragment" : "vertex") + " resource " + name + " glslang binding " + glslangBinding);
-                    } else if (ORDER.indexOf(name) < 0) {
+                    } else if (ORDER.indexOf(name) < 0 && !name.startsWith("Oit") && !name.startsWith("Coeff") && !name.contains("Depth") && !name.equals("Projection")) {
                         throw new IllegalStateException("unexpected resource " + name);
                     }
                     // Counters like MetalPipeline.Bindings.of: buffers, textures (incl. texel buffers) and samplers count separately.
@@ -220,7 +236,7 @@ public final class DumpTerrainMsl {
             case "Projection" -> 1;
             case "TerrainUniform" -> 2;
             case "Fog" -> 3;
-            default -> throw new IllegalStateException("unexpected uniform buffer " + name);
+            default -> 4; // the OIT stages' extra buffers (binding indices do not matter for a compile check)
         };
     }
 
@@ -228,7 +244,7 @@ public final class DumpTerrainMsl {
         return switch (name) {
             case "Sampler0" -> 0;
             case "Sampler2" -> 1;
-            default -> throw new IllegalStateException("unexpected sampler " + name);
+            default -> 2; // the OIT stages' depth bounds and coefficient samplers
         };
     }
 

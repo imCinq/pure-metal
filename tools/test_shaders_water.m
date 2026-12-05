@@ -1,7 +1,8 @@
 // Offscreen regression for the Shaders phase 8 water, on the real entry points (the file includes puremetal.m), Metal 3 and Metal 4; run it with the debug layer.
 // Inputs: PM_WATER_DIR (tools/TestCloudModel.java and tools/TestWaterModel.java both write their scene blocks there: sky, grading and clouds per scene, and
 // water-<scene>.bin), PM_WATER_MSL (the SPIRV-Cross dumps of the vanilla and Sodium terrain shaders with the water patch applied by tools/TestWaterMarkPatch.java:
-// v/ and s/ with *-fragment-water.metal and *-fragment-water-discard.metal). The world is an analytic scene (a seabed sloping away from a shore, a pillar standing
+// v/ and s/ with *-fragment-water.metal and *-fragment-water-discard.metal; tools/DumpTerrainMsl.java writes them with the game's device macros, the
+// classic translucent shape and all three OIT stages included, so every variant the game builds is compiled here). The world is an analytic scene (a seabed sloping away from a shore, a pillar standing
 // in the water, an optional floating box and glass pane) drawn like the game: opaque, the light pass with the sky, the cloud shadow, the water prep, the clouds,
 // then the translucent water draw (the vanilla look, marking through the same helper the patch inserts), then P1.5 (pm_shaders_water). Checks:
 //   1. T: every patched vanilla and Sodium fragment compiles, marks the water sprite (depth key, tint, light, face) and never the glass sprite; the discard variant

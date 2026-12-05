@@ -447,7 +447,11 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   fragments at one pixel access it in draw order: the info word always belongs to the depth winner, and the classic P1.5 (same encoder as the marking draws)
   sees every mark without a barrier (measured: no cost). LOD water tops go through the same pipelines. OIT stage variants also discard the water (P1.5 draws it
   first in the composite pass) and run the depth test before the shader (the stages write no depth): the boat water mask lives only in the OIT stages' depth,
-  not in the main depth P1.5 tests against, so masked water must never mark. The discard decision is made once per frame when the water window opens, for all
+  not in the main depth P1.5 tests against, so masked water must never mark. The transmittance and accumulate stages have a depth output under the game's
+  explicit depth invariance (gl_FragDepth = gl_FragCoord.z), which Metal refuses with early tests: the variant turns it into a local (with depth writes off it
+  only fed the test the fragment's own depth); any other depth write refuses the variant, and the OIT water then never arms. tools/DumpTerrainMsl.java dumps
+  the vanilla and Sodium OIT stages with the device macros the game compiles with, and test_shaders_water compiles every patched stage with Metal (the first
+  build's offline dumps lacked the OIT includes and the macro, so this was only seen in game). The discard decision is made once per frame when the water window opens, for all
   three stages: the last OIT frame had no miss and shaded, every discarding variant requested so far is built, and this frame's P1.5 shading pipelines (both
   color and depth formats) and depth state exist; a frame whose P1.5 does not run disarms the next. Residual: a pipeline first seen after arming draws its
   water plain for one frame while the others discard.
