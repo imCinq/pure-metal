@@ -70,12 +70,12 @@ public final class TestShaderToggles {
     public static void main(final String[] args) throws Exception {
         Properties store = new Properties();
         Shaders.writer = update -> update.accept(store);
-        Shaders.metalFxActive = () -> false;
-        check("water blocked by MetalFX off (or the debug flag first)", Shaders.blocked(Shaders.Toggle.WATER, Shaders.Preset.HIGH)
-            == (forcedBy(Shaders.Toggle.WATER) ? Shaders.Blocked.DEBUG : Shaders.Blocked.METALFX));
-        Shaders.metalFxActive = () -> true;
-        check("water enabled when MetalFX is on (no flag)", forcedBy(Shaders.Toggle.WATER) || Shaders.blocked(Shaders.Toggle.WATER, Shaders.Preset.HIGH) == Shaders.Blocked.NONE);
-        Shaders.metalFxActive = () -> false;
+        Shaders.metalActive = () -> false;
+        check("water blocked by Metal renderer off (or the debug flag first)", Shaders.blocked(Shaders.Toggle.WATER, Shaders.Preset.HIGH)
+            == (forcedBy(Shaders.Toggle.WATER) ? Shaders.Blocked.DEBUG : Shaders.Blocked.METAL));
+        Shaders.metalActive = () -> true;
+        check("water enabled when Metal renderer is on (no flag)", forcedBy(Shaders.Toggle.WATER) || Shaders.blocked(Shaders.Toggle.WATER, Shaders.Preset.HIGH) == Shaders.Blocked.NONE);
+        Shaders.metalActive = () -> false;
         check("test starts without -Dpuremetal.shaders", System.getProperty("puremetal.shaders") == null);
 
         // 1. Each preset sets the toggles.
@@ -184,7 +184,7 @@ public final class TestShaderToggles {
             if (forcedBy(t)) {
                 check("forced flag disables " + t, b == Shaders.Blocked.DEBUG);
             } else if (t == Shaders.Toggle.WATER) {
-                check("water blocked METALFX while MetalFX is off", b == Shaders.Blocked.METALFX);
+                check("water blocked METAL while Metal renderer is off", b == Shaders.Blocked.METAL);
             } else {
                 check("unforced " + t + " is enabled", b == Shaders.Blocked.NONE);
             }

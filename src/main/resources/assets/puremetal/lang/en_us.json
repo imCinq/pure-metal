@@ -20,7 +20,7 @@
   "puremetal.options.shaders.glow.tooltip": "Bloom, distance haze and light shafts.",
   "puremetal.options.shaders.blocked.preset": "Set Shaders to Medium or High to change this.",
   "puremetal.options.shaders.blocked.debug": "Turned off by a debug setting.",
-  "puremetal.options.shaders.blocked.metalfx": "Needs MetalFX upscaling on.",
+  "puremetal.options.shaders.blocked.metal": "Needs the Metal renderer.",
   "puremetal.options.section.misc": "Miscellaneous",
   "puremetal.options.section.experimental": "Experimental",
   "puremetal.options.renderScale": "Render Scale",
