@@ -610,7 +610,7 @@ typedef struct PMDevice {
     // and below), the three quarter resolution shaft targets (mask and the radial blur ping-pong, R16Float) and 1x1 dummies bound in place of unused inputs.
     // shCloudFresh and shLightFresh: this frame's cloud history and light texture were written (set by their passes, consumed by the atmosphere pass).
     void *shAtLibrary, *shAtPipe[8], *shAtBloomD[6], *shAtBloomU[6], *shAtShaft[3], *shAtDummyF, *shAtDummyU;
-    int shAtLibFailed, shAtPipeFailed[8], shAtLevels, shAtFailWait, shAtDummyFailed, shAtDrawn, shCloudFresh, shLightFresh;
+    int shAtLibFailed, shAtPipeFailed[8], shAtLevels, shAtFailWait, shAtDummyFailed, shAtDrawn, shCloudFresh, shLightFresh, shAtSnapFresh;
     NSUInteger shAtBloomW, shAtBloomH, shAtShaftW, shAtShaftH, shAtFailW, shAtFailH;
     // Shaders phase 8 (pm_shaders_water*): the library and pipelines (ensure_water_pipeline), the sideband mark buffer (two words per pixel: the nearest water
     // depth bits and the info word, see WaterMarkPatch), the P1 snapshot (color RGBA16F and depth R32Float, taken after the sun pass and before the clouds),
@@ -11245,6 +11245,7 @@ PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthVie
         d->shWaterCloudSh = csh;
         d->shWaterClouds = 0; // set by pm_shaders_clouds, which runs after this in the same gap
         d->shWaterPrepared = 1;
+        d->shAtSnapFresh = 1; // phase 9: the opaque depth of this frame for the shaft mask and the haze's light match
         return 1;
     }
 }
@@ -11500,7 +11501,7 @@ float4 at_kg(float3 a, float3 b, float3 c, float3 d, float base) {
 }
 // Prefilter: full resolution world -> half resolution. Karis average of the five 2x2 groups (a lone bright pixel cannot dominate: no fireflies), plus the source
 // boost over the texel's own 2x2 footprint: emissive blocks (light data: block light 14..15, bright) and HDR values above 1 add color x weight (capped per pixel).
-// cfg.x: the light texture of this frame is valid.
+// cfg.y: the light texture of this frame is valid (otherwise a 1x1 dummy is bound).
 fragment float4 pm_at_bloom_pre_fs(AtV in [[stage_in]], texture2d<float> src [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
                                    constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]]) {
     float2 t = p.size.zw;
@@ -11517,7 +11518,7 @@ fragment float4 pm_at_bloom_pre_fs(AtV in [[stage_in]], texture2d<float> src [[t
         float3 c = at_sane(src.read(q).rgb);
         float l = at_luma(c);
         float e = 0.0;
-        if (cfg.x != 0u) {
+        if (cfg.y != 0u) {
             uint2 ld = light.read(q).xy;
             e = ld.y == 15u && ld.x <= 15u ? smoothstep(0.30, 0.75, l) : 0.0;
         }
@@ -11548,8 +11549,9 @@ fragment float4 pm_at_bloom_up_fs(AtV in [[stage_in]], texture2d<float> low [[te
 }
 
 // ---- shafts ----
-// Mask (quarter resolution): the fraction of sky pixels (depth exactly 0) in the texel's 4x4 footprint, times the cloud transmittance along the texel's ray
-// (cfg.y: the phase 7 history of this frame is bound, mapped through the unjittered cloud camera like the cloud composite).
+// Mask (quarter resolution): the fraction of sky pixels (depth exactly 0; the opaque P1 depth when the snapshot exists) in the texel's 4x4 footprint, times
+// the cloud transmittance along the texel's ray (cfg.z: the phase 7 history of this frame is bound, mapped through the unjittered cloud camera like the cloud
+// composite).
 fragment float4 pm_at_mask_fs(AtV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<float> hc [[texture(1)]],
                               constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]]) {
     int2 base = int2(floor(in.pos.xy)) * 4;
@@ -11557,7 +11559,7 @@ fragment float4 pm_at_mask_fs(AtV in [[stage_in]], texture2d<float, access::read
     float n = 0.0;
     for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) n += depth.read(uint2(min(base + int2(i, j), lim))).r > 0.0 ? 0.0 : 1.0;
     float v = n * (1.0 / 16.0);
-    if (v > 0.0 && cfg.y != 0u) {
+    if (v > 0.0 && cfg.z != 0u) {
         float3 dir = at_ray(in.a, in.b);
         float4 clip = p.cloudVP * float4(dir, 0.0);
         if (clip.w > 1e-6) v *= saturate(hc.sample(at_lin, clip.xy / clip.w * 0.5 + 0.5).a);
@@ -11683,6 +11685,8 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
             if (mode == 0u) {
                 // Outdoor air only: the pixel's own sky light (no haze in caves), the camera's for pixels without light data (entities, water).
                 float vis = p.cam.w;
+                // Known limit: with a glass pane or water in front, the light data is the opaque surface's behind it (a depth match against the opaque
+                // snapshot cost 0.03 to 0.07 ms at 2940x1846, deferred).
                 if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) vis = smoothstep(3.0, 13.0, float(ld.x)); }
                 a *= (1.0 - vf) * vis;
                 H += p.glow.rgb * at_lobe(dot(dir, p.sun.xyz), p.glow.w);
@@ -11863,8 +11867,8 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
         if (!d) return 0;
-        int cloudFresh = d->shCloudFresh, lightFresh = d->shLightFresh;
-        d->shCloudFresh = d->shLightFresh = 0;
+        int cloudFresh = d->shCloudFresh, lightFresh = d->shLightFresh, snapFresh = d->shAtSnapFresh;
+        d->shCloudFresh = d->shLightFresh = d->shAtSnapFresh = 0;
         d->shAtDrawn = 0;
         if (!colorView || !depthView || !params || bytes != (int)sizeof(PMAtmosParams)) return 0;
         const uint32_t *wv = (const uint32_t *)params;
@@ -11918,12 +11922,16 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
         bool cloudOk = shafts && cloudFresh && d->shCloudHistValid && d->shCloudHistC[d->shCloudCur];
         if (cloudOk) memcpy(p.cloudViewProj, d->shCloud.viewProj, sizeof(p.cloudViewProj));
         bool lightOk = lightFresh && d->shLight && d->shLightW == w && d->shLightH == h;
+        // The opaque depth of P1 (the phase 8 water snapshot, taken before any translucent draw on the classic and OIT paths): the shaft mask then sees the sky
+        // behind glass and water (the OIT composite writes the nearest translucent depth for any coverage).
+        bool snapOk = snapFresh && d->shWaterSnapD && d->shWaterW == w && d->shWaterH == h;
+        id<MTLTexture> opaque = snapOk ? PM_OBJ(id<MTLTexture>, d->shWaterSnapD) : depth;
         end_blit(d);
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
         id<MTLTexture> dummyF = PM_OBJ(id<MTLTexture>, d->shAtDummyF), dummyU = PM_OBJ(id<MTLTexture>, d->shAtDummyU);
         id<MTLTexture> lightT = lightOk ? PM_OBJ(id<MTLTexture>, d->shLight) : dummyU;
-        uint32_t cfg[4] = { (uint32_t)flags, lightOk ? 1u : 0u, cloudOk ? 1u : 0u, 0u };
+        uint32_t cfg[4] = { (uint32_t)flags, lightOk ? 1u : 0u, cloudOk ? 1u : 0u, snapOk ? 1u : 0u };
         id<MTLTexture> bloomOut = dummyF;
         if (bloom) {
             int L = d->shAtLevels;
@@ -11961,7 +11969,7 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
             id<MTLTexture> S[3] = { PM_OBJ(id<MTLTexture>, d->shAtShaft[0]), PM_OBJ(id<MTLTexture>, d->shAtShaft[1]), PM_OBJ(id<MTLTexture>, d->shAtShaft[2]) };
             id<MTLRenderCommandEncoder> e = atmos_open(d, cb, S[0], false, "Pure Metal shafts", PM_AT_MASK, &p);
             if (!e) return 0;
-            bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, opaque, 0);
             bind_texture(d, e, PM_STAGE_FRAGMENT, cloudOk ? PM_OBJ(id<MTLTexture>, d->shCloudHistC[d->shCloudCur]) : dummyF, 1);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, cfg, sizeof(cfg), 1);
             sun_close_pass(d, e);
@@ -12189,7 +12197,7 @@ PM_EXPORT int pm_shaders_resolve_graded(PMDevice *d, void *srcView, void *dstVie
     @autoreleasepool {
         if (!d || !srcView || !dstView) return 0;
         d->shGradeOn = 0;
-        d->shLightFresh = d->shCloudFresh = 0; // phase 9: the frame ends; marks the atmosphere pass did not consume never reach the next frame
+        d->shLightFresh = d->shCloudFresh = d->shAtSnapFresh = 0; // phase 9: the frame ends; marks the atmosphere pass did not consume never reach the next frame
         if (grade) {
             bool ok = true;
             for (int i = 0; i < 12; i++) ok = ok && isfinite(grade[i]) && grade[i] >= 0.0f && grade[i] <= 4.0f;

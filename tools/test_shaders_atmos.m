@@ -571,12 +571,12 @@ static void test_bloom(PMDevice *d, uint64_t *seq, Pipes *P) {
     meanOut /= (double)(n * 3);
     printf("  %s bloom energy: mean %.5f -> %.5f (%.3f %%)\n", d->m4 ? "Metal 4" : "Metal 3", meanIn, meanOut, 100.0 * (meanOut / meanIn - 1.0));
     CHECK(fabs(meanOut / meanIn - 1.0) < 0.005, "bloom energy");
-    // b. a lone bright pixel (HDR 24) on black (a grey floor would measure the RG11B10 rounding of the floor, not the halo) at 16 sub-positions of the 4x4 block of the first two levels: the halo energy (the output around the pixel,
-    // summed) stays within 8 % and its centroid follows the pixel.
-    double emin = 1e30, emax = 0, cxMin = 1e9, cxMax = -1e9;
-
-    for (int pos = 0; pos < 16; pos++) {
-        int px = 256 + (pos & 3), py = 192 + (pos >> 2);
+    // b. a lone bright pixel (HDR 24) on black (a grey floor would measure the RG11B10 rounding of the floor, not the halo) at 32 positions: the 16 sub-positions
+    // of the 4x4 block of the first two levels and 16 steps of 4 pixels across one texel of the coarsest level (64 pixels). The halo energy (the output around
+    // the pixel, summed) stays within 8 % and its centroid follows the pixel on both axes within half a pixel.
+    double emin = 1e30, emax = 0, cxMin = 1e9, cxMax = -1e9, cyMin = 1e9, cyMax = -1e9;
+    for (int pos = 0; pos < 32; pos++) {
+        int px = pos < 16 ? 256 + (pos & 3) : 224 + (pos - 16) * 4, py = pos < 16 ? 192 + (pos >> 2) : 160 + (pos - 16) * 4;
         for (size_t i = 0; i < n * 3; i++) in[i] = 0.0f;
         for (int j = 0; j < 3; j++) in[((size_t)py * BW + px) * 3 + j] = 24.0f;
         upload16(d, seq, T.color, BW, BH, in);
@@ -589,15 +589,46 @@ static void test_bloom(PMDevice *d, uint64_t *seq, Pipes *P) {
             double h = out[i * 3 + 1];
             e += h; cx += h * x; cy += h * y;
         }
-        CHECK(isfinite(e), "lone pixel halo finite");
+        CHECK(isfinite(e) && e > 0.0, "lone pixel halo finite and present");
         emin = fmin(emin, e); emax = fmax(emax, e);
-        // The coarse levels hold the energy on texels many pixels wide, so the halo's centroid does not follow one pixel moves (printed, not checked).
         cxMin = fmin(cxMin, cx / e - px); cxMax = fmax(cxMax, cx / e - px);
-        (void)cy;
+        cyMin = fmin(cyMin, cy / e - py); cyMax = fmax(cyMax, cy / e - py);
     }
-    printf("  %s bloom lone HDR pixel: halo energy %.4f..%.4f over 16 sub-positions (spread %.2f %%), centroid offset x %.2f..%.2f px\n", d->m4 ? "Metal 4" : "Metal 3",
-           emin, emax, 100.0 * (emax / emin - 1.0), cxMin, cxMax);
+    printf("  %s bloom lone HDR pixel: halo energy %.4f..%.4f over 32 positions (spread %.2f %%), centroid offset x %.2f..%.2f, y %.2f..%.2f px\n",
+           d->m4 ? "Metal 4" : "Metal 3", emin, emax, 100.0 * (emax / emin - 1.0), cxMin, cxMax, cyMin, cyMax);
     CHECK(emax / emin < 1.08, "a lone bright pixel flickers: halo energy %.4f..%.4f", emin, emax);
+    CHECK(fmax(fabs(cxMin), fabs(cxMax)) < 0.5 && fmax(fabs(cyMin), fabs(cyMax)) < 0.5, "the halo centroid drifts from the pixel: x %.2f..%.2f, y %.2f..%.2f",
+          cxMin, cxMax, cyMin, cyMax);
+    // d. the boosted sources (an intended gain, not conserved): a flat HDR 3 image (x2 boost of values above 2) and a flat emissive image (block light 15,
+    // x7 boost) raise the mean by 1 + s (gain - 1) with the prefilter gain 3 and 8: 1.12 and 1.42 at s 0.06.
+    {
+        float s0 = at.bloom[0];
+        double want[2] = { 1.0 + s0 * 2.0, 1.0 + s0 * 7.0 };
+        float lvl[2] = { 3.0f, 0.8f };
+        void *lt = pm_retain(make_tex(d, MTLPixelFormatRG8Uint, BW, BH)); // pm_retain: in the Metal 4 residency set like the game's light texture
+        uint8_t *lw = malloc(n * 2);
+        for (size_t i = 0; i < n; i++) { lw[i * 2] = 0; lw[i * 2 + 1] = 15; }
+        void *lb = pm_buffer_create(d, n * 2);
+        memcpy(pm_buffer_contents(lb), lw, n * 2);
+        pm_copy_buffer_to_texture(d, lb, 0, BW * 2, BH, lt, 0, 0, 0, 0, BW, BH);
+        submit_and_wait(d, seq);
+        void *oldL = d->shLight; NSUInteger oldW = d->shLightW, oldH = d->shLightH;
+        for (int k = 0; k < 2; k++) {
+            for (size_t i = 0; i < n * 3; i++) in[i] = lvl[k];
+            upload16(d, seq, T.color, BW, BH, in);
+            if (k == 1) { d->shLight = lt; d->shLightW = BW; d->shLightH = BH; d->shLightFresh = 1; }
+            CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "bloom ran");
+            readback16(d, seq, T.color, BW, BH, out);
+            d->shLight = oldL; d->shLightW = oldW; d->shLightH = oldH; d->shLightFresh = 0;
+            double m = 0, mn = 1e9, mx = -1e9;
+            for (size_t i = 0; i < n * 3; i++) { m += out[i]; mn = fmin(mn, out[i]); mx = fmax(mx, out[i]); }
+            if (getenv("PM_ATMOS_WHERE")) printf("    boost %d: out %.4f..%.4f, corner %.4f center %.4f\n", k, mn, mx, out[0], out[(n / 2 + BW / 2) * 3]);
+            double g = m / (double)(n * 3) / lvl[k];
+            printf("  %s bloom boost: %s gain %.4f (intended %.4f)\n", d->m4 ? "Metal 4" : "Metal 3", k ? "emissive" : "HDR", g, want[k]);
+            CHECK(fabs(g - want[k]) < 0.01, "boosted bloom gain %.4f, intended %.4f", g, want[k]);
+        }
+        pm_release(lb); pm_release(lt); free(lw);
+    }
     // c. NaN and infinity in the input do not spread.
     for (size_t i = 0; i < n * 3; i++) in[i] = 0.3f;
     for (int j = 0; j < 3; j++) { in[(100 * BW + 100) * 3 + j] = NAN; in[(200 * BW + 300) * 3 + j] = INFINITY; }
@@ -633,23 +664,70 @@ static void test_shafts(PMDevice *d, uint64_t *seq, Pipes *P) {
     r = pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at));
     submit_and_wait(d, seq);
     CHECK((r & 2) == 0, "shafts with zero strength");
-    // Visible in the clear golden hour, and stable under sub-pixel camera moves: the shaft view (debug 2) at 4 jitters. The max bound allows the true half
-    // pixel shift of the blurred shafts next to depth edges; the mean bound catches crawling.
+    // Visible in the clear golden hour, and stable under sub-pixel camera moves: the shaft view (debug 2) at 3 half pixel jitters. Each moved frame is compared
+    // with the still frame shifted by the same half pixel (bilinear), so only the residual the move adds is measured, per pixel and as the mean of each 8x8
+    // block (local: a crawl next to depth edges cannot hide in a frame average). The worst block (about 0.05) sits at the sun, where the radial blur's taps
+    // converge and the quarter resolution mask is not blurred.
     float *v0 = malloc(n * 12), *v1 = malloc(n * 12);
     frame(d, seq, P, &T, GOLDEN, VW, VH, 0, 0, 3, 2, 0.0f, true, v0);
     double mean = 0; for (size_t i = 0; i < n; i++) mean += v0[i * 3];
     mean /= (double)n;
-    float worst = 0.0f; double meanD = 0.0;
+    float worst = 0.0f; double blockWorst = 0.0, meanD = 0.0;
     const float J[3][2] = { { 0.5f, 0.0f }, { 0.0f, 0.5f }, { -0.5f, 0.5f } };
+    enum { B = 8 };
     for (int j = 0; j < 3; j++) {
         frame(d, seq, P, &T, GOLDEN, VW, VH, J[j][0] * 2.0f / VW, J[j][1] * 2.0f / VH, 3, 2, 0.0f, true, v1);
-        for (size_t i = 0; i < n; i++) { float dd = fabsf(v1[i * 3] - v0[i * 3]); worst = fmaxf(worst, dd); meanD += dd; }
+        for (int by = 1; by < VH / B - 1; by++) for (int bx = 1; bx < VW / B - 1; bx++) {
+            double bs = 0.0;
+            for (int y = by * B; y < by * B + B; y++) for (int x = bx * B; x < bx * B + B; x++) {
+                // The content moved by +J pixels: the still frame at (x - Jx, y - Jy).
+                float sx = (float)x - J[j][0], sy = (float)y - J[j][1];
+                int x0 = (int)floorf(sx), y0 = (int)floorf(sy);
+                float fx = sx - (float)x0, fy = sy - (float)y0;
+                float r0 = v0[((size_t)y0 * VW + x0) * 3] * (1 - fx) + v0[((size_t)y0 * VW + x0 + 1) * 3] * fx;
+                float r1 = v0[((size_t)(y0 + 1) * VW + x0) * 3] * (1 - fx) + v0[((size_t)(y0 + 1) * VW + x0 + 1) * 3] * fx;
+                float dd = fabsf(v1[((size_t)y * VW + x) * 3] - (r0 * (1 - fy) + r1 * fy));
+                worst = fmaxf(worst, dd); bs += dd; meanD += dd;
+            }
+            if (bs / (B * B) > blockWorst && getenv("PM_ATMOS_WHERE")) printf("    block %d,%d jitter %d: %.4f (still %.3f)\n", bx * B, by * B, j, bs / (B * B), v0[((size_t)by * B * VW + bx * B) * 3]);
+            blockWorst = fmax(blockWorst, bs / (B * B));
+        }
     }
-    meanD /= 3.0 * (double)n;
-    printf("  %s shafts: zero under full cloud (bit identical) and at zero strength; visibility mean %.3f; half pixel camera moves change it by %.4f max, %.5f mean\n",
-           d->m4 ? "Metal 4" : "Metal 3", mean, worst, meanD);
+    meanD /= 3.0 * (double)(VW / B - 2) * (VH / B - 2) * B * B;
+    printf("  %s shafts: zero under full cloud (bit identical) and at zero strength; visibility mean %.3f; half pixel camera moves, aligned: residual %.4f max, "
+           "worst 8x8 block %.4f, mean %.5f\n", d->m4 ? "Metal 4" : "Metal 3", mean, worst, blockWorst, meanD);
     CHECK(mean > 0.05, "the shaft visibility is empty");
-    CHECK(worst < 0.08 && meanD < 0.002, "shafts crawl under sub-pixel moves (%.4f max, %.5f mean)", worst, meanD);
+    CHECK(worst < 0.08 && blockWorst < 0.06 && meanD < 0.0015, "shafts crawl under sub-pixel moves (%.4f max, block %.4f, mean %.5f)", worst, blockWorst, meanD);
+    // The opaque depth snapshot (phase 8 water prep): identical to the main depth, nothing changes; with geometry removed from it in a band (as a glass pane
+    // or water in the main depth only), the mask sees the sky there and the shafts get stronger in the band.
+    {
+        void *db = pm_buffer_create(d, n * 4);
+        render_world(d, seq, P, GOLDEN, VW, VH, 0, 0, T.color, T.depth, T.hist, &at, 0.0f);
+        pm_copy_texture_to_buffer(d, T.depth, 0, 0, 0, 0, VW, VH, db, 0, VW * 4);
+        submit_and_wait(d, seq);
+        void *snap = pm_retain(make_tex(d, MTLPixelFormatR32Float, VW, VH));
+        float *dz = pm_buffer_contents(db);
+        float *band = malloc(n * 12);
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == 1) for (int y = VH / 4; y < VH / 2; y++) for (int x = 0; x < VW; x++) dz[(size_t)y * VW + x] = 0.0f;
+            pm_copy_buffer_to_texture(d, db, 0, VW * 4, VH, snap, 0, 0, 0, 0, VW, VH);
+            submit_and_wait(d, seq);
+            render_world(d, seq, P, GOLDEN, VW, VH, 0, 0, T.color, T.depth, T.hist, &at, 0.0f);
+            at.mode[1] = 3; at.mode[2] = 2;
+            void *oldS = d->shWaterSnapD; NSUInteger oldW = d->shWaterW, oldH = d->shWaterH;
+            d->shWaterSnapD = snap; d->shWaterW = VW; d->shWaterH = VH; d->shAtSnapFresh = 1;
+            CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) & 2, "shafts with the snapshot");
+            readback16(d, seq, T.color, VW, VH, band);
+            d->shWaterSnapD = oldS; d->shWaterW = oldW; d->shWaterH = oldH;
+            if (pass == 0) CHECK(memcmp(band, v0, n * 12) == 0, "an opaque snapshot equal to the depth changed the shafts");
+        }
+        double inB = 0, inA = 0;
+        for (int y = VH / 4; y < VH / 2; y++) for (int x = 0; x < VW; x++) { inB += v0[((size_t)y * VW + x) * 3]; inA += band[((size_t)y * VW + x) * 3]; }
+        printf("  %s shafts with the opaque snapshot: identical when it equals the depth; band without opaque geometry %.3f -> %.3f\n", d->m4 ? "Metal 4" : "Metal 3",
+               inB / (VW * VH / 4), inA / (VW * VH / 4));
+        CHECK(inA > inB * 1.2, "the snapshot's sky did not reach the shaft mask");
+        free(band); pm_release(db); pm_release(snap);
+    }
     free(a); free(b); free(v0); free(v1);
     free_targets(d, &T);
 }
@@ -704,6 +782,8 @@ static void bench(PMDevice *d, uint64_t *seq, Pipes *P) {
     if (!pm_pass_timing_enable(d)) { printf("  %s GPU pass counters unavailable\n", d->m4 ? "Metal 4" : "Metal 3"); return; }
     Targets T = make_targets(d, BW, BH);
     char *buf = calloc(1, 1 << 16);
+    // PM_ATMOS_SNAP=1: with the opaque depth snapshot of the water path bound (the shaft mask reads it).
+    void *snap = getenv("PM_ATMOS_SNAP") ? pm_retain(make_tex(d, MTLPixelFormatR32Float, BW, BH)) : NULL;
     // Configurations: 0 haze only (the composite alone), 1 haze + shafts, 2 haze + shafts + bloom (Medium and High run the same passes).
     const int flags[3] = { 1, 3, 7 };
     const char *names[3] = { "haze", "haze + shafts", "haze + shafts + bloom" };
@@ -711,6 +791,7 @@ static void bench(PMDevice *d, uint64_t *seq, Pipes *P) {
         double comp[3][N], sh[N], bl[N];
         int nc[3] = { 0, 0, 0 }, ns = 0, nb = 0;
         PMAtmosParams at;
+        bool snapDone = false;
         for (int i = -3; i < N; i++) {
             for (int c0 = 0; c0 < 3; c0++) {
                 int c = (i & 1) ? 2 - c0 : c0;
@@ -720,7 +801,19 @@ static void bench(PMDevice *d, uint64_t *seq, Pipes *P) {
                 double b0, s0, h0;
                 take_totals(d, buf, &b0, &s0, &h0);
                 at.mode[1] = (float)flags[c];
+                if (snap) {
+                    if (!snapDone) {
+                        void *db = pm_buffer_create(d, (size_t)BW * BH * 4);
+                        pm_copy_texture_to_buffer(d, T.depth, 0, 0, 0, 0, BW, BH, db, 0, BW * 4);
+                        pm_copy_buffer_to_texture(d, db, 0, BW * 4, BH, snap, 0, 0, 0, 0, BW, BH);
+                        submit_and_wait(d, seq);
+                        pm_release(db);
+                        snapDone = true;
+                    }
+                    d->shWaterSnapD = snap; d->shWaterW = BW; d->shWaterH = BH; d->shAtSnapFresh = 1;
+                }
                 int r = pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at));
+                if (snap) { d->shWaterSnapD = NULL; d->shWaterW = d->shWaterH = 0; }
                 CHECK(r != 0, "bench atmosphere ran");
                 submit_and_wait(d, seq);
                 double b, s, h;
@@ -740,6 +833,7 @@ static void bench(PMDevice *d, uint64_t *seq, Pipes *P) {
                names[1], comp[1][nc[1] / 2], names[2], comp[2][nc[2] / 2], bl[nb / 2], bl[nb / 10], bl[nb * 9 / 10], ns ? sh[ns / 2] : 0.0, total);
     }
     free(buf);
+    if (snap) pm_release(snap);
     free_targets(d, &T);
 }
 

@@ -598,7 +598,8 @@ public final class ShaderPasses {
 
     // ---- Phase 9: haze, light shafts, bloom and the dimension looks (P2a, before the hand) ------------------------------------------------------------
 
-    private static final AtmosModel ATMOS = new AtmosModel();
+    /** Created on the first Medium or High frame that wants an effect (a cold Off session never allocates it). */
+    private static @Nullable AtmosModel atmos;
     /** The atmosphere pass runs this frame (captureFrame): Medium or High, a mode and at least one effect. */
     private static boolean atmosWanted;
     private static boolean atmosAllocated;
@@ -607,6 +608,8 @@ public final class ShaderPasses {
     private static boolean warnedAtmos;
     /** Sky light at the camera, smoothed over frames (0..1): the haze weight of pixels without light data. */
     private static double cameraSky = 1.0;
+    /** The level the smoothed camera sky light belongs to; null after a pause of the capture (re-seeded, not smoothed, on the next frame). */
+    private static @Nullable ClientLevel cameraSkyLevel;
 
     /**
      * Decides this frame's atmosphere: the dimension look (overworld, Nether, End, underwater), which effects run and their inputs. Lava, powder snow, blindness and
@@ -619,12 +622,18 @@ public final class ShaderPasses {
         boolean bloom = Shaders.bloom();
         if (!haze && !shafts && !bloom) {
             releaseAtmos();
+            cameraSkyLevel = null;
             return;
         }
         if (blindOrDark()) {
+            cameraSkyLevel = null;
             return;
         }
-        AtmosModel m = ATMOS;
+        AtmosModel m = atmos;
+        if (m == null) {
+            m = new AtmosModel();
+            atmos = m;
+        }
         FogType fogType = camera.fogType;
         boolean vanillaFog = fogType == FogType.LAVA || fogType == FogType.POWDER_SNOW;
         if (fogType == FogType.WATER) {
@@ -667,7 +676,10 @@ public final class ShaderPasses {
         }
         m.camY = camera.pos.y;
         int skyLight = level.getBrightness(net.minecraft.world.level.LightLayer.SKY, net.minecraft.core.BlockPos.containing(camera.pos.x, camera.pos.y, camera.pos.z));
-        cameraSky += (Math.max(0, Math.min(15, skyLight)) / 15.0 - cameraSky) * 0.08;
+        double skyNow = Math.max(0, Math.min(15, skyLight)) / 15.0;
+        // Smoothed within one level; a new level (a dimension change) or a resumed capture starts from the current value.
+        cameraSky = cameraSkyLevel == level ? cameraSky + (skyNow - cameraSky) * 0.08 : skyNow;
+        cameraSkyLevel = level;
         m.cameraSky = cameraSky;
         m.compute();
         atmosWanted = flags != 0;
@@ -693,7 +705,10 @@ public final class ShaderPasses {
         if (color == null || depth == null) {
             return;
         }
-        AtmosModel m = ATMOS;
+        AtmosModel m = atmos;
+        if (m == null) {
+            return;
+        }
         if (!effectiveViewProjection(m.viewProjection) || !EffectiveCamera.inverse(m.viewProjection, m.inverseViewProjection)) {
             return;
         }
@@ -709,8 +724,9 @@ public final class ShaderPasses {
         if (!m.fill(block)) {
             return;
         }
+        // Set before the call: a native failure after the targets were made (a pipeline, an encoder) still leaves them to free.
+        atmosAllocated = true;
         int done = MetalShaders.atmosphere(color, depth, block, AtmosModel.PARAM_BYTES);
-        atmosAllocated |= done != 0;
         if (done != 0 && !loggedAtmos) {
             loggedAtmos = true;
             LOGGER.info("Pure Metal: shaders atmosphere active ({}x{}, haze {}, shafts {}, bloom {})", m.width, m.height, (done & 1) != 0, (done & 2) != 0,
@@ -1062,13 +1078,14 @@ public final class ShaderPasses {
 
     /** Frees the light texture on the native side (the HDR world target went away: Shaders off, no level). */
     public static void releaseLight() {
+        releaseAtmos(); // independent of the light texture: the atmosphere can run without P1 (its targets are not tied to it)
+        cameraSkyLevel = null;
         if (!lightAllocated) {
             return; // Off: nothing was ever allocated, no native call per frame
         }
         lightAllocated = false;
         sunAllocated = false;
         cloudsAllocated = false;
-        atmosAllocated = false;
         CLOUDS.invalidate();
         releaseWater();
         MetalShaders.releaseLight();

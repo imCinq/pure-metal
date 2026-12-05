@@ -517,15 +517,22 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
 - Haze: exponential height fog integrated along the view ray (density 1/600 per block at y 64, scale height 60; rain x (1 + 3 rain + 1.5 thunder)),
   toward vanilla's fog color (the phase 6 sky at the horizon is that color) plus a forward glow of the sun (0.45 x HG 0.72, weaker in rain). It is tapered by
   vanilla's own fog, (1 - vanilla fog), so the render distance edge and the sky are exactly vanilla's (test: pixels at 98 %+ vanilla fog change by 0); DH far
-  terrain gets it through the same depth. Clear mornings add ground mist (0.018 per block at y 62, scale height 9, sun -8..22 degrees in the east). Pixels
-  with low sky light (caves, under roofs) fade it out by smoothstep(3, 13, sky light); pixels without light data use the camera's smoothed sky light.
+  terrain gets it only where DH leaves a depth (see the shafts limits). Clear mornings add ground mist (0.018 per block at y 62, scale height 9, sun -8..22 degrees in the east). Pixels
+  with low sky light (caves, under roofs) fade it out by smoothstep(3, 13, sky light); pixels without light data use the camera's smoothed sky light (re-seeded on a level change). Limit: behind glass or water the haze uses the light data
+  of the opaque surface behind it (a depth match against the opaque snapshot cost 0.03 to 0.07 ms, deferred).
 - Shafts: quarter resolution mask (sky share of each 4x4 footprint x the phase 7 cloud transmittance), three radial blur passes of 8 taps toward the tilted
   sun's screen position (computed natively from the view-projection with w 0), added as sun color x strength x phase x (1 - exp(-distance / 40)). Strength
   0.55 at a low sun, 0.22 at noon, 0 below 0.5 degrees and from rain 0.85, faded out when the sun is off screen by more than 0.1..0.6 of the screen.
-  Overworld only (none underwater).
+  Overworld only (none underwater). The mask uses the opaque depth of P1 (the phase 8 water snapshot) when it exists this frame:
+  the OIT composite writes the nearest translucent depth for any coverage (vanilla oit_composite.fsh) and classic translucents write depth too, so the main
+  depth would make a glass pane against the sky block shafts like a wall. Limits: no OIT transmittance is available natively, so stained glass and water in
+  front pass the shafts fully; without the snapshot (the water gate: not MetalFX Temporal, Shaders water off) the main depth is used as before. Distant
+  Horizons: if DH terrain leaves the MC depth at 0 (not verified; phase 6 needs depth > 0 there), it counts as sky in the mask and gets no haze. DH coverage
+  is not available without DH internals (like the DH water of phase 8), so this is a limit, not handled.
 - Bloom: 6 levels; half resolution prefilter = 13 taps with the Karis weight per 2x2 group (no fireflies) plus a capped boost of emissive blocks (block light
-  14..15, x7) and HDR values above 1 (x2); 13-tap downsamples, tent upsamples mixed at 0.62; composite mix(color, bloom, 0.06), energy conserving (test:
-  mean within 0.3 %, a lone HDR pixel's halo energy within 0.3 % over 16 sub-positions, NaN and infinity do not spread).
+  14..15, x7) and HDR values above 1 (x2); 13-tap downsamples, tent upsamples mixed at 0.62; composite mix(color, bloom, 0.06). Only the unboosted filter
+  conserves energy (test: mean within 0.3 %, a lone HDR pixel's halo energy within 0.3 % over 32 positions with its centroid within 0.2 px, NaN and
+  infinity do not spread); the boosts add light on purpose (test: a flat HDR 3 image gains x1.12, a flat emissive image x1.42).
 - Nether: denser uniform haze (1/90) toward the biome fog color tinted warm (1.25, 1, 0.8), lava glow rising toward y 31, tapered by vanilla fog. End: a
   dark violet sky with a nebula and stars (3D star grid, energy normalized per pixel so stars do not flicker) on sky pixels, violet haze (1/260). Both keep
   AO: the sun pass runs AO only there (no sun, no ambient, relight flag only), which also replaces the "no AO in the Nether and End" limit of phase 5.
@@ -536,7 +543,8 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   "Pure Metal shafts", "Pure Metal bloom".
 - Cost offline at 2940x1846 (Metal 3 and 4, median): composite 0.50..0.65 ms, bloom chain 0.82..1.00 ms, shafts 0.18 ms; about 1.4..1.6 ms total, over the
   0.6 / 1.0 ms targets (left for the final speed round; a 4 tap prefilter saved only about 0.1 ms and halved small highlights, rejected).
-- Tests: tools/test_shaders_atmos.m (looks, haze edge and banding, bloom, shafts, state switching, cost), tools/TestAtmosModel.java. Not verified without the
+- Tests: tools/test_shaders_atmos.m (looks, haze edge and banding, bloom energy and boost gains, shafts with aligned sub-pixel residuals per 8x8 block and
+  the opaque snapshot, state switching, cost; PM_ATMOS_SNAP=1 benches with the snapshot), tools/TestAtmosModel.java. Not verified without the
   game: real fog colors and DH depth, the AO only pass in the Nether and End, the look against real textures, bloom and haze on the phase 8 notes (sunset
   cloud banding, dark backlit foreground).
 
