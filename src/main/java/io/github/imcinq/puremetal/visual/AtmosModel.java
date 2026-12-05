@@ -45,10 +45,17 @@ public final class AtmosModel {
     public static final double GLOW_STRENGTH = 0.45;
     public static final double GLOW_G = 0.72;
     /** Nether: uniform density, warm tint of the biome fog, lava glow below about y 31 + 24. */
-    public static final double NETHER_DENSITY = 1.0 / 90.0;
-    private static final double[] NETHER_TINT = {1.25, 1.0, 0.80};
+    public static final double NETHER_DENSITY = 1.0 / 100.0;
+    /** Phase 10: the warm tint of the biome fog color, lifted (the biome's own fog is a dark red: the haze is the same hue, brighter, so the distance glows). */
+    private static final double[] NETHER_TINT = {1.25 * 1.35, 1.0 * 1.35, 0.80 * 1.35};
     private static final double[] LAVA_GLOW = {1.0, 0.34, 0.06};
-    public static final double LAVA_GLOW_STRENGTH = 0.22;
+    public static final double LAVA_GLOW_STRENGTH = 0.50;
+    /** Phase 10: a denser layer over the lava sea (density per block at {@link #NETHER_MIST_BASE}, scale height): depth layering, ridges separate by their haze. */
+    public static final double NETHER_MIST_DENSITY = 1.0 / 45.0;
+    public static final double NETHER_MIST_BASE = 34.0;
+    public static final double NETHER_MIST_HEIGHT = 22.0;
+    /** Phase 10: the lava's glow on the fog toward the horizon (added color x this x exp(-8 max(view elevation sine + 0.2, 0))), on the sky and on fogged pixels. */
+    public static final double NETHER_HORIZON_GLOW = 0.08;
     /** End: a light violet haze toward the horizon color of the End sky (see PM_ATMOS_FN). */
     public static final double END_DENSITY = 1.0 / 260.0;
     /** Underwater: extinction per block = UNDERWATER_SIGMA x -ln(fog color) + UNDERWATER_BASE (reds die first). */
@@ -57,14 +64,14 @@ public final class AtmosModel {
     /** Underwater: the in-scatter is the fog color x (1 + this): the far water reads lighter than vanilla's navy, same tint. */
     public static final double UNDERWATER_SCATTER = 0.8;
     /** Shafts: strength at a low sun and at noon, the reach toward the sun (fraction of the way) and the decay along it. */
-    public static final double SHAFT_LOW = 0.55;
-    public static final double SHAFT_NOON = 0.22;
+    public static final double SHAFT_LOW = 0.85;
+    public static final double SHAFT_NOON = 0.32;
     public static final double SHAFT_REACH = 0.92;
     public static final double SHAFT_DECAY = 1.6;
     /** Bloom: mix strength, emissive source boost, HDR source boost, upsample radius weight. */
-    public static final double BLOOM_STRENGTH = 0.06;
-    public static final double BLOOM_EMISSIVE = 7.0;
-    public static final double BLOOM_HDR = 2.0;
+    public static final double BLOOM_STRENGTH = 0.085;
+    public static final double BLOOM_EMISSIVE = 10.0;
+    public static final double BLOOM_HDR = 4.0;
     public static final double BLOOM_RADIUS = 0.62;
 
     // ---- inputs, set by the caller each frame ----
@@ -159,6 +166,8 @@ public final class AtmosModel {
         double glowG = GLOW_G;
         double[] dim = new double[4];
         double[] dim2 = new double[4];
+        double mistDensity = 0.0;
+        double mistInvHeight = 1.0 / MIST_HEIGHT;
         switch (mode) {
             case MODE_NETHER -> {
                 density = NETHER_DENSITY;
@@ -168,6 +177,10 @@ public final class AtmosModel {
                     dim[i] = LAVA_GLOW[i];
                 }
                 dim[3] = LAVA_GLOW_STRENGTH;
+                mistDensity = NETHER_MIST_DENSITY;
+                mistInvHeight = 1.0 / NETHER_MIST_HEIGHT;
+                dim2[0] = NETHER_MIST_BASE;
+                dim2[1] = NETHER_HORIZON_GLOW;
             }
             case MODE_END -> {
                 density = END_DENSITY;
@@ -196,7 +209,7 @@ public final class AtmosModel {
             }
         }
         double mist = mist();
-        o = vec4(out, o, density, invHeight, MIST_DENSITY * mist, 1.0 / MIST_HEIGHT);
+        o = vec4(out, o, density, invHeight, mode == MODE_NETHER ? mistDensity : MIST_DENSITY * mist, mistInvHeight);
         o = vec4(out, o, hazeColor[0], hazeColor[1], hazeColor[2], clamp(fogColor[3], 0.0, 1.0));
         o = vec4(out, o, glow[0], glow[1], glow[2], glowG);
         o = vec4(out, o, sunDir[0], sunDir[1], sunDir[2], shaftStrength());

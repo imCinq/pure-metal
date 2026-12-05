@@ -9928,6 +9928,14 @@ float cl_limit(constant CloudP &c, constant PMSky &k, texture2d<float, access::r
     }
     return limit;
 }
+// Density for the light march: the support edge (e = 0) is a symmetric ramp (0.5 at the edge), so the mean density of a stretch crossing an edge is kept
+// while a single sample varies smoothly with position. No detail noise.
+float cl_light_density(constant CloudP &c, texture3d<float> shape, float2 n, float h, float hn, float cv, float ramp) {
+    float prof = cv * cl_profile(hn);
+    if (prof <= 0.0) return 0.0;
+    float e = shape.sample(cl_rep, float3(n * c.scales.x, h * c.scales.y)).x - (1.0 - prof);
+    return saturate(0.5 + e * ramp) * (0.75 + 0.25 * hn);
+}
 // Transmittance toward the light from a sample: quadratic spacing over haze.z blocks, nl steps, the sample's own weather value.
 float cl_light_tau(constant CloudP &c, texture3d<float> shape, float3 p, float2 n, float cv, float jit, uint nl) {
     float3 L = c.light.xyz;
@@ -9943,7 +9951,10 @@ float cl_light_tau(constant CloudP &c, texture3d<float> shape, float3 p, float2 
         float h = cl_alt(c, q);
         float hn = (h - c.slab.x) / c.slab.y;
         if (hn <= 0.0 || hn >= 1.0) continue;
-        tau += cl_density(c, shape, shape, n + L.xz * tm, h, hn, cv, 0.0, 24.0) * dl;
+        // The sample stands for its whole step: the density edge is as wide as the step is long (ramp 24 over 8 blocks and less, 200 / dl beyond, centered
+        // on the support's edge), so a puff edge slides through a long step as a gradual change of its share instead of a jump. Hard edges made hard
+        // contours and dark blotches at a low sun, where the light path runs along the slab and 4 steps of up to 150 blocks cross many puff edges.
+        tau += cl_light_density(c, shape, n + L.xz * tm, h, hn, cv, clamp(200.0 / dl, 1.5, 24.0)) * dl;
     }
     return tau * c.cov.z;
 }
@@ -10650,10 +10661,10 @@ WaWave wa_waves(constant WaterP &w, texture2d<float> tile, float2 x, float2 gx, 
 // lost variance), half the sampling cost.
 float2 wa_swells(constant WaterP &w, texture2d<float> tile, float2 x, float2 gx, float2 gy, float fp, float amp) {
     float2 slope = float2(0.0);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 2; i < 4; i++) {
         float2 r = WA_K[i] * (1.0 / 1024.0);
         float kl = length(WA_K[i]);
-        float2 off = i == 0 ? w.offs[0].xy : w.offs[0].zw;
+        float2 off = (i & 1) == 0 ? w.offs[i >> 1].xy : w.offs[i >> 1].zw;
         float2 u = float2(r.x * x.x - r.y * x.y, r.y * x.x + r.x * x.y) + off;
         float2 ux = float2(r.x * gx.x - r.y * gx.y, r.y * gx.x + r.x * gx.y);
         float2 uy = float2(r.x * gy.x - r.y * gy.y, r.y * gy.x + r.x * gy.y);
@@ -10804,7 +10815,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             float glen = max(length(gx), length(gy));
             gx = glen > 64.0 * fpu ? gx * (64.0 * fpu / glen) : gx;
             gy = glen > 64.0 * fpu ? gy * (64.0 * fpu / glen) : gy;
-            float ampU = 0.5 * (flow ? w.wave.y : w.wave.x) * (1.0 + w.wave.w * w.moonCol.w);
+            float ampU = 1.4 * (flow ? w.wave.y : w.wave.x) * (1.0 + w.wave.w * w.moonCol.w);
             float2 sl = wa_swells(w, tile, P.xz + w.cam.xz, gx, gy, fpu, ampU);
             float3 Nd = normalize(float3(sl.x, -1.0, sl.y)); // the top's normal (-sx, 1, -sy), turned down
             float ci = -dot(Nd, V);
@@ -10822,6 +10833,11 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                 F = mix(1.0, 0.02 + 0.98 * pow(1.0 - ct, 5.0), smoothstep(0.0, 0.25, kk));
                 float skyVis = smoothstep(0.30, 1.0, sky);
                 win = max(hemi.sample(wa_lin, wa_hemi_uv(Tr)).rgb, 0.0) * (skyVis * skyVis);
+                // The sun's image through the facets: a narrow lobe (about 1 degree) of the refracted direction, so the ripples break the sun into a wobbling,
+                // glittering patch (the hemisphere's corona alone is too smooth to show them).
+                win += w.sunCol.rgb * (1.6 * w.sun.w * exp(-(1.0 - dot(Tr, w.sun.xyz)) * 6500.0) * skyVis * skyVis);
+                // Facets tilted toward the sun pass more of the glow (a stand-in for the caustic network of the sky radiance): the window gets a soft, moving texture.
+                win *= clamp(1.0 + 1.8 * dot(sl, w.sun.xz * rsqrt(max(dot(w.sun.xz, w.sun.xz), 1e-4))), 0.7, 1.35);
             }
             float3 tir = max(w.fogCol.rgb, 0.0) * 1.8;
             rgb = win * (1.0 - F) + tir * F;
@@ -11782,7 +11798,7 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
             c = c * T + p.hazeCol.rgb * (1.0 + p.dim.w) * (1.0 - T); // dim.w: in-scatter gain over the fog color
         } else {
             float od = at_od(p.haze.x, p.haze.y, p.cam.y, p.cam.x, P.y, dist);
-            if (mode == 0u) od += at_od(p.haze.z, p.haze.w, p.dim2.x, p.cam.x, P.y, dist);
+            if (mode <= 1u) od += at_od(p.haze.z, p.haze.w, p.dim2.x, p.cam.x, P.y, dist); // overworld: the morning ground mist; Nether: the low layer over the lava
             float a = 1.0 - exp(-od);
             float vf = at_vfog(P, dist, p);
             float3 H = p.hazeCol.rgb;
@@ -11795,9 +11811,14 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
                 a *= (1.0 - vf) * vis;
                 H += p.glow.rgb * at_lobe(dot(dir, p.sun.xyz), p.glow.w);
             } else if (mode == 1u) {
-                a *= 1.0 - vf;
+                // Tapered by vanilla's fog squared, not linearly: the render distance edge is still exactly vanilla's (vf 1 gives 0), but the middle distances,
+                // where vanilla's fog has barely started, get the full haze.
+                a *= 1.0 - vf * vf;
                 float y0 = p.cam.x, y1 = p.cam.x + P.y;
-                H += p.dim.rgb * (p.dim.w * 0.5 * (exp(-max(y0 - 31.0, 0.0) * (1.0 / 24.0)) + exp(-max(y1 - 31.0, 0.0) * (1.0 / 24.0))));
+                // The lava glow: strongest in the low air (y 31 is the lava sea), and on pixels whose own block light is high (the lava seas and their shores).
+                float lava = 1.0;
+                if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) lava = 0.35 + 0.65 * smoothstep(4.0, 15.0, float(ld.y)); }
+                H += p.dim.rgb * (p.dim.w * lava * 0.5 * (exp(-max(y0 - 31.0, 0.0) * (1.0 / 24.0)) + exp(-max(y1 - 31.0, 0.0) * (1.0 / 24.0))));
             } else {
                 // End: toward the End sky's horizon color, fully at vanilla's fog end (the sky behind is ours, not vanilla's fog color).
                 a = max(a, vf);
@@ -11805,6 +11826,12 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
             }
             c = mix(c, H, min(a, 0.97));
         }
+    }
+    if ((fl & 1u) != 0u && mode == 1u) {
+        // The Nether's glow on the fog: the lava lights the air toward the horizon. A function of the view direction alone, on the sky and on the share of a pixel
+        // that vanilla's fog took (1 at the render distance edge), so the edge stays seamless against the sky behind it.
+        float fs = sky ? 1.0 : at_vfog(P, dist, p);
+        c += p.dim.rgb * (p.dim2.y * fs * exp(-max(dir.y + 0.2, 0.0) * 8.0));
     }
     if ((fl & 8u) != 0u && sky) {
         float3 e = at_end_sky(dir, p.cam.z, p);
@@ -11815,8 +11842,9 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
     float sh = 0.0;
     if ((fl & 2u) != 0u) {
         sh = shaftT.sample(at_lin, in.pos.xy * ex.zw).r;
-        float air = sky ? 1.0 : 1.0 - exp(-dist * (1.0 / 40.0));
-        float ph = 0.8 * at_lobe(dot(dir, p.sun.xyz), 0.70) + 0.2 * at_lobe(dot(dir, p.sun.xyz), 0.30);
+        float air = sky ? 0.6 : 1.0 - exp(-dist * (1.0 / 40.0)); // the sky is bright already: less veil on it, the rays show on the trees and the ground
+        float ph = 0.6 * at_lobe(dot(dir, p.sun.xyz), 0.70) + 0.4 * at_lobe(dot(dir, p.sun.xyz), 0.35);
+        sh = sh * sh * (3.0 - 2.0 * sh); // contrast: partly blocked paths fade, open gaps stay lit, so the rays read against the veil
         c += p.sunCol.rgb * (p.sun.w * p.shaft.w * sh * ph * air);
     }
     if ((fl & 4u) != 0u) {

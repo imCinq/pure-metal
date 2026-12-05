@@ -89,7 +89,7 @@ static NSString *scene_source(void) {
      "  return mix(mix(hs(i), hs(i + float2(1, 0)), f.x), mix(hs(i + float2(0, 1)), hs(i + float2(1, 1)), f.x), f.y); }\n"
      "float fbm(float2 x) { return vn(x) * 0.5 + vn(x * 2.03 + 5.1) * 0.3 + vn(x * 4.1 + 9.7) * 0.2; }\n"
      "float terrain(float2 xz, int kind) {\n"
-     "  if (kind == 1) return 22.0 + 44.0 * pow(saturate(0.5 + 0.5 * sin(0.035 * xz.x) * cos(0.03 * xz.y)), 1.5);\n"
+     "  if (kind == 1) return 18.0 + 52.0 * pow(saturate(0.5 + 0.5 * sin(0.035 * xz.x) * cos(0.03 * xz.y)), 2.2);\n"
      "  if (kind == 2) { float r = length(xz - float2(0.0, -40.0)); return r < 150.0 ? 60.0 + 2.0 * sin(0.05 * xz.x) * cos(0.07 * xz.y) : -500.0; }\n"
      "  if (kind == 3) return 45.0 + 3.0 * sin(0.08 * xz.x) * cos(0.06 * xz.y);\n"
      "  float m = kind == 4 ? 0.0 : 55.0 * pow(saturate(0.5 + 0.5 * sin(0.007 * xz.x + 0.8) * cos(0.005 * xz.y + 0.3)), 3.0) * smoothstep(80.0, 160.0, length(xz));\n"
@@ -117,6 +117,14 @@ static NSString *scene_source(void) {
      "      float g = terrain(ctr, 0);\n"
      "      float post = max(max(abs(p.x - ctr.x), abs(p.z - ctr.y)) - 0.08, max(g - p.y, p.y - (g + 0.62)));\n"
      "      if (post < best) { best = post; mat = p.y > g + 0.45 ? 5 : 6; }\n"
+     "    }\n"
+     "  }\n"
+     "  if (kind == 1) {\n"
+     "    float2 c = floor(p.xz / 40.0);\n"
+     "    float2 ctr = (c + 0.5) * 40.0 + (float2(hs(c + 1.7), hs(c + 2.9)) - 0.5) * 14.0;\n"
+     "    if (hs(c + 6.1) < 0.32 && length(ctr) > 14.0) {\n"
+     "      float pil = max(length(p.xz - ctr) - 3.2 - 1.2 * hs(c), max(18.0 - p.y, p.y - (60.0 + 55.0 * hs(c + 0.5))));\n"
+     "      if (pil < best) { best = pil; mat = 9; }\n"
      "    }\n"
      "  }\n"
      "  if (kind == 2) {\n"
@@ -151,7 +159,7 @@ static NSString *scene_source(void) {
      // The march step: the distance, but never past the next cell wall (objects are only evaluated in the current cell).
      "float step_len(float3 p, float3 dir, float d, constant Scn &s) {\n"
      "  int kind = int(s.kind.x + 0.5);\n"
-     "  float room = cell_room(p, dir, kind == 2 ? 40.0 : kind == 0 && s.kind.y > 0.5 && length(p.xz) < 60.0 ? 9.0 : 14.0);\n"
+     "  float room = cell_room(p, dir, kind == 2 || kind == 1 ? 40.0 : kind == 0 && s.kind.y > 0.5 && length(p.xz) < 60.0 ? 9.0 : 14.0);\n"
      "  return min(d, max(room, 0.03));\n"
      "}\n"
      "float3 sky_color(float3 dir, constant PMSky &k, constant Scn &s, thread float &T) {\n"
@@ -205,6 +213,7 @@ static NSString *scene_source(void) {
      "  if (mat == 3) alb = float3(0.20, 0.42, 0.13);\n"
      "  if (mat == 6) alb = float3(0.40, 0.30, 0.18);\n"
      "  if (mat == 7) alb = float3(0.09, 0.06, 0.13);\n"
+     "  if (mat == 9) alb = float3(0.46, 0.17, 0.14);\n"
      "  alb *= chk;\n"
      "  float sun = s.sun.w * max(dot(n, s.sun.xyz), 0.0);\n"
      "  float amb = kind == 0 ? 0.25 + 0.4 * saturate(s.sun.w) : kind == 1 ? 0.85 : kind == 2 ? 0.45 : 0.5;\n"
@@ -292,7 +301,7 @@ static simd_float3 scene_forward(int scene, const PMAtmosParams *at) {
     switch (scene) {
         case GOLDEN: return simd_normalize(az + (simd_float3){ 0, 0.10f, 0 });
         case NIGHT: return simd_normalize((simd_float3){ 0.45f, -0.42f, -1.0f });
-        case NETHER: return simd_normalize((simd_float3){ 1.0f, -0.25f, -0.4f });
+        case NETHER: return simd_normalize((simd_float3){ -1.0f, -0.16f, 0.22f });
         case END: return simd_normalize((simd_float3){ 0.2f, 0.06f, -1.0f });
         case UNDERWATER: return simd_normalize(g_lookUp ? (simd_float3){ 1.0f, 0.75f, -0.3f } : (simd_float3){ 1.0f, -0.06f, -0.3f });
         default: return simd_normalize((simd_float3){ 1.0f, -0.04f, -0.35f });
@@ -300,6 +309,14 @@ static simd_float3 scene_forward(int scene, const PMAtmosParams *at) {
 }
 
 // Fills the scene block and the atmosphere block for a w x h view (jx, jy: sub-pixel jitter in ndc), returns the effective view-projection.
+static const float g_netherFog[3] = { 0.20f, 0.031f, 0.031f }; // the Nether scene's vanilla fog color (TestAtmosModel), what the stand-in world draws; the haze color is derived from it
+#define NETHER_MIN_CHANGE 0.012
+#define SHAFT_MIN 0.06
+#define SHAFT_SHARE 0.30
+#define SHAFT_MAX 0.25
+#define SHAFT_PEAK_SHARE 0.01
+#define BLOOM_SUN_MIN 0.012
+#define BLOOM_TERRAIN_MAX 0.01
 static int g_plain; // test_haze: flat shading, no trees, no clouds
 static simd_float4x4 setup(int scene, int w, int h, float jx, float jy, Scn *s, PMAtmosParams *at, PMSkyParams *k) {
     *at = blocks[scene].at;
@@ -315,7 +332,7 @@ static simd_float4x4 setup(int scene, int w, int h, float jx, float jy, Scn *s, 
     s->kind[3] = scene == NOON || scene == GOLDEN || scene == RAIN ? 1.0f : 0.0f;
     memcpy(s->fog, at->fog, 16);
     memcpy(s->fogCol, at->hazeCol, 16);
-    if (scene == NETHER) for (int i = 0; i < 3; i++) s->fogCol[i] = at->hazeCol[i] / (i == 0 ? 1.25f : i == 1 ? 1.0f : 0.8f); // vanilla's fog, not the warm haze
+    if (scene == NETHER) for (int i = 0; i < 3; i++) s->fogCol[i] = g_netherFog[i]; // vanilla's fog, not the warm haze
     if (scene == RAIN) s->misc[0] = -0.12f;
     if (g_plain) { s->kind[2] = s->kind[3] = 0.0f; s->misc[1] = 1.0f; }
     float lightK = scene == NOON ? 1.0f : scene == GOLDEN ? 0.9f : scene == RAIN ? 0.35f : 0.0f;
@@ -426,7 +443,6 @@ static void test_looks(PMDevice *d, uint64_t *seq, Pipes *P, const char *dir) {
         }
         printf("  %s %s: effects %s%s%s%s, mean change %.4f\n", d->m4 ? "Metal 4" : "Metal 3", SCENES[sc], r & 1 ? "haze " : "", r & 2 ? "shafts " : "",
                r & 4 ? "bloom " : "", r & 8 ? "End sky" : "", diff / (double)(n * 3));
-        CHECK(diff / (double)(n * 3) > 0.004, "%s: the look barely changed", SCENES[sc]);
         if (dir) {
             uint8_t *pair = malloc(n * 8);
             for (int y = 0; y < VH; y++) {
@@ -438,6 +454,7 @@ static void test_looks(PMDevice *d, uint64_t *seq, Pipes *P, const char *dir) {
             write_png(path, pair, VW * 2, VH);
             g_pairs[sc] = pair;
         }
+        CHECK(getenv("PM_ATMOS_MEASURE") || diff / (double)(n * 3) > (sc == NETHER ? NETHER_MIN_CHANGE : 0.004), "%s: the look barely changed (%.4f)", SCENES[sc], diff / (double)(n * 3));
     }
     if (dir) {
         // Overview: every pair at half size, one per row.
@@ -604,7 +621,7 @@ static void test_bloom(PMDevice *d, uint64_t *seq, Pipes *P) {
     // x7 boost) raise the mean by 1 + s (gain - 1) with the prefilter gain 3 and 8: 1.12 and 1.42 at s 0.06.
     {
         float s0 = at.bloom[0];
-        double want[2] = { 1.0 + s0 * 2.0, 1.0 + s0 * 7.0 };
+        double want[2] = { 1.0 + s0 * at.bloom[2], 1.0 + s0 * at.bloom[1] };
         float lvl[2] = { 3.0f, 0.8f };
         void *lt = pm_retain(make_tex(d, MTLPixelFormatRG8Uint, BW, BH)); // pm_retain: in the Metal 4 residency set like the game's light texture
         uint8_t *lw = malloc(n * 2);
@@ -730,6 +747,80 @@ static void test_shafts(PMDevice *d, uint64_t *seq, Pipes *P) {
         free(band); pm_release(db); pm_release(snap);
     }
     free(a); free(b); free(v0); free(v1);
+    free_targets(d, &T);
+}
+
+// ---- 4a: the look strength of shafts and bloom (phase 10): both must be visible when toggled -------------------------------------------------------------
+// Golden hour with the sun behind trees and clouds (the stand-in world's trees and a cloud field): the frame with the shafts against the frame without them
+// (haze and bloom on in both), and bloom on and off (haze and shafts on). Luminance of the 8-bit graded result, relative; the owner could barely see the difference
+// in game. Checks: shafts change the mean of the frame by SHAFT_MIN or more and a good share of its pixels by 3 % or more, but the frame stays unclipped
+// (SHAFT_MAX), no pixel gets more than SHAFT_PEAK times brighter (no blown-out veil); bloom raises the sun's neighbourhood (the ring 1.5 to 6 degrees around the
+// sun on the sky) by BLOOM_SUN_MIN or more while lit ordinary terrain (the ground, no emissive) changes by BLOOM_TERRAIN_MAX at most.
+static float luma3(const float *c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; }
+static void test_strength(PMDevice *d, uint64_t *seq, Pipes *P, const char *dir) {
+    Targets T = make_targets(d, VW, VH);
+    size_t n = (size_t)VW * VH;
+    float *fx[3]; for (int k = 0; k < 3; k++) fx[k] = malloc(n * 12);
+    int flags[3] = { 1 | 4, 1 | 2 | 4, 1 | 2 };
+    for (int k = 0; k < 3; k++) {
+        int r = frame(d, seq, P, &T, GOLDEN, VW, VH, 0, 0, flags[k], 0, 0.0f, true, fx[k]);
+        CHECK(r != 0, "strength frame");
+    }
+    // The sun position on screen: the direction of the sun through the view-projection.
+    PMAtmosParams at; Scn s; PMSkyParams kk;
+    simd_float4x4 vp = setup(GOLDEN, VW, VH, 0, 0, &s, &at, &kk);
+    simd_float4 sc = simd_mul(vp, (simd_float4){ at.sun[0], at.sun[1], at.sun[2], 0.0f });
+    float sx = (sc.x / sc.w * 0.5f + 0.5f) * VW, sy = (sc.y / sc.w * 0.5f + 0.5f) * VH;
+    float pxPerDeg = VH / 2.0f / tanf(35.0f * (float)M_PI / 180.0f) * (float)M_PI / 180.0f;
+    void *db = pm_buffer_create(d, n * 4);
+    render_world(d, seq, P, GOLDEN, VW, VH, 0, 0, T.color, T.depth, T.hist, &at, 0.0f);
+    pm_copy_texture_to_buffer(d, T.depth, 0, 0, 0, 0, VW, VH, db, 0, VW * 4);
+    submit_and_wait(d, seq);
+    const float *z = pm_buffer_contents(db);
+    double sumS = 0, sumB = 0, sumBT = 0, sumBase = 0, ringBase = 0, ringBloom = 0, terrBase = 0;
+    size_t shChanged = 0, terrN = 0, ringN = 0, blown = 0;
+    for (size_t i = 0; i < n; i++) {
+        double l0 = luma3(&fx[0][i * 3]), l1 = luma3(&fx[1][i * 3]), l2 = luma3(&fx[2][i * 3]);
+        double r0 = l0 / (l0 + 0.05), r1 = l1 / (l1 + 0.05);
+        (void)r0; (void)r1;
+        sumBase += l0; sumS += l1 - l0;
+        if ((l1 - l0) > 0.03 * (l0 + 0.05)) shChanged++;
+        if (l1 > l0 * 1.6 + 0.05) blown++;
+        double x = (double)(i % VW) - sx, y = (double)(i / VW) - sy;
+        double deg = sqrt(x * x + y * y) / pxPerDeg;
+        bool sky = !(z[i] > 0.0f);
+        if (sky && deg > 1.5 && deg < 6.0) { ringN++; ringBase += l1; ringBloom += l1 - l2; }
+        if (!sky && (i / VW) > VH * 3 / 4) { terrN++; terrBase += l1; sumBT += l1 - l2; }
+        (void)sumB;
+    }
+    double meanS = sumS / sumBase, share = (double)shChanged / (double)n, blownShare = (double)blown / (double)n;
+    double ringGain = ringBloom / fmax(ringBase, 1e-6), terrGain = sumBT / fmax(terrBase, 1e-6);
+    printf("  %s strength (golden hour): shafts on vs off: mean +%.2f %%, %.1f %% of the pixels change by 3 %% or more, %.2f %% of them over 1.6x; bloom on vs off: sun ring (1.5..6 deg) %+.2f %%, ordinary terrain (lower quarter) %+.2f %% (%zu ring, %zu terrain px)\n",
+           d->m4 ? "Metal 4" : "Metal 3", 100.0 * meanS, 100.0 * share, 100.0 * blownShare, 100.0 * ringGain, 100.0 * terrGain, ringN, terrN);
+    if (dir && !d->m4) {
+        // Three panels: no shafts and no bloom | shafts | shafts and bloom, graded, golden hour.
+        float *none = malloc(n * 12);
+        frame(d, seq, P, &T, GOLDEN, VW, VH, 0, 0, 1, 0, 0.0f, true, none);
+        float *im[3] = { none, fx[1], fx[1] }; (void)im;
+        const float *src[3] = { none, fx[2], fx[1] };
+        uint8_t *pair = malloc(n * 12);
+        for (int k = 0; k < 3; k++) {
+            uint8_t *a8 = malloc(n * 4);
+            void *up = T.color;
+            upload16(d, seq, up, VW, VH, src[k]);
+            resolve8(d, seq, up, T.out8, VW, VH, blocks[GOLDEN].grade, a8, 1.0f / 255.0f);
+            for (int y = 0; y < VH; y++) memcpy(pair + ((size_t)y * VW * 3 + (size_t)k * VW) * 4, a8 + (size_t)y * VW * 4, (size_t)VW * 4);
+            free(a8);
+        }
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/golden_strength.png", dir);
+        write_png(path, pair, VW * 3, VH);
+        free(pair); free(none);
+    }
+    CHECK(getenv("PM_ATMOS_MEASURE") || (meanS > SHAFT_MIN && share > SHAFT_SHARE && meanS < SHAFT_MAX && blownShare < SHAFT_PEAK_SHARE), "shafts: mean +%.4f, changed share %.4f, over 1.6x %.4f", meanS, share, blownShare);
+    CHECK(getenv("PM_ATMOS_MEASURE") || (ringGain > BLOOM_SUN_MIN && fabs(terrGain) < BLOOM_TERRAIN_MAX), "bloom: sun ring %+.4f, terrain %+.4f", ringGain, terrGain);
+    pm_release(db);
+    for (int k = 0; k < 3; k++) free(fx[k]);
     free_targets(d, &T);
 }
 
@@ -922,6 +1013,7 @@ int main(void) {
             test_haze(d, &seq, &P);
             test_bloom(d, &seq, &P);
             test_shafts(d, &seq, &P);
+            test_strength(d, &seq, &P, m4 ? NULL : dir);
             test_switch(d, &seq, &P);
             test_underwater(d, &seq, &P, m4 ? NULL : dir);
             if (!getenv("PM_ATMOS_BENCH") || strcmp(getenv("PM_ATMOS_BENCH"), "0") != 0) bench(d, &seq, &P);

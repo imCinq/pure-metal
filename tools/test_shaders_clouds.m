@@ -27,6 +27,8 @@
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); exit(1); } } while (0)
 
+#define BAND_ERR_MAX 0.20
+#define BAND_STEP_EXTRA 0.015
 enum { NOON, GOLDEN, SUNSET, NIGHT, RAIN, NEWMOON, DAY10000, RAIN10000, NSCENES };
 static const char *SCENES[NSCENES] = { "noon", "golden", "sunset", "night", "rain", "newmoon", "day10000", "rain10000" };
 typedef struct { PMSkyParams sky; float grade[12]; PMCloudParams cloud[2]; } SceneBlock;
@@ -1016,6 +1018,89 @@ static void bench(PMDevice *d, uint64_t *seq, Ctx *x) {
     pm_release(color); pm_release(depth);
 }
 
+// ---- 12: banding (phase 10): the light march of a low sun must not posterize the clouds ---------------------------------------------------------------------
+// The sun low ahead (sunset, golden hour) at the game's size 2940 x 1846, Medium. The light march has 4 steps of up to 150 blocks; at a low sun the light path runs
+// along the slab and each step crosses many puff edges, so a hard (24 per unit) density edge sampled at one point per step made the light jump: hard contours
+// with dark and bright blotches (seen in game). Reference: 16 light steps of the same function (converged within a few percent). Checks, over the cloud pixels
+// (|image - cloud free image| > 0.01): the Medium image stays within a mean relative luminance error (0.20) of the reference and has no hard steps
+// (neighbouring pixels whose luminance differs by more than 12 %, a fraction of at most the reference's plus 1.5 %); the reference's own energy is kept
+// (mean luminance within 12 % of the reference, the softer edges must not wash the clouds out or darken them).
+static void banding_render(PMDevice *d, uint64_t *seq, Ctx *x, const View *v, int W, int H, int lightSteps, int frames, bool clouds, float *px) {
+    void *color = pm_retain(make_tex(d, MTLPixelFormatRGBA16Float, W, H));
+    void *depth = pm_retain(make_tex(d, MTLPixelFormatDepth32Float, W, H));
+    Frame f;
+    setup_frame(v, W, H, view_dir(v, &blocks[v->scene].sky), &f);
+    if (lightSteps > 0) f.c.march[2] = (float)lightSteps;
+    if (clouds) {
+        CHECK(render_clouds(d, seq, x, &f, color, depth, W, H, frames, 0, true) == 1, "%s: clouds not drawn", v->name);
+    } else {
+        draw_full(d, x->scene, x->ds, color, depth, W, H, f.clear, &f.k, (int)sizeof(f.k), &f.cam, (int)sizeof(f.cam), false);
+        CHECK(pm_shaders_sky_params(d, &f.k, (int)sizeof(f.k)) == 1, "sky params");
+        CHECK(pm_shaders_light_pass(d, color, depth, 2) == 1, "light pass");
+        submit_and_wait(d, seq);
+    }
+    readback16(d, seq, color, W, H, px);
+    pm_release(color); pm_release(depth);
+}
+
+static void test_banding(PMDevice *d, uint64_t *seq, Ctx *x, const char *outDir) {
+    enum { W = 2940, H = 1846 };
+    static const View views[2] = { { "sunset", SUNSET, 0.0f, 0.08f, 72.0f, 0 }, { "golden", GOLDEN, 0.25f, 0.10f, 72.0f, 0 } };
+    size_t n = (size_t)W * H;
+    float *sky = malloc(n * 16), *ref = malloc(n * 16), *med = malloc(n * 16);
+    for (int vi = 0; vi < 2; vi++) {
+        const View *v = &views[vi];
+        banding_render(d, seq, x, v, W, H, 0, 1, false, sky);
+        banding_render(d, seq, x, v, W, H, 16, 40, true, ref);
+        banding_render(d, seq, x, v, W, H, 0, 40, true, med);
+        double err = 0.0, lm = 0.0, lr = 0.0;
+        size_t cnt = 0, stepsM = 0, stepsR = 0, pairs = 0;
+        for (size_t i = 0; i < n; i++) {
+            float ls = luma3(&sky[i * 4]), lrf = luma3(&ref[i * 4]), lmd = luma3(&med[i * 4]);
+            if (fabsf(lrf - ls) <= 0.01f && fabsf(lmd - ls) <= 0.01f) continue;
+            cnt++;
+            err += fabs(lmd - lrf) / (lrf + 0.05f);
+            lm += lmd; lr += lrf;
+            size_t px = i % W, py = i / W;
+            for (int dir = 0; dir < 2; dir++) {
+                if ((dir == 0 && px + 1 >= W) || (dir == 1 && py + 1 >= H)) continue;
+                size_t j = dir == 0 ? i + 1 : i + W;
+                float a = luma3(&med[i * 4]), b = luma3(&med[j * 4]), ra = lrf, rb = luma3(&ref[j * 4]);
+                if (fabsf(luma3(&sky[j * 4]) - luma3(&sky[i * 4])) > 0.02f) continue;
+                pairs++;
+                if (fabsf(a - b) > 0.12f * (fminf(a, b) + 0.05f)) stepsM++;
+                if (fabsf(ra - rb) > 0.12f * (fminf(ra, rb) + 0.05f)) stepsR++;
+            }
+        }
+        CHECK(cnt > n / 50, "%s: too few cloud pixels (%zu)", v->name, cnt);
+        double meanErr = err / (double)cnt, fm = (double)stepsM / (double)pairs, fr = (double)stepsR / (double)pairs, ratio = lm / lr;
+        printf("  %s banding %s (%dx%d, %zu cloud pixels): Medium vs 16 light steps: mean relative error %.3f, hard steps %.4f (reference %.4f), mean luminance x%.3f\n",
+               d->m4 ? "Metal 4" : "Metal 3", v->name, W, H, cnt, meanErr, fm, fr, ratio);
+        if (outDir && !d->m4) {
+            // Crops (the upper left 1000 x 600 of the cloud bank, 1:1) of Medium and the reference, side by side, graded.
+            enum { CW = 900, CH = 560 };
+            uint8_t *pair = calloc((size_t)CW * 2 * CH, 4);
+            for (int side = 0; side < 2; side++) {
+                const float *src = side ? ref : med;
+                for (int yy = 0; yy < CH; yy++) for (int xx = 0; xx < CW; xx++) for (int c = 0; c < 3; c++) {
+                    float vv = src[((size_t)(yy + 300) * W + xx + 600) * 4 + c];
+                    vv = vv < 0.0f ? 0.0f : vv > 1.0f ? 1.0f : vv;
+                    pair[((size_t)yy * CW * 2 + side * CW + xx) * 4 + c] = (uint8_t)(powf(vv, 1.0f / 2.2f) * 255.0f + 0.5f);
+                }
+            }
+            for (size_t i = 0; i < (size_t)CW * 2 * CH; i++) pair[i * 4 + 3] = 255;
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/band_%s.png", outDir, v->name);
+            write_png(path, pair, CW * 2, CH);
+            free(pair);
+        }
+        CHECK(meanErr < BAND_ERR_MAX, "%s: Medium differs from the converged light by %.3f", v->name, meanErr);
+        CHECK(fm <= fr + BAND_STEP_EXTRA, "%s: hard steps %.4f against %.4f of the reference", v->name, fm, fr);
+        CHECK(fabs(ratio - 1.0) < 0.12, "%s: mean cloud luminance x%.3f of the reference", v->name, ratio);
+    }
+    free(sky); free(ref); free(med);
+}
+
 // ---- 11: look images ------------------------------------------------------------------------------------------------------------------------------------
 static const View LOOKS[] = {
     { "noon", NOON, 0.6f, 0.22f, 72.0f, 0 },
@@ -1127,6 +1212,7 @@ int main(void) {
             if (!only || strstr(only, "view")) test_views(d, &seq, &x);
             if (!only || strstr(only, "shadow")) test_shadow(d, &seq, &x);
             if ((!only || strstr(only, "bench")) && !(getenv("PM_CLOUD_BENCH") && !strcmp(getenv("PM_CLOUD_BENCH"), "0"))) bench(d, &seq, &x);
+            if (!only || strstr(only, "band")) test_banding(d, &seq, &x, m4 ? NULL : getenv("PM_CLOUD_OUT"));
             if (!only || strstr(only, "look")) test_looks(d, &seq, &x, m4 ? NULL : getenv("PM_CLOUD_OUT"));
             pm_wait_idle(d);
             pm_release(x.ds);

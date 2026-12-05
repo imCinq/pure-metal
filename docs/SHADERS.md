@@ -566,6 +566,39 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   game: real fog colors and DH depth, the AO only pass in the Nether and End, the look against real textures, bloom and haze on the phase 8 notes (sunset
   cloud banding, dark backlit foreground).
 
+### Phase 10 tuning (look pass after the in-game check of phases 4 to 9)
+
+Each item changes only its own scene; Off is byte identical (test_shaders_off_identity dumps equal to 9fe66cd) and the above water output is bit identical apart
+from the reflected clouds of item 3 (raw dumps compared with that item's change reverted). Test images: before and after per item.
+1. Nether: the haze was close to vanilla because it was tapered by (1 - vanilla fog), thin (1/90) and the lava glow only tinted that thin haze. Now density 1/100
+   plus a denser low layer (1/45 at y 34, scale height 22: depth layering), taper by (1 - vf^2) (the edge at vf 1 is still exactly vanilla's), the warm tint lifted
+   x1.35 (same hue as the biome fog), lava glow 0.22 -> 0.50 weighted by the pixel's own block light (0.35 + 0.65 smoothstep(4, 15)), and a horizon glow
+   (0.08 x exp(-8 max(y + 0.2, 0))) on the sky and on the fogged share of terrain, a function of the direction alone, so the edge stays seamless. Test: the
+   Nether scene's mean change 0.0025 -> 0.022 (bound 0.012). Cost: no change measured (composite 0.58 -> 0.58 ms).
+2. Shafts and bloom: shafts strength 0.55 -> 0.85 low, 0.22 -> 0.32 noon; the radial mask goes through a smoothstep (rays read against the veil), the phase lobe
+   mix is 0.6 HG(0.70) + 0.4 HG(0.35), sky pixels get 0.6 of the veil. Bloom: mix 0.06 -> 0.085, emissive boost 7 -> 10, HDR boost 2 -> 4. Test (golden hour, trees
+   and clouds): shafts on vs off +5.1 % -> +6.4 % mean and visibly streaked, sun ring +0.1 % -> +2.1 %, lit terrain within 1 %. The energy and gain checks read the
+   constants from the block. Cost within noise (total 1.54 -> 1.58 ms).
+3. Sunset cloud banding. Root cause (reproduced at 2940 x 1846, sun low ahead; the old image shows hard contour discs and blotches): the light march has 4 steps of
+   12, 48, 94 and 146 blocks, and at a low sun its path runs along the slab and crosses many puff edges, each sampled with the hard density edge (ramp 24) at one
+   point per step, so one sample entering a puff changed the light by up to e^-12 (not the 8-bit or fp16 precision of the history, not the grading). A 16 step
+   reference of the same function is smooth. Fix: cl_light_density, a symmetric edge as wide as the step (ramp clamp(200 / dl, 1.5, 24), 0.5 on the support's
+   edge), so the mean light is kept (x1.026 of the reference, was x1.162) and a sample varies smoothly with position. Test (test_banding in test_shaders_clouds.m,
+   sunset and golden, Medium vs the 16 step reference): mean relative error 0.172 -> 0.086, hard steps 0.0032 -> 0.0007 (reference 0.0008), luminance ratio within
+   12 %. Cost -0.04 ms (trace 0.843 -> 0.834 ms, no detail noise in the light march).
+4. Near-black backlit foreground. Cause (measured with SunModel): the sky ambient at a low sun was level 0.28 with blue 1.30, so an up facing pixel in shadow (the
+   ground behind what stands toward the sun) or lit at a grazing angle got 0.30 of vanilla (lit ground 0.33 to 0.38 at 3 to 8 degrees); the relight's AO and the
+   grading's contrast take it lower. Now AMB_LEVEL_LOW 0.40 and AMB_LOW {0.86, 0.86, 1.22}: shadowed ground 0.39 at every elevation from 3 degrees up, lit ground
+   0.42 to 0.49 at 3 to 8 degrees, still cooler than the sun and darker than the lit side. Test: TestSunModel (ambient luma 0.37 or more, lit ground 0.42 or more up
+   to 12 degrees). The sun pass test and the exposure bounds still hold. No GPU cost (constants). Not changed: the AO strength.
+5. Water underside ripples were invisible because the two swell layers it drew (41 and 16 blocks, slope 0.20 and 0.15) ran at 0.5 x 0.32 of their slope, about 1.5
+   degrees of tilt, and the refracted hemisphere sky is smooth. Now layers 3 and 4 of the lattice (8 and 3 blocks, same footprint fade and cost) at 1.4 x the
+   wave amplitude, the sun's image through the facets (a lobe of 6500 per unit of 1 - cos, 1.6 x the sun color, breaks into a wobbling patch) and a soft caustic like
+   modulation (1 + 1.8 slope toward the sun's azimuth, clamped 0.7..1.35). The edge of the window ripples, the interior has texture. Stability: half pixel move
+   0.003 -> 0.035 max, 0.025 worst 8x8 block (bounds 0.05 and 0.03, mean 0.0013 against 0.005): a rippled edge is a real edge. Cost +0.04 ms (underside 0.716 -> 0.756 ms).
+Needs the game: the Nether in each biome (crimson, warped, soul sand valley, basalt deltas), real forest shafts and bloom on the real sun and glint, the sunset clouds
+at the owner's spot, shadowed sand and grass at a low sun, the underside's look and shimmer with the real water.
+
 ## Post (P2b) and grading
 
 - Bloom: 6 levels, Karis-averaged first level, 13-tap down, tent up, energy-conserving composite; sources are the emissive

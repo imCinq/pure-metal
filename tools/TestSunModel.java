@@ -216,6 +216,24 @@ public final class TestSunModel {
             double lit = lumA + lumS * sin;
             check(lit > 0.38 && (deg < 20.0 || lit > 0.5) && (deg < 32.0 || lit > 0.7) && lit < 1.25, "lit ground at elevation " + ex.elevation + " is " + lit);
         }
+        // Phase 10: backlit ground stays readable. At a low sun the ground is lit at a grazing angle (sin(elevation) of the sun) or sits in the shadow of what stands
+        // toward the sun, so the relight gives it the sky ambient alone (up faces: no bounce), and that was 0.30 of vanilla at 3 to 12 degrees (0.28 level, blue 1.30):
+        // dark purple, near black after the AO and the grading's contrast. The ambient luma (the factor the relight multiplies an up facing, shadowed pixel by, before
+        // the AO) stays at 0.37 or more from 3 degrees up (clear weather) and the lit ground at 0.42 or more up to 12 degrees; the shadow is still darker than the lit
+        // ground (an up face at the same elevation) and the ambient is still cooler than the sun.
+        SunModel bl = new SunModel();
+        for (double deg = 3.0; deg <= 60.0; deg += 1.0) {
+            double angle = Math.acos(Math.min(1.0, Math.sin(Math.toRadians(deg)) / Math.cos(Math.toRadians(SunModel.TILT_DEGREES))));
+            bl.compute(-angle, Math.PI, 0, 0.0, 0.0);
+            double sin = Math.sin(Math.toRadians(bl.elevation));
+            double lumA = 0.2126 * bl.ambient[0] + 0.7152 * bl.ambient[1] + 0.0722 * bl.ambient[2];
+            double lumS = 0.2126 * bl.color[0] + 0.7152 * bl.color[1] + 0.0722 * bl.color[2];
+            if (bl.dayness > 0.95) {
+                check(lumA >= 0.37, "backlit ground (ambient only) is " + lumA + " at elevation " + bl.elevation);
+                check(deg > 12.0 || lumA + lumS * sin >= 0.42, "lit ground at a low sun is " + (lumA + lumS * sin) + " at elevation " + bl.elevation);
+                check(lumA < lumA + lumS * sin && bl.ambient[2] > bl.ambient[0] * 1.1, "shadow darker than lit and cool at elevation " + bl.elevation);
+            }
+        }
         // Half resolution layout.
         p.divisor = 2;
         check(p.fill(b) && b.getFloat(196) == 400.0F && b.getFloat(200) == 12.0F && b.getInt(264) == 1280 && b.getInt(268) == 720 && b.getFloat(288) == 2.0F, "half resolution block");
