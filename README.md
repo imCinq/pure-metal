@@ -169,10 +169,11 @@ Apache License 2.0, see [LICENSE](LICENSE).
 
 **Shaders** (optional, built in, Off / Low / Medium / High)
 - Real sun shadows with warm sunlight and cool shade
+- A real sky with sunrise and sunset glow, and color grading
+- Volumetric clouds with cloud shadows
 - Water reflections
-- Volumetric clouds
 - Ambient occlusion, glow (bloom), atmospheric haze and light shafts
-- Color grading
+- Works with Improved Transparency
 
 **Visuals**
 - Waving Leaves (leaves, or leaves and plants) with adjustable Wind Strength
