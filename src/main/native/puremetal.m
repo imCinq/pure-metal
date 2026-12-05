@@ -616,8 +616,8 @@ typedef struct PMDevice {
     // depth bits and the info word, see WaterMarkPatch), the P1 snapshot (color RGBA16F and depth R32Float, taken after the sun pass and before the clouds),
     // the Hi-Z max pyramid (High; R32Float with mips, one view per level), the sky and cloud hemisphere map, the wave tile (baked once). The parameter block
     // and a copy of the sky block are staged per frame; shWaterPrepared opens the terrain mark binding (pm_pass_bind_water) until the P1.5 pass. Render thread.
-    void *shWaterLibrary, *shWaterPipe[24], *shWaterDepthState;
-    int shWaterLibFailed, shWaterPipeFailed[24];
+    void *shWaterLibrary, *shWaterPipe[28], *shWaterDepthState;
+    int shWaterLibFailed, shWaterPipeFailed[28];
     void *shWaterMark, *shWaterSnapC, *shWaterSnapD, *shWaterHiz, *shWaterHiz2, *shWaterHizView[14], *shWaterHemi, *shWaterTile;
     int shWaterHizLevels, shWaterTileFailed;
     NSUInteger shWaterW, shWaterH, shWaterFailW, shWaterFailH;
@@ -4084,7 +4084,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         water_release_targets(d);
         pm_release(d->shWaterTile);
         d->shWaterTile = NULL;
-        for (int f = 0; f < 24; f++) { pm_release(d->shWaterPipe[f]); d->shWaterPipe[f] = NULL; }
+        for (int f = 0; f < 28; f++) { pm_release(d->shWaterPipe[f]); d->shWaterPipe[f] = NULL; }
         pm_release(d->shWaterDepthState);
         d->shWaterDepthState = NULL;
         pm_release(d->shWaterLibrary);
@@ -10485,9 +10485,11 @@ struct WaterP {
 constant bool wa_fc_ssr [[function_constant(20)]];
 constant bool wa_fc_clouds [[function_constant(21)]];
 constant bool wa_fc_clear [[function_constant(22)]];
+constant bool wa_fc_under [[function_constant(23)]];
 constant bool wa_ssr_c = is_function_constant_defined(wa_fc_ssr) ? wa_fc_ssr : false;
 constant bool wa_clouds_c = is_function_constant_defined(wa_fc_clouds) ? wa_fc_clouds : false;
 constant bool wa_clear_c = is_function_constant_defined(wa_fc_clear) ? wa_fc_clear : false;
+constant bool wa_under_c = is_function_constant_defined(wa_fc_under) ? wa_fc_under : false;
 constexpr sampler wa_lin(coord::normalized, address::clamp_to_edge, filter::linear);
 constexpr sampler wa_tile_s(coord::normalized, address::repeat, filter::linear, mip_filter::linear, max_anisotropy(1));
 // The hemisphere map: the upper hemisphere folded octahedrally into a square (the horizon is the square's border); directions below the horizon read the horizon.
@@ -10644,6 +10646,25 @@ WaWave wa_waves(constant WaterP &w, texture2d<float> tile, float2 x, float2 gx, 
     }
     return o;
 }
+// Phase 9, the underside seen from below: the two swell layers of wa_waves only (same lattice, clock and footprint fade; the underside needs no glint, so no
+// lost variance), half the sampling cost.
+float2 wa_swells(constant WaterP &w, texture2d<float> tile, float2 x, float2 gx, float2 gy, float fp, float amp) {
+    float2 slope = float2(0.0);
+    for (int i = 0; i < 2; i++) {
+        float2 r = WA_K[i] * (1.0 / 1024.0);
+        float kl = length(WA_K[i]);
+        float2 off = i == 0 ? w.offs[0].xy : w.offs[0].zw;
+        float2 u = float2(r.x * x.x - r.y * x.y, r.y * x.x + r.x * x.y) + off;
+        float2 ux = float2(r.x * gx.x - r.y * gx.y, r.y * gx.x + r.x * gx.y);
+        float2 uy = float2(r.x * gy.x - r.y * gy.y, r.y * gy.x + r.x * gy.y);
+        float f = saturate((1024.0 / kl / 12.0 / max(fp, 1e-6) - 3.0) / 3.0);
+        if (f <= 0.0) continue;
+        float2 g = tile.sample(wa_tile_s, u, gradient2d(ux, uy)).xy;
+        float2 rn = WA_K[i] / kl;
+        slope += float2(rn.x * g.x + rn.y * g.y, -rn.y * g.x + rn.x * g.y) * (WA_SLOPE[i] * amp * f);
+    }
+    return slope;
+}
 float wa_ggx(float ndh, float a2) { float d = ndh * ndh * (a2 - 1.0) + 1.0; return a2 / max(3.14159265 * d * d, 1e-8); }
 float wa_vis(float ndl, float ndv, float a) { float k = a * 0.5; return 0.25 / max((ndl * (1.0 - k) + k) * (ndv * (1.0 - k) + k), 1e-4); }
 // Screen space reflection (High) against the snapshot depth through the Hi-Z max pyramid: the reflected ray in screen space (pixels and NDC z, linear in the screen),
@@ -10765,6 +10786,60 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float3 V = P - C;
     float dist = length(V);
     V = V / max(dist, 1e-6);
+    if (wa_under_c) {
+        // Phase 9, the camera under water (slim pass: no snapshot, no SSR, the hemisphere sky only; blk.w 2 on the OIT path, where the water was discarded).
+        // The underside (face 1, the surface seen from below): Snell's window, inside the critical angle (asin(1 / 1.333), 48.6 degrees) the sky refracted
+        // through the surface, its Fresnel transmittance falling to 0 at the window's edge, outside it total internal reflection, the water below seen in the
+        // mirror (vanilla's water fog color, lifted like the phase 9 in-scatter, x 1.8). The two swell layers of the top at half their slope, faded by the same footprint rule.
+        // The window's rim is softened (see below).
+        float3 rgb;
+        if (face == 1u) {
+            float fpu = dist * w.cam.w;
+            float hgt = P.y - C.y;
+            float sg = hgt >= 0.0 ? 1.0 : -1.0;
+            float3 rx = wa_ray(w, ndc + float2(2.0 * w.size.z, 0.0));
+            float3 ry = wa_ray(w, ndc + float2(0.0, 2.0 * w.size.w));
+            float2 gx = rx.y * sg > 1e-5 ? (C + rx * (hgt / rx.y)).xz - P.xz : float2(fpu, 0.0);
+            float2 gy = ry.y * sg > 1e-5 ? (C + ry * (hgt / ry.y)).xz - P.xz : float2(0.0, fpu);
+            float glen = max(length(gx), length(gy));
+            gx = glen > 64.0 * fpu ? gx * (64.0 * fpu / glen) : gx;
+            gy = glen > 64.0 * fpu ? gy * (64.0 * fpu / glen) : gy;
+            float ampU = 0.5 * (flow ? w.wave.y : w.wave.x) * (1.0 + w.wave.w * w.moonCol.w);
+            float2 sl = wa_swells(w, tile, P.xz + w.cam.xz, gx, gy, fpu, ampU);
+            float3 Nd = normalize(float3(sl.x, -1.0, sl.y)); // the top's normal (-sx, 1, -sy), turned down
+            float ci = -dot(Nd, V);
+            if (ci < 0.02) { Nd = normalize(Nd - V * (0.02 - ci)); ci = max(-dot(Nd, V), 0.02); }
+            const float eta = 1.333;
+            float kk = 1.0 - eta * eta * (1.0 - ci * ci);
+            float F = 1.0;
+            float3 win = float3(0.0);
+            if (kk > 0.0) {
+                float ct = sqrt(kk);
+                float3 Tr = normalize(eta * V + (eta * ci - ct) * Nd);
+                // Fresnel, then the window's rim softened (as a rough surface blurs it): at the critical angle the transmitted angle's derivative is
+                // infinite, so a wave normal would flip a pixel between sky and mirror (shimmer); the rim now fades over kk 0..0.25 (about 41 to 48.6 deg).
+                F = mix(1.0, 0.02 + 0.98 * pow(1.0 - ct, 5.0), smoothstep(0.0, 0.25, kk));
+                float skyVis = smoothstep(0.30, 1.0, sky);
+                win = max(hemi.sample(wa_lin, wa_hemi_uv(Tr)).rgb, 0.0) * (skyVis * skyVis);
+            }
+            float3 tir = max(w.fogCol.rgb, 0.0) * 1.8;
+            rgb = win * (1.0 - F) + tir * F;
+            if (dbg == 2u) rgb = Nd * 0.5 + 0.5;
+        } else if (w.blk.w > 1.5) {
+            // other faces on the OIT path (discarded there): vanilla's look, its texture over what is behind (the floor term of the top)
+            rgb = tint * w.offs[3].rgb * (sky * sky) + max(dst.rgb, 0.0) * w.offs[3].w;
+        } else {
+            return o; // classic: vanilla's water is already in the pixel
+        }
+        float fogu = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
+        rgb = mix(rgb, w.fogCol.rgb, saturate(fogu));
+        if (dbg == 1u) rgb = tint * 0.5 + float3(flow ? 0.3 : 0.0, 0.0, face == 1u ? 0.3 : 0.0);
+        if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
+        o.color = float4(clamp(rgb, 0.0, 60000.0), dst.a);
+        o.depth = zW;
+        o.keep = true;
+        return o;
+    }
     float3 Ng = face == 1u ? float3(0.0, -1.0, 0.0) : face == 2u ? float3(1.0, 0.0, 0.0) : face == 3u ? float3(-1.0, 0.0, 0.0)
         : face == 4u ? float3(0.0, 0.0, 1.0) : face == 5u ? float3(0.0, 0.0, -1.0) : float3(0.0, 1.0, 0.0);
     bool flat = face == 0u || face == 6u;
@@ -10951,9 +11026,10 @@ fragment WaOut pm_wa_shade_fs(ClV in [[stage_in]], float4 dst [[color(0)]], devi
 #define PM_WATER_TILE 256
 #define PM_WATER_HIZ_LEVELS 7
 // Pipelines: [0] hemisphere, [1] hemisphere with clouds, [2] prep, [3] prep with the mark clear, [4] Hi-Z, [5..20] the shading, drawn inside the open world pass:
-// 5 + (depth Depth32Float_Stencil8 ? 8 : 0) + (RGBA16F ? 4 : 0) + (SSR ? 2 : 0) + (clouds ? 1 : 0).
+// 5 + (depth Depth32Float_Stencil8 ? 8 : 0) + (RGBA16F ? 4 : 0) + (SSR ? 2 : 0) + (clouds ? 1 : 0); [21..24] the shading under water (phase 9, no SSR, no
+// clouds): 21 + (depth Depth32Float_Stencil8 ? 2 : 0) + (RGBA16F ? 1 : 0).
 static id<MTLRenderPipelineState> ensure_water_pipeline(PMDevice *d, int which) {
-    if (which < 0 || which >= 24) return nil;
+    if (which < 0 || which >= 25) return nil;
     if (d->shWaterPipe[which]) return PM_OBJ(id<MTLRenderPipelineState>, d->shWaterPipe[which]);
     if (d->shWaterPipeFailed[which] || d->shWaterLibFailed) return nil;
     NSError *error = nil;
@@ -10970,7 +11046,7 @@ static id<MTLRenderPipelineState> ensure_water_pipeline(PMDevice *d, int which) 
     }
     id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shWaterLibrary);
     // Every function is specialized (all three constants set, also where the function does not read them), as the dev game's API validation wants.
-    bool ssr = false, clouds = false, clear = false;
+    bool ssr = false, clouds = false, clear = false, under = false;
     NSString *fn = nil;
     MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
     if (which <= 1) {
@@ -10986,6 +11062,14 @@ static id<MTLRenderPipelineState> ensure_water_pipeline(PMDevice *d, int which) 
         fn = @"pm_wa_hiz_fs";
         p.label = @"Pure Metal water ssr";
         p.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+    } else if (which >= 21) {
+        int v = which - 21;
+        under = true;
+        fn = @"pm_wa_shade_fs";
+        p.label = @"Pure Metal water";
+        p.colorAttachments[0].pixelFormat = (v & 1) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+        p.depthAttachmentPixelFormat = (v & 2) ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
+        if (v & 2) p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
     } else {
         int v = which - 5;
         ssr = (v & 2) != 0; clouds = (v & 1) != 0;
@@ -10999,6 +11083,7 @@ static id<MTLRenderPipelineState> ensure_water_pipeline(PMDevice *d, int which) 
     [cv setConstantValue:&ssr type:MTLDataTypeBool atIndex:20];
     [cv setConstantValue:&clouds type:MTLDataTypeBool atIndex:21];
     [cv setConstantValue:&clear type:MTLDataTypeBool atIndex:22];
+    [cv setConstantValue:&under type:MTLDataTypeBool atIndex:23];
     p.vertexFunction = [lib newFunctionWithName:@"pm_cl_vs" constantValues:cv error:&error];
     p.fragmentFunction = p.vertexFunction ? [lib newFunctionWithName:fn constantValues:cv error:&error] : nil;
     id<MTLRenderPipelineState> state = p.fragmentFunction ? [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error] : nil;
@@ -11210,6 +11295,9 @@ PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthVie
         }
         if (d->shWater.size[0] != (float)color.width || d->shWater.size[1] != (float)color.height) return 0;
         bool ssr = d->shWater.misc[3] > 0.0f;
+        // Phase 9, under water (blk.w > 0): the slim pass reads no snapshot, so it is only drawn when the mark buffer needs its clear (after a resize or a skipped
+        // frame); otherwise only the marking and the underside shading run.
+        bool slim = d->shWater.blk[3] > 0.5f;
         end_blit(d);
         if (!water_tile_upload(d)) return 0;
         if (!ensure_water_targets(d, color.width, color.height, ssr)) return 0;
@@ -11218,6 +11306,7 @@ PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthVie
         if (!pipe) return 0;
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
+        if (!slim || clear) {
         id<MTLBuffer> mark = PM_OBJ(id<MTLBuffer>, d->shWaterMark);
         id<MTLRenderCommandEncoder> e = sun_open_pass4(d, cb, PM_OBJ(id<MTLTexture>, d->shWaterSnapC), PM_OBJ(id<MTLTexture>, d->shWaterSnapD), nil, nil, false,
                                                        "Pure Metal water mark", pipe);
@@ -11234,6 +11323,7 @@ PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthVie
         if (!m4Bound) [e setFragmentBuffer:mark offset:0 atIndex:0];
         bind_bytes(d, e, PM_STAGE_FRAGMENT, sz, sizeof(sz), 1);
         sun_close_pass(d, e);
+        }
         d->shWaterDirty = 0;
         // The cloud shadow map of this frame (traced before the sun pass) gates the sun glint.
         PMCloudShadowLookup csl;
@@ -11245,7 +11335,7 @@ PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthVie
         d->shWaterCloudSh = csh;
         d->shWaterClouds = 0; // set by pm_shaders_clouds, which runs after this in the same gap
         d->shWaterPrepared = 1;
-        d->shAtSnapFresh = 1; // phase 9: the opaque depth of this frame for the shaft mask and the haze's light match
+        d->shAtSnapFresh = !slim; // phase 9: the opaque depth of this frame for the shaft mask (the slim under water prep takes none)
         return 1;
     }
 }
@@ -11332,6 +11422,7 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
 // must be the world color the prep snapshot (RGBA8Unorm or RGBA16Float, single sample) and its depth Depth32Float(_Stencil8). The encoder's state is left
 // unknown to the binding cache (the caller replays its own). Always closes the prep. 1 when drawn.
 // flags: 1 the MetalFX reactive mask was cleared before this pass (classic path, known only now): the water writes its reactive weight (params misc.y, else 0).
+// 4 the OIT path (phase 9 under water: faces other than the underside are shaded with vanilla's look there, the OIT stages discarded them).
 // 2 check only (no pass needed, nothing drawn, the prep stays open): builds the shading pipelines for both color and both depth formats of this frame's
 // variant and the depth state; 1 when all exist (the OIT path arms its discarding water variants only then, so a discarded water is always shaded).
 static id<MTLDepthStencilState> water_depth_state(PMDevice *d) {
@@ -11354,7 +11445,8 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
             if (!d->shWaterPrepared || !d->shWaterSkyDone || !d->shWaterMark) return 0;
             bool ssr = d->shWater.misc[3] > 0.0f && d->shWaterHizBuilt;
             bool clouds = d->shWaterClouds && d->shCloudShape && d->shCloudHistC[d->shCloudCur] && d->shCloudHistD[d->shCloudCur];
-            for (int f = 0; f < 4; f++) if (!ensure_water_pipeline(d, 5 + ((f << 2) | (ssr ? 2 : 0) | (clouds ? 1 : 0)))) return 0;
+            bool under = d->shWater.blk[3] > 0.5f;
+            for (int f = 0; f < 4; f++) if (!ensure_water_pipeline(d, under ? 21 + f : 5 + ((f << 2) | (ssr ? 2 : 0) | (clouds ? 1 : 0)))) return 0;
             return water_depth_state(d) ? 1 : 0;
         }
         int prepared = d->shWaterPrepared, sky = d->shWaterSkyDone;
@@ -11378,10 +11470,12 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         bool clouds = d->shWaterClouds && d->shCloudShape && d->shCloudHistC[d->shCloudCur] && d->shCloudHistD[d->shCloudCur];
         int v = (depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? 8 : 0) | (color.pixelFormat == MTLPixelFormatRGBA16Float ? 4 : 0)
             | (ssr ? 2 : 0) | (clouds ? 1 : 0);
-        id<MTLRenderPipelineState> shade = ensure_water_pipeline(d, 5 + v);
+        bool under = d->shWater.blk[3] > 0.5f;
+        id<MTLRenderPipelineState> shade = ensure_water_pipeline(d, under ? 21 + (v >> 2) : 5 + v);
         if (!shade || !water_depth_state(d)) return 0;
         PMWaterParams wp = d->shWater;
         if (!(flags & 1)) wp.misc[1] = 0.0f;
+        if (under) wp.blk[3] = (flags & 4) ? 2.0f : 1.0f; // 4: the OIT path (the water was discarded from the OIT stages)
         if (!(d->shWaterCloudSh && d->shCloudShadowMap)) wp.sunCol[3] = 0.0f;
         id<MTLTexture> snapC = PM_OBJ(id<MTLTexture>, d->shWaterSnapC), snapD = PM_OBJ(id<MTLTexture>, d->shWaterSnapD);
         id<MTLTexture> hemi = PM_OBJ(id<MTLTexture>, d->shWaterHemi);

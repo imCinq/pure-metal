@@ -164,8 +164,14 @@ public final class MetalShaders {
      * mask was cleared before this pass (classic), the water writes its reactive weight.
      */
     public static boolean waterInPass(final RenderPassBackend backend, final boolean reactive) {
+        return waterInPass(backend, reactive, false);
+    }
+
+    /** As above; {@code oit}: the OIT composite pass (the OIT stages discarded the water; under water the slim pass then also shades its other faces). */
+    public static boolean waterInPass(final RenderPassBackend backend, final boolean reactive, final boolean oit) {
         waterReady = false;
-        return backend instanceof MetalRenderPass pass && pass.inPass(device -> MetalNative.shadersWaterInpass(device, reactive ? 1 : 0) == 1);
+        int flags = (reactive ? 1 : 0) | (oit ? 4 : 0);
+        return backend instanceof MetalRenderPass pass && pass.inPass(device -> MetalNative.shadersWaterInpass(device, flags) == 1);
     }
 
     /**

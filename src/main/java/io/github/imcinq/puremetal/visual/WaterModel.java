@@ -70,6 +70,8 @@ public final class WaterModel {
     public final double[] vanillaSky = {1.0, 1.0, 1.0};
     /** Seconds on a real-time clock (any origin). */
     public double seconds;
+    /** Phase 9: the camera is under water (the slim pass: marking and the underside's Snell's window, no snapshot, no SSR). */
+    public boolean under;
     public boolean high;
     /** 0 off, 1 the mark view (-Dpuremetal.shadersDebug=water), 2 normals, 3 reflection (F3+K). */
     public int debugView;
@@ -137,7 +139,7 @@ public final class WaterModel {
         vec4(out, o + 64, moonDir[0], moonDir[1], moonDir[2], moonGlint);
         vec4(out, o + 80, MOON_COLOR[0], MOON_COLOR[1], MOON_COLOR[2], clamp(rain, 0.0, 1.0));
         vec4(out, o + 96, BODY_SKY[0], BODY_SKY[1], BODY_SKY[2], BODY_SUN);
-        vec4(out, o + 112, BLOCK_LIGHT[0] * BLOCK_LIGHT_LEVEL, BLOCK_LIGHT[1] * BLOCK_LIGHT_LEVEL, BLOCK_LIGHT[2] * BLOCK_LIGHT_LEVEL, 0.0);
+        vec4(out, o + 112, BLOCK_LIGHT[0] * BLOCK_LIGHT_LEVEL, BLOCK_LIGHT[1] * BLOCK_LIGHT_LEVEL, BLOCK_LIGHT[2] * BLOCK_LIGHT_LEVEL, under ? 1.0 : 0.0);
         vec4(out, o + 128, STILL_AMPLITUDE, FLOW_AMPLITUDE, RIPPLE_AMPLITUDE, RAIN_BOOST);
         for (int i = 0; i < 3; i++) {
             vec4(out, o + 144 + i * 16, offsets[4 * i], offsets[4 * i + 1], offsets[4 * i + 2], offsets[4 * i + 3]);

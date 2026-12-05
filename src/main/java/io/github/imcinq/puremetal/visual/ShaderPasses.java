@@ -147,7 +147,8 @@ public final class ShaderPasses {
             sun = passSize != 0L && prepareSun((int)(passSize >>> 32), (int)(passSize & 0xFFFFFFFFL));
         }
         boolean cloudsStaged = skyStaged && !voxelDebug && prepareClouds((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL));
-        boolean waterStaged = skyStaged && !voxelDebug && prepareWater((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL), false);
+        boolean waterSky = skyStaged || worldSize != 0L && prepareUnderwaterSky((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL));
+        boolean waterStaged = waterSky && !voxelDebug && prepareWater((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL), false);
         boolean done = pass instanceof FrontendRenderPassAccessor accessor
             && MetalShaders.segmentLight(accessor.puremetal$backend(), lightFlags() | skyFlags(skyStaged), voxelDebug, sun);
         openWaterWindow(waterStaged, false);
@@ -185,7 +186,8 @@ public final class ShaderPasses {
         boolean voxelDebug = voxelDebugWanted() && prepareVoxelDebug(depth.getWidth(0), depth.getHeight(0));
         boolean sun = !voxelDebug && sunWanted() && prepareSun(depth.getWidth(0), depth.getHeight(0));
         boolean cloudsStaged = skyStaged && !voxelDebug && prepareClouds(depth.getWidth(0), depth.getHeight(0));
-        boolean waterStaged = skyStaged && !voxelDebug && prepareWater(depth.getWidth(0), depth.getHeight(0), true);
+        boolean waterSky = skyStaged || prepareUnderwaterSky(depth.getWidth(0), depth.getHeight(0));
+        boolean waterStaged = waterSky && !voxelDebug && prepareWater(depth.getWidth(0), depth.getHeight(0), true);
         long size = MetalShaders.standaloneLight(color, depth, lightFlags() | skyFlags(skyStaged), voxelDebug, sun);
         openWaterWindow(waterStaged, true);
         noteSkyResult(skyStaged, size != 0);
@@ -268,7 +270,7 @@ public final class ShaderPasses {
     }
 
     private static boolean forceLightPass() {
-        return SEGMENT_TEST || skySuppressed || DEBUG_LIGHT || voxelDebugWanted() || (SUN_DEBUG != SunPass.DEBUG_NONE && sunWanted());
+        return SEGMENT_TEST || skySuppressed || waterUnder || DEBUG_LIGHT || voxelDebugWanted() || (SUN_DEBUG != SunPass.DEBUG_NONE && sunWanted());
     }
 
     /** The sun pass has something to do this frame: Medium or High, a captured frame with a usable overworld light (or a sun debug view asked for). Flag checks only. */
@@ -287,6 +289,7 @@ public final class ShaderPasses {
         boolean cloudsBefore = cloudsWanted;
         cloudsWanted = false;
         waterWanted = false;
+        waterUnder = false;
         skyWanted = false;
         skySuppressed = false;
         gradeOverworld = false;
@@ -320,22 +323,9 @@ public final class ShaderPasses {
         gradeSunElevation = SunModel.elevationOf(SKY.sunDir);
         if (Shaders.sky() && overworldSky && atmospheric && sky.skybox == DimensionType.Skybox.OVERWORLD && sky.skyColor != null && camera.fogData.color != null
             && !blindOrDark()) {
-            SkyModel m = SKY;
-            SunModel.direction(sky.moonAngle, tilt, m.moonDir);
-            m.moonPhase = sky.moonPhase == null ? 0 : sky.moonPhase.index();
-            m.rain = rain;
-            m.thunder = thunder;
-            m.skyColor[0] = sky.skyColor.x();
-            m.skyColor[1] = sky.skyColor.y();
-            m.skyColor[2] = sky.skyColor.z();
-            org.joml.Vector4fc sr = sky.sunriseAndSunsetColor;
-            m.sunriseColor[0] = sr == null ? 0.0 : sr.x();
-            m.sunriseColor[1] = sr == null ? 0.0 : sr.y();
-            m.sunriseColor[2] = sr == null ? 0.0 : sr.z();
-            m.sunriseColor[3] = sr == null ? 0.0 : sr.w();
-            m.skyEnd = camera.fogData.skyEnd;
-            m.viewSky = ShadersIsolate.viewSky();
-            m.compute();
+            fillSkyModel(sky, camera, rain, thunder, tilt);
+            SKY.viewSky = ShadersIsolate.viewSky();
+            SKY.compute();
             skyFogData = camera.fogData;
             skyWanted = true;
             // Phase 7: our clouds replace vanilla's (Medium and High, the vanilla cloud option not Off, a cloud color that vanilla would draw). Vanilla skips
@@ -360,8 +350,17 @@ public final class ShaderPasses {
                 CLOUDS.invalidate(); // paused (vanilla option, dimension, fog type): the next cloud frame starts a new history
             }
         }
+        // Phase 9: under water the sky stays vanilla, but the water's slim pass (the marking and the underside's Snell's window) needs the sky model for its
+        // hemisphere map: computed here, never staged for the light pass (the sky is not drawn).
+        if (!skyWanted && Shaders.water() && io.github.imcinq.puremetal.backend.MetalUpscaler.active() && overworldSky && camera.fogType == FogType.WATER
+            && sky.skybox == DimensionType.Skybox.OVERWORLD && sky.skyColor != null && camera.fogData.color != null && !blindOrDark()) {
+            fillSkyModel(sky, camera, rain, thunder, tilt);
+            SKY.viewSky = false;
+            SKY.compute();
+            waterUnder = true;
+        }
         // Phase 8: the water needs this frame's sky block (the analytic sky runs: overworld, not in a fluid, no blindness) and the temporal camera rule.
-        if (skyWanted && Shaders.water() && io.github.imcinq.puremetal.backend.MetalUpscaler.active()) {
+        if ((skyWanted || waterUnder) && Shaders.water() && io.github.imcinq.puremetal.backend.MetalUpscaler.active()) {
             waterWanted = true;
             WATER.fog[0] = camera.fogData.environmentalStart;
             WATER.fog[1] = camera.fogData.environmentalEnd;
@@ -752,6 +751,8 @@ public final class ShaderPasses {
     private static final double[] WATER_CAMERA = new double[3];
     /** The water runs this frame (captureFrame): Medium or High, the analytic sky staged, temporal camera rule. */
     private static boolean waterWanted;
+    /** Phase 9: this frame's water is the slim under water pass (captureFrame). */
+    private static boolean waterUnder;
     private static boolean waterAllocated;
     private static java.nio.@Nullable ByteBuffer waterBlock;
     /**
@@ -797,7 +798,8 @@ public final class ShaderPasses {
         m.rain = gradeRain;
         m.thunder = gradeThunder;
         m.seconds = System.nanoTime() * 1.0e-9;
-        m.high = Shaders.waterSsr();
+        m.high = Shaders.waterSsr() && !waterUnder;
+        m.under = waterUnder;
         int view = ShadersIsolate.waterView();
         m.debugView = view != 0 ? view : DEBUG_WATER ? 1 : 0;
         m.compute();
@@ -882,7 +884,7 @@ public final class ShaderPasses {
         waterOpen = false;
         // classic: the reactive alpha clear (RenderScale.afterTranslucentTerrain) ran right before this, in this frame
         boolean shaded = pass instanceof FrontendRenderPassAccessor accessor
-            && MetalShaders.waterInPass(accessor.puremetal$backend(), !oit && io.github.imcinq.puremetal.scale.TemporalUpscaler.reactiveMarked());
+            && MetalShaders.waterInPass(accessor.puremetal$backend(), !oit && io.github.imcinq.puremetal.scale.TemporalUpscaler.reactiveMarked(), oit && waterArmed);
         if (oit) {
             waterArmNext = !waterDiscardMiss && shaded;
             waterArmed = false;
@@ -898,6 +900,43 @@ public final class ShaderPasses {
             waterAllocated = false;
             MetalShaders.releaseWater();
         }
+    }
+
+    /** The sky model's inputs of this frame (vanilla's sky state; the fog color is set where the block is filled). */
+    private static void fillSkyModel(final SkyRenderState sky, final CameraRenderState camera, final double rain, final double thunder, final double tilt) {
+        SkyModel m = SKY;
+        SunModel.direction(sky.moonAngle, tilt, m.moonDir);
+        m.moonPhase = sky.moonPhase == null ? 0 : sky.moonPhase.index();
+        m.rain = rain;
+        m.thunder = thunder;
+        m.skyColor[0] = sky.skyColor.x();
+        m.skyColor[1] = sky.skyColor.y();
+        m.skyColor[2] = sky.skyColor.z();
+        org.joml.Vector4fc sr = sky.sunriseAndSunsetColor;
+        m.sunriseColor[0] = sr == null ? 0.0 : sr.x();
+        m.sunriseColor[1] = sr == null ? 0.0 : sr.y();
+        m.sunriseColor[2] = sr == null ? 0.0 : sr.z();
+        m.sunriseColor[3] = sr == null ? 0.0 : sr.w();
+        m.skyEnd = camera.fogData.skyEnd;
+    }
+
+    /**
+     * Phase 9, under water: fills the sky block for the water's hemisphere map only (not staged for the light pass: the sky stays vanilla). Vanilla's fog color
+     * is the water's there, so the air's horizon color is approximated from the sky color (x 1.25, clamped).
+     */
+    private static boolean prepareUnderwaterSky(final int width, final int height) {
+        if (!waterUnder || width <= 0 || height <= 0 || !effectiveViewProjection(SKY_VIEW_PROJECTION) || !EffectiveCamera.inverse(SKY_VIEW_PROJECTION, SKY_INVERSE)) {
+            return false;
+        }
+        for (int i = 0; i < 3; i++) {
+            SKY.fogColor[i] = Math.min(1.0, SKY.skyColor[i] * 1.25);
+        }
+        java.nio.ByteBuffer block = skyBlock;
+        if (block == null) {
+            block = java.nio.ByteBuffer.allocateDirect(SkyModel.PARAM_BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            skyBlock = block;
+        }
+        return SKY.fill(block, SKY_INVERSE, width, height);
     }
 
     private static boolean prepareSky(final int width, final int height) {

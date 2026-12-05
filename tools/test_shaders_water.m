@@ -309,12 +309,13 @@ static NSString *scene_source(void) {
      "WO water_any(float2 fpos, float4 dst, constant PMSky &k, constant Scn &s, device atomic_uint *mark, constant PmWaterInfo *info, int mode) {\n"
      "  float3 dir = pm_sky_view_dir(fpos, k);\n"
      "  WO o; o.color = dst; o.depth = 0.0;\n"
-     "  float tw = dir.y < -1e-6 && s.a.x < 0.0 ? s.a.x / dir.y : 1e9;\n"
+     "  bool up = s.a.x > 0.0;\n" // phase 9: the camera under the surface (the surface above, seen from below)
+     "  float tw = up ? (dir.y > 1e-6 ? s.a.x / dir.y : 1e9) : (dir.y < -1e-6 && s.a.x < 0.0 ? s.a.x / dir.y : 1e9);\n"
      "  float3 pw = dir * tw;\n"
      // the plane position of every lane (as a rasterized triangle interpolates it, helper lanes included), its derivatives in uniform control flow
-     "  float3 pp = dir * (s.a.x / min(dir.y, -1e-4)); float3 ppx = dfdx(pp), ppy = dfdy(pp);\n"
+     "  float3 pp = dir * (s.a.x / (up ? max(dir.y, 1e-4) : min(dir.y, -1e-4))); float3 ppx = dfdx(pp), ppy = dfdy(pp);\n"
      "  float3 gp = dir * (s.d.x / (abs(dir.z) > 1e-4 ? dir.z : 1e-4)); float3 gpx = dfdx(gp), gpy = dfdy(gp);\n"
-     "  bool water = tw < s.d.w && ground_y(s, pw) < s.a.x;\n"
+     "  bool water = tw < s.d.w && (up || ground_y(s, pw) < s.a.x);\n"
      "  float tg = 1e9;\n"
      "  if (s.d.y > 0.0 && dir.z * s.d.x > 0.0) { float t = s.d.x / dir.z; float3 q = dir * t; if (abs(q.x) < s.d.y && q.y > s.a.x - 1.0 && q.y < s.a.x + 4.0) tg = t; }\n"
      "  float zw = 0.0, zg = 0.0;\n"
@@ -976,6 +977,136 @@ static void bench(PMDevice *d, uint64_t *seq, Ctx *x) {
     img_free(&m);
 }
 
+// ---- 10b: under water (phase 9 slim pass) -----------------------------------------------------------------------------------------------------------
+// The camera 3 blocks under a still surface, looking up: the underside (face 1) gets Snell's window, the sky refracted inside the critical angle
+// (asin(1 / 1.333) = 48.6 degrees from the vertical), total internal reflection outside it (the water fog color x 1.8, exactly, where the window is closed).
+// Checks: the window closed (exactly the mirror) from half a degree past the critical angle and open below 47 degrees (its rim is softened from about 41
+// degrees, flat surface), finite on the classic and OIT paths with waves, stable under a half pixel camera move (per pixel
+// and per 8x8 block), the cost of the slim pass and the marking at 2940x1846; with PM_WATER_UNDER_PNG a before (vanilla) / after image looking up.
+static void graded8(PMDevice *d, uint64_t *seq, void *tex, void *out8, int w, int h, int scene, uint8_t *out);
+static const Look UNDER = { "underwater-up", NOON, 0.3f, 0.9f, -3.0f, { 0.25f, 0.46f, 0.89f }, 0, 0, 0, 0, 0, 0, 0, 1.0f, -400.0f, 12.0f };
+static const float UNDER_FOG[3] = { 0.05f, 0.15f, 0.35f };
+static void under_setup(const Look *L, int w, int h, float dx, Frame *f) {
+    setup(L, w, h, dx, 0, 1234.5, f);
+    f->w.blk[3] = 1.0f;
+    for (int i = 0; i < 3; i++) f->w.fogCol[i] = UNDER_FOG[i];
+}
+static void test_under(PMDevice *d, uint64_t *seq, Ctx *x) {
+    const int W = 960, H = 540;
+    size_t n = (size_t)W * H;
+    Img a;
+    img_init(d, &a, W, H);
+    Frame f;
+    under_setup(&UNDER, W, H, 0, &f);
+    // 1. the window, flat surface (no waves)
+    const float flat[4] = { 0, 0, 0, 0 };
+    int r = frame(d, seq, x, &UNDER, &f, a.color, a.depth, W, H, MODE_CLASSIC, 1, 0, flat, NULL, false, false);
+    CHECK(r == 1, "under water shading ran (%d)", r);
+    img_read(d, seq, &a);
+    check_finite(a.px, n, "under water");
+    simd_float4x4 inv = simd_inverse(f.s.vp);
+    float tir[3] = { UNDER_FOG[0] * 1.8f, UNDER_FOG[1] * 1.8f, UNDER_FOG[2] * 1.8f };
+    int nIn = 0, nOut = 0, badIn = 0, badOut = 0;
+    double minAngIn = 90, maxAngOut = 0;
+    for (int y = 0; y < H; y++) for (int xx = 0; xx < W; xx++) {
+        size_t i = (size_t)y * W + xx;
+        simd_float2 ndc = { (xx + 0.5f) / W * 2.0f - 1.0f, (y + 0.5f) / H * 2.0f - 1.0f };
+        simd_float4 pa = simd_mul(inv, (simd_float4){ ndc.x, ndc.y, 1.0f, 1.0f }), pb = simd_mul(inv, (simd_float4){ ndc.x, ndc.y, 0.5f, 1.0f });
+        simd_float3 dir = simd_normalize(pb.xyz / pb.w - pa.xyz / pa.w);
+        if (dir.y <= 0.05f || !(a.z[i] > 0.0f)) continue;
+        double ang = acos(dir.y) * 180.0 / M_PI;
+        float dd = fmaxf(fmaxf(fabsf(a.px[i * 4] - tir[0]), fabsf(a.px[i * 4 + 1] - tir[1])), fabsf(a.px[i * 4 + 2] - tir[2]));
+        if (ang > 49.1) { nOut++; if (dd > 2e-3f) { if (getenv("PM_WATER_VERBOSE") && badOut < 4) printf("    out %d,%d ang %.1f: %f %f %f z %g\n", xx, y, ang, a.px[i * 4], a.px[i * 4 + 1], a.px[i * 4 + 2], a.z[i]); badOut++; } maxAngOut = fmax(maxAngOut, ang); }
+        else if (ang < 47.0) { nIn++; if (dd < 1e-2f) badIn++; minAngIn = fmin(minAngIn, ang); }
+    }
+    printf("  %s under water: window (< 47 deg) %d px, %d look like the mirror; total reflection (> 49.1 deg) %d px, %d differ from the fog mirror\n",
+           d->m4 ? "Metal 4" : "Metal 3", nIn, badIn, nOut, badOut);
+    CHECK(nIn > 1000 && nOut > 1000 && badIn == 0 && badOut == 0, "Snell's window edge (in %d bad %d, out %d bad %d)", nIn, badIn, nOut, badOut);
+    // 2. finite with waves, classic and OIT
+    r = frame(d, seq, x, &UNDER, &f, a.color, a.depth, W, H, MODE_OIT, 2, 0, NULL, NULL, false, false);
+    CHECK(r == 1, "under water OIT shading ran");
+    img_read(d, seq, &a);
+    check_finite(a.px, n, "under water OIT");
+    // 3. stability: a half pixel camera move (at the surface 3 blocks up, straight above: 3 x blocks per pixel / 2)
+    float *p0 = malloc(n * 16);
+    frame(d, seq, x, &UNDER, &f, a.color, a.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
+    readback16(d, seq, a.color, W, H, p0);
+    Frame g;
+    under_setup(&UNDER, W, H, 0.5f * 3.0f * f.w.cam[3], &g);
+    frame(d, seq, x, &UNDER, &g, a.color, a.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
+    readback16(d, seq, a.color, W, H, a.px);
+    double worst = 0, blockWorst = 0, mean = 0;
+    enum { B = 8 };
+    for (int by = 0; by < H / B; by++) for (int bx = 0; bx < W / B; bx++) {
+        double bs = 0;
+        for (int y = by * B; y < by * B + B; y++) for (int xx = bx * B; xx < bx * B + B; xx++) {
+            size_t i = (size_t)y * W + xx;
+            double l0 = luma3(p0 + i * 4), l1 = luma3(a.px + i * 4);
+            double dl = fabs(l1 - l0) / fmax(l0, 0.05);
+            worst = fmax(worst, dl); bs += dl; mean += dl;
+        }
+        if (bs / (B * B) > blockWorst && getenv("PM_WATER_VERBOSE")) printf("    block %d,%d: %.3f\n", bx * B, by * B, bs / (B * B));
+        blockWorst = fmax(blockWorst, bs / (B * B));
+    }
+    mean /= (double)(H / B * B) * (W / B * B);
+    printf("  %s under water: half pixel camera move changes the luminance by %.3f max, %.3f worst 8x8 block, %.4f mean (relative)\n",
+           d->m4 ? "Metal 4" : "Metal 3", worst, blockWorst, mean);
+    CHECK(worst < 0.05 && blockWorst < 0.03 && mean < 0.005, "the underside shimmers under a half pixel move (%.3f block, %.4f mean)", blockWorst, mean);
+    free(p0);
+    // 4. look image (Metal 3): vanilla | slim pass, looking up
+    const char *png = getenv("PM_WATER_UNDER_PNG");
+    if (png && !d->m4) {
+        void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+        uint8_t *row = malloc(n * 4), *pair = malloc(n * 8);
+        for (int side = 0; side < 2; side++) {
+            frame(d, seq, x, &UNDER, &f, a.color, a.depth, W, H, side ? MODE_CLASSIC : MODE_VANILLA, 1, 0, NULL, NULL, false, false);
+            graded8(d, seq, a.color, out8, W, H, UNDER.scene, row);
+            for (int y = 0; y < H; y++) memcpy(pair + ((size_t)y * W * 2 + (size_t)side * W) * 4, row + (size_t)y * W * 4, (size_t)W * 4);
+        }
+        write_png(png, pair, W * 2, H);
+        free(row); free(pair); pm_release(out8);
+    }
+    img_free(&a);
+}
+
+static void bench_under(PMDevice *d, uint64_t *seq, Ctx *x) {
+    if (!pm_pass_timing_enable(d)) return;
+    enum { BW = 2940, BH = 1846, ROUNDS = 7, FR = 6 };
+    Img m;
+    img_init(d, &m, BW, BH);
+    free(m.px); free(m.z); m.px = NULL; m.z = NULL;
+    char *buf = malloc(1 << 16);
+    double r[5][ROUNDS];
+    Frame f;
+    under_setup(&UNDER, BW, BH, 0, &f);
+    for (int round = 0; round < ROUNDS; round++) {
+        frame(d, seq, x, &UNDER, &f, m.color, m.depth, BW, BH, MODE_CLASSIC, 2, 0, NULL, NULL, false, false);
+        pm_pass_timing_reset(d);
+        for (int i = 0; i < FR; i++) {
+            frame(d, seq, x, &UNDER, &f, m.color, m.depth, BW, BH, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
+            frame(d, seq, x, &UNDER, &f, m.color, m.depth, BW, BH, MODE_VANILLA, 1, 0, NULL, NULL, false, false);
+            frame(d, seq, x, &UNDER, &f, m.color, m.depth, BW, BH, MODE_MARKONLY, 1, 0, NULL, NULL, false, false);
+            d->shWaterPrepared = 0;
+            d->shWaterDirty = 0;
+        }
+        double ms[5];
+        take_ms(d, buf, ms);
+        for (int k = 0; k < 5; k++) r[k][round] = ms[k];
+    }
+    const char *nm[5] = { "water mark (clear only)", "water sky", "-", "underside (P1.5, in the pass)", "T marking (vs the vanilla draw)" };
+    double tot = 0.0;
+    printf("  %s under water cost at %dx%d (looking up, the surface over 60 %% of the view):", d->m4 ? "Metal 4" : "Metal 3", BW, BH);
+    for (int k = 0; k < 5; k++) {
+        if (k == 2) continue;
+        qsort(r[k], ROUNDS, sizeof(double), cmpd);
+        printf(" %s %.3f ms (%.3f..%.3f);", nm[k], r[k][ROUNDS / 2], r[k][0], r[k][ROUNDS - 1]);
+        tot += r[k][ROUNDS / 2];
+    }
+    printf(" total %.3f ms\n", tot);
+    free(buf);
+    img_free(&m);
+}
+
 // ---- 11: looks ----------------------------------------------------------------------------------------------------------------------------------------------
 static void graded8(PMDevice *d, uint64_t *seq, void *tex, void *out8, int w, int h, int scene, uint8_t *out) {
     void *rb = pm_buffer_create(d, (size_t)w * h * 4);
@@ -997,6 +1128,16 @@ static const Look LOOKS[] = {
     { "shore-grazing", NOON,   -1.40f, -0.03f, 1.6f, { 0.26f, 0.84f, 0.93f },  0,   1,  0,  0,  1,   1,  0,  0.08f,  -6.0f,  9.0f },
 };
 
+// PM_WATER_RAW_OUT=path: the shaded look buffers (classic, then OIT) appended to path.m3 / path.m4, to compare the above water output of two builds bit for bit.
+static void raw_dump(PMDevice *d, const float *px, size_t n) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s.%s", getenv("PM_WATER_RAW_OUT"), d->m4 ? "m4" : "m3");
+    FILE *fp = fopen(path, "ab");
+    CHECK(fp, "raw dump %s", path);
+    fwrite(px, 4, n, fp);
+    fclose(fp);
+}
+
 static void test_looks(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
     const int W = 960, H = 540, N = (int)(sizeof(LOOKS) / sizeof(LOOKS[0]));
     Img a;
@@ -1015,6 +1156,7 @@ static void test_looks(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
             frame(d, seq, x, L, &f, a.color, a.depth, W, H, side == 0 ? MODE_VANILLA : MODE_CLASSIC, L->clouds ? 8 : 1, side && getenv("PM_WATER_LOOKDBG") ? atoi(getenv("PM_WATER_LOOKDBG")) : 0, NULL, NULL, false, false);
             readback16(d, seq, a.color, W, H, a.px);
             check_finite(a.px, (size_t)W * H, L->name);
+            if (side && getenv("PM_WATER_RAW_OUT")) raw_dump(d, a.px, (size_t)W * H * 4);
             graded8(d, seq, a.color, out8, W, H, L->scene, row);
             if (getenv("PM_WATER_PROBE") && l == 0) {
                 double acc[3] = { 0 };
@@ -1022,6 +1164,11 @@ static void test_looks(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
                 printf("    probe %s 30 deg down: sRGB %.0f %.0f %.0f\n", side ? "water" : "vanilla", acc[0] / 441, acc[1] / 441, acc[2] / 441);
             }
             for (int y = 0; y < H; y++) memcpy(pair + ((size_t)y * W * 2 + (size_t)side * W) * 4, row + (size_t)y * W * 4, (size_t)W * 4);
+        }
+        if (getenv("PM_WATER_RAW_OUT")) {
+            frame(d, seq, x, L, &f, a.color, a.depth, W, H, MODE_OIT, L->clouds ? 8 : 1, 0, NULL, NULL, false, false);
+            readback16(d, seq, a.color, W, H, a.px);
+            raw_dump(d, a.px, (size_t)W * H * 4);
         }
         if (out) {
             char path[1024];
@@ -1089,6 +1236,8 @@ int main(void) {
             if (!only || strstr(only, "glint")) test_glint(d, &seq, &x);
             if (!only || strstr(only, "absorb")) test_absorption(d, &seq, &x);
             if (!only || strstr(only, "finite")) test_finite(d, &seq, &x);
+            if (!only || strstr(only, "under")) test_under(d, &seq, &x);
+            if ((!only || strstr(only, "under")) && !(getenv("PM_WATER_BENCH") && !strcmp(getenv("PM_WATER_BENCH"), "0"))) bench_under(d, &seq, &x);
             if ((!only || strstr(only, "bench")) && !(getenv("PM_WATER_BENCH") && !strcmp(getenv("PM_WATER_BENCH"), "0"))) bench(d, &seq, &x);
             if (!only || strstr(only, "look")) test_looks(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             pm_release(zeroShadow);

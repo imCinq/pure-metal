@@ -439,7 +439,8 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
 
 - Medium and High only (`Shaders.water()`, `-Dpuremetal.shadersWater=false` for A/B, F3+K "water off", "view water normals", "view water reflection";
   `-Dpuremetal.shadersDebug=water` shows the mark). Off and Low run no water code (Off dumps byte identical to 55bebf7). Gate: the phase 6 sky runs this frame
-  (Overworld, not in a fluid, no blindness) and MetalFX Temporal is the scaler. Underwater stays vanilla (vanilla fog, no Snell's window).
+  (Overworld, not in a fluid, no blindness) and MetalFX Temporal is the scaler. Underwater: vanilla fog; since phase 9 a slim pass shades the underside
+  (Snell's window, see Phase 9 as built).
 - T: WaterMarkPatch patches the MSL of vanilla core/terrain and Sodium block_layer_opaque in every non-opaque shape (classic translucent, the three OIT
   stages; Fast Terrain math kept). The variant is built on a worker on first use and drawn only inside the water window (P1 prep to P1.5). A fragment whose UV is
   in the still, flow or overlay water sprite does an atomic max of its depth bits into a 2-word-per-pixel buffer (buffer 28) and, when it holds the max, writes
@@ -539,9 +540,20 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
 - Underwater: per channel extinction from the biome water fog color (0.0045 x -ln(fog color) + 0.0015 per block, reds first), blended toward that color x
   1.8 (in-scatter gain 0.8: same tint, lighter far water); no shafts. The first build (0.012, 0.004, gain 0) read too dark in game (navy, far seabed near
   black); now +26 % luminance at 8..24 blocks on the test seabed (test bound +22..38 %). Lava and powder snow keep vanilla (bloom only); blindness and
-  darkness skip the pass. The water surface seen from below stays vanilla: the phase 8 water path does not run underwater (it is gated on the analytic sky,
-  which stays vanilla in a fluid), and running it there (snapshot, marking and P1.5 for the underside) costs about the phase 8 water budget, far over 0.15 ms,
-  so a Snell's window is deferred (options in the phase 9 review notes).
+  darkness skip the pass.
+- Water underside (slim water pass, Medium and High, camera in water in the overworld, MetalFX Temporal as for phase 8): the sky model is computed without
+  drawing the sky (the sky stays vanilla in fluids; its fog color, vanilla's being the water's there, is the sky color x 1.25), the phase 8 marking runs, no
+  snapshot (the prep pass is drawn only when the mark buffer needs its clear), no SSR, no clouds in the hemisphere map. WaterModel.under sets blk.w; P1.5
+  then uses the under water pipelines (function constant 23, [21..24]; the above water pipelines compile with it false, so the above water output is bit
+  identical: raw looks of the HEAD and the new build compared classic and OIT, Metal 3 and 4). The underside (face 1, the marked surface seen from below):
+  Snell's window, the hemisphere sky refracted inside the critical angle (48.6 degrees), Fresnel on the air side, its rim softened over kk 0..0.25 (about 41
+  to 48.6 degrees, a rough surface's blur; without it a half pixel move changed 8x8 blocks by 9 %, now 0.2 %); outside it total internal reflection, the
+  water fog color x 1.8; normals from the two swell layers at half slope with the footprint fade; vanilla's water fog over it. Other faces under water:
+  classic keeps vanilla's pixel, OIT (water discarded there, flag 4 when armed) gets vanilla's look from the floor term. Cost (test stand-in, looking up,
+  surface over 60 % of the view, 2940x1846): underside 0.67 ms, marking 0.45 ms, about 1.1 ms total, over the 0.35..0.5 ms target (no waves: underside
+  0.29 ms; all four layers: 0.83 ms). Tests: test_under and bench_under in tools/test_shaders_water.m (the window edge within half a degree of the
+  critical angle, finite on classic and OIT, a half pixel move 0.3 % max). Not verified without the game: the real underside's face code, the
+  look and the cost in game.
 - Flags: -Dpuremetal.shadersHaze=false, -Dpuremetal.shadersShafts=false, -Dpuremetal.shadersBloom=false; F3+K (isolate) modes 16..19 "haze off",
   "shafts off", "bloom off", "view bloom"; -Dpuremetal.shadersDebug=shafts shows the shaft visibility. PASS-TIMING: "Pure Metal haze" (the composite),
   "Pure Metal shafts", "Pure Metal bloom".
