@@ -327,18 +327,22 @@ public final class ShaderPasses {
             // its clouds when the color is transparent, so this frame's extracted color loses its alpha; the next extraction restores it.
             net.minecraft.client.renderer.state.level.LevelRenderState level0 = state.levelRenderState;
             if (Shaders.clouds() && state.optionsRenderState.cloudStatus != net.minecraft.client.CloudStatus.OFF
-                && (level0.cloudColor >>> 24) != 0 && io.github.imcinq.puremetal.backend.MetalUpscaler.active() && MetalShaders.cloudsReady()) {
+                && (level0.cloudColor >>> 24) != 0 && io.github.imcinq.puremetal.backend.MetalUpscaler.active() && cloudBackoff == 0
+                && MetalShaders.cloudsReady()) {
                 cloudsWanted = true;
                 cloudHeight = level0.cloudHeight;
                 cloudFogEnd = camera.fogData.renderDistanceEnd;
                 level0.cloudColor &= 0x00FFFFFF;
             }
         }
-        if (cloudsBefore && !cloudsWanted) {
-            if (Shaders.clouds()) {
+        if (cloudBackoff > 0) {
+            cloudBackoff--;
+        }
+        if (!cloudsWanted) {
+            if (!Shaders.clouds()) {
+                releaseClouds(); // Low or Off, also when the clouds were already paused (one static check when nothing is allocated)
+            } else if (cloudsBefore) {
                 CLOUDS.invalidate(); // paused (vanilla option, dimension, fog type): the next cloud frame starts a new history
-            } else {
-                releaseClouds();
             }
         }
         if (!shadows || !atmospheric || !overworldSky || !lmOk) {
@@ -451,6 +455,8 @@ public final class ShaderPasses {
     /** The cloud parameter block (direct, allocated on the first cloud frame; never with Shaders Off or Low). */
     private static java.nio.@Nullable ByteBuffer cloudBlock;
     private static boolean loggedClouds;
+    /** Frames left before vanilla's clouds are suppressed again after staged clouds were not drawn (a failed allocation: vanilla's draw meanwhile). */
+    private static int cloudBackoff;
     private static boolean warnedClouds;
     /** -Dpuremetal.shadersDebug=clouds: the clouds alone over grey. */
     private static final boolean DEBUG_CLOUDS = "clouds".equals(System.getProperty("puremetal.shadersDebug"));
@@ -520,6 +526,7 @@ public final class ShaderPasses {
         }
         if (!drawn) {
             CLOUDS.invalidate();
+            cloudBackoff = 240;
             if (!warnedClouds) {
                 warnedClouds = true;
                 LOGGER.warn("Pure Metal: the volumetric clouds were staged but not drawn this frame (logged once)");
@@ -529,8 +536,8 @@ public final class ShaderPasses {
 
     /** Clouds turned off (preset, property or F3+K): frees the cloud targets and forgets the history. */
     private static void releaseClouds() {
-        CLOUDS.invalidate();
         if (cloudsAllocated) {
+            CLOUDS.invalidate();
             cloudsAllocated = false;
             MetalShaders.releaseClouds();
         }

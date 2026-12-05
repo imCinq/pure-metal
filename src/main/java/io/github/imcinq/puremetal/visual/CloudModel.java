@@ -108,7 +108,8 @@ public final class CloudModel {
     private double prevCamX;
     private double prevCamY;
     private double prevCamZ;
-    private double prevSunElevation;
+    /** The sun direction of the last frame: a time jump to the same elevation on the other side of the sky must reset too. */
+    private final double[] prevSunDir = new double[3];
     private double prevRain;
     private double prevThunder;
     private double prevCloudHeight;
@@ -201,7 +202,7 @@ public final class CloudModel {
         double dy = camY - prevCamY;
         double dz = camZ - prevCamZ;
         reset = !havePrev || timeGap || generation != prevGeneration || high != prevHigh || dx * dx + dy * dy + dz * dz > 32.0 * 32.0
-            || Math.abs(se - prevSunElevation) > 1.0 || Math.abs(r - prevRain) > 0.05 || Math.abs(th - prevThunder) > 0.05 || cloudHeight != prevCloudHeight
+            || angleDegrees(sunDir, prevSunDir) > 1.0 || Math.abs(r - prevRain) > 0.05 || Math.abs(th - prevThunder) > 0.05 || cloudHeight != prevCloudHeight
             || traceWidth != prevTraceW || traceHeight != prevTraceH || fullWidth != prevFullW || fullHeight != prevFullH;
         if (!havePrev) {
             System.arraycopy(viewProjection, 0, prevViewProjection, 0, 16);
@@ -218,7 +219,7 @@ public final class CloudModel {
         prevCamX = camX;
         prevCamY = camY;
         prevCamZ = camZ;
-        prevSunElevation = SunModel.elevationOf(sunDir);
+        System.arraycopy(sunDir, 0, prevSunDir, 0, 3);
         prevRain = clamp(rain, 0.0, 1.0);
         prevThunder = clamp(thunder, 0.0, 1.0);
         prevCloudHeight = cloudHeight;
@@ -229,6 +230,12 @@ public final class CloudModel {
         prevFullW = fullWidth;
         prevFullH = fullHeight;
         havePrev = true;
+    }
+
+    private static double angleDegrees(final double[] a, final double[] b) {
+        double la = Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]), lb = Math.sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+        double c = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / Math.max(la * lb, 1e-30);
+        return Math.toDegrees(Math.acos(clamp(c, -1.0, 1.0)));
     }
 
     private static double wrap(final double v) {

@@ -591,7 +591,8 @@ typedef struct PMDevice {
     void *shCloudTraceC, *shCloudTraceD, *shCloudHistC[2], *shCloudHistD[2];
     NSUInteger shCloudW, shCloudH, shCloudFailW, shCloudFailH;
     int shCloudCur, shCloudHistValid, shCloudValid, shCloudShadowReady, shCloudShadowFailed;
-    uint32_t shCloudFrame; // interleave phase: each frame traces one pixel of every 2x2 block of the trace grid
+    uint32_t shCloudFrame;
+    int shCloudFailWait; // interleave phase: each frame traces one pixel of every 2x2 block of the trace grid
     PMCloudParams shCloud;
     PMSkyParams shCloudSky;
     int shPipelineFailed[2][4], shSkipLogged;
@@ -9854,9 +9855,18 @@ fragment float pm_cl_shadow_fs(ClV in [[stage_in]], texture3d<float> shape [[tex
 }
 struct ClTraceOut { float4 color [[color(0)]]; float4 depth [[color(1)]]; };
 // The march limit of a trace pixel: the distance of the terrain at its representative full resolution sample (the effective camera of the depth buffer).
+// The farthest of the four corners of the pixel's footprint grown by one full resolution pixel: the depth is jittered (MetalFX) and the trace is not, so a
+// single read flips between terrain and sky along thin silhouettes every frame; the farthest is stable, and the composite cuts each full resolution pixel
+// at its own terrain anyway.
 float cl_limit(constant CloudP &c, constant PMSky &k, texture2d<float, access::read> depth, uint2 px) {
-    uint2 f = min(uint2((float2(px) + 0.5) * c.size.zw / c.size.xy), uint2(c.size.zw) - 1u);
+    int2 hi = int2(c.size.zw) - 1;
+    int2 f0 = clamp(int2(floor(float2(px) * c.size.zw / c.size.xy)) - 1, int2(0), hi);
+    int2 f1 = clamp(int2(ceil((float2(px) + 1.0) * c.size.zw / c.size.xy)), int2(0), hi);
+    uint2 f = uint2(f0);
     float z = depth.read(f).x;
+    float zb = depth.read(uint2(f1.x, f0.y)).x; if (zb < z) { z = zb; f = uint2(f1.x, f0.y); }
+    zb = depth.read(uint2(f0.x, f1.y)).x; if (zb < z) { z = zb; f = uint2(f0.x, f1.y); }
+    zb = depth.read(uint2(f1)).x; if (zb < z) { z = zb; f = uint2(f1); }
     float limit = 60000.0;
     if (z > 0.0 && z <= 1.0) {
         float2 nf = (float2(f) + 0.5) / c.size.zw * 2.0 - 1.0;
@@ -10058,7 +10068,12 @@ fragment ClHistOut pm_cl_temporal_fs(ClV in [[stage_in]], texture2d<float, acces
     }
     float2 ndc = (float2(px) + 0.5) / c.size.xy * 2.0 - 1.0;
     float3 dir = cl_ray(c, c.invVP, ndc);
-    float3 P = dir * d0.x;
+    // The camera center of this frame's matrix (the view bob translates it by a fraction of a block): points on the pixel's ray start there, so the
+    // reprojection through the previous matrix does not shift the history by bob / distance.
+    float4 ch = c.invVP * float4(0.0, 0.0, 1.0, 0.0);
+    float3 C = abs(ch.w) > 1e-12 ? ch.xyz / ch.w : float3(0.0);
+    if (!cl_fin4(float4(C, 0.0)) || dot(C, C) > 64.0) C = float3(0.0);
+    float3 P = C + dir * d0.x;
     float3 Pp = P + c.delta.xyz - float3(c.wind.z, 0.0, c.wind.w);
     float4 clip = c.prevVP * float4(Pp, 1.0);
     if (!(clip.w > 1e-4)) return o;
@@ -10072,7 +10087,7 @@ fragment ClHistOut pm_cl_temporal_fs(ClV in [[stage_in]], texture2d<float, acces
     // The neighbourhood clamp only where the reprojection is uncertain: the same pixel reprojected at the first hit instead of the weighted cloud distance
     // (camera translation parallax across the cloud's depth). Rotation, wind and a still camera reproject exactly, and there the clamp would do harm: a thin
     // cloud that the jittered march finds in some frames only would be wiped from the history each time it is missed.
-    float3 Pz = dir * d0.z + c.delta.xyz - float3(c.wind.z, 0.0, c.wind.w);
+    float3 Pz = C + dir * d0.z + c.delta.xyz - float3(c.wind.z, 0.0, c.wind.w);
     float4 clipz = c.prevVP * float4(Pz, 1.0);
     float2 uvz = clipz.w > 1e-4 ? clipz.xy / clipz.w * 0.5 + 0.5 : uv;
     float unc = length((uvz - uv) * c.size.xy);
@@ -10082,7 +10097,7 @@ fragment ClHistOut pm_cl_temporal_fs(ClV in [[stage_in]], texture2d<float, acces
     float a = traced ? c.misc.x * 2.0 : 0.0;
     o.color = mix(h, c0, a);
     // Distances: the history's, carried to this frame's camera, blended like the color; the limit is this pixel's own.
-    float shift = length(P) - length(Pp);
+    float shift = length(P - C) - length(Pp - C);
     o.depth = float4(max(mix(hd.x + shift, d0.x, a), 0.0), d0.y, max(mix(hd.z + shift, d0.z, a), 0.0), 0.0);
     if (!cl_fin4(o.color) || !cl_fin4(o.depth)) { o.color = c0; o.depth = d0; }
     return o;
@@ -10109,7 +10124,8 @@ fragment float4 pm_cl_upsample_fs(ClV in [[stage_in]], float4 dst [[color(0)]], 
     } else {
         dir = cl_ray(c, k.invViewProj, ndc);
     }
-    float4 clip = c.vp * float4(dir, 1.0);
+    // A sky pixel maps as a direction (w 0: at infinity), so the view bob's translation in the projection does not shift it as if it were 1 block away.
+    float4 clip = c.vp * float4(dir, D < 60000.0 ? 1.0 : 0.0);
     float2 uv = clip.w > 1e-6 ? clip.xy / clip.w * 0.5 + 0.5 : float2(0.5);
     float2 q = uv * c.size.xy - 0.5;
     float2 b = floor(q);
@@ -10199,7 +10215,7 @@ static id<MTLTexture> cloud_target(PMDevice *d, MTLPixelFormat pf, NSUInteger w,
 // The trace and history targets at the trace size; a new size drops the history. False on failure (not retried at that size).
 static int ensure_cloud_targets(PMDevice *d, NSUInteger w, NSUInteger h) {
     if (d->shCloudTraceC && d->shCloudW == w && d->shCloudH == h) return 1;
-    if (d->shCloudFailW == w && d->shCloudFailH == h) return 0;
+    if (d->shCloudFailW == w && d->shCloudFailH == h && d->shCloudFailWait > 0) { d->shCloudFailWait--; return 0; } // retried after 240 frames
     // The trace covers one pixel of every 2x2 block per frame (the history fills the other three).
     id<MTLTexture> tc = cloud_target(d, MTLPixelFormatRGBA16Float, (w + 1) / 2, (h + 1) / 2, @"Pure Metal clouds trace");
     id<MTLTexture> td = cloud_target(d, MTLPixelFormatRGBA16Float, (w + 1) / 2, (h + 1) / 2, @"Pure Metal clouds trace depth");
@@ -10209,6 +10225,7 @@ static int ensure_cloud_targets(PMDevice *d, NSUInteger w, NSUInteger h) {
     id<MTLTexture> e1 = cloud_target(d, MTLPixelFormatRGBA16Float, w, h, @"Pure Metal clouds history depth B");
     if (!tc || !td || !h0 || !h1 || !e0 || !e1) {
         d->shCloudFailW = w;
+        d->shCloudFailWait = 240;
         d->shCloudFailH = h;
         NSLog(@"Pure Metal: could not allocate the cloud targets (%lux%lu); the volumetric clouds are skipped at this size", (unsigned long)w, (unsigned long)h);
         return 0;

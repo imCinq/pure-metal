@@ -591,13 +591,25 @@ static void test_history(PMDevice *d, uint64_t *seq, Ctx *x) {
     render_clouds(d, seq, x, &f, m.color, m.depth, TW, TH, 1, 40, true);
     readback16(d, seq, m.color, TW, TH, fresh);
     CHECK(memcmp(m.px, fresh, sizeof(float) * TW * TH * 4) == 0, "a reset frame still uses the history");
-    // Without the reset the history blends: frame 41 differs from a fresh frame 41.
-    render_clouds(d, seq, x, &f, m.color, m.depth, TW, TH, 1, 41, false);
+    // Without the reset the history blends: frames 41 to 44 continue the cycle, so frame 44 traces the same pixels (phase 0: even x and y, the trace is at full
+    // resolution here) as a fresh reset frame 44; at those pixels a blended result differs from the fresh trace, an unblended one would equal it.
+    render_clouds(d, seq, x, &f, m.color, m.depth, TW, TH, 4, 41, false);
     readback16(d, seq, m.color, TW, TH, m.px);
     pm_shaders_clouds_release(d);
-    render_clouds(d, seq, x, &f, m.color, m.depth, TW, TH, 1, 41, true);
+    render_clouds(d, seq, x, &f, m.color, m.depth, TW, TH, 1, 44, true);
     readback16(d, seq, m.color, TW, TH, fresh);
-    CHECK(memcmp(m.px, fresh, sizeof(float) * TW * TH * 4) != 0, "the history is never used");
+    {
+        render_base(d, seq, x, &f, &m);
+        int traced = 0, blended = 0;
+        for (int y = 0; y < TH; y += 2) for (int xx = 0; xx < TW; xx += 2) {
+            int i = y * TW + xx;
+            if (luma3(fresh + i * 4) == luma3(m.base + i * 4)) continue; // no cloud
+            traced++;
+            blended += memcmp(m.px + i * 4, fresh + i * 4, 12) != 0;
+        }
+        printf("  %s history: %d of %d traced cloud pixels blend with their history\n", d->m4 ? "Metal 4" : "Metal 3", blended, traced);
+        CHECK(traced > 1000 && blended > traced * 0.8, "the history is never used (%d of %d)", blended, traced);
+    }
     // Disocclusion: a wall stands for 30 frames, then goes (no reset): the sky it uncovers equals a fresh trace there; elsewhere the history stays.
     Frame w = f;
     w.cam.wall[0] = 80.0f; w.cam.wall[1] = 400.0f; w.cam.wall[3] = 1.0f;   // tall enough to hide the clouds on the right
@@ -646,6 +658,97 @@ static void test_history(PMDevice *d, uint64_t *seq, Ctx *x) {
     CHECK(keptDiff > kept / 2, "history dropped outside the disocclusion");
     // Resize: new targets, first frame is the trace alone.
     free(fresh); free(wallZ); free(openZ);
+    img_free(&m);
+}
+
+
+// ---- camera: view bob and MetalFX jitter ------------------------------------------------------------------------------------------------------------------
+// Bob: the projection carries a translation (vanilla's bobbing), in the depth camera and the trace camera alike: the clouds on sky pixels must not move.
+// Jitter: the depth camera (scene, sky block) moves by a sub-pixel offset each frame, the trace camera does not: sky pixels next to a ridge must stay steady.
+static void bob_frame(Frame *f, simd_float3 bw) {
+    simd_float4x4 vp; memcpy(&vp, f->c.viewProj, 64);
+    simd_float4x4 t = matrix_identity_float4x4; t.columns[3] = (simd_float4){ bw.x, bw.y, bw.z, 1 };
+    vp = simd_mul(vp, t);
+    simd_float4x4 inv = simd_inverse(vp);
+    f->cam.vp = vp;
+    memcpy(f->k.invViewProj, &inv, 64);
+    memcpy(f->c.viewProj, &vp, 64); memcpy(f->c.prevViewProj, &vp, 64); memcpy(f->c.invViewProj, &inv, 64);
+}
+static void jitter_frame(Frame *f, const simd_float4x4 *base, float jx, float jy) {
+    simd_float4x4 j = matrix_identity_float4x4;
+    j.columns[2].x = 0; j.columns[3].x = 0;
+    simd_float4x4 vp = *base;
+    // ndc offset of (jx, jy) pixels: x' = x + 2 jx / W * w
+    j.columns[3] = (simd_float4){ 0, 0, 0, 1 };
+    simd_float4x4 tr = matrix_identity_float4x4;
+    tr.columns[3] = (simd_float4){ 0, 0, 0, 1 };
+    vp.columns[0].x += vp.columns[0].w * 2.0f * jx / TW; vp.columns[1].x += vp.columns[1].w * 2.0f * jx / TW;
+    vp.columns[2].x += vp.columns[2].w * 2.0f * jx / TW; vp.columns[3].x += vp.columns[3].w * 2.0f * jx / TW;
+    vp.columns[0].y += vp.columns[0].w * 2.0f * jy / TH; vp.columns[1].y += vp.columns[1].w * 2.0f * jy / TH;
+    vp.columns[2].y += vp.columns[2].w * 2.0f * jy / TH; vp.columns[3].y += vp.columns[3].w * 2.0f * jy / TH;
+    simd_float4x4 inv = simd_inverse(vp);
+    f->cam.vp = vp;
+    memcpy(f->k.invViewProj, &inv, 64);
+}
+
+static void test_camera(PMDevice *d, uint64_t *seq, Ctx *x) {
+    Img m; img_init(d, &m);
+    const char *tag = d->m4 ? "Metal 4" : "Metal 3";
+    View v = { "bob", NOON, 0.6f, 0.3f, 72.0f, 0 };
+    Frame f, g;
+    setup_frame(&v, TW, TH, view_dir(&v, &blocks[NOON].sky), &f);
+    pm_shaders_clouds_release(d);
+    render_clouds(d, seq, x, &f, m.color, m.depth, TW, TH, 8, 0, true);
+    float *a = malloc(sizeof(float) * TW * TH * 4);
+    readback16(d, seq, m.color, TW, TH, a);
+    g = f; bob_frame(&g, (simd_float3){ 0.08f, 0.05f, -0.06f });
+    pm_shaders_clouds_release(d);
+    render_clouds(d, seq, x, &g, m.color, m.depth, TW, TH, 8, 0, true);
+    readback16(d, seq, m.color, TW, TH, m.px);
+    double sum = 0; int n = 0;
+    for (int y = 2; y < TH / 2; y++) for (int xx = 0; xx < TW; xx++) { int i = y * TW + xx; double b = luma3(a + i * 4); sum += fabs(luma3(m.px + i * 4) - b) / fmax(b, 0.05); n++; }
+    printf("  %s view bob (0.1 block): sky with clouds moves by %.5f (relative, mean)\n", tag, sum / n);
+    CHECK(sum / n < 0.002, "view bob shifts the clouds (%.5f)", sum / n);
+    // Jitter along a thin silhouette, at 1440 x 810 (the trace stays at its 480 x 270 floor: 3 pixels per trace texel, like Medium in the game).
+    enum { JW = 1440, JH = 810 };
+    void *jc = pm_retain(make_tex(d, MTLPixelFormatRGBA16Float, JW, JH)), *jd = pm_retain(make_tex(d, MTLPixelFormatDepth32Float, JW, JH));
+    float *jpx = malloc(sizeof(float) * JW * JH * 4);
+    View vw = { "ridge", NOON, 0.0f, 0.25f, 72.0f, 0 };
+    simd_float3 fw = simd_normalize((simd_float3){ 1.0f, 0.35f, 0.25f });
+    setup_frame(&vw, JW, JH, fw, &f);
+    f.cam.wall[0] = 80.0f; f.cam.wall[1] = 60.0f; f.cam.wall[2] = 0.12f; f.cam.wall[3] = 1.0f;   // a thin pole: 0.24 blocks wide (3 pixels, one trace texel), 60 high
+    simd_float4x4 base = f.cam.vp;
+    const float jit[8][2] = { { 0.0f, -0.17f }, { -0.25f, 0.17f }, { 0.25f, -0.39f }, { -0.38f, -0.06f }, { 0.12f, 0.28f }, { -0.12f, -0.28f }, { 0.38f, 0.06f }, { -0.44f, 0.39f } };
+    void *zrb = pm_buffer_create(d, JW * JH * 4);
+    float *z0 = malloc(JW * JH * 4), *z1 = malloc(JW * JH * 4), *prev = malloc(sizeof(float) * JW * JH * 4);
+    pm_shaders_clouds_release(d);
+    double flick = 0; int nf = 0;
+    for (int i = 0; i < 48; i++) {
+        g = f; jitter_frame(&g, &base, jit[i & 7][0] * TW / JW, jit[i & 7][1] * TH / JH);
+        render_clouds(d, seq, x, &g, jc, jd, JW, JH, 1, i, i == 0);
+        readback16(d, seq, jc, JW, JH, jpx);
+        pm_copy_texture_to_buffer(d, jd, 0, 0, 0, 0, JW, JH, zrb, 0, JW * 4);
+        submit_and_wait(d, seq);
+        memcpy(z1, pm_buffer_contents(zrb), JW * JH * 4);
+        if (i >= 16) {
+            double s2 = 0; int k = 0;
+            for (int y = 3; y < JH - 3; y++) for (int xx = 3; xx < JW - 3; xx++) {
+                int p = y * JW + xx;
+                bool sky = true, near = false;
+                for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) { int q = p + dy * JW + dx; if (z0[q] > 0 || z1[q] > 0) sky = false; }
+                for (int dy = -6; dy <= 6 && !near; dy++) for (int dx = -6; dx <= 6; dx++) { int q = (y + dy < 0 || y + dy >= JH || xx + dx < 0 || xx + dx >= JW) ? p : p + dy * JW + dx; if (z1[q] > 0) { near = true; break; } }
+                if (!sky || !near) continue;
+                double b = luma3(prev + p * 4);
+                s2 += fabs(luma3(jpx + p * 4) - b) / fmax(b, 0.05); k++;
+            }
+            if (k) { flick += s2 / k; nf++; }
+        }
+        memcpy(prev, jpx, sizeof(float) * JW * JH * 4);
+        memcpy(z0, z1, JW * JH * 4);
+    }
+    printf("  %s MetalFX jitter: sky next to a thin pillar changes by %.4f per frame (relative, mean)\n", tag, flick / fmax(nf, 1));
+    CHECK(nf > 0 && flick / nf < 0.01, "clouds flicker along a silhouette under jitter (%.4f)", flick / fmax(nf, 1));
+    pm_release(zrb); pm_release(jc); pm_release(jd); free(jpx); free(z0); free(z1); free(prev); free(a);
     img_free(&m);
 }
 
@@ -993,6 +1096,7 @@ int main(void) {
             if (!only || strstr(only, "stab")) test_stability(d, &seq, &x);
             if (!only || strstr(only, "hist")) test_history(d, &seq, &x);
             if (!only || strstr(only, "halo")) test_halo(d, &seq, &x);
+            if (!only || strstr(only, "camera")) test_camera(d, &seq, &x);
             if (!only || strstr(only, "view")) test_views(d, &seq, &x);
             if (!only || strstr(only, "shadow")) test_shadow(d, &seq, &x);
             if ((!only || strstr(only, "bench")) && !(getenv("PM_CLOUD_BENCH") && !strcmp(getenv("PM_CLOUD_BENCH"), "0"))) bench(d, &seq, &x);

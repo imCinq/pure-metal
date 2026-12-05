@@ -208,7 +208,7 @@ public final class TestCloudModel {
         h.compute();
         check(!h.reset, "a normal frame keeps the history");
         h.commit();
-        String[] events = {"camera cut", "time jump", "weather jump", "preset change", "resize", "cloud height", "clock gap", "quality change"};
+        String[] events = {"camera cut", "time jump", "weather jump", "preset change", "resize", "cloud height", "clock gap", "quality change", "morning to evening"};
         for (String e : events) {
             CloudModel k = new CloudModel();
             setup(k, 0.3, 0, 0, 0, false);
@@ -225,6 +225,7 @@ public final class TestCloudModel {
                 case "cloud height" -> k.cloudHeight = 250.0;
                 case "clock gap" -> k.seconds = 3.0;
                 case "quality change" -> k.high = true;
+                case "morning to evening" -> SunModel.direction(-0.3, SunModel.TILT_DEGREES, k.sunDir); // the same elevation, the other side of the sky
                 default -> throw new AssertionError(e);
             }
             k.compute();

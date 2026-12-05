@@ -598,6 +598,11 @@ per-time grading) was applied with these changes from its starting numbers, each
 - Cost at 2940 x 1846 (offline, M5, golden hour bench, medians of 7 interleaved rounds, spread under 10 %): Medium shadow 0.16 + trace 0.80..0.87 + temporal
   0.11 + composite 0.49 = about 1.6 ms; High 0.16 + 2.0 + 0.4 + 0.52 = about 3.1 ms. Over the 0.6 / 1.0 ms targets. Levers not taken yet: fold the composite
   into the relight (saves the 0.18 ms full screen load and store), distance LOD for the light steps, a 3x3 interleave on High.
+- Review fixes: sky pixels map into the trace as directions (w 0) and the temporal pass starts rays at the matrix's camera center, so the view bob does not
+  move the clouds (test: 0.06 %); the march limit is the farthest of the four corners of the pixel's footprint grown by one pixel (the depth is jittered, the
+  trace is not); the history also resets when the sun direction (not only its elevation) jumps; after staged clouds were not drawn (a failed allocation)
+  vanilla's clouds are not suppressed for 240 frames and the native side retries the allocation after 240 frames; Low or Off frees the cloud targets even
+  while the clouds were paused.
 - Known limits: water and other translucents drawn after P1 cover the clouds behind them when seen from above (phase 8 recomposite); no MetalFX reactive
   mask yet; single pixels can still change by up to 18 % between frames at cloud edges during a pan (test bound 25 %).
 - Tests: tools/test_shaders_clouds.m (coverage, stripes and flicker, history, halo, views, rain, night, NaN, shadow map, cost, look images), tools/TestCloudModel.java,
