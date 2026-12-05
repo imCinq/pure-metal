@@ -125,6 +125,21 @@ public final class Shaders {
         return !GRADING_FORCED_OFF && preset != Preset.OFF && !ShadersIsolate.gradingOff();
     }
 
+    private static final boolean CLOUDS_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersClouds"));
+
+    /**
+     * Phase 7 volumetric clouds (P1, after the sun pass): Medium and High, unless -Dpuremetal.shadersClouds=false or the F3+K "clouds off" mode (A/B). Off and Low:
+     * false (the vanilla clouds stay, nothing is allocated).
+     */
+    public static boolean clouds() {
+        return !CLOUDS_FORCED_OFF && (preset == Preset.MEDIUM || preset == Preset.HIGH) && !ShadersIsolate.cloudsOff();
+    }
+
+    /** Phase 7 cloud shadows in the relight: with {@link #clouds()}, unless the F3+K "cloud shadows off" mode. */
+    public static boolean cloudShadows() {
+        return clouds() && !ShadersIsolate.cloudShadowsOff();
+    }
+
     public static boolean shafts() {
         return preset == Preset.HIGH;
     }

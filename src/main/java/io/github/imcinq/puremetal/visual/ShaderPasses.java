@@ -146,9 +146,11 @@ public final class ShaderPasses {
             long passSize = pass instanceof FrontendRenderPassAccessor sized ? MetalShaders.passSize(sized.puremetal$backend()) : 0L;
             sun = passSize != 0L && prepareSun((int)(passSize >>> 32), (int)(passSize & 0xFFFFFFFFL));
         }
+        boolean cloudsStaged = skyStaged && !voxelDebug && prepareClouds((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL));
         boolean done = pass instanceof FrontendRenderPassAccessor accessor
             && MetalShaders.segmentLight(accessor.puremetal$backend(), lightFlags() | skyFlags(skyStaged), voxelDebug, sun);
         noteSkyResult(skyStaged, done);
+        noteCloudResult(cloudsStaged, done && MetalShaders.cloudsDrawn());
         if (done && !loggedSegment) {
             loggedSegment = true;
             long size = MetalShaders.passSize(((FrontendRenderPassAccessor)pass).puremetal$backend());
@@ -180,8 +182,10 @@ public final class ShaderPasses {
         boolean skyStaged = prepareSky(depth.getWidth(0), depth.getHeight(0));
         boolean voxelDebug = voxelDebugWanted() && prepareVoxelDebug(depth.getWidth(0), depth.getHeight(0));
         boolean sun = !voxelDebug && sunWanted() && prepareSun(depth.getWidth(0), depth.getHeight(0));
+        boolean cloudsStaged = skyStaged && !voxelDebug && prepareClouds(depth.getWidth(0), depth.getHeight(0));
         long size = MetalShaders.standaloneLight(color, depth, lightFlags() | skyFlags(skyStaged), voxelDebug, sun);
         noteSkyResult(skyStaged, size != 0);
+        noteCloudResult(cloudsStaged, size != 0 && MetalShaders.cloudsDrawn());
         if (size != 0 && !loggedSegmentOit) {
             loggedSegmentOit = true;
             LOGGER.info("Pure Metal: shaders segment active ({}x{}) (OIT)", size >>> 32, size & 0xFFFFFFFFL);
@@ -267,6 +271,8 @@ public final class ShaderPasses {
     public static void captureFrame(final GameRenderState state) {
         sunFrameReady = false;
         skyTilt = false;
+        boolean cloudsBefore = cloudsWanted;
+        cloudsWanted = false;
         skyWanted = false;
         skySuppressed = false;
         gradeOverworld = false;
@@ -317,6 +323,23 @@ public final class ShaderPasses {
             m.compute();
             skyFogData = camera.fogData;
             skyWanted = true;
+            // Phase 7: our clouds replace vanilla's (Medium and High, the vanilla cloud option not Off, a cloud color that vanilla would draw). Vanilla skips
+            // its clouds when the color is transparent, so this frame's extracted color loses its alpha; the next extraction restores it.
+            net.minecraft.client.renderer.state.level.LevelRenderState level0 = state.levelRenderState;
+            if (Shaders.clouds() && state.optionsRenderState.cloudStatus != net.minecraft.client.CloudStatus.OFF
+                && (level0.cloudColor >>> 24) != 0 && io.github.imcinq.puremetal.backend.MetalUpscaler.active() && MetalShaders.cloudsReady()) {
+                cloudsWanted = true;
+                cloudHeight = level0.cloudHeight;
+                cloudFogEnd = camera.fogData.renderDistanceEnd;
+                level0.cloudColor &= 0x00FFFFFF;
+            }
+        }
+        if (cloudsBefore && !cloudsWanted) {
+            if (Shaders.clouds()) {
+                CLOUDS.invalidate(); // paused (vanilla option, dimension, fog type): the next cloud frame starts a new history
+            } else {
+                releaseClouds();
+            }
         }
         if (!shadows || !atmospheric || !overworldSky || !lmOk) {
             return;
@@ -413,6 +436,106 @@ public final class ShaderPasses {
     }
 
     /** Stages the sky block for a world of the given size; false when the sky does not run this frame (the light pass then runs without it). */
+    // ---- Phase 7: volumetric clouds and cloud shadows (P1, after the sun pass) ------------------------------------------------------------------------
+
+    private static final CloudModel CLOUDS = new CloudModel();
+    /** The level projection without the temporal jitter (vanilla's, with bobbing): the clouds are traced through the unjittered camera. */
+    private static final float[] BASE_PROJECTION = new float[16];
+    private static boolean haveBaseProjection;
+    private static final double[] CLOUD_CAMERA = new double[3];
+    /** Our clouds replace vanilla's this frame (captureFrame). */
+    private static boolean cloudsWanted;
+    private static boolean cloudsAllocated;
+    private static double cloudHeight;
+    private static double cloudFogEnd;
+    /** The cloud parameter block (direct, allocated on the first cloud frame; never with Shaders Off or Low). */
+    private static java.nio.@Nullable ByteBuffer cloudBlock;
+    private static boolean loggedClouds;
+    private static boolean warnedClouds;
+    /** -Dpuremetal.shadersDebug=clouds: the clouds alone over grey. */
+    private static final boolean DEBUG_CLOUDS = "clouds".equals(System.getProperty("puremetal.shadersDebug"));
+
+    /** The level projection before the temporal jitter (the level projection hook, every frame). */
+    public static void captureBaseProjection(final Matrix4f projection) {
+        projection.get(BASE_PROJECTION);
+        haveBaseProjection = true;
+    }
+
+    /** Stages the cloud block for a world of the given size (the sky block of this frame is staged); false when the clouds do not run this frame. */
+    private static boolean prepareClouds(final int width, final int height) {
+        java.nio.ByteBuffer sky = skyBlock;
+        if (!cloudsWanted || sky == null || width <= 0 || height <= 0 || !haveBaseProjection || !cameraPosition(CLOUD_CAMERA)) {
+            return false;
+        }
+        CloudModel m = CLOUDS;
+        // The camera rule: the effective camera (rotation and position) with the projection before the jitter.
+        EffectiveCamera.viewProjection(BASE_PROJECTION, VIEW_ROTATION, m.viewProjection);
+        if (!EffectiveCamera.inverse(m.viewProjection, m.inverseViewProjection)) {
+            return false;
+        }
+        m.high = Shaders.preset() == Shaders.Preset.HIGH;
+        m.camX = CLOUD_CAMERA[0];
+        m.camY = CLOUD_CAMERA[1];
+        m.camZ = CLOUD_CAMERA[2];
+        System.arraycopy(SKY.sunDir, 0, m.sunDir, 0, 3);
+        System.arraycopy(SKY.moonDir, 0, m.moonDir, 0, 3);
+        m.moonPhase = SKY.moonPhase;
+        m.rain = gradeRain;
+        m.thunder = gradeThunder;
+        m.cloudHeight = cloudHeight;
+        m.fogEnd = cloudFogEnd;
+        m.fullWidth = width;
+        m.fullHeight = height;
+        m.generation = Shaders.generation();
+        m.seconds = System.nanoTime() * 1.0e-9;
+        m.shadows = Shaders.cloudShadows() && sunFrameReady && SUN_LIGHT.active;
+        System.arraycopy(SUN_LIGHT.dir, 0, m.shadowDir, 0, 3);
+        m.shadowElevation = gradeSunElevation;
+        m.debugMode = ShadersIsolate.viewCloudTransmittance() ? 2 : DEBUG_CLOUDS ? 1 : 0;
+        m.compute();
+        java.nio.ByteBuffer block = cloudBlock;
+        if (block == null) {
+            block = java.nio.ByteBuffer.allocateDirect(CloudModel.PARAM_BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            cloudBlock = block;
+        }
+        boolean ok = m.fill(block) && MetalShaders.cloudParams(block, CloudModel.PARAM_BYTES, sky, SkyModel.PARAM_BYTES);
+        if (ok) {
+            m.commit();
+            cloudsAllocated = true;
+        } else {
+            m.invalidate();
+        }
+        return ok;
+    }
+
+    /** Logs the first cloud frame, warns once when staged clouds were not drawn (vanilla's were suppressed: no clouds that frame), and drops the history then. */
+    private static void noteCloudResult(final boolean staged, final boolean drawn) {
+        if (!staged) {
+            return;
+        }
+        if (drawn && !loggedClouds) {
+            loggedClouds = true;
+            LOGGER.info("Pure Metal: shaders volumetric clouds active (trace {}x{} of {}x{})", CLOUDS.traceWidth, CLOUDS.traceHeight, CLOUDS.fullWidth,
+                CLOUDS.fullHeight);
+        }
+        if (!drawn) {
+            CLOUDS.invalidate();
+            if (!warnedClouds) {
+                warnedClouds = true;
+                LOGGER.warn("Pure Metal: the volumetric clouds were staged but not drawn this frame (logged once)");
+            }
+        }
+    }
+
+    /** Clouds turned off (preset, property or F3+K): frees the cloud targets and forgets the history. */
+    private static void releaseClouds() {
+        CLOUDS.invalidate();
+        if (cloudsAllocated) {
+            cloudsAllocated = false;
+            MetalShaders.releaseClouds();
+        }
+    }
+
     private static boolean prepareSky(final int width, final int height) {
         if (!skySuppressed || !Shaders.sky() || width <= 0 || height <= 0 || !effectiveViewProjection(SKY_VIEW_PROJECTION)
             || !EffectiveCamera.inverse(SKY_VIEW_PROJECTION, SKY_INVERSE)) {
@@ -596,6 +719,8 @@ public final class ShaderPasses {
         }
         lightAllocated = false;
         sunAllocated = false;
+        cloudsAllocated = false;
+        CLOUDS.invalidate();
         MetalShaders.releaseLight();
     }
 

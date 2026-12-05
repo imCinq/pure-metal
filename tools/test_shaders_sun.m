@@ -1594,6 +1594,62 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     g_plantQuads = 0; // the other tests (and the next device's) ray cast plain voxels
 }
 
+
+// Phase 7 cloud shadows in the relight (the specialized pipelines with function constant 14): a staged shadow map of transmittance 0 at strength 0.8 darkens the
+// lit floor (direct light x 0.2) and leaves the shadowed floor (no direct light) as it was; without a staged map the relight is the plain one.
+#ifdef PM_HAS_CLOUDS
+static void test_cloud_shadow(PMDevice *d, uint64_t *seq, Scene *scene) {
+    Frame f; Cam cam = stage_cam();
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    SunCfg c = default_cfg();
+    set_light_elevation(&c, 35.0, 90.0);
+    const double L[3] = { c.light[0], c.light[1], c.light[2] };
+    int W = f.W, H = f.H;
+    int r = 0;
+    Out a = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+    CHECK(r == 1, "sun pass result %d", r);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float width:256 height:256 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    void *map = pm_retain([DEV_MTL(d) newTextureWithDescriptor:td]);
+    void *zero = pm_buffer_create(d, 256 * 256 * 2);
+    memset(pm_buffer_contents(zero), 0, 256 * 256 * 2);
+    pm_copy_buffer_to_texture(d, zero, 0, 256 * 2, 256, map, 0, 0, 0, 0, 256, 256);
+    submit_and_wait(d, seq);
+    void *old = d->shCloudShadowMap;
+    PMCloudParams saved = d->shCloud;
+    d->shCloudShadowMap = map;
+    memset(&d->shCloud, 0, sizeof(d->shCloud));
+    d->shCloud.slab[0] = 100.0f;
+    d->shCloud.shadow[0] = -512.0f; d->shCloud.shadow[1] = -512.0f; d->shCloud.shadow[2] = 1.0f / 1024.0f; d->shCloud.shadow[3] = 0.8f;
+    for (int i = 0; i < 3; i++) d->shCloud.shadowL[i] = (float)L[i];
+    d->shCloudShadowReady = 1;
+    d->shSunSpecUsed = 0;
+    Out b = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+    CHECK(r == 1, "sun pass result with cloud shadows %d", r);
+    CHECK(d->shSunSpecUsed & 4, "the cloud shadow relight pipeline was not used");
+    assert_finite(&b, "cloud shadow relight");
+    d->shCloudShadowReady = 0;
+    d->shCloudShadowMap = old;
+    d->shCloud = saved;
+    double lit[2] = { 0 }, sh[2] = { 0 }; long nl = 0, ns = 0;
+    for (int y = 3; y < H - 3; y++) for (int x = 3; x < W - 3; x++) {
+        int i = y * W + x;
+        if (!is_floor(&f, i)) continue;
+        double hx = f.hit[i * 3] + g_win[0], hz = f.hit[i * 3 + 2] + g_win[2];
+        if (hz < -5.0 || hz > 5.0 || hx < -14.0 || hx > 14.0) continue;
+        double la = a.rgba[i * 4] + a.rgba[i * 4 + 1] + a.rgba[i * 4 + 2], lb = b.rgba[i * 4] + b.rgba[i * 4 + 1] + b.rgba[i * 4 + 2];
+        if (ref_shadow(&f.hit[i * 3], &f.nrm[i * 3], L, f.view[i])) { sh[0] += la; sh[1] += lb; ns++; } else { lit[0] += la; lit[1] += lb; nl++; }
+    }
+    printf("  %s cloud shadow relight: lit floor %.4f -> %.4f (%ld px), shadowed floor %.4f -> %.4f (%ld px)\n", mode_name(d), lit[0] / nl, lit[1] / nl, nl,
+           sh[0] / fmax(ns, 1), sh[1] / fmax(ns, 1), ns);
+    CHECK(nl > 1000 && lit[1] < lit[0] * 0.9, "cloud shadows do not darken the lit floor");
+    CHECK(ns == 0 || fabs(sh[1] - sh[0]) <= 0.02 * sh[0], "cloud shadows changed the shadowed floor");
+    pm_release(map); pm_release(zero);
+    free(a.rgba); free(b.rgba);
+}
+#endif
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
@@ -1619,6 +1675,9 @@ int main(void) {
             scene = upload_scene(d, &seq);
             test_jitter(d, &seq, &scene);
             test_relight(d, &seq, &scene);
+#ifdef PM_HAS_CLOUDS
+            if (!getenv("PM_SKIP_CLOUD_SHADOW")) test_cloud_shadow(d, &seq, &scene);
+#endif
             test_fog(d, &seq, &scene);
             test_thin(d, &seq);
             test_leaf_behind_solid(d, &seq);

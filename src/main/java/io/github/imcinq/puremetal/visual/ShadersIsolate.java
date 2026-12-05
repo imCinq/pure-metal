@@ -13,10 +13,14 @@ public final class ShadersIsolate {
     public static final boolean ENABLED = System.getProperty("puremetal.shadersDebug") != null;
     private static final String[] NAMES = {
         "normal", "AO off", "sun shadows off", "AO and sun shadows off", "leaf face fixes off (exact face, far foliage)", "view sun visibility", "view AO",
-        "view relight face normal", "grading off", "view sky (under relight, water, clouds)"
+        "view relight face normal", "grading off", "view sky (under relight, water, clouds)", "clouds off", "cloud shadows off",
+        "view cloud transmittance"
     };
     private static final int MODE_GRADING_OFF = 8;
     private static final int MODE_VIEW_SKY = 9;
+    private static final int MODE_CLOUDS_OFF = 10;
+    private static final int MODE_CLOUD_SHADOWS_OFF = 11;
+    private static final int MODE_VIEW_CLOUD_T = 12;
     private static volatile int mode;
 
     private ShadersIsolate() {
@@ -51,6 +55,21 @@ public final class ShadersIsolate {
     /** Phase 6: the analytic sky on every pixel of the light pass (mode 9); the relight, water, clouds and other later passes still draw over it. */
     static boolean viewSky() {
         return ENABLED && mode == MODE_VIEW_SKY;
+    }
+
+    /** Phase 7 A/B: the volumetric clouds off (mode 10; the vanilla clouds come back). */
+    static boolean cloudsOff() {
+        return ENABLED && mode == MODE_CLOUDS_OFF;
+    }
+
+    /** Phase 7 A/B: the clouds without their shadows in the relight (mode 11). */
+    static boolean cloudShadowsOff() {
+        return ENABLED && mode == MODE_CLOUD_SHADOWS_OFF;
+    }
+
+    /** Phase 7: the cloud transmittance over the world (mode 12; white = clear sky). */
+    static boolean viewCloudTransmittance() {
+        return ENABLED && mode == MODE_VIEW_CLOUD_T;
     }
 
     /** Applies the active mode to the sun pass parameters, after the game's own settings were filled. */

@@ -473,6 +473,17 @@ typedef struct {
 } PMSkyParams;
 _Static_assert(sizeof(PMSkyParams) == 64 + 12 * 16 + 128 * 16, "PMSkyParams layout (SkyModel.PARAM_BYTES)");
 
+// Shaders phase 7 cloud parameter block (see SHADERS_CLOUD_SHADER; filled per frame by visual/CloudModel.java, CloudModel.PARAM_BYTES).
+typedef struct {
+    float invViewProj[16];   // unjittered effective camera-relative view-projection, inverse (the trace's rays)
+    float viewProj[16];      // the same, forward (the upsample maps a pixel's ray into the trace)
+    float prevViewProj[16];  // the previous frame's unjittered view-projection (history reprojection)
+    float cam[4], slab[4], cov[4], wind[4], delta[4], light[4], lightCol[4], phase[4], march[4], size[4], shadow[4], shadowL[4], haze[4], scales[4], misc[4];
+} PMCloudParams;
+_Static_assert(sizeof(PMCloudParams) == 192 + 15 * 16, "PMCloudParams layout (CloudModel.PARAM_BYTES)");
+struct PMCloudNoise;
+#define PM_HAS_CLOUDS 1 // phase 7 (tools that also build against older revisions test for it)
+
 typedef struct PMDevice {
     void *device;            // id<MTLDevice>
     void *queue;             // id<MTLCommandQueue>
@@ -567,6 +578,22 @@ typedef struct PMDevice {
     NSUInteger shSunW, shSunH, shSunFailW, shSunFailH;
     uint64_t shSunPasses, shSunEncodeNs, shSunLoggedMs;
     int shSunSpecUsed; // last sun pass: bit 0 the filter, bit 1 the relight ran a specialized pipeline (tests assert it, PM_SUN_SPEC_REPORT)
+    // Shaders phase 7 (pm_shaders_clouds*): the noise job (built on a worker once) and its textures (shape 64^3 R16Unorm, detail 32^3 R8Unorm, weather 128^2
+    // R16Unorm), the cloud library and pipelines [0 shadow map, 1 trace, 2 temporal, 3 upsample RGBA8, 4 upsample RGBA16F], the cloud shadow map (256^2 R16F),
+    // the trace targets (radiance and transmittance RGBA16F, depths RGBA16F) and the history ping-pong of both. The parameter block of this frame and a copy of
+    // the sky block (pm_shaders_cloud_params) are used by the cloud passes of one frame. Render thread only (the job only fills CPU arrays).
+    struct PMCloudNoise *shCloudJob;
+    void *shCloudShape, *shCloudDetail, *shCloudWeather;
+    int shCloudNoiseFailed;
+    void *shCloudLibrary, *shCloudPipe[8];
+    int shCloudLibFailed, shCloudPipeFailed[8];
+    void *shCloudShadowMap;
+    void *shCloudTraceC, *shCloudTraceD, *shCloudHistC[2], *shCloudHistD[2];
+    NSUInteger shCloudW, shCloudH, shCloudFailW, shCloudFailH;
+    int shCloudCur, shCloudHistValid, shCloudValid, shCloudShadowReady, shCloudShadowFailed;
+    uint32_t shCloudFrame; // interleave phase: each frame traces one pixel of every 2x2 block of the trace grid
+    PMCloudParams shCloud;
+    PMSkyParams shCloudSky;
     int shPipelineFailed[2][4], shSkipLogged;
     uint64_t shProbes, shEncodeNs, shLoggedMs;
     // Shaders P2b (pm_shaders_resolve): the fullscreen resolve of the RGBA16F world into the 8-bit target, and the frame data.
@@ -773,6 +800,8 @@ typedef struct PMDevice {
 } PMDevice;
 static void sun_release_textures(PMDevice *d); // Shaders phase 4 half resolution targets
 static void ao_release_textures(PMDevice *d);  // Shaders phase 5 AO targets
+static void cloud_release_all(PMDevice *d);    // Shaders phase 7 cloud textures, noise and job
+static void cloud_release_targets(PMDevice *d); // Shaders phase 7 cloud trace and history targets
 
 
 static void reset_temporal(PMDevice *d);
@@ -2525,14 +2554,15 @@ static int pass_time_key(PMDevice *d, const char *label, int width, int height, 
     }
     clean[n] = 0;
     // The Shaders sun and AO passes get size-less names and a reserved tail of the table, so window resizes (new sizes make new keys) can never push them into
-    // "(more passes)". Eight keys today (sun trace, filter, filter 2, relight; ao, ao blur; phase 6 sky, grading), ten reserved.
+    // "(more passes)". Twelve keys today (sun trace, filter, filter 2, relight; ao, ao blur; phase 6 sky, grading; phase 7 cloud shadow, clouds, clouds temporal,
+    // cloud upsample), fourteen reserved.
     bool sun = strncmp(clean, "Pure Metal sun", 14) == 0 || strncmp(clean, "Pure Metal ao", 13) == 0 || strcmp(clean, "Pure Metal sky") == 0
-        || strcmp(clean, "Pure Metal grading") == 0;
+        || strcmp(clean, "Pure Metal grading") == 0 || strncmp(clean, "Pure Metal cloud", 16) == 0;
     if (sun) snprintf(name, sizeof(name), "%s", clean);
     else snprintf(name, sizeof(name), "%s %dx%d%s", clean, width, height, depth ? "+d" : "");
     int count = atomic_load(&d->passKeyCount);
     for (int i = 0; i < count; i++) if (strcmp(d->passKeys[i].name, name) == 0) return i;
-    int limit = sun ? PM_PASS_KEYS - 1 : PM_PASS_KEYS - 11;
+    int limit = sun ? PM_PASS_KEYS - 1 : PM_PASS_KEYS - 15;
     if (count < limit) {
         snprintf(d->passKeys[count].name, sizeof(d->passKeys[count].name), "%s", name);
         atomic_store(&d->passKeyCount, count + 1);
@@ -4016,6 +4046,10 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         d->shSunLibrary = NULL;
         sun_release_textures(d);
         ao_release_textures(d);
+        cloud_release_all(d);
+        for (int f = 0; f < 8; f++) { pm_release(d->shCloudPipe[f]); d->shCloudPipe[f] = NULL; }
+        pm_release(d->shCloudLibrary);
+        d->shCloudLibrary = NULL;
         pm_release(d->shResolvePipeline);
         pm_release(d->shResolveDepthPipeline);
         pm_release(d->shResolveLibrary);
@@ -7206,6 +7240,9 @@ PM_EXPORT void pm_shaders_light_release(PMDevice *d) {
     d->shFailW = d->shFailH = 0;
     sun_release_textures(d);
     ao_release_textures(d);
+    cloud_release_targets(d);
+    pm_release(d->shCloudShadowMap);
+    d->shCloudShadowMap = NULL;
     d->shSunFailW = d->shSunFailH = 0;
 }
 
@@ -7747,6 +7784,23 @@ constant bool sun_ao_c = sun_spec_c ? sun_fc_ao : false;
 // when the flag is sent); the production trace has it undefined, so the test and its branches fold away.
 constant bool sun_fc_dbg [[function_constant(13)]];
 constant bool sun_dbg_c = is_function_constant_defined(sun_fc_dbg) ? sun_fc_dbg : false;
+// Phase 7: sun_fc_cloud multiplies the direct light by the cloud shadow map (texture 9, lookup block at buffer 3). Set only on the specialized relight pipelines
+// (ensure_sun_pipeline spec 5 and 6) chosen while the cloud shadow map of this frame exists; undefined everywhere else, so those pipelines are unchanged.
+constant bool sun_fc_cloud [[function_constant(14)]];
+constant bool sun_cloud_c = is_function_constant_defined(sun_fc_cloud) ? sun_fc_cloud : false;
+struct CloudShP { float4 origin; float4 dir; };
+// The cloud shadow factor of a camera-relative point: the map holds the cloud transmittance along the light from the plane of the cloud base (world locked texels),
+// so the point is carried along the light to that plane (points above it look up straight above); the map fades out over its outer eighth. Multiplies the direct light.
+float sun_cloud_shadow(constant CloudShP &cs, texture2d<float> m, float3 p) {
+    constexpr sampler ls(coord::normalized, address::clamp_to_edge, filter::linear);
+    float t = max((cs.dir.w - p.y) / max(cs.dir.y, 0.03), 0.0);
+    float2 uv = (p.xz + cs.dir.xz * t - cs.origin.xy) * cs.origin.z;
+    float tr = m.sample(ls, uv).x;
+    float2 e = abs(uv - 0.5) * 2.0;
+    float edge = 1.0 - smoothstep(0.75, 1.0, max(e.x, e.y));
+    float r = 1.0 - cs.origin.w * (1.0 - saturate(tr)) * edge;
+    return (as_type<uint>(r) & 0x7fffffffu) < 0x3f800001u ? r : 1.0; // NaN or out of range: no shadow
+}
 vertex SunV pm_sh_sun_vs(uint vid [[vertex_id]]) {
     float2 p = float2((vid << 1) & 2, vid & 2);
     SunV o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;
@@ -8615,8 +8669,8 @@ float sun_sky_estimate(constant VoxP &p, constant SunP &s, texture2d<uint, acces
 fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
                                      texture2d<uint, access::read> light [[texture(1)]], texture2d<uint, access::read> pk [[texture(2)]],
                                      texture2d<float, access::read> td [[texture(3)]], texture3d<uint, access::read> vol [[texture(5)]], texture2d<uint, access::read> hmap [[texture(6)]],
-                                     texture2d<float> aoZt [[texture(7)]], texture2d<uint> aoT [[texture(8)]],
-                                     constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]], constant AoP &a [[buffer(2)]]) {
+                                     texture2d<float> aoZt [[texture(7)]], texture2d<uint> aoT [[texture(8)]], texture2d<float> cloudSh [[texture(9)]],
+                                     constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]], constant AoP &a [[buffer(2)]], constant CloudShP &csp [[buffer(3)]]) {
     int2 f = int2(in.pos.xy);
     Surf c0 = sun_surf(s, depth, f);
     if (!c0.ok) return dst;
@@ -8879,6 +8933,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         if (se > 0.5 && (flags & 4u) != 0u) {
             float3 a = mix(float3(1.0), ambC + bounce, day);
             float3 sv = sun_term(s, N, v, vis, false, 0.0, 0.0);
+            if (sun_cloud_c) sv *= sun_cloud_shadow(csp, cloudSh, c0.p);
             float3 s1 = sun_term(s, N, v, 1.0, false, 0.0, 0.0);
             R = (a + sv) / max(a + s1, 0.03);
         }
@@ -8888,6 +8943,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         float lold = max(float((lv >> 8) & 255u) * 0.01, 0.12);
         float3 amb = mix(float3(1.0), (ambC + bounce) * pow(max(lold, 0.2), -s.fogColor.w), day);
         float3 sunR = sun_term(s, N, v, vis, foliage, tFar, eW) / lold;
+        if (sun_cloud_c) sunR *= sun_cloud_shadow(csp, cloudSh, c0.p);
         float fsh = mix(1.0, fshF, day);
         float3 xs = amb + sunR;
         // Soft knee above 1, as a per channel scale kf of ambient plus sun; AO below never changes kf, so the sun's contribution does not depend on AO.
@@ -9070,8 +9126,12 @@ static int ensure_ao_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH, NS
 static id<MTLFunction> sun_function(id<MTLLibrary> lib, NSString *name, int which, int spec, NSError **error) {
     MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
     if (spec != 0 && (which == 2 || which == 3)) {
-        bool ao = spec == 2;
+        bool ao = spec == 2 || spec == 6;
         [v setConstantValue:&ao type:MTLDataTypeBool atIndex:12];
+        if (spec >= 5) {
+            bool cloud = true; // phase 7: the cloud shadow map multiplies the direct light
+            [v setConstantValue:&cloud type:MTLDataTypeBool atIndex:14];
+        }
     }
     if (spec != 0 && which == 1) {
         uint32_t taps = spec == 1 ? 12u : 16u;
@@ -9182,6 +9242,23 @@ static void sun_close_pass(PMDevice *d, id<MTLRenderCommandEncoder> e) {
     [e endEncoding];
 }
 
+// Phase 7: the cloud shadow lookup block of the relight (CloudShP in the sun shader): origin xy = the map's minimum corner (camera relative x, z), z = 1 / its extent,
+// w = strength; dir xyz = the direction to the light the map was traced along, w = the cloud base height relative to the camera.
+typedef struct { float origin[4]; float dir[4]; } PMCloudShadowLookup;
+static void cloud_shadow_lookup(PMDevice *d, bool on, PMCloudShadowLookup *o) {
+    memset(o, 0, sizeof(*o));
+    if (!on) return;
+    const PMCloudParams *c = &d->shCloud;
+    o->origin[0] = c->shadow[0];
+    o->origin[1] = c->shadow[1];
+    o->origin[2] = c->shadow[2];
+    o->origin[3] = c->shadow[3];
+    o->dir[0] = c->shadowL[0];
+    o->dir[1] = c->shadowL[1];
+    o->dir[2] = c->shadowL[2];
+    o->dir[3] = c->slab[0] - c->cam[1];
+}
+
 // Runs the sun pass (trace, one or two filter passes, relight) over the world. Same contract as pm_shaders_light_pass, and it must run right after it in the same gap:
 // it reads the private light texture that pass wrote. `colorView` is loaded and stored (rgb written, alpha kept), `depthView` is read as a texture,
 // `volume`/`coarse`/`height` are the voxel textures of MetalVoxels, `voxParams` a PMVoxDebugParams (camera frame, window, box table; dims.x/y must be the world size)
@@ -9230,10 +9307,15 @@ PM_EXPORT int pm_shaders_sun_pass(PMDevice *d, void *colorView, void *depthView,
         d->shSunSpecUsed = 0;
         if (filter && (tapsN == 12 || tapsN == 16)) { id<MTLRenderPipelineState> t = ensure_sun_pipeline(d, 1, tapsN == 12 ? 1 : 2); if (t) { filter = t; d->shSunSpecUsed |= 1; } }
         id<MTLRenderPipelineState> relightAo = relight; // with AO on (chosen after the AO passes: a failed AO pass turns AO off for the frame)
+        // Phase 7: with this frame's cloud shadow map the specialized relight multiplies the direct light by it (spec 5 and 6); the game's settings only.
+        bool cloudSh = gameCfg && d->shCloudShadowReady && d->shCloudShadowMap;
         if (relight && gameCfg) {
-            id<MTLRenderPipelineState> t = ensure_sun_pipeline(d, relightIdx, 1);
-            id<MTLRenderPipelineState> ta = ensure_sun_pipeline(d, relightIdx, 2);
-            if (t && ta) { relight = t; relightAo = ta; d->shSunSpecUsed |= 2; }
+            id<MTLRenderPipelineState> t = ensure_sun_pipeline(d, relightIdx, cloudSh ? 5 : 1);
+            id<MTLRenderPipelineState> ta = ensure_sun_pipeline(d, relightIdx, cloudSh ? 6 : 2);
+            if (t && ta) { relight = t; relightAo = ta; d->shSunSpecUsed |= cloudSh ? 6 : 2; }
+            else cloudSh = false;
+        } else {
+            cloudSh = false;
         }
         if (!trace || !filter || !relight || !ensure_sun_targets(d, depth.width, depth.height, div)) return 0;
         id<MTLTexture> ta = PM_OBJ(id<MTLTexture>, d->shSunT0);
@@ -9320,6 +9402,11 @@ PM_EXPORT int pm_shaders_sun_pass(PMDevice *d, void *colorView, void *depthView,
             bind_texture(d, e, PM_STAGE_FRAGMENT, aoOn ? aoZ : depth, 7);
             bind_texture(d, e, PM_STAGE_FRAGMENT, aoOn ? aoResult : light, 8);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &ap, sizeof(ap), 2);
+            // Phase 7: the cloud shadow map and its lookup block (placeholders the pipeline does not read when the map is off this frame).
+            PMCloudShadowLookup csl;
+            cloud_shadow_lookup(d, cloudSh, &csl);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, cloudSh ? PM_OBJ(id<MTLTexture>, d->shCloudShadowMap) : depth, 9);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &csl, sizeof(csl), 3);
             bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
             bind_texture(d, e, PM_STAGE_FRAGMENT, light, 1);
             bind_texture(d, e, PM_STAGE_FRAGMENT, vol, 5);
@@ -9348,6 +9435,944 @@ PM_EXPORT int pm_shaders_sun_pass(PMDevice *d, void *colorView, void *depthView,
         }
         return 1;
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shaders phase 7: volumetric clouds and cloud shadows (Medium and High). See docs/SHADERS.md "Phase 7 as built".
+// Passes, all fullscreen fragment passes on the frame's command buffer (Metal 3 and Metal 4 alike):
+//   cloud shadow (256^2 R16F, before the sun relight, which multiplies its direct light by it), clouds (the trace at reduced resolution, unjittered),
+//   clouds temporal (history reprojected with the cloud hit position plus wind, Catmull-Rom, neighborhood clamp), cloud upsample (depth aware, composited over
+//   the world color: color x transmittance + radiance).
+// Noise: a tileable Perlin-Worley shape volume (64^3), a Worley detail volume (32^3) and a weather map (128^2), built once on a worker (CPU only) and uploaded on
+// the render thread. The shape and the weather map are equalized (histogram spread) so the shape value under trilinear filtering is uniform: the cloud
+// coverage at a point is then exactly the local weather value (tools/test_shaders_clouds.m measures it).
+
+typedef struct PMCloudNoise {
+    _Atomic int state;    // 1 running, 2 done, 3 failed
+    _Atomic int refs;     // 2 at the start: the worker and the device each drop one when done with it; the last one frees the job
+    uint16_t *shape;      // 64^3, x fastest, then z (texture y), then height (texture z)
+    uint8_t *detail;      // 32^3
+    uint16_t *weather;    // 128^2
+} PMCloudNoise;
+
+#define PM_CLOUD_SHAPE 64
+#define PM_CLOUD_DETAIL 32
+#define PM_CLOUD_WEATHER 128
+#define PM_CLOUD_SHADOW 256
+
+static uint32_t cn_hash(uint32_t x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+static uint32_t cn_hash3(int x, int y, int z, uint32_t seed) {
+    return cn_hash((uint32_t)x * 0x8da6b343u ^ (uint32_t)y * 0xd8163841u ^ (uint32_t)z * 0xcb1ab31fu ^ seed * 0x9e3779b9u);
+}
+static float cn_unit(uint32_t h) { return (float)(h >> 8) * (1.0f / 16777216.0f); }
+static int cn_wrap(int i, int n) { int r = i % n; return r < 0 ? r + n : r; }
+
+// Tileable Worley F1 (cells per tile n) at a point of the unit tile, normalized so one cell is 1 (clamped).
+static float cn_worley3(float x, float y, float z, int n, uint32_t seed) {
+    float px = x * n, py = y * n, pz = z * n;
+    int cx = (int)floorf(px), cy = (int)floorf(py), cz = (int)floorf(pz);
+    float best = 9.0f;
+    for (int k = -1; k <= 1; k++) for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+        int gx = cx + i, gy = cy + j, gz = cz + k;
+        uint32_t h = cn_hash3(cn_wrap(gx, n), cn_wrap(gy, n), cn_wrap(gz, n), seed);
+        float fx = gx + cn_unit(h), fy = gy + cn_unit(cn_hash(h ^ 0x68bc21ebu)), fz = gz + cn_unit(cn_hash(h ^ 0x02e5be93u));
+        float dx = fx - px, dy = fy - py, dz = fz - pz;
+        float dd = dx * dx + dy * dy + dz * dz;
+        if (dd < best) best = dd;
+    }
+    float r = sqrtf(best);
+    return r > 1.0f ? 1.0f : r;
+}
+
+static float cn_fade(float t) { return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f); }
+static float cn_grad3(uint32_t h, float x, float y, float z) {
+    switch (h % 12u) {
+        case 0: return x + y; case 1: return -x + y; case 2: return x - y; case 3: return -x - y;
+        case 4: return x + z; case 5: return -x + z; case 6: return x - z; case 7: return -x - z;
+        case 8: return y + z; case 9: return -y + z; case 10: return y - z; default: return -y - z;
+    }
+}
+// Tileable gradient noise with period n over the unit tile, about -1..1.
+static float cn_perlin3(float x, float y, float z, int n, uint32_t seed) {
+    float px = x * n, py = y * n, pz = z * n;
+    int ix = (int)floorf(px), iy = (int)floorf(py), iz = (int)floorf(pz);
+    float fx = px - ix, fy = py - iy, fz = pz - iz;
+    float u = cn_fade(fx), v = cn_fade(fy), w = cn_fade(fz);
+    float c[8];
+    for (int k = 0; k < 2; k++) for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+        uint32_t h = cn_hash3(cn_wrap(ix + i, n), cn_wrap(iy + j, n), cn_wrap(iz + k, n), seed);
+        c[k * 4 + j * 2 + i] = cn_grad3(h, fx - i, fy - j, fz - k);
+    }
+    float x00 = c[0] + (c[1] - c[0]) * u, x10 = c[2] + (c[3] - c[2]) * u, x01 = c[4] + (c[5] - c[4]) * u, x11 = c[6] + (c[7] - c[6]) * u;
+    float y0 = x00 + (x10 - x00) * v, y1 = x01 + (x11 - x01) * v;
+    return y0 + (y1 - y0) * w;
+}
+
+static int cn_cmp_float(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+typedef struct { float v; uint32_t i; } CnRank;
+static int cn_cmp_rank(const void *a, const void *b) {
+    const CnRank *x = a, *y = b;
+    if (x->v < y->v) return -1;
+    if (x->v > y->v) return 1;
+    return x->i < y->i ? -1 : (x->i > y->i ? 1 : 0);
+}
+// Rank equalization: the n values become (rank + 0.5) / n.
+static int cn_equalize(float *v, size_t n) {
+    CnRank *r = malloc(n * sizeof(CnRank));
+    if (!r) return 0;
+    for (size_t i = 0; i < n; i++) { r[i].v = v[i]; r[i].i = (uint32_t)i; }
+    qsort(r, n, sizeof(CnRank), cn_cmp_rank);
+    for (size_t i = 0; i < n; i++) v[r[i].i] = ((float)i + 0.5f) / (float)n;
+    free(r);
+    return 1;
+}
+// Equalizes the values seen through filtering: samples m filtered points (trilinear, wrapped; dims 3 or 2), sorts them, and maps every texel value through
+// that empirical distribution, twice. The filtered value of the result is then close to uniform (the coverage test checks it on the GPU).
+static int cn_equalize_filtered(float *v, int size, int dims, size_t m) {
+    float *smp = malloc(m * sizeof(float));
+    if (!smp) return 0;
+    for (int iter = 0; iter < 2; iter++) {
+        uint32_t st = 0x1234567u + (uint32_t)iter * 977u;
+        for (size_t s = 0; s < m; s++) {
+            float c[3];
+            for (int a = 0; a < 3; a++) { st = st * 1664525u + 1013904223u; c[a] = (float)(st >> 8) * (1.0f / 16777216.0f) * size - 0.5f; }
+            int x0 = (int)floorf(c[0]), y0 = (int)floorf(c[1]), z0 = dims == 3 ? (int)floorf(c[2]) : 0;
+            float fx = c[0] - x0, fy = c[1] - y0, fz = dims == 3 ? c[2] - z0 : 0.0f;
+            float acc = 0.0f;
+            for (int k = 0; k < (dims == 3 ? 2 : 1); k++) for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+                size_t idx = (size_t)cn_wrap(x0 + i, size) + (size_t)cn_wrap(y0 + j, size) * size + (dims == 3 ? (size_t)cn_wrap(z0 + k, size) * size * size : 0);
+                float w = (i ? fx : 1.0f - fx) * (j ? fy : 1.0f - fy) * (dims == 3 ? (k ? fz : 1.0f - fz) : 1.0f);
+                acc += w * v[idx];
+            }
+            smp[s] = acc;
+        }
+        qsort(smp, m, sizeof(float), cn_cmp_float);
+        size_t n = dims == 3 ? (size_t)size * size * size : (size_t)size * size;
+        for (size_t i = 0; i < n; i++) {
+            size_t lo = 0, hi = m;
+            while (lo < hi) { size_t mid = (lo + hi) / 2; if (smp[mid] <= v[i]) lo = mid + 1; else hi = mid; }
+            v[i] = ((float)lo + 0.5f) / (float)(m + 1);
+        }
+    }
+    free(smp);
+    return 1;
+}
+
+static uint16_t cn_u16(float v) { float c = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); return (uint16_t)(c * 65535.0f + 0.5f); }
+
+// Builds the three noise textures (deterministic: fixed seeds). CPU only; runs on a worker.
+static int cloud_noise_build(PMCloudNoise *job) {
+    const int S = PM_CLOUD_SHAPE, D = PM_CLOUD_DETAIL, W = PM_CLOUD_WEATHER;
+    size_t ns = (size_t)S * S * S;
+    float *f = malloc(ns * sizeof(float));
+    job->shape = malloc(ns * sizeof(uint16_t));
+    job->detail = malloc((size_t)D * D * D);
+    job->weather = malloc((size_t)W * W * sizeof(uint16_t));
+    if (!f || !job->shape || !job->detail || !job->weather) { free(f); return 0; }
+    // Shape: Perlin-Worley (gradient fbm carved by inverted Worley fbm), billowy cells of about a quarter tile.
+    for (int z = 0; z < S; z++) for (int y = 0; y < S; y++) for (int x = 0; x < S; x++) {
+        float px = (x + 0.5f) / S, py = (y + 0.5f) / S, pz = (z + 0.5f) / S;
+        float p = 0.5f * cn_perlin3(px, py, pz, 4, 11u) + 0.25f * cn_perlin3(px, py, pz, 8, 12u) + 0.125f * cn_perlin3(px, py, pz, 16, 13u);
+        p = p * 0.75f + 0.5f;
+        float w = 0.625f * (1.0f - cn_worley3(px, py, pz, 4, 21u)) + 0.25f * (1.0f - cn_worley3(px, py, pz, 8, 22u))
+            + 0.125f * (1.0f - cn_worley3(px, py, pz, 16, 23u));
+        float pw = (p - (w - 1.0f)) / (2.0f - w); // remap(p, w - 1, 1, 0, 1)
+        f[(size_t)z * S * S + (size_t)y * S + x] = 0.55f * pw + 0.45f * w;
+    }
+    // Every horizontal slice is equalized on its own (bilinear): the clouds at one height see one thin range of z, and a 3D histogram leaves the slices
+    // uneven (thin coverage came out at half the weather value). Neighbouring slices are strongly correlated, so their trilinear blend stays close to uniform.
+    for (int z = 0; z < S; z++)
+        if (!cn_equalize(f + (size_t)z * S * S, (size_t)S * S) || !cn_equalize_filtered(f + (size_t)z * S * S, S, 2, (size_t)1 << 16)) { free(f); return 0; }
+    for (size_t i = 0; i < ns; i++) job->shape[i] = cn_u16(f[i]);
+    // Detail: inverted Worley fbm (erodes the edges).
+    for (int z = 0; z < D; z++) for (int y = 0; y < D; y++) for (int x = 0; x < D; x++) {
+        float px = (x + 0.5f) / D, py = (y + 0.5f) / D, pz = (z + 0.5f) / D;
+        float w = 0.625f * (1.0f - cn_worley3(px, py, pz, 4, 31u)) + 0.25f * (1.0f - cn_worley3(px, py, pz, 8, 32u))
+            + 0.125f * (1.0f - cn_worley3(px, py, pz, 16, 33u));
+        float c = w < 0.0f ? 0.0f : (w > 1.0f ? 1.0f : w);
+        job->detail[(size_t)z * D * D + (size_t)y * D + x] = (uint8_t)(c * 255.0f + 0.5f);
+    }
+    // Weather: 2D gradient fbm (one slice of the 3D noise), equalized like the shape.
+    size_t nw = (size_t)W * W;
+    for (int y = 0; y < W; y++) for (int x = 0; x < W; x++) {
+        float px = (x + 0.5f) / W, py = (y + 0.5f) / W;
+        float p = 0.5f * cn_perlin3(px, py, 0.5f, 4, 41u) + 0.25f * cn_perlin3(px, py, 0.5f, 8, 42u) + 0.125f * cn_perlin3(px, py, 0.5f, 16, 43u)
+            + 0.0625f * cn_perlin3(px, py, 0.5f, 32, 44u);
+        f[(size_t)y * W + x] = p;
+    }
+    if (!cn_equalize(f, nw) || !cn_equalize_filtered(f, W, 2, (size_t)1 << 19)) { free(f); return 0; }
+    for (size_t i = 0; i < nw; i++) job->weather[i] = cn_u16(f[i]);
+    free(f);
+    return 1;
+}
+
+static void cloud_noise_free(PMCloudNoise *job) {
+    if (!job) return;
+    free(job->shape); free(job->detail); free(job->weather);
+    free(job);
+}
+// Drops one owner of the job (the worker when it finished, the device when it uploaded or released it); the last one frees it.
+static void cloud_noise_drop(PMCloudNoise *job) {
+    if (job && atomic_fetch_sub(&job->refs, 1) == 1) cloud_noise_free(job);
+}
+
+static void cloud_release_targets(PMDevice *d) {
+    pm_release(d->shCloudTraceC); pm_release(d->shCloudTraceD);
+    pm_release(d->shCloudHistC[0]); pm_release(d->shCloudHistC[1]);
+    pm_release(d->shCloudHistD[0]); pm_release(d->shCloudHistD[1]);
+    d->shCloudTraceC = d->shCloudTraceD = d->shCloudHistC[0] = d->shCloudHistC[1] = d->shCloudHistD[0] = d->shCloudHistD[1] = NULL;
+    d->shCloudW = d->shCloudH = 0;
+    d->shCloudHistValid = 0;
+}
+
+static void cloud_release_all(PMDevice *d) {
+    cloud_release_targets(d);
+    pm_release(d->shCloudShadowMap);
+    pm_release(d->shCloudShape); pm_release(d->shCloudDetail); pm_release(d->shCloudWeather);
+    d->shCloudShadowMap = d->shCloudShape = d->shCloudDetail = d->shCloudWeather = NULL;
+    if (d->shCloudJob) {
+        PMCloudNoise *job = d->shCloudJob;
+        d->shCloudJob = NULL;
+        cloud_noise_drop(job);
+    }
+    d->shCloudFailW = d->shCloudFailH = 0;
+    d->shCloudValid = d->shCloudShadowReady = 0;
+}
+
+// 1 when the noise textures exist or are about to be uploaded by the next cloud pass (the job finished); starts the job on first use. Never encodes anything.
+PM_EXPORT int pm_shaders_clouds_ready(PMDevice *d) {
+    if (!d || d->shCloudNoiseFailed) return 0;
+    if (d->shCloudShape) return 1;
+    if (!d->shCloudJob) {
+        PMCloudNoise *job = calloc(1, sizeof(PMCloudNoise));
+        if (!job) { d->shCloudNoiseFailed = 1; return 0; }
+        atomic_store(&job->state, 1);
+        atomic_store(&job->refs, 2);
+        d->shCloudJob = job;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            int ok = cloud_noise_build(job);
+            atomic_store(&job->state, ok ? 2 : 3);
+            cloud_noise_drop(job);
+        });
+        return 0;
+    }
+    int st = atomic_load(&d->shCloudJob->state);
+    if (st == 3) {
+        d->shCloudNoiseFailed = 1;
+        NSLog(@"Pure Metal: the cloud noise could not be built; the volumetric clouds stay off");
+        return 0;
+    }
+    return st == 2;
+}
+
+static id<MTLTexture> cloud_noise_texture(PMDevice *d, MTLPixelFormat pf, int size, bool volume, NSString *label) {
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor new];
+    desc.textureType = volume ? MTLTextureType3D : MTLTextureType2D;
+    desc.pixelFormat = pf;
+    desc.width = (NSUInteger)size;
+    desc.height = (NSUInteger)size;
+    desc.depth = volume ? (NSUInteger)size : 1;
+    desc.mipmapLevelCount = 1;
+    desc.storageMode = MTLStorageModePrivate;
+    desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> t = [DEV_MTL(d) newTextureWithDescriptor:desc];
+    t.label = label;
+    return t;
+}
+
+// Uploads the finished noise (render thread, on the frame's blit encoder; the staging buffer is released after encoding: the command buffer keeps it on Metal 3,
+// pm_release defers it on Metal 4). 1 when the textures exist afterwards.
+static int cloud_noise_upload(PMDevice *d) {
+    if (d->shCloudShape) return 1;
+    if (!d->shCloudJob || atomic_load(&d->shCloudJob->state) != 2) return 0;
+    PMCloudNoise *job = d->shCloudJob;
+    const size_t S = PM_CLOUD_SHAPE, D = PM_CLOUD_DETAIL, W = PM_CLOUD_WEATHER;
+    size_t bs = S * S * S * 2, bd = D * D * D, bw = W * W * 2;
+    id<MTLBuffer> staging = [DEV_MTL(d) newBufferWithLength:bs + bd + bw options:MTLResourceStorageModeShared];
+    id<MTLTexture> ts = cloud_noise_texture(d, MTLPixelFormatR16Unorm, (int)S, true, @"Pure Metal cloud shape");
+    id<MTLTexture> td = cloud_noise_texture(d, MTLPixelFormatR8Unorm, (int)D, true, @"Pure Metal cloud detail");
+    id<MTLTexture> tw = cloud_noise_texture(d, MTLPixelFormatR16Unorm, (int)W, false, @"Pure Metal cloud weather");
+    if (!staging || !ts || !td || !tw) {
+        d->shCloudNoiseFailed = 1;
+        NSLog(@"Pure Metal: could not allocate the cloud noise textures; the volumetric clouds stay off");
+        return 0;
+    }
+    uint8_t *dst = staging.contents;
+    memcpy(dst, job->shape, bs);
+    memcpy(dst + bs, job->detail, bd);
+    memcpy(dst + bs + bd, job->weather, bw);
+    void *hb = pm_retain(staging), *hs = pm_retain(ts), *hd = pm_retain(td), *hw = pm_retain(tw);
+    id<MTLBlitCommandEncoder> blit = blit_encoder(d, 1);
+    if (!blit) {
+        pm_release(hb); pm_release(hs); pm_release(hd); pm_release(hw);
+        return 0;
+    }
+    PM_IF_M4(d) m4_blit_deps(d, &d->blitHaz, (id<MTL4ComputeCommandEncoder>)blit, hb, tex_key_ptr(hs), true);
+    [blit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:S * 2 sourceBytesPerImage:S * S * 2 sourceSize:MTLSizeMake(S, S, S)
+               toTexture:ts destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    PM_IF_M4(d) m4_blit_deps(d, &d->blitHaz, (id<MTL4ComputeCommandEncoder>)blit, hb, tex_key_ptr(hd), true);
+    [blit copyFromBuffer:staging sourceOffset:bs sourceBytesPerRow:D sourceBytesPerImage:D * D sourceSize:MTLSizeMake(D, D, D)
+               toTexture:td destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    PM_IF_M4(d) m4_blit_deps(d, &d->blitHaz, (id<MTL4ComputeCommandEncoder>)blit, hb, tex_key_ptr(hw), true);
+    [blit copyFromBuffer:staging sourceOffset:bs + bd sourceBytesPerRow:W * 2 sourceBytesPerImage:W * W * 2 sourceSize:MTLSizeMake(W, W, 1)
+               toTexture:tw destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    end_blit(d);
+    pm_release(hb);
+    d->shCloudShape = hs;
+    d->shCloudDetail = hd;
+    d->shCloudWeather = hw;
+    d->shCloudJob = NULL;
+    cloud_noise_drop(job);
+    return 1;
+}
+
+// The cloud shader. Library source: the metal header, PM_SKY_FN (the phase 6 sky: cloud ambient and the horizon band) and this. Compiled with fast math like the
+// sun library; NaN and infinity are caught on the integer bits (cl_fin), never with isfinite.
+// CloudP mirrors PMCloudParams: unjittered inverse view-projection, its forward matrix, the previous frame's; then
+//   cam (x, z: camera position modulo the noise period 8192, y: camera height), slab (cloud base, thickness, planet radius, maximum march distance),
+//   cov (coverage, weather spread, extinction per block at density 1, detail strength), wind (xy: offset modulo the period, zw: movement since the previous frame),
+//   delta (camera movement since the previous frame, w: 1 resets the history), light (direction to the cloud light, w: powder strength),
+//   lightCol (light color x intensity, w: ambient scale), phase (forward g, forward, silver lining and back lobe weights), march (step cap, maximum steps,
+//   light steps, frame offset), size (trace size, full size), shadow (map origin x z relative to the camera, 1 / extent, strength), shadowL (direction of the
+//   map, steps), haze (render fog end, 1 / haze distance, light march length, debug view), scales (shape per block horizontal and vertical, detail and weather
+//   per block), misc (history weight of the new frame, ambient at the base, multiple scattering strength, back lobe g).
+static NSString *const SHADERS_CLOUD_SHADER = PM_MSL(
+struct CloudP {
+    float4x4 invVP; float4x4 vp; float4x4 prevVP;
+    float4 cam; float4 slab; float4 cov; float4 wind; float4 delta; float4 light; float4 lightCol; float4 phase; float4 march; float4 size;
+    float4 shadow; float4 shadowL; float4 haze; float4 scales; float4 misc;
+};
+struct ClV { float4 pos [[position]]; };
+vertex ClV pm_cl_vs(uint vid [[vertex_id]]) {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    ClV o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;
+}
+constexpr sampler cl_rep(coord::normalized, address::repeat, filter::linear);
+constexpr sampler cl_clamp(coord::normalized, address::clamp_to_edge, filter::linear);
+bool cl_fin(float x) { return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u; }
+bool cl_fin4(float4 v) { return all((as_type<uint4>(v) & 0x7f800000u) != 0x7f800000u); }
+float cl_hash(uint2 p, uint f) {
+    uint h = p.x * 1664525u + p.y * 22695477u + f * 2654435761u;
+    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+    return float(h >> 8) * (1.0 / 16777216.0);
+}
+// Henyey-Greenstein relative to the isotropic phase (1 everywhere for g 0).
+float cl_hg(float c, float g) { float d = max(1.0 + g * g - 2.0 * g * c, 1e-4); return (1.0 - g * g) * rsqrt(d * d * d); }
+float3 cl_ray(constant CloudP &c, float4x4 inv, float2 ndc) {
+    float4 a = inv * float4(ndc, 1.0, 1.0);
+    float4 b = inv * float4(ndc, 0.5, 1.0);
+    float3 d = (b.xyz * a.w - a.xyz * b.w) * sign(a.w * b.w);
+    return d * rsqrt(max(dot(d, d), 1e-30));
+}
+// Height above the camera-centered planet (the slab curves down with the distance, so it reaches the horizon).
+float cl_alt(constant CloudP &c, float3 p) { float3 q = float3(p.x, p.y + c.cam.y + c.slab.z, p.z); return length(q) - c.slab.z; }
+// Ray against the sphere of world height y around the camera-centered planet: (near, far) roots, or (-1, -1) when missed. Stable forms: the constant term is
+// (cy - y)(cy + y + 2R) and the roots are q and cterm / q.
+float2 cl_sphere(constant CloudP &c, float dy, float y) {
+    float oy = c.cam.y + c.slab.z;
+    float b = oy * dy;
+    float ct = (c.cam.y - y) * (c.cam.y + y + 2.0 * c.slab.z);
+    float disc = b * b - ct;
+    if (disc < 0.0) return float2(-1.0);
+    float q = -(b + (b >= 0.0 ? 1.0 : -1.0) * sqrt(disc));
+    float t0 = q, t1 = abs(q) > 1e-6 ? ct / q : 0.0;
+    return float2(min(t0, t1), max(t0, t1));
+}
+// The cloud segment of the ray: [enter, exit] of the first pass through the slab; x > y when there is none.
+float2 cl_segment(constant CloudP &c, float3 dir) {
+    float B = c.slab.x, T = c.slab.x + c.slab.y, cy = c.cam.y;
+    float2 rb = cl_sphere(c, dir.y, B), rt = cl_sphere(c, dir.y, T);
+    float t0 = 1.0, t1 = 0.0;
+    if (cy < B) {
+        t0 = rb.y; t1 = rt.y;
+    } else if (cy <= T) {
+        t0 = 0.0; t1 = rt.y;
+        if (rb.x > 0.0) t1 = min(t1, rb.x);
+    } else if (rt.y > 0.0) {
+        t0 = max(rt.x, 0.0);
+        t1 = rb.x > 0.0 ? rb.x : rt.y;
+    }
+    return float2(t0, t1);
+}
+// Height profile of the coverage: a rounded base (first seventh), full coverage up to 45 % of the slab, then a rounded top. Where it is 1 the coverage equals the
+// local weather value exactly (the shape value is uniform).
+float cl_profile(float hn) { return saturate(hn * 7.0) * (1.0 - smoothstep(0.45, 1.0, hn)); }
+// Local coverage from the weather map at a noise position (world xz minus the wind).
+float cl_cover(constant CloudP &c, texture2d<float> weather, float2 n) {
+    float w = weather.sample(cl_rep, n * c.scales.w).x;
+    return saturate(c.cov.x + (w - 0.5) * c.cov.y);
+}
+// Density (0..1) at a noise position and height. The support (density > 0) is exactly where the shape value exceeds 1 - coverage x profile; the detail noise only
+// lowers the density inside it (multiplicatively), so the coverage stays linear in the weather value.
+float cl_density(constant CloudP &c, texture3d<float> shape, texture3d<float> detail, float2 n, float h, float hn, float cv, float detW) {
+    float prof = cv * cl_profile(hn);
+    if (prof <= 0.0) return 0.0;
+    float s = shape.sample(cl_rep, float3(n * c.scales.x, h * c.scales.y)).x;
+    float e = s - (1.0 - prof);
+    if (e <= 0.0) return 0.0;
+    float base = saturate(e * 10.0);
+    if (detW > 0.0) {
+        float dn = detail.sample(cl_rep, float3(n * c.scales.z, h * c.scales.z)).x;
+        base *= 1.0 - detW * (1.0 - base) * dn;
+    }
+    return base * (0.75 + 0.25 * hn);
+}
+// The shadow map: transmittance of the slab along the light from the cloud base plane, at world locked texels (flat slab, no detail: 4 blocks per texel).
+fragment float pm_cl_shadow_fs(ClV in [[stage_in]], texture3d<float> shape [[texture(0)]], texture2d<float> weather [[texture(1)]],
+                               constant CloudP &c [[buffer(0)]]) {
+    float3 L = c.shadowL.xyz;
+    float texel = 1.0 / (c.shadow.z * 256.0);
+    float2 q = c.shadow.xy + (floor(in.pos.xy) + 0.5) * texel;
+    float B = c.slab.x, H = c.slab.y;
+    float ly = max(L.y, 0.03);
+    float len = H / ly;
+    // At least shadowL.w steps and at most 32 blocks per step (low sun: long slanted paths), up to 32; two sub-texel rays on the diagonal with staggered
+    // steps (a filter over the texel), so a cloud edge spreads over the texel and drifting clouds change the texels smoothly instead of popping.
+    uint n = uint(clamp(ceil(len / 32.0), c.shadowL.w, 32.0));
+    float ds = len / float(n);
+    float tau = 0.0;
+    for (uint s = 0u; s < 2u; s++) {
+        float2 qs = q + (float(s) - 0.5) * (0.5 * texel);
+        for (uint i = 0u; i < n; i++) {
+            float t = (float(i) + 0.25 + 0.5 * float(s)) * ds;
+            float2 nx = qs + L.xz * t + c.cam.xz - c.wind.xy;
+            float h = B + t * ly;
+            float hn = (h - B) / H;
+            float cv = cl_cover(c, weather, nx);
+            tau += cl_density(c, shape, shape, nx, h, hn, cv, 0.0) * ds;
+        }
+    }
+    tau *= 0.5;
+    float tr = exp(-tau * c.cov.z);
+    return cl_fin(tr) ? tr : 1.0;
+}
+struct ClTraceOut { float4 color [[color(0)]]; float4 depth [[color(1)]]; };
+// The march limit of a trace pixel: the distance of the terrain at its representative full resolution sample (the effective camera of the depth buffer).
+float cl_limit(constant CloudP &c, constant PMSky &k, texture2d<float, access::read> depth, uint2 px) {
+    uint2 f = min(uint2((float2(px) + 0.5) * c.size.zw / c.size.xy), uint2(c.size.zw) - 1u);
+    float z = depth.read(f).x;
+    float limit = 60000.0;
+    if (z > 0.0 && z <= 1.0) {
+        float2 nf = (float2(f) + 0.5) / c.size.zw * 2.0 - 1.0;
+        float4 hp = k.invViewProj * float4(nf, z, 1.0);
+        float dd = length(hp.xyz / hp.w);
+        if (cl_fin(dd)) limit = min(dd, 60000.0);
+    }
+    return limit;
+}
+// Transmittance toward the light from a sample: quadratic spacing over haze.z blocks, nl steps, the sample's own weather value.
+float cl_light_tau(constant CloudP &c, texture3d<float> shape, float3 p, float2 n, float cv, float jit) {
+    float3 L = c.light.xyz;
+    uint nl = uint(c.march.z);
+    float tau = 0.0;
+    float total = c.haze.z;
+    for (uint j = 0u; j < nl; j++) {
+        float a0 = float(j) / float(nl), a1 = float(j + 1u) / float(nl);
+        float tm = total * mix(a0 * a0, a1 * a1, jit);
+        float dl = total * (a1 * a1 - a0 * a0);
+        float3 q = p + L * tm;
+        float h = cl_alt(c, q);
+        float hn = (h - c.slab.x) / c.slab.y;
+        if (hn <= 0.0 || hn >= 1.0) continue;
+        tau += cl_density(c, shape, shape, n + L.xz * tm, h, hn, cv, 0.0) * dl;
+    }
+    return tau * c.cov.z;
+}
+// The trace: one ray per trace pixel through the unjittered camera, clamped to the terrain of the pixel's full resolution sample, step at most march.x blocks with
+// a per pixel hash offset that moves by the golden ratio every frame. Output: radiance (rgb) and transmittance (a), both with the horizon haze applied, and the
+// depths (transmittance weighted cloud distance, the march limit, the first hit).
+fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture3d<float> shape [[texture(1)]],
+                                   texture3d<float> detail [[texture(2)]], texture2d<float> weather [[texture(3)]],
+                                   constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant uint4 &fr [[buffer(2)]]) {
+    ClTraceOut o;
+    // This frame's pixel of the 2x2 block (the last row or column of an odd size repeats its neighbour, harmless).
+    uint2 px = min(uint2(in.pos.xy) * 2u + fr.xy, uint2(c.size.xy) - 1u);
+    float2 ndc = (float2(px) + 0.5) / c.size.xy * 2.0 - 1.0;
+    float3 dir = cl_ray(c, c.invVP, ndc);
+    float limit = cl_limit(c, k, depth, px);
+    float2 seg = cl_segment(c, dir);
+    float t0 = seg.x;
+    float t1 = min(min(seg.y, limit), min(c.slab.w, t0 + c.march.x * c.march.y));
+    float3 Lrad = float3(0.0);
+    float T = 1.0, wsum = 0.0, dsum = 0.0, enter = -1.0;
+    if (t1 > t0) {
+        float len = t1 - t0;
+        uint n = uint(clamp(ceil(len / c.march.x), 1.0, c.march.y));
+        float ds = len / float(n);
+        float jit = fract(cl_hash(px, 0u) + c.march.w);
+        float3 Ld = c.light.xyz;
+        float cosT = dot(dir, Ld);
+        // The phase per multiple scattering octave (eccentricity halves each octave): forward lobe, silver lining (g 0.97) and back lobe, capped.
+        float ph[3];
+        float gs = 1.0;
+        for (int i = 0; i < 3; i++) {
+            float p = c.phase.y * cl_hg(cosT, c.phase.x * gs) + c.phase.z * cl_hg(cosT, 0.97 * gs) + c.phase.w * cl_hg(cosT, c.misc.w * gs);
+            ph[i] = min(p, 24.0);
+            gs *= 0.5;
+        }
+        float ms = c.misc.z;
+        float norm = 1.0 / (1.0 + ms * (0.68 + 0.4624));
+        // Ambient from the phase 6 sky (the sky function at the zenith and toward the light at a low elevation): sunsets tint the shade, night stays dark.
+        float2 lh = Ld.xz * rsqrt(max(dot(Ld.xz, Ld.xz), 1e-8));
+        float3 skyUp = pm_sky_color(float3(0.0, 1.0, 0.0), k);
+        float3 skyLow = pm_sky_color(normalize(float3(lh.x, 0.25, lh.y)), k);
+        float3 amb = 0.6 * skyUp + 0.4 * skyLow;
+        // Half desaturated: the shade of a cloud also takes light from other clouds and the ground, so it reads blue grey, not sky blue.
+        float3 ambTop = mix(float3(dot(amb, float3(0.2126, 0.7152, 0.0722))), amb, 0.5) * c.lightCol.w;
+        float3 ambBot = ambTop * c.misc.y;
+        float powderW = c.light.w * (0.5 - 0.5 * cosT);
+        // Two step sizes: coarse (ds, at most march.x blocks) through empty air; at the first density the march steps back one coarse step and continues fine
+        // (a quarter, 4 to 8 blocks) until 12 fine steps in a row find nothing. A dense cloud absorbs within a few blocks, so a coarse step alone would make
+        // the result depend on where the jittered sample landed (grain that the history cannot average away).
+        float dsf = clamp(ds * 0.25, min(ds, 4.0), 8.0);
+        float t = t0 + ds * jit;
+        bool fine = false;
+        uint empty = 0u;
+        uint budget = n + 48u;
+        for (uint i = 0u; i < budget && t < t1; i++) {
+            // Fine steps scale with the distance (the detail is resolved where it is large on screen): 2 blocks near, up to dsf far.
+            float st = fine ? min(dsf, max(t * 0.012, 2.0)) : ds;
+            float3 p = dir * t;
+            float h = cl_alt(c, p);
+            float hn = (h - c.slab.x) / c.slab.y;
+            bool hit = false;
+            if (hn > 0.0 && hn < 1.0) {
+                float2 nx = p.xz + c.cam.xz - c.wind.xy;
+                float cv = cl_cover(c, weather, nx);
+                float detW = c.cov.w * (1.0 - smoothstep(1500.0, 4000.0, t));
+                float dens = cl_density(c, shape, detail, nx, h, hn, cv, detW);
+                if (dens > 0.0 && !fine) {
+                    fine = true;
+                    empty = 0u;
+                    t = max(t - ds, t0) + dsf * jit;
+                    continue;
+                }
+                if (dens > 0.0) {
+                    hit = true;
+                    float sig = dens * c.cov.z;
+                    float tau = cl_light_tau(c, shape, p, nx, cv, 0.5);
+                    float sun = ph[0] * exp(-tau) + ms * (0.68 * ph[1] * exp(-0.48 * tau) + 0.4624 * ph[2] * exp(-0.2304 * tau));
+                    float powder = mix(1.0, 1.0 - exp(-sig * 40.0), powderW);
+                    float3 S = c.lightCol.rgb * (sun * norm * powder) + mix(ambBot, ambTop, hn);
+                    float Ts = exp(-sig * st);
+                    float a = T * (1.0 - Ts);
+                    Lrad += S * a;
+                    dsum += t * a;
+                    wsum += a;
+                    if (enter < 0.0) enter = t;
+                    T *= Ts;
+                    if (T < 0.005) break;
+                }
+            }
+            if (fine) {
+                empty = hit ? 0u : empty + 1u;
+                if (empty >= 12u) fine = false;
+            }
+            t += st;
+        }
+    }
+    float wd = wsum > 1e-5 ? dsum / wsum : (t1 > t0 ? t0 : min(limit, 60000.0));
+    if (enter < 0.0) enter = wd;
+    // Haze: far clouds fade into the sky behind them (distance), and beyond the render fog end they fade with the sky's own horizon band (the phase 6 fog weight,
+    // here of the view elevation's magnitude, so clouds seen from above keep their contrast away from the horizon), so at the horizon they meet the fog color
+    // exactly like the sky does: no seam against the fogged terrain.
+    float s = abs(dir.y);
+    float kb = k.zenith.w;
+    float fogW = min(kb * rsqrt(max(sqrt(s * s * s * s + kb * kb * kb * kb), 1e-12)), 1.0);
+    float far = smoothstep(c.haze.x * 0.8, c.haze.x + 1.0, wd);
+    float dh = wd * c.haze.y;
+    float haze = max(1.0 - exp(-dh * dh), fogW * far);
+    T = mix(T, 1.0, haze);
+    Lrad *= 1.0 - haze;
+    float4 col = float4(Lrad, T);
+    if (!cl_fin4(col)) col = float4(0.0, 0.0, 0.0, 1.0);
+    o.color = clamp(col, 0.0, 60000.0);
+    o.depth = float4(min(wd, 60000.0), limit, min(enter, 60000.0), 0.0);
+    return o;
+}
+// Catmull-Rom from 5 bilinear taps (corners dropped).
+float4 cl_catrom(texture2d<float> t, float2 uv, float2 size) {
+    float2 sp = uv * size;
+    float2 tp = floor(sp - 0.5) + 0.5;
+    float2 f = sp - tp;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 o12 = w2 / w12;
+    float2 p0 = (tp - 1.0) / size, p3 = (tp + 2.0) / size, p12 = (tp + o12) / size;
+    float4 r = t.sample(cl_clamp, float2(p12.x, p0.y)) * (w12.x * w0.y) + t.sample(cl_clamp, float2(p0.x, p12.y)) * (w0.x * w12.y)
+        + t.sample(cl_clamp, p12) * (w12.x * w12.y) + t.sample(cl_clamp, float2(p3.x, p12.y)) * (w3.x * w12.y)
+        + t.sample(cl_clamp, float2(p12.x, p3.y)) * (w12.x * w3.y);
+    float ws = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return r / ws;
+}
+struct ClHistOut { float4 color [[color(0)]]; float4 depth [[color(1)]]; };
+// Temporal accumulation at the trace resolution. The history is reprojected through the cloud point (the weighted cloud distance on this pixel's ray, moved back by
+// the wind and the camera movement, projected with the previous unjittered view-projection), read with Catmull-Rom and clamped to the 3x3 neighborhood of the new
+// trace. Rejected (the new trace alone) on a reset (resize, preset, camera cut, time or weather jump: delta.w), off screen, and where the march limit changed by more
+// than 10 % (disocclusion or a new occluder).
+fragment ClHistOut pm_cl_temporal_fs(ClV in [[stage_in]], texture2d<float, access::read> cur [[texture(0)]], texture2d<float, access::read> curD [[texture(1)]],
+                                     texture2d<float> hist [[texture(2)]], texture2d<float> histD [[texture(3)]],
+                                     texture2d<float, access::read> depth [[texture(4)]], constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]],
+                                     constant uint4 &fr [[buffer(2)]]) {
+    ClHistOut o;
+    int2 px = int2(in.pos.xy);
+    int2 lim = int2(c.size.xy) - 1;
+    // The trace holds one pixel of each 2x2 block: this pixel's own sample when it is this frame's, else its block's (a neighbour, used only without history).
+    int2 q = px / 2;
+    int2 qlim = int2(cur.get_width(), cur.get_height()) - 1;
+    bool traced = all(min(q * 2 + int2(fr.xy), lim) == px);
+    float4 c0 = cur.read(uint2(q));
+    float4 d0 = curD.read(uint2(q));
+    if (!traced) {
+        // Without history this pixel takes the sample of a neighbouring block that saw the same surface (the closest march limit), so a reset or a
+        // disocclusion next to a terrain edge does not fill the sky with the terrain's empty sample (or the reverse).
+        float own = cl_limit(c, k, depth, uint2(px));
+        float lo = log2(max(own, 1.0));
+        float best = abs(log2(max(d0.y, 1.0)) - lo);
+        int2 offs[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+        for (int n = 0; n < 4; n++) {
+            uint2 qn = uint2(clamp(q + offs[n], int2(0), qlim));
+            float4 dn = curD.read(qn);
+            float e = abs(log2(max(dn.y, 1.0)) - lo);
+            if (e < best - 0.01) { best = e; d0 = dn; c0 = cur.read(qn); }
+        }
+        d0.y = own;
+    }
+    o.color = c0;
+    o.depth = d0;
+    if (c.delta.w > 0.5) return o;
+    float4 mn = c0, mx = c0;
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+        if (i == 0 && j == 0) continue;
+        float4 v = cur.read(uint2(clamp(q + int2(i, j), int2(0), qlim)));
+        mn = min(mn, v); mx = max(mx, v);
+    }
+    float2 ndc = (float2(px) + 0.5) / c.size.xy * 2.0 - 1.0;
+    float3 dir = cl_ray(c, c.invVP, ndc);
+    float3 P = dir * d0.x;
+    float3 Pp = P + c.delta.xyz - float3(c.wind.z, 0.0, c.wind.w);
+    float4 clip = c.prevVP * float4(Pp, 1.0);
+    if (!(clip.w > 1e-4)) return o;
+    float2 uv = clip.xy / clip.w * 0.5 + 0.5;
+    if (any(uv < 0.0) || any(uv > 1.0)) return o;
+    float4 hd = histD.sample(cl_clamp, uv);
+    float lr = abs(log2(max(d0.y, 1.0) / max(hd.y, 1.0)));
+    if (lr > 0.1375) return o;
+    float4 h = cl_catrom(hist, uv, c.size.xy);
+    if (!cl_fin4(h)) return o;
+    // The neighbourhood clamp only where the reprojection is uncertain: the same pixel reprojected at the first hit instead of the weighted cloud distance
+    // (camera translation parallax across the cloud's depth). Rotation, wind and a still camera reproject exactly, and there the clamp would do harm: a thin
+    // cloud that the jittered march finds in some frames only would be wiped from the history each time it is missed.
+    float3 Pz = dir * d0.z + c.delta.xyz - float3(c.wind.z, 0.0, c.wind.w);
+    float4 clipz = c.prevVP * float4(Pz, 1.0);
+    float2 uvz = clipz.w > 1e-4 ? clipz.xy / clipz.w * 0.5 + 0.5 : uv;
+    float unc = length((uvz - uv) * c.size.xy);
+    float4 pad = (mx - mn) * 0.05;
+    h = mix(h, clamp(h, mn - pad, mx + pad), saturate(unc * 2.0 - 0.5));
+    // A pixel gets a new sample every 4th frame: the blend weight of that sample is what 4 frames of misc.x would give.
+    float a = traced ? c.misc.x * 2.0 : 0.0;
+    o.color = mix(h, c0, a);
+    // Distances: the history's, carried to this frame's camera, blended like the color; the limit is this pixel's own.
+    float shift = length(P) - length(Pp);
+    o.depth = float4(max(mix(hd.x + shift, d0.x, a), 0.0), d0.y, max(mix(hd.z + shift, d0.z, a), 0.0), 0.0);
+    if (!cl_fin4(o.color) || !cl_fin4(o.depth)) { o.color = c0; o.depth = d0; }
+    return o;
+}
+// Depth aware upsample and composite at full resolution: the pixel's ray (the effective, jittered camera of the depth buffer) is mapped into the unjittered trace;
+// the four nearest trace texels are weighted bilinearly and by how well their march limit matches this pixel's (log distance), so terrain edges take the texels
+// on their own side; a texel that marched past this pixel's terrain only counts with the part of its cloud in front of it. out = world x transmittance + radiance.
+// debug (haze.w): 1 the clouds alone over grey, 2 the transmittance.
+fragment float4 pm_cl_upsample_fs(ClV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
+                                  texture2d<float> hc [[texture(1)]], texture2d<float, access::read> hdep [[texture(2)]],
+                                  constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]]) {
+    float2 pix = floor(in.pos.xy) + 0.5;
+    float2 ndc = pix / c.size.zw * 2.0 - 1.0;
+    float z = depth.read(uint2(in.pos.xy)).x;
+    float D = 60000.0;
+    float3 dir;
+    if (z > 0.0 && z <= 1.0) {
+        float4 hp = k.invViewProj * float4(ndc, z, 1.0);
+        float3 p = hp.xyz / hp.w;
+        D = min(length(p), 60000.0);
+        dir = p;
+        // Terrain whose whole line of sight stays below the slab (the planet's curvature lifts it by at most D^2 / 2R) has no cloud in front: done, exactly.
+        if (uint(c.haze.w + 0.5) == 0u && c.cam.y + max(p.y, 0.0) + D * D * 0.51 / c.slab.z < c.slab.x) return dst;
+    } else {
+        dir = cl_ray(c, k.invViewProj, ndc);
+    }
+    float4 clip = c.vp * float4(dir, 1.0);
+    float2 uv = clip.w > 1e-6 ? clip.xy / clip.w * 0.5 + 0.5 : float2(0.5);
+    float2 q = uv * c.size.xy - 0.5;
+    float2 b = floor(q);
+    float2 fr = q - b;
+    // Most pixels see no cloud in any of the four texels (transmittance exactly 1, no radiance): one gather of the transmittances and done, exactly dst.
+    float4 tg = hc.gather(cl_clamp, (b + 1.0) / c.size.xy, int2(0), component::w);
+    uint dbg = uint(c.haze.w + 0.5);
+    if (dbg == 0u && min(min(tg.x, tg.y), min(tg.z, tg.w)) >= 1.0) return dst;
+    int2 lim = int2(c.size.xy) - 1;
+    float lD = log2(max(D, 1.0));
+    float4 acc = float4(0.0);
+    float wsum = 0.0, bestW = -1.0;
+    float4 best = float4(0.0, 0.0, 0.0, 1.0);
+    for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+        uint2 t = uint2(clamp(int2(b) + int2(i, j), int2(0), lim));
+        float4 v = hc.read(t);
+        float4 dd = hdep.read(t);
+        float wb = (i == 0 ? 1.0 - fr.x : fr.x) * (j == 0 ? 1.0 - fr.y : fr.y);
+        float m = exp2(-abs(log2(max(dd.y, 1.0)) - lD) * 6.0);
+        // Cloud that lies behind this pixel's terrain does not count: keep the part between the first hit and this pixel's distance.
+        if (dd.y > D * 1.02) {
+            float g = saturate((D - dd.z) / max(2.0 * (dd.x - dd.z), 8.0));
+            v = float4(v.rgb * g, 1.0 - (1.0 - v.a) * g);
+        }
+        float w = wb * m;
+        acc += v * w;
+        wsum += w;
+        if (m > bestW) { bestW = m; best = v; }
+    }
+    float4 cl = wsum > 1e-4 ? acc / wsum : best;
+    if (!cl_fin4(cl)) cl = float4(0.0, 0.0, 0.0, 1.0);
+    float T = saturate(cl.a);
+    float3 rgb = dst.rgb * T + max(cl.rgb, 0.0);
+    if (dbg == 1u) rgb = max(cl.rgb, 0.0) + T * 0.25;
+    else if (dbg == 2u) rgb = float3(T);
+    if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
+    return float4(rgb, dst.a);
+}
+);
+
+static id<MTLRenderPipelineState> ensure_cloud_pipeline(PMDevice *d, int which) {
+    if (d->shCloudPipe[which]) return PM_OBJ(id<MTLRenderPipelineState>, d->shCloudPipe[which]);
+    if (d->shCloudPipeFailed[which] || d->shCloudLibFailed) return nil;
+    NSError *error = nil;
+    if (!d->shCloudLibrary) {
+        NSString *src = [@"#include <metal_stdlib>\nusing namespace metal;\n" PM_SKY_FN stringByAppendingString:SHADERS_CLOUD_SHADER];
+        id<MTLLibrary> lib = pm_new_library(d, src, shaders_sun_options(), &error);
+        if (!lib) {
+            d->shCloudLibFailed = 1;
+            NSLog(@"Pure Metal: the cloud shader failed to compile (%@); the volumetric clouds are off", error.localizedDescription);
+            return nil;
+        }
+        d->shCloudLibrary = pm_retain(lib);
+    }
+    id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shCloudLibrary);
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.vertexFunction = [lib newFunctionWithName:@"pm_cl_vs"];
+    if (which == 0) {
+        p.label = @"Pure Metal cloud shadow";
+        p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_shadow_fs"];
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatR16Float;
+    } else if (which == 1 || which == 2) {
+        p.label = which == 1 ? @"Pure Metal clouds" : @"Pure Metal clouds temporal";
+        p.fragmentFunction = [lib newFunctionWithName:which == 1 ? @"pm_cl_trace_fs" : @"pm_cl_temporal_fs"];
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        p.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+    } else {
+        p.label = @"Pure Metal cloud upsample";
+        p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_upsample_fs"];
+        p.colorAttachments[0].pixelFormat = which == 4 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+        p.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+    }
+    id<MTLRenderPipelineState> state = p.fragmentFunction ? [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error] : nil;
+    if (!state) {
+        d->shCloudPipeFailed[which] = 1;
+        NSLog(@"Pure Metal: the cloud pipeline %d failed to build (%@); the volumetric clouds are off", which, error.localizedDescription);
+        return nil;
+    }
+    d->shCloudPipe[which] = pm_retain(state);
+    return state;
+}
+
+static id<MTLTexture> cloud_target(PMDevice *d, MTLPixelFormat pf, NSUInteger w, NSUInteger h, NSString *label) {
+    return sun_target(d, pf, w, h, label);
+}
+
+// The trace and history targets at the trace size; a new size drops the history. False on failure (not retried at that size).
+static int ensure_cloud_targets(PMDevice *d, NSUInteger w, NSUInteger h) {
+    if (d->shCloudTraceC && d->shCloudW == w && d->shCloudH == h) return 1;
+    if (d->shCloudFailW == w && d->shCloudFailH == h) return 0;
+    // The trace covers one pixel of every 2x2 block per frame (the history fills the other three).
+    id<MTLTexture> tc = cloud_target(d, MTLPixelFormatRGBA16Float, (w + 1) / 2, (h + 1) / 2, @"Pure Metal clouds trace");
+    id<MTLTexture> td = cloud_target(d, MTLPixelFormatRGBA16Float, (w + 1) / 2, (h + 1) / 2, @"Pure Metal clouds trace depth");
+    id<MTLTexture> h0 = cloud_target(d, MTLPixelFormatRGBA16Float, w, h, @"Pure Metal clouds history A");
+    id<MTLTexture> h1 = cloud_target(d, MTLPixelFormatRGBA16Float, w, h, @"Pure Metal clouds history B");
+    id<MTLTexture> e0 = cloud_target(d, MTLPixelFormatRGBA16Float, w, h, @"Pure Metal clouds history depth A");
+    id<MTLTexture> e1 = cloud_target(d, MTLPixelFormatRGBA16Float, w, h, @"Pure Metal clouds history depth B");
+    if (!tc || !td || !h0 || !h1 || !e0 || !e1) {
+        d->shCloudFailW = w;
+        d->shCloudFailH = h;
+        NSLog(@"Pure Metal: could not allocate the cloud targets (%lux%lu); the volumetric clouds are skipped at this size", (unsigned long)w, (unsigned long)h);
+        return 0;
+    }
+    cloud_release_targets(d);
+    d->shCloudTraceC = pm_retain(tc); d->shCloudTraceD = pm_retain(td);
+    d->shCloudHistC[0] = pm_retain(h0); d->shCloudHistC[1] = pm_retain(h1);
+    d->shCloudHistD[0] = pm_retain(e0); d->shCloudHistD[1] = pm_retain(e1);
+    d->shCloudW = w; d->shCloudH = h;
+    d->shCloudFailW = d->shCloudFailH = 0;
+    d->shCloudHistValid = 0;
+    d->shCloudCur = 0;
+    return 1;
+}
+
+// Stages the cloud parameter block and a copy of the sky block (PMSkyParams; its inverse view-projection is the effective, jittered camera the depth was drawn
+// with) for this frame's cloud passes. Refused (0, nothing staged) for a wrong size or a non-finite value.
+PM_EXPORT int pm_shaders_cloud_params(PMDevice *d, const void *params, int bytes, const void *sky, int skyBytes) {
+    if (!d) return 0;
+    d->shCloudValid = 0;
+    d->shCloudShadowReady = 0;
+    if (!params || bytes != (int)sizeof(PMCloudParams) || !sky || skyBytes != (int)sizeof(PMSkyParams)) return 0;
+    const uint32_t *w = (const uint32_t *)params;
+    for (size_t i = 0; i < sizeof(PMCloudParams) / 4; i++) if ((w[i] & 0x7f800000u) == 0x7f800000u) return 0;
+    w = (const uint32_t *)sky;
+    for (size_t i = 0; i < sizeof(PMSkyParams) / 4; i++) if ((w[i] & 0x7f800000u) == 0x7f800000u) return 0;
+    const PMCloudParams *c = (const PMCloudParams *)params;
+    if (!(c->size[0] >= 1.0f && c->size[1] >= 1.0f && c->size[0] <= 8192.0f && c->size[1] <= 8192.0f && c->march[0] > 0.0f && c->march[1] >= 1.0f
+          && c->march[1] <= 256.0f && c->march[2] >= 0.0f && c->march[2] <= 16.0f && c->shadowL[3] >= 0.0f && c->shadowL[3] <= 64.0f && c->slab[1] > 0.0f
+          && c->slab[2] > 1000.0f)) return 0;
+    memcpy(&d->shCloud, params, sizeof(PMCloudParams));
+    memcpy(&d->shCloudSky, sky, sizeof(PMSkyParams));
+    d->shCloudValid = 1;
+    return 1;
+}
+
+static void cloud_close(PMDevice *d, id<MTLRenderCommandEncoder> e) { sun_close_pass(d, e); }
+
+// The cloud shadow map of this frame (Medium and High; strength shadow.w > 0), traced before the sun pass, whose relight then multiplies the direct light by it.
+// 1 when it was encoded.
+PM_EXPORT int pm_shaders_cloud_shadow(PMDevice *d) {
+    PM_ENC_SCOPE(PM_ENC_UPSCALE);
+    @autoreleasepool {
+        if (!d || !d->shCloudValid || d->shCloud.shadow[3] <= 0.0f || d->shCloud.shadowL[3] < 1.0f || d->shCloudShadowFailed) return 0;
+        end_blit(d);
+        if (!cloud_noise_upload(d)) return 0;
+        id<MTLRenderPipelineState> pipe = ensure_cloud_pipeline(d, 0);
+        if (!pipe) return 0;
+        if (!d->shCloudShadowMap) {
+            id<MTLTexture> t = cloud_target(d, MTLPixelFormatR16Float, PM_CLOUD_SHADOW, PM_CLOUD_SHADOW, @"Pure Metal cloud shadow");
+            if (!t) {
+                d->shCloudShadowFailed = 1;
+                NSLog(@"Pure Metal: could not allocate the cloud shadow map; cloud shadows are off");
+                return 0;
+            }
+            d->shCloudShadowMap = pm_retain(t);
+        }
+        id<MTLCommandBuffer> cb = current_cb(d);
+        if (!cb) return 0;
+        id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, PM_OBJ(id<MTLTexture>, d->shCloudShadowMap), nil, false, "Pure Metal cloud shadow", pipe);
+        if (!e) return 0;
+        bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudShape), 0);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudWeather), 1);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloud, sizeof(PMCloudParams), 0);
+        cloud_close(d, e);
+        d->shCloudShadowReady = 1;
+        return 1;
+    }
+}
+
+// The clouds of this frame over the world: trace (reduced resolution), temporal, upsample and composite into `colorView` (RGBA8Unorm or RGBA16Float, loaded and
+// stored, rgb written), `depthView` read as a texture. Same contract as the other P1 steps (runs in the pass gap after the sun pass, or standalone). Returns 1 when
+// the composite was encoded; 0 when skipped (nothing encoded: every refusal comes before the first encoder). Consumes the staged parameters.
+PM_EXPORT int pm_shaders_clouds(PMDevice *d, void *colorView, void *depthView) {
+    PM_ENC_SCOPE(PM_ENC_UPSCALE);
+    @autoreleasepool {
+        if (!d) return 0;
+        int valid = d->shCloudValid;
+        d->shCloudValid = 0;
+        d->shCloudShadowReady = 0;
+        if (!valid || !colorView || !depthView) return 0;
+        id<MTLTexture> color = PM_OBJ(id<MTLTexture>, colorView);
+        id<MTLTexture> depth = PM_OBJ(id<MTLTexture>, depthView);
+        if (!temporal_depth_ok(depth.pixelFormat) || !(depth.usage & MTLTextureUsageShaderRead) || depth.storageMode == MTLStorageModeMemoryless
+                || depth.sampleCount != 1 || depth.textureType != MTLTextureType2D) return 0;
+        if (color.sampleCount != 1 || color.textureType != MTLTextureType2D || color.width != depth.width || color.height != depth.height
+                || (color.pixelFormat != MTLPixelFormatRGBA8Unorm && color.pixelFormat != MTLPixelFormatRGBA16Float)
+                || !(color.usage & MTLTextureUsageRenderTarget) || color.storageMode == MTLStorageModeMemoryless) return 0;
+        const PMCloudParams *c = &d->shCloud;
+        if (c->size[2] != (float)color.width || c->size[3] != (float)color.height || d->shCloudSky.size[0] != (float)color.width
+                || d->shCloudSky.size[1] != (float)color.height) return 0;
+        NSUInteger tw = (NSUInteger)(c->size[0] + 0.5f), th = (NSUInteger)(c->size[1] + 0.5f);
+        if (tw < 1 || th < 1 || tw > color.width || th > color.height) return 0;
+        end_blit(d);
+        if (!cloud_noise_upload(d)) return 0;
+        id<MTLRenderPipelineState> trace = ensure_cloud_pipeline(d, 1);
+        id<MTLRenderPipelineState> temporal = ensure_cloud_pipeline(d, 2);
+        id<MTLRenderPipelineState> up = ensure_cloud_pipeline(d, color.pixelFormat == MTLPixelFormatRGBA16Float ? 4 : 3);
+        if (!trace || !temporal || !up || !ensure_cloud_targets(d, tw, th)) return 0;
+        id<MTLCommandBuffer> cb = current_cb(d);
+        if (!cb) return 0;
+        id<MTLTexture> tc = PM_OBJ(id<MTLTexture>, d->shCloudTraceC), tdp = PM_OBJ(id<MTLTexture>, d->shCloudTraceD);
+        int prev = d->shCloudCur, next = prev ^ 1;
+        id<MTLTexture> hcPrev = PM_OBJ(id<MTLTexture>, d->shCloudHistC[prev]), hdPrev = PM_OBJ(id<MTLTexture>, d->shCloudHistD[prev]);
+        id<MTLTexture> hcNext = PM_OBJ(id<MTLTexture>, d->shCloudHistC[next]), hdNext = PM_OBJ(id<MTLTexture>, d->shCloudHistD[next]);
+        PMCloudParams cp = *c;
+        if (!d->shCloudHistValid) cp.delta[3] = 1.0f; // new targets: nothing to reproject
+        // Interleave phase (x, y of the traced pixel in each 2x2 block), in the order of a 2x2 Bayer matrix.
+        static const uint32_t phase[4][2] = { { 0, 0 }, { 1, 1 }, { 1, 0 }, { 0, 1 } };
+        if (cp.delta[3] > 0.5f) d->shCloudFrame = 0; // a reset starts the cycle over (the same frame from history or from nothing is the same image)
+        uint32_t ph = d->shCloudFrame++ & 3u;
+        uint32_t fr[4] = { phase[ph][0], phase[ph][1], 0, 0 };
+        // 1. trace
+        {
+            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, tc, tdp, false, "Pure Metal clouds", trace);
+            if (!e) return 0;
+            bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudShape), 1);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudDetail), 2);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudWeather), 3);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &cp, sizeof(cp), 0);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloudSky, sizeof(PMSkyParams), 1);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, fr, sizeof(fr), 2);
+            cloud_close(d, e);
+        }
+        // 2. temporal: trace + previous history -> next history (the trace alone on a reset)
+        {
+            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, hcNext, hdNext, false, "Pure Metal clouds temporal", temporal);
+            if (!e) return 0; // the composite below needs the history: skip it (the trace alone was encoded, harmless)
+            bind_texture(d, e, PM_STAGE_FRAGMENT, tc, 0);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, tdp, 1);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, hcPrev, 2);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, hdPrev, 3);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 4);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &cp, sizeof(cp), 0);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloudSky, sizeof(PMSkyParams), 1);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, fr, sizeof(fr), 2);
+            cloud_close(d, e);
+        }
+        d->shCloudCur = next;
+        d->shCloudHistValid = 1;
+        // 3. upsample and composite (full resolution, rgb only)
+        {
+            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, color, nil, true, "Pure Metal cloud upsample", up);
+            if (!e) return 0;
+            bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, hcNext, 1);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, hdNext, 2);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &cp, sizeof(cp), 0);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloudSky, sizeof(PMSkyParams), 1);
+            cloud_close(d, e);
+        }
+        return 1;
+    }
+}
+
+// Frees the cloud targets and the shadow map (clouds turned off while Shaders stays on); the noise textures stay (small, rebuilt only with the device).
+PM_EXPORT void pm_shaders_clouds_release(PMDevice *d) {
+    if (!d) return;
+    cloud_release_targets(d);
+    pm_release(d->shCloudShadowMap);
+    d->shCloudShadowMap = NULL;
+    d->shCloudValid = d->shCloudShadowReady = 0;
+    d->shCloudFailW = d->shCloudFailH = 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

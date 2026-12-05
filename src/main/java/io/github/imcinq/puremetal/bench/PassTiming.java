@@ -72,7 +72,7 @@ public final class PassTiming {
         for (String line : text.split("\n")) {
             String[] f = line.split("\t");
             if (f.length != 5 || !f[0].startsWith("Pure Metal sun") && !f[0].startsWith("Pure Metal ao") && !f[0].equals("Pure Metal sky")
-                && !f[0].equals("Pure Metal grading")) continue;
+                && !f[0].equals("Pure Metal grading") && !f[0].startsWith("Pure Metal cloud")) continue;
             try {
                 long count = Long.parseLong(f[1]);
                 double ms = Long.parseLong(f[4]) / 1e6 / Math.max(1L, count);

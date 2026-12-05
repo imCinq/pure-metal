@@ -153,6 +153,7 @@ public abstract class GameRendererMixin {
         if (ShaderPasses.enabled()) {
             ShaderPasses.captureCamera(this.gameRenderState.levelRenderState.cameraRenderState);
             ShaderPasses.captureFrame(this.gameRenderState);
+            ShaderPasses.captureBaseProjection(projection);
         }
         if (!RenderScale.temporalFrame()) {
             if (ShaderPasses.enabled()) {

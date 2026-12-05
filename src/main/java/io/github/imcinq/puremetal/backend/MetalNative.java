@@ -56,7 +56,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease;
 
     private MetalNative() {
     }
@@ -232,6 +232,11 @@ public final class MetalNative {
         H_shadersSkyParams = fn("pm_shaders_sky_params", false, I, L, L, I);
         H_shadersResolveGraded = fn("pm_shaders_resolve_graded", false, I, L, L, L, L, I, F, I, L);
         H_clearAlphaGraded = fn("pm_clear_alpha_graded", false, null, L, L, I);
+        H_shadersCloudsReady = fn("pm_shaders_clouds_ready", false, I, L);
+        H_shadersCloudParams = fn("pm_shaders_cloud_params", false, I, L, L, I, L, I);
+        H_shadersCloudShadow = fn("pm_shaders_cloud_shadow", false, I, L);
+        H_shadersClouds = fn("pm_shaders_clouds", false, I, L, L, L);
+        H_shadersCloudsRelease = fn("pm_shaders_clouds_release", false, null, L);
     }
 
     /**
@@ -1007,6 +1012,50 @@ public final class MetalNative {
     ) {
         try {
             return (int) H_shadersSunPass.invokeExact(device, colorView, depthView, volume, coarse, height, voxParams, voxBytes, sunParams, sunBytes);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Phase 7: 1 when the cloud noise is built (the first call starts the build on a worker; never encodes). */
+    static int shadersCloudsReady(final long device) {
+        try {
+            return (int) H_shadersCloudsReady.invokeExact(device);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Phase 7: stages the cloud block and a copy of the sky block for this frame's cloud passes. 1 = staged. */
+    static int shadersCloudParams(final long device, final long params, final int bytes, final long sky, final int skyBytes) {
+        try {
+            return (int) H_shadersCloudParams.invokeExact(device, params, bytes, sky, skyBytes);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Phase 7: the cloud shadow map of the staged block (before the sun pass). 1 = encoded. */
+    static int shadersCloudShadow(final long device) {
+        try {
+            return (int) H_shadersCloudShadow.invokeExact(device);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Phase 7: trace, temporal and composite of the staged clouds into {@code color}. 1 = composited. Consumes the staged block. */
+    static int shadersClouds(final long device, final long color, final long depth) {
+        try {
+            return (int) H_shadersClouds.invokeExact(device, color, depth);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    static void shadersCloudsRelease(final long device) {
+        try {
+            H_shadersCloudsRelease.invokeExact(device);
         } catch (Throwable t) {
             throw rethrow(t);
         }

@@ -563,6 +563,46 @@ per-time grading) was applied with these changes from its starting numbers, each
 - Needs the game: the look across biomes (jungle, badlands, cherry, mushroom, swamp) and real weather fog colors. The offline rain fog is an
   approximation, and with the darker sky the bluish fog band shows more. Also the blue hour and sunrise, and the violet ambient on Medium and High.
 
+### Phase 7 as built (volumetric clouds and cloud shadows)
+
+- Medium and High only (`Shaders.clouds()`, `-Dpuremetal.shadersClouds=false` for A/B). Off and Low run no cloud code: no native call encodes, nothing is
+  allocated (Off and Low dumps byte identical to 7fe0e37; Medium and High without clouds bit identical in the sun pass compare).
+- Gate (ShaderPasses.captureFrame): the phase 6 sky runs (Overworld sky, atmospheric fog, no blindness or darkness), the vanilla cloud option is not Off, the
+  extracted cloud color is not transparent, Pure Metal is the backend and the noise is built. Then this frame's `cloudColor` loses its alpha, which makes vanilla
+  skip its clouds (it tests the alpha); the next extraction restores it. Otherwise vanilla draws its clouds as before.
+- Order in P1 (classic segment and OIT standalone): light pass (sky), cloud shadow map, sun pass (relight reads it), clouds (trace, temporal, composite).
+- Shape: camera centered planet (R 40000), slab from the dimension cloud height, 256 blocks thick. Noise built once on a worker: shape 64^3 R16
+  (Perlin-Worley, 1024 blocks horizontally, 512 vertically), detail 32^3 (inverted Worley, 128 blocks), weather 128^2 (8192 blocks). Every horizontal slice of the
+  shape is rank equalized through its own bilinear filter, so the covered fraction equals the weather value (test: worst error 0.011 over 0..1). Coverage clear
+  0.36, rain 0.86, thunder 0.96; extinction 0.08 per block clear, 0.12 rain. Detail only lowers density inside the support (keeps coverage linear).
+- Wind: 2.5 blocks/s (5 in rain) from `System.nanoTime`, carried as an offset that wraps at 8192 blocks (a multiple of every noise tile).
+- March: [slab enter, min(slab exit, terrain distance)], coarse steps at most 48 blocks (Medium 48 steps, High 64); at the first density the march steps back
+  and continues with fine steps (a quarter, 4 to 8 blocks) until 12 empty steps. Light: 4 (Medium) or 6 (High) quadratic steps over 400 or 300 blocks at fixed
+  positions (a jittered light march was the main noise source: 15 times the frame to frame change), 3 scattering octaves (0.68^i, extinction 0.48^i), phase =
+  HG 0.55 forward + 0.97 silver lining + back lobe, capped; powder; ambient from `pm_sky_color` (zenith and toward the light), half desaturated.
+- Sun or moon light color: SkyModel.sunDepth at 2500 m (sunsets linger), faded across the planet horizon; the moon (0.11, blue) once the sun is gone.
+- Reconstruction: unjittered camera (`captureBaseProjection`: the level projection before the temporal jitter, with the effective view rotation), trace at a
+  quarter (Medium) or half (High) of each axis with a 480 x 270 floor, and each frame only one pixel of every 2x2 block (Bayer order) is traced. Per pixel hash
+  offset plus golden ratio per frame. Temporal: reprojection with the weighted cloud distance plus camera delta and wind, Catmull-Rom history, rejected when
+  the march limit changed (terrain disocclusion) and on the CloudModel resets (first frame, time jump, preset, High toggle, camera jump over 32 blocks, sun
+  over 1 degree, rain or thunder over 0.05, cloud height, trace or full size). The neighbourhood clamp only where the reprojection is uncertain (parallax
+  between the first hit and the weighted distance): a full clamp wiped thin clouds that the jittered march finds only in some frames. Traced pixels blend 0.2.
+- Composite (full resolution, programmable blend): 4 trace texels weighted bilinearly and by march limit (log distance), texels that marched past this pixel's
+  terrain count only with their part in front of it, early exits for terrain below the slab and texels without cloud (exactly the old pixel: halo test 0 changed
+  terrain pixels). Haze: distance fade (9000 blocks) and the phase 6 horizon fog weight beyond the render fog end, so the horizon meets the fog color.
+- Cloud shadows: 256^2 R16F over 1024 blocks, origin snapped to 4 block texels (test: sub texel camera moves change nothing, a one texel move shifts exactly),
+  two staggered sub-texel rays per texel (0.5 block of wind changes a texel by at most 0.07), strength 0.8 x smoothstep(4, 10 degrees) of sun elevation,
+  multiplies only the direct sun term in the specialized relight (function constant 14, specs 5 and 6).
+- Debug: `-Dpuremetal.shadersDebug=clouds` (clouds alone over grey), F3+K modes 10 clouds off, 11 cloud shadows off, 12 view cloud transmittance. Pass timing
+  labels: Pure Metal cloud shadow, Pure Metal clouds, Pure Metal clouds temporal, Pure Metal cloud upsample.
+- Cost at 2940 x 1846 (offline, M5, golden hour bench, medians of 7 interleaved rounds, spread under 10 %): Medium shadow 0.16 + trace 0.80..0.87 + temporal
+  0.11 + composite 0.49 = about 1.6 ms; High 0.16 + 2.0 + 0.4 + 0.52 = about 3.1 ms. Over the 0.6 / 1.0 ms targets. Levers not taken yet: fold the composite
+  into the relight (saves the 0.18 ms full screen load and store), distance LOD for the light steps, a 3x3 interleave on High.
+- Known limits: water and other translucents drawn after P1 cover the clouds behind them when seen from above (phase 8 recomposite); no MetalFX reactive
+  mask yet; single pixels can still change by up to 18 % between frames at cloud edges during a pan (test bound 25 %).
+- Tests: tools/test_shaders_clouds.m (coverage, stripes and flicker, history, halo, views, rain, night, NaN, shadow map, cost, look images), tools/TestCloudModel.java,
+  test_cloud_shadow in tools/test_shaders_sun.m.
+
 ## MetalFX Temporal
 
 A shader reactive texture (R8) collects water (Fresnel and glint weighted), cloud parallax, shafts and bloom; the motion /
@@ -598,7 +638,7 @@ approves each feature visually. Performance with pass timing and whole-frame GPU
 2. P0 light packing patch (vanilla + Sodium, Fast Terrain proof) and the neutral relight.
 3. Voxel volume (3D textures, feed, uploads, coarse grid, heightmap). Built, offline tests pass; in-game check of the debug views pending.
 4. Sun shadows (trace, contact, filter) and full relight; moon; foliage. Built, offline tests pass; in-game check and the 2 ms target pending.
-5. GTAO (built, offline tests pass; in-game check pending). 6. Analytic sky and grading (built, offline tests pass; in-game check pending). 7. Volumetric clouds and cloud shadows. 8. Water (sideband, P1.5, SSR).
+5. GTAO (built, offline tests pass; in-game check pending). 6. Analytic sky and grading (built, offline tests pass; in-game check pending). 7. Volumetric clouds and cloud shadows (built, offline tests pass; in-game check and the cost target pending). 8. Water (sideband, P1.5, SSR).
 9. Haze, shafts, bloom, dimension looks. 10. Presets, tooltip (rewritten from what ships and short enough to fit Sodium's
 tooltip box; the phase 0 text is cut off there and still says colors stay vanilla), tuning, performance, full review, owner sign-off.
 Phase 1 also adds a one-time Java log line when the segment first runs (the phase 0 stats line needs device labels and NSLog,

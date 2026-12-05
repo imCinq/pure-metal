@@ -34,9 +34,14 @@ public final class MetalShaders {
             boolean light = MetalNative.shadersLightPass(device, color, depth, flags) != 0;
             if (voxelDebug) {
                 MetalVoxels.debugPass(device, color, depth);
-            } else if (sun && light) {
-                MetalVoxels.sunPass(device, color, depth);
+            } else {
+                // Phase 7: the cloud shadow map before the sun pass (its relight reads it), the clouds after it. Both do nothing unless a cloud block was staged.
+                MetalNative.shadersCloudShadow(device);
+                if (sun && light) {
+                    MetalVoxels.sunPass(device, color, depth);
+                }
             }
+            cloudsDrawn = MetalNative.shadersClouds(device, color, depth) == 1;
             return light;
         });
     }
@@ -71,9 +76,13 @@ public final class MetalShaders {
         }
         if (voxelDebug) {
             MetalVoxels.debugPass(device.handle(), c.handle(), d.handle());
-        } else if (sun) {
-            MetalVoxels.sunPass(device.handle(), c.handle(), d.handle());
+        } else {
+            MetalNative.shadersCloudShadow(device.handle());
+            if (sun) {
+                MetalVoxels.sunPass(device.handle(), c.handle(), d.handle());
+            }
         }
+        cloudsDrawn = MetalNative.shadersClouds(device.handle(), c.handle(), d.handle()) == 1;
         return ((long)d.getWidth(0) << 32) | (d.getHeight(0) & 0xFFFFFFFFL);
     }
 
@@ -81,6 +90,35 @@ public final class MetalShaders {
     public static boolean skyParams(final java.nio.ByteBuffer block, final int bytes) {
         MetalDevice device = MetalDevice.current;
         return device != null && block.isDirect() && MetalNative.shadersSkyParams(device.handle(), MemoryUtil.memAddress(block), bytes) == 1;
+    }
+
+    /** Phase 7: the clouds were composited by the last P1 step (render thread). */
+    private static boolean cloudsDrawn;
+
+    /** Phase 7: true when the last P1 step composited the volumetric clouds. */
+    public static boolean cloudsDrawn() {
+        return cloudsDrawn;
+    }
+
+    /** Phase 7: true when the cloud noise is ready (the first call starts building it on a worker thread; nothing is encoded). */
+    public static boolean cloudsReady() {
+        MetalDevice device = MetalDevice.current;
+        return device != null && MetalNative.shadersCloudsReady(device.handle()) == 1;
+    }
+
+    /** Phase 7: stages the cloud block and the sky block (both copied) for this frame's P1 step. False: refused (nothing staged). */
+    public static boolean cloudParams(final java.nio.ByteBuffer block, final int bytes, final java.nio.ByteBuffer sky, final int skyBytes) {
+        MetalDevice device = MetalDevice.current;
+        return device != null && block.isDirect() && sky.isDirect()
+            && MetalNative.shadersCloudParams(device.handle(), MemoryUtil.memAddress(block), bytes, MemoryUtil.memAddress(sky), skyBytes) == 1;
+    }
+
+    /** Phase 7: frees the cloud targets and the cloud shadow map (clouds turned off). */
+    public static void releaseClouds() {
+        MetalDevice device = MetalDevice.current;
+        if (device != null) {
+            MetalNative.shadersCloudsRelease(device.handle());
+        }
     }
 
     /** Releases the half resolution sun targets (reallocated on demand). */
