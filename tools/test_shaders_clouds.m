@@ -27,8 +27,8 @@
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); exit(1); } } while (0)
 
-enum { NOON, GOLDEN, SUNSET, NIGHT, RAIN, NEWMOON, NSCENES };
-static const char *SCENES[NSCENES] = { "noon", "golden", "sunset", "night", "rain", "newmoon" };
+enum { NOON, GOLDEN, SUNSET, NIGHT, RAIN, NEWMOON, DAY10000, RAIN10000, NSCENES };
+static const char *SCENES[NSCENES] = { "noon", "golden", "sunset", "night", "rain", "newmoon", "day10000", "rain10000" };
 typedef struct { PMSkyParams sky; float grade[12]; PMCloudParams cloud[2]; } SceneBlock;
 static SceneBlock blocks[NSCENES];
 static uint8_t vanillaMask[256 * 256];
@@ -180,7 +180,7 @@ static NSString *probe_source(void) {
      "  float2 n = (floor(in.pos.xy) + float2(0.37, q.a.w)) * q.a.z;\n"
      "  float h = c.slab.x + q.a.y * c.slab.y;\n"
      "  float cv = q.a.x >= 0.0 ? q.a.x : cl_cover(c, weather, n);\n"
-     "  return cl_density(c, shape, detail, n, h, q.a.y, cv, c.cov.w);\n"
+     "  return cl_density(c, shape, detail, n, h, q.a.y, cv, c.cov.w, 24.0);\n"
      "}\n"
      "fragment float weather_fs(V in [[stage_in]], texture2d<float> weather [[texture(2)]], constant CloudP &c [[buffer(0)]], constant CovP &q [[buffer(1)]]) {\n"
      "  float2 n = (floor(in.pos.xy) + float2(0.37, q.a.w)) * q.a.z;\n"
@@ -382,7 +382,7 @@ static void test_coverage(PMDevice *d, uint64_t *seq, Ctx *x) {
         float cov = s / 10.0f;
         float frac = 0.0f;
         for (int hi = 0; hi < 2; hi++) {
-            struct { float a[4]; } q = { { cov, hi ? 0.4f : 0.2f, 7.31f, 0.71f } };
+            struct { float a[4]; } q = { { cov, hi ? 0.25f : 0.12f, 7.31f, 0.71f } };
             void *colors[1] = { t };
             int ld[1] = { 1 };
             float clear[4] = { 0 };
@@ -514,7 +514,13 @@ static void test_stability(PMDevice *d, uint64_t *seq, Ctx *x) {
             if (getenv("PM_CLOUD_TRACE_PX") && run == 0) {
                 int tx = 0, ty = 0; sscanf(getenv("PM_CLOUD_TRACE_PX"), "%d,%d", &tx, &ty);
                 const float *q = m.px + (ty * TW + tx) * 4;
-                printf("    frame %d px %d,%d: %.4f %.4f %.4f\n", i, tx, ty, q[0], q[1], q[2]);
+                float hd[4];
+                void *hb = pm_buffer_create(d, 8);
+                pm_copy_texture_to_buffer(d, d->shCloudHistD[d->shCloudCur], 0, 0, tx, ty, 1, 1, hb, 0, 8);
+                submit_and_wait(d, seq);
+                for (int c = 0; c < 4; c++) hd[c] = h2f(((const uint16_t *)pm_buffer_contents(hb))[c]);
+                pm_release(hb);
+                printf("    frame %d px %d,%d: %.4f %.4f %.4f depth %.1f %.1f %.1f path %.0f\n", i, tx, ty, q[0], q[1], q[2], hd[0], hd[1], hd[2], hd[3]);
             }
             if (i > 0) {
                 double sum = 0.0; int n = 0;
@@ -817,7 +823,8 @@ static void test_views(PMDevice *d, uint64_t *seq, Ctx *x) {
     View below = { "below", NOON, 0.6f, 0.4f, 72.0f, 0 }, inside = { "inside", NOON, 1.2f, 0.05f, 300.0f, 0 }, above = { "above", NOON, 2.2f, -0.5f, 800.0f, 0 };
     Stats sb = view_stats(d, seq, x, &m, &below), si = view_stats(d, seq, x, &m, &inside), sa = view_stats(d, seq, x, &m, &above);
     printf("  %s views: below %.2f covered (lum %.3f), inside %.2f (%.3f), above %.2f (%.3f)\n", tag, sb.covered, sb.lum, si.covered, si.lum, sa.covered, sa.lum);
-    CHECK(sb.covered > 0.2 && si.covered > 0.2 && sa.covered > 0.2, "a view has no clouds");
+    // Inside the layer the camera sits in a gap between separate puffs more often (coverage 0.30, spread 0.75): a lower bound there.
+    CHECK(sb.covered > 0.2 && si.covered > 0.1 && sa.covered > 0.2, "a view has no clouds");
     View noon = { "noon", NOON, 0.6f, 0.3f, 72.0f, 0 }, rain = noon, night = noon, newm = noon;
     rain.scene = RAIN; night.scene = NIGHT; newm.scene = NEWMOON;
     Stats sn = view_stats(d, seq, x, &m, &noon), sr = view_stats(d, seq, x, &m, &rain), sg = view_stats(d, seq, x, &m, &night), sm = view_stats(d, seq, x, &m, &newm);
@@ -888,13 +895,14 @@ static void test_shadow(PMDevice *d, uint64_t *seq, Ctx *x) {
     shadow_frame(d, seq, &f); shadow_read(d, seq, b);
     float worstShift = 0.0f;
     for (int y = 0; y < 256; y++) for (int xx = 0; xx < 255; xx++) worstShift = fmaxf(worstShift, fabsf(a[y * 256 + xx + 1] - b[y * 256 + xx]));
-    // Wind: half a block of drift changes texels only a little (moving shadows glide, no texel pops).
+    // Wind: one 60 fps frame of the fastest drift (7 blocks/s, 0.125 block) changes texels only a little (moving shadows glide, no texel pops). The puffs
+    // have crisp edges since the look pass, so a half block step is a real edge move, not a pop.
     set_cam_xz(&f, 1000.5f, -300.25f);
-    f.c.wind[0] += 0.5f;
+    f.c.wind[0] += 0.125f;
     shadow_frame(d, seq, &f); shadow_read(d, seq, b);
     float worstWind = 0.0f;
     for (int i = 0; i < 256 * 256; i++) worstWind = fmaxf(worstWind, fabsf(a[i] - b[i]));
-    printf("  %s cloud shadow: mean %.3f (%.3f..%.3f); sub texel camera moves change %.5f, one texel move shifts exactly (%.5f), 0.5 block of wind changes %.4f\n",
+    printf("  %s cloud shadow: mean %.3f (%.3f..%.3f); sub texel camera moves change %.5f, one texel move shifts exactly (%.5f), 0.125 block of wind changes %.4f\n",
            d->m4 ? "Metal 4" : "Metal 3", mean / 65536, mn, mx, worstSub, worstShift, worstWind);
     CHECK(mx - mn > 0.3, "the cloud shadow map is flat");
     // Noon: the lit fraction of the ground follows the clear sky coverage (about 1 - 0.42), golden hour sees more of the slab along the light.
@@ -906,6 +914,25 @@ static void test_shadow(PMDevice *d, uint64_t *seq, Ctx *x) {
         for (int i = 0; i < 65536; i++) { mnoon += b[i] / 65536.0; lit += b[i] > 0.5f; }
         printf("  %s cloud shadow at noon: mean transmittance %.3f, %.1f %% of the ground lit\n", d->m4 ? "Metal 4" : "Metal 3", mnoon, lit / 655.36);
         CHECK(mnoon > 0.4 && mnoon < 0.8, "noon cloud shadow coverage off (%.3f)", mnoon);
+    }
+    // /time set 10000, clear and rain: what the ground gets (1 - strength x (1 - T)), how patchy it is, and how much of it changes over 9.5 s of wind.
+    for (int sc = DAY10000; sc <= RAIN10000; sc++) {
+        View vt = { "shadow", sc, 0.0f, 0.2f, 72.0f, 0 };
+        Frame ft; setup_frame(&vt, TW, TH, view_dir(&vt, &blocks[sc].sky), &ft);
+        shadow_frame(d, seq, &ft); shadow_read(d, seq, a);
+        double speed = 4.0 + 3.0 * (sc == RAIN10000);   // CloudModel.WIND_SPEED, WIND_SPEED_RAIN
+        ft.c.wind[0] += (float)(0.94 * speed * 9.5); ft.c.wind[1] += (float)(0.342 * speed * 9.5);
+        shadow_frame(d, seq, &ft); shadow_read(d, seq, b);
+        float str = ft.c.shadow[3];
+        double g = 0, g2 = 0; int moved = 0;
+        for (int i = 0; i < 65536; i++) {
+            double v = 1.0 - str * (1.0 - a[i]); g += v; g2 += v * v;
+            moved += fabsf(a[i] - b[i]) * str > 0.1f;
+        }
+        g /= 65536; g2 = sqrt(fmax(g2 / 65536 - g * g, 0));
+        printf("  %s cloud shadow %s: strength %.2f, ground factor mean %.3f (spread %.3f), %.1f %% of the ground changes by more than 0.1 over 9.5 s\n",
+               d->m4 ? "Metal 4" : "Metal 3", SCENES[sc], str, g, g2, moved / 655.36);
+        if (sc == DAY10000) CHECK(str > 0.5 && g2 > 0.15 && moved > 6553, "cloud shadows at 10000 are not patchy or do not drift");
     }
     CHECK(worstSub < 2e-3f && worstShift < 2e-3f, "the cloud shadow map is not world locked");
     CHECK(worstWind < 0.08f, "the cloud shadow map pops under wind");

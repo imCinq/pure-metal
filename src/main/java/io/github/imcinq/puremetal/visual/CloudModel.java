@@ -17,34 +17,34 @@ public final class CloudModel {
     public static final int PARAM_BYTES = 192 + 15 * 16;
     public static final double PLANET_RADIUS = 40000.0;
     public static final double THICKNESS = 256.0;
-    /** Every noise texture tiles within this many blocks (shape 1024, detail 128, weather 8192). */
+    /** Every noise texture tiles within this many blocks (shape 512, detail 128, weather 8192). */
     public static final double PERIOD = 8192.0;
-    public static final double SHAPE_BLOCKS = 1024.0;
-    public static final double SHAPE_BLOCKS_VERTICAL = 512.0;
+    public static final double SHAPE_BLOCKS = 512.0;
+    public static final double SHAPE_BLOCKS_VERTICAL = 256.0;
     public static final double DETAIL_BLOCKS = 128.0;
     public static final double WEATHER_BLOCKS = 8192.0;
     /** Longest march step in blocks (longer steps band at the horizon). */
     public static final double STEP_MAX = 48.0;
-    public static final double MAX_DISTANCE = 12000.0;
+    public static final double MAX_DISTANCE = 9000.0;
     /** Distance haze: far clouds fade into the sky behind them, 1 - exp(-(d / D)^2). */
-    public static final double HAZE_DISTANCE = 9000.0;
-    public static final double COVERAGE_CLEAR = 0.36;
-    public static final double COVERAGE_RAIN = 0.86;
-    public static final double COVERAGE_THUNDER = 0.96;
-    public static final double WEATHER_SPREAD = 0.55;
+    public static final double HAZE_DISTANCE = 5000.0;
+    public static final double COVERAGE_CLEAR = 0.30;
+    public static final double COVERAGE_RAIN = 0.94;
+    public static final double COVERAGE_THUNDER = 1.0;
+    public static final double WEATHER_SPREAD = 0.75;
     /** Extinction per block at density 1, clear and in rain. */
     public static final double SIGMA_CLEAR = 0.08;
     public static final double SIGMA_RAIN = 0.12;
-    public static final double DETAIL_STRENGTH = 0.8;
-    public static final double WIND_SPEED = 2.5;
-    public static final double WIND_SPEED_RAIN = 5.0;
+    public static final double DETAIL_STRENGTH = 1.0;
+    public static final double WIND_SPEED = 4.0;
+    public static final double WIND_SPEED_RAIN = 7.0;
     private static final double WIND_X = 0.94;
     private static final double WIND_Z = 0.342;
     /** The sun's light on the clouds is its color through the air above this altitude (meters of the sky model). */
     public static final double CLOUD_ALTITUDE = 2500.0;
-    public static final double SUN_INTENSITY = 1.45;
-    public static final double MOON_INTENSITY = 0.11;
-    private static final double[] MOON_COLOR = {0.62, 0.74, 1.00};
+    public static final double SUN_INTENSITY = 1.05;
+    public static final double MOON_INTENSITY = 0.08;
+    private static final double[] MOON_COLOR = {0.55, 0.68, 1.00};
     public static final int SHADOW_SIZE = 256;
     public static final double SHADOW_EXTENT = 1024.0;
     public static final double SHADOW_STRENGTH = 0.8;
@@ -168,7 +168,7 @@ public final class CloudModel {
         windZ = wrap(windZ + windDeltaZ);
         coverage = clamp(COVERAGE_CLEAR + (COVERAGE_RAIN - COVERAGE_CLEAR) * r + (COVERAGE_THUNDER - COVERAGE_RAIN) * th * r, 0.0, 1.0);
         sigma = SIGMA_CLEAR + (SIGMA_RAIN - SIGMA_CLEAR) * r;
-        ambientScale = 1.0 - 0.25 * r - 0.15 * th;
+        ambientScale = 0.8 * (1.0 - 0.45 * r - 0.2 * th);
         // The light: the sun until it is behind the planet as seen from the clouds (its color is 0 there), then the moon, which ramps in only after that, so the
         // direction switches while both are dark (no pop).
         double se = SunModel.elevationOf(sunDir);
@@ -178,6 +178,7 @@ public final class CloudModel {
         sunColor(se, sc);
         double sunFade = SunModel.smoothstep(-2.0, 1.0, se);
         double sunMax = Math.max(sc[0], Math.max(sc[1], sc[2])) * sunFade;
+        double lowSun = 1.0 + 0.6 * (1.0 - SunModel.smoothstep(5.0, 30.0, se));
         double moonStrength = MOON_INTENSITY * SunModel.moonPhaseBrightness(moonPhase) * SunModel.smoothstep(-3.0, 6.0, me)
             * (1.0 - SunModel.smoothstep(-6.0, -2.0, se)) * (1.0 - 0.7 * r);
         moonLight = sunMax <= 1.0e-4 && moonStrength > 0.0;
@@ -185,10 +186,13 @@ public final class CloudModel {
         double len = Math.sqrt(body[0] * body[0] + body[1] * body[1] + body[2] * body[2]);
         for (int i = 0; i < 3; i++) {
             lightDir[i] = len > 1e-9 ? body[i] / len : (i == 1 ? 1.0 : 0.0);
-            lightColor[i] = moonLight ? MOON_COLOR[i] * moonStrength : sc[i] * sunFade * SUN_INTENSITY * weather;
+            lightColor[i] = moonLight ? MOON_COLOR[i] * moonStrength : sc[i] * sunFade * SUN_INTENSITY * weather * lowSun;
         }
+        // A low sun keeps its punch on the clouds (no grey veil at golden hour) while the shade dims with it.
+        ambientScale *= moonLight ? 1.0 : 0.6 + 0.4 * SunModel.smoothstep(0.0, 20.0, se);
         // Cloud shadows: the relight's light, faded out below about 10 degrees.
-        shadowStrength = shadows ? SHADOW_STRENGTH * SunModel.smoothstep(4.0, 10.0, shadowElevation) : 0.0;
+        // In rain the deck covers nearly everything and vanilla's rain already dims the sun: the shadow fades so the ground is not darkened twice.
+        shadowStrength = shadows ? SHADOW_STRENGTH * SunModel.smoothstep(4.0, 10.0, shadowElevation) * (1.0 - 0.75 * r) : 0.0;
         double ly = Math.max(shadowDir[1], 0.03);
         double refY = Math.min(camY, cloudHeight - 64.0);
         double t = (cloudHeight - refY) / ly;
@@ -263,17 +267,17 @@ public final class CloudModel {
         o = vec4(out, o, coverage, WEATHER_SPREAD, sigma, DETAIL_STRENGTH);
         o = vec4(out, o, windX, windZ, windDeltaX, windDeltaZ);
         o = vec4(out, o, camX - prevCamX, camY - prevCamY, camZ - prevCamZ, reset ? 1.0 : 0.0);
-        o = vec4(out, o, lightDir[0], lightDir[1], lightDir[2], 0.6);
+        o = vec4(out, o, lightDir[0], lightDir[1], lightDir[2], 0.8);
         o = vec4(out, o, lightColor[0], lightColor[1], lightColor[2], ambientScale);
         double rr = clamp(rain, 0.0, 1.0);
-        o = vec4(out, o, 0.55, 0.62 - 0.2 * rr, 0.08 * (1.0 - rr), 0.30 + 0.2 * rr);
+        o = vec4(out, o, 0.55, 0.62 - 0.2 * rr, 0.05 * (1.0 - rr), 0.30 + 0.2 * rr);
         o = vec4(out, o, STEP_MAX, high ? 64.0 : 48.0, high ? 6.0 : 4.0, (frames * GOLDEN) % 1.0);
         o = vec4(out, o, traceWidth, traceHeight, fullWidth, fullHeight);
         o = vec4(out, o, shadowOriginX - camX, shadowOriginZ - camZ, 1.0 / SHADOW_EXTENT, shadowStrength);
         o = vec4(out, o, shadowDir[0], shadowDir[1], shadowDir[2], high ? 16.0 : 12.0);
         o = vec4(out, o, Math.max(fogEnd, 16.0), 1.0 / HAZE_DISTANCE, high ? 400.0 : 300.0, debugMode);
         o = vec4(out, o, 1.0 / SHAPE_BLOCKS, 1.0 / SHAPE_BLOCKS_VERTICAL, 1.0 / DETAIL_BLOCKS, 1.0 / WEATHER_BLOCKS);
-        o = vec4(out, o, TEMPORAL_ALPHA, 0.55, 1.0, -0.30);
+        o = vec4(out, o, TEMPORAL_ALPHA, 0.35 + 0.15 * rr, 1.0, -0.30);
         for (int i = 192; i < PARAM_BYTES; i += 4) {
             ok &= Float.isFinite(out.getFloat(i));
         }

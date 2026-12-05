@@ -603,6 +603,19 @@ per-time grading) was applied with these changes from its starting numbers, each
   trace is not); the history also resets when the sun direction (not only its elevation) jumps; after staged clouds were not drawn (a failed allocation)
   vanilla's clouds are not suppressed for 240 frames and the native side retries the allocation after 240 frames; Low or Off frees the cloud targets even
   while the clouds were paused.
+- Look pass and moving shadows (after the first in-game test; values above are superseded where they differ): many small puffs instead of a few large
+  blobs: shape 512 / 256 blocks, edge ramp x24 (shadow map x10: a shadow has a penumbra), flat base profile `saturate(hn x 14) x (1 - smoothstep(0.30, 0.95,
+  hn))`, coverage clear 0.30 / rain 0.94 / thunder 1.0, weather spread 0.75, detail 1.0 eroding edges harder plus top erosion above 30 % of the slab (relief
+  seen from above). Light: sun 1.05, ambient 0.8 x (1 - 0.45 rain - 0.2 thunder) and 0.6 at the horizon to 1 at 20 degrees, low sun boost x(1 + 0.6) below 5
+  degrees fading out by 30, bottom ambient 0.35 (0.5 in rain), powder 0.8, ambient desaturation 0.65, silver lobe g 0.90 weight 0.05, phase cap 8, first
+  light step at most 12 blocks; moon 0.08 {0.55, 0.68, 1.0}. Horizon: haze 5000, max distance 9000, far coverage x(1 - 0.35 smoothstep(3000, 8000)).
+  Wind 4 blocks/s (7 in rain). Shadow strength x(1 - 0.75 rain).
+- Why the shadows looked still: the wind clock is real time and the map is redrawn every frame, but in rain the deck covers everything, so the ground was
+  evenly dim (offline at /time set 10000: rain gives a ground factor 0.22 with spread 0.12 and 3.8 % of the ground changing over 9.5 s; clear gives spread
+  0.36 and 19 %). Now rain fades the shadow to 0.2 (evenly overcast), clear days get patchy drifting shadows (test: spread 0.36, 25 % of the ground changes).
+- Look pass cost cuts (the small puffs alone made the trace 1.5x): coarse steps 2/3 of 48 where the step count allows (also fixes a sparkle of small puffs
+  skipped at some jitters), fine steps 3 blocks near and 8 empty steps to exit, no fine stepping beyond 2500 blocks, half the light steps beyond 1500
+  blocks, stop at transmittance 0.02. Interleaved against b978c5b (3 rounds, spread about 5 %): Medium 1.74 -> 1.61 ms, High 3.31 -> 2.61 ms.
 - Known limits: water and other translucents drawn after P1 cover the clouds behind them when seen from above (phase 8 recomposite); no MetalFX reactive
   mask yet; single pixels can still change by up to 18 % between frames at cloud edges during a pan (test bound 25 %).
 - Tests: tools/test_shaders_clouds.m (coverage, stripes and flicker, history, halo, views, rain, night, NaN, shadow map, cost, look images), tools/TestCloudModel.java,

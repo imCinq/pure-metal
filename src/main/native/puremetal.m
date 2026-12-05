@@ -9803,7 +9803,7 @@ float2 cl_segment(constant CloudP &c, float3 dir) {
 }
 // Height profile of the coverage: a rounded base (first seventh), full coverage up to 45 % of the slab, then a rounded top. Where it is 1 the coverage equals the
 // local weather value exactly (the shape value is uniform).
-float cl_profile(float hn) { return saturate(hn * 7.0) * (1.0 - smoothstep(0.45, 1.0, hn)); }
+float cl_profile(float hn) { return saturate(hn * 14.0) * (1.0 - smoothstep(0.30, 0.95, hn)); }
 // Local coverage from the weather map at a noise position (world xz minus the wind).
 float cl_cover(constant CloudP &c, texture2d<float> weather, float2 n) {
     float w = weather.sample(cl_rep, n * c.scales.w).x;
@@ -9811,16 +9811,22 @@ float cl_cover(constant CloudP &c, texture2d<float> weather, float2 n) {
 }
 // Density (0..1) at a noise position and height. The support (density > 0) is exactly where the shape value exceeds 1 - coverage x profile; the detail noise only
 // lowers the density inside it (multiplicatively), so the coverage stays linear in the weather value.
-float cl_density(constant CloudP &c, texture3d<float> shape, texture3d<float> detail, float2 n, float h, float hn, float cv, float detW) {
+float cl_density(constant CloudP &c, texture3d<float> shape, texture3d<float> detail, float2 n, float h, float hn, float cv, float detW, float ramp) {
     float prof = cv * cl_profile(hn);
     if (prof <= 0.0) return 0.0;
     float s = shape.sample(cl_rep, float3(n * c.scales.x, h * c.scales.y)).x;
     float e = s - (1.0 - prof);
     if (e <= 0.0) return 0.0;
-    float base = saturate(e * 10.0);
+    // Tops: coarse detail (twice the detail period) erodes the support itself above 30 % of the slab, cauliflower relief seen from above.
+    if (detW > 0.0 && hn > 0.3) {
+        float dt = detail.sample(cl_rep, float3(n * c.scales.z, h * c.scales.z) * 0.5).x;
+        e -= 0.06 * detW * dt * smoothstep(0.3, 0.9, hn);
+        if (e <= 0.0) return 0.0;
+    }
+    float base = saturate(e * ramp);
     if (detW > 0.0) {
         float dn = detail.sample(cl_rep, float3(n * c.scales.z, h * c.scales.z)).x;
-        base *= 1.0 - detW * (1.0 - base) * dn;
+        base *= 1.0 - detW * (1.0 - base * 0.6) * dn;
     }
     return base * (0.75 + 0.25 * hn);
 }
@@ -9846,7 +9852,7 @@ fragment float pm_cl_shadow_fs(ClV in [[stage_in]], texture3d<float> shape [[tex
             float h = B + t * ly;
             float hn = (h - B) / H;
             float cv = cl_cover(c, weather, nx);
-            tau += cl_density(c, shape, shape, nx, h, hn, cv, 0.0) * ds;
+            tau += cl_density(c, shape, shape, nx, h, hn, cv, 0.0, 10.0) * ds;   // softer edges: a shadow has a penumbra
         }
     }
     tau *= 0.5;
@@ -9877,20 +9883,21 @@ float cl_limit(constant CloudP &c, constant PMSky &k, texture2d<float, access::r
     return limit;
 }
 // Transmittance toward the light from a sample: quadratic spacing over haze.z blocks, nl steps, the sample's own weather value.
-float cl_light_tau(constant CloudP &c, texture3d<float> shape, float3 p, float2 n, float cv, float jit) {
+float cl_light_tau(constant CloudP &c, texture3d<float> shape, float3 p, float2 n, float cv, float jit, uint nl) {
     float3 L = c.light.xyz;
-    uint nl = uint(c.march.z);
     float tau = 0.0;
     float total = c.haze.z;
+    // Step edges total x (j / nl)^k, k from 2 up to 3 so the first step is at most 12 blocks (small bumps shade themselves).
+    float k = clamp(log2(12.0 / total) / log2(1.0 / float(max(nl, 2u))), 2.0, 3.0);
     for (uint j = 0u; j < nl; j++) {
-        float a0 = float(j) / float(nl), a1 = float(j + 1u) / float(nl);
-        float tm = total * mix(a0 * a0, a1 * a1, jit);
-        float dl = total * (a1 * a1 - a0 * a0);
+        float a0 = pow(float(j) / float(nl), k), a1 = pow(float(j + 1u) / float(nl), k);
+        float tm = total * mix(a0, a1, jit);
+        float dl = total * (a1 - a0);
         float3 q = p + L * tm;
         float h = cl_alt(c, q);
         float hn = (h - c.slab.x) / c.slab.y;
         if (hn <= 0.0 || hn >= 1.0) continue;
-        tau += cl_density(c, shape, shape, n + L.xz * tm, h, hn, cv, 0.0) * dl;
+        tau += cl_density(c, shape, shape, n + L.xz * tm, h, hn, cv, 0.0, 24.0) * dl;
     }
     return tau * c.cov.z;
 }
@@ -9913,17 +9920,18 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
     float T = 1.0, wsum = 0.0, dsum = 0.0, enter = -1.0;
     if (t1 > t0) {
         float len = t1 - t0;
-        uint n = uint(clamp(ceil(len / c.march.x), 1.0, c.march.y));
+        // Steps of 2/3 march.x where the step count allows (the reach stays march.x x steps): small puffs are not skipped by a coarse step at one jitter only.
+        uint n = uint(clamp(ceil(len / (c.march.x * 0.6667)), 1.0, c.march.y));
         float ds = len / float(n);
         float jit = fract(cl_hash(px, 0u) + c.march.w);
         float3 Ld = c.light.xyz;
         float cosT = dot(dir, Ld);
-        // The phase per multiple scattering octave (eccentricity halves each octave): forward lobe, silver lining (g 0.97) and back lobe, capped.
+        // The phase per multiple scattering octave (eccentricity halves each octave): forward lobe, silver lining (g 0.90) and back lobe, capped.
         float ph[3];
         float gs = 1.0;
         for (int i = 0; i < 3; i++) {
-            float p = c.phase.y * cl_hg(cosT, c.phase.x * gs) + c.phase.z * cl_hg(cosT, 0.97 * gs) + c.phase.w * cl_hg(cosT, c.misc.w * gs);
-            ph[i] = min(p, 24.0);
+            float p = c.phase.y * cl_hg(cosT, c.phase.x * gs) + c.phase.z * cl_hg(cosT, 0.90 * gs) + c.phase.w * cl_hg(cosT, c.misc.w * gs);
+            ph[i] = min(p, 8.0);
             gs *= 0.5;
         }
         float ms = c.misc.z;
@@ -9934,30 +9942,34 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
         float3 skyLow = pm_sky_color(normalize(float3(lh.x, 0.25, lh.y)), k);
         float3 amb = 0.6 * skyUp + 0.4 * skyLow;
         // Half desaturated: the shade of a cloud also takes light from other clouds and the ground, so it reads blue grey, not sky blue.
-        float3 ambTop = mix(float3(dot(amb, float3(0.2126, 0.7152, 0.0722))), amb, 0.5) * c.lightCol.w;
+        float3 ambTop = mix(float3(dot(amb, float3(0.2126, 0.7152, 0.0722))), amb, 0.65) * c.lightCol.w;
         float3 ambBot = ambTop * c.misc.y;
         float powderW = c.light.w * (0.5 - 0.5 * cosT);
         // Two step sizes: coarse (ds, at most march.x blocks) through empty air; at the first density the march steps back one coarse step and continues fine
-        // (a quarter, 4 to 8 blocks) until 12 fine steps in a row find nothing. A dense cloud absorbs within a few blocks, so a coarse step alone would make
-        // the result depend on where the jittered sample landed (grain that the history cannot average away).
+        // (a quarter, 4 to 8 blocks) until 8 fine steps in a row find nothing (beyond 2500 blocks the coarse steps accumulate directly: a puff is a few pixels there).
+        // A dense cloud absorbs within a few blocks, so a coarse step alone would make the result depend on where the jittered sample landed (grain that the
+        // history cannot average away).
         float dsf = clamp(ds * 0.25, min(ds, 4.0), 8.0);
+        uint nlFull = uint(c.march.z), nlt = nlFull;
         float t = t0 + ds * jit;
         bool fine = false;
         uint empty = 0u;
         uint budget = n + 48u;
         for (uint i = 0u; i < budget && t < t1; i++) {
-            // Fine steps scale with the distance (the detail is resolved where it is large on screen): 2 blocks near, up to dsf far.
-            float st = fine ? min(dsf, max(t * 0.012, 2.0)) : ds;
+            // Fine steps scale with the distance (the detail is resolved where it is large on screen): 3 blocks near, up to dsf far.
+            float st = fine ? min(dsf, max(t * 0.02, 3.0)) : ds;
+            // Far clouds (a few pixels per puff): half the light steps.
+            nlt = t > 1500.0 ? max(nlFull / 2u, 2u) : nlFull;
             float3 p = dir * t;
             float h = cl_alt(c, p);
             float hn = (h - c.slab.x) / c.slab.y;
             bool hit = false;
             if (hn > 0.0 && hn < 1.0) {
                 float2 nx = p.xz + c.cam.xz - c.wind.xy;
-                float cv = cl_cover(c, weather, nx);
+                float cv = cl_cover(c, weather, nx) * (1.0 - 0.35 * smoothstep(3000.0, 8000.0, t)); // far band breaks up
                 float detW = c.cov.w * (1.0 - smoothstep(1500.0, 4000.0, t));
-                float dens = cl_density(c, shape, detail, nx, h, hn, cv, detW);
-                if (dens > 0.0 && !fine) {
+                float dens = cl_density(c, shape, detail, nx, h, hn, cv, detW, 24.0);
+                if (dens > 0.0 && !fine && t < 2500.0) {
                     fine = true;
                     empty = 0u;
                     t = max(t - ds, t0) + dsf * jit;
@@ -9966,7 +9978,7 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
                 if (dens > 0.0) {
                     hit = true;
                     float sig = dens * c.cov.z;
-                    float tau = cl_light_tau(c, shape, p, nx, cv, 0.5);
+                    float tau = cl_light_tau(c, shape, p, nx, cv, 0.5, nlt);
                     float sun = ph[0] * exp(-tau) + ms * (0.68 * ph[1] * exp(-0.48 * tau) + 0.4624 * ph[2] * exp(-0.2304 * tau));
                     float powder = mix(1.0, 1.0 - exp(-sig * 40.0), powderW);
                     float3 S = c.lightCol.rgb * (sun * norm * powder) + mix(ambBot, ambTop, hn);
@@ -9977,12 +9989,12 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
                     wsum += a;
                     if (enter < 0.0) enter = t;
                     T *= Ts;
-                    if (T < 0.005) break;
+                    if (T < 0.02) break;   // the last 2 % behind a dense puff is invisible; small puffs made 0.005 cost a third of the trace
                 }
             }
             if (fine) {
                 empty = hit ? 0u : empty + 1u;
-                if (empty >= 12u) fine = false;
+                if (empty >= 8u) fine = false;
             }
             t += st;
         }

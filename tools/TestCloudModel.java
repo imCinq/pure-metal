@@ -41,6 +41,9 @@ public final class TestCloudModel {
         new Scene("night", 3.14159, 0.0, 0.0, 0, new double[] {0.0000, 0.0000, 0.0000}, new double[] {0.0378, 0.0425, 0.0736}, new double[] {0.7000, 0.2000, 0.2000, 0.0000}),
         new Scene("rain", 0.00000, 1.0, 0.0, 0, new double[] {0.4046, 0.4506, 0.5369}, new double[] {0.3557, 0.4094, 0.6000}, new double[] {1.0000, 0.8980, 0.2000, 0.0000}),
         new Scene("newmoon", 3.14159, 0.0, 0.0, 4, new double[] {0.0000, 0.0000, 0.0000}, new double[] {0.0378, 0.0425, 0.0736}, new double[] {0.7000, 0.2000, 0.2000, 0.0000}),
+        // /time set 10000 (4000 ticks after noon), clear and in rain: the cloud shadow scenes.
+        new Scene("day10000", 1.04720, 0.0, 0.0, 0, new double[] {0.4706, 0.6549, 1.0000}, new double[] {0.7114, 0.8188, 1.0000}, new double[] {1.0000, 0.8980, 0.2000, 0.0000}),
+        new Scene("rain10000", 1.04720, 1.0, 0.0, 0, new double[] {0.4046, 0.4506, 0.5369}, new double[] {0.3557, 0.4094, 0.6000}, new double[] {1.0000, 0.8980, 0.2000, 0.0000}),
     };
 
     private static SkyModel sky(final Scene s) {
