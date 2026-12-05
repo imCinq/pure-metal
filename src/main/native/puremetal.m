@@ -10809,6 +10809,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             float3 Nd = normalize(float3(sl.x, -1.0, sl.y)); // the top's normal (-sx, 1, -sy), turned down
             float ci = -dot(Nd, V);
             if (ci < 0.02) { Nd = normalize(Nd - V * (0.02 - ci)); ci = max(-dot(Nd, V), 0.02); }
+            ci = clamp(ci, 0.02, 1.0); // a rounded ci over 1 would give ct over 1 and a negative Fresnel base
             const float eta = 1.333;
             float kk = 1.0 - eta * eta * (1.0 - ci * ci);
             float F = 1.0;
@@ -10825,6 +10826,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             float3 tir = max(w.fogCol.rgb, 0.0) * 1.8;
             rgb = win * (1.0 - F) + tir * F;
             if (dbg == 2u) rgb = Nd * 0.5 + 0.5;
+            if (dbg == 3u) rgb = float3(kk > 0.0 ? 1.0 : 0.0, 1.0, 0.0); // test view: Snell's discriminant sign (red inside the window), the underside
         } else if (w.blk.w > 1.5) {
             // other faces on the OIT path (discarded there): vanilla's look, its texture over what is behind (the floor term of the top)
             rgb = tint * w.offs[3].rgb * (sky * sky) + max(dst.rgb, 0.0) * w.offs[3].w;
@@ -11295,8 +11297,8 @@ PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthVie
         }
         if (d->shWater.size[0] != (float)color.width || d->shWater.size[1] != (float)color.height) return 0;
         bool ssr = d->shWater.misc[3] > 0.0f;
-        // Phase 9, under water (blk.w > 0): the slim pass reads no snapshot, so it is only drawn when the mark buffer needs its clear (after a resize or a skipped
-        // frame); otherwise only the marking and the underside shading run.
+        // Phase 9, under water (blk.w > 0): the slim pass reads no snapshot; when the mark buffer needs its clear (after a resize or a skipped frame) it is
+        // filled with zeros by a blit, otherwise only the marking and the underside shading run.
         bool slim = d->shWater.blk[3] > 0.5f;
         end_blit(d);
         if (!water_tile_upload(d)) return 0;
@@ -11306,7 +11308,15 @@ PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthVie
         if (!pipe) return 0;
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
-        if (!slim || clear) {
+        if (slim && clear) {
+            // the slim pass clears the mark buffer alone (a fill, no snapshot)
+            id<MTLBuffer> mark = PM_OBJ(id<MTLBuffer>, d->shWaterMark);
+            id<MTLBlitCommandEncoder> blit = blit_encoder(d, 3);
+            if (!blit) return 0;
+            PM_IF_M4(d) m4_blit_deps(d, &d->blitHaz, (id<MTL4ComputeCommandEncoder>)blit, NULL, d->shWaterMark, true);
+            [blit fillBuffer:mark range:NSMakeRange(0, mark.length) value:0];
+            end_blit(d);
+        } else if (!slim) {
         id<MTLBuffer> mark = PM_OBJ(id<MTLBuffer>, d->shWaterMark);
         id<MTLRenderCommandEncoder> e = sun_open_pass4(d, cb, PM_OBJ(id<MTLTexture>, d->shWaterSnapC), PM_OBJ(id<MTLTexture>, d->shWaterSnapD), nil, nil, false,
                                                        "Pure Metal water mark", pipe);

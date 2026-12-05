@@ -125,6 +125,14 @@ public final class TestWaterModel {
         check(noon.sunColor[0] > 0.8 && noon.sunColor[2] > 0.6, "noon glint is near white");
         // Low is not affected (no block is written there: ShaderPasses gates on Shaders.water()); garbage stays refused.
         WaterModel bad = model(SCENES[0]);
+        // under water by day the floor (the look of the water faces the OIT stages discarded) stays on; above water it fades out by day
+        WaterModel ud = model(SCENES[0]);
+        ud.under = true;
+        ByteBuffer ub = ByteBuffer.allocate(WaterModel.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        check(ud.fill(ub) && ub.getFloat(332) > 0.2F && ub.getFloat(320) > 0.3F && ub.getFloat(252) == 1.0F, "under water floor by day");
+        WaterModel ad = model(SCENES[0]);
+        ByteBuffer ab = ByteBuffer.allocate(WaterModel.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        check(ad.fill(ab) && ab.getFloat(332) == 0.0F && ab.getFloat(252) == 0.0F, "above water no floor by day");
         bad.inverseViewProjection[3] = Float.NaN;
         check(!bad.fill(ByteBuffer.allocate(WaterModel.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN)), "NaN refused");
 
@@ -137,6 +145,13 @@ public final class TestWaterModel {
                 check(m.fill(out), "fill " + s.name);
                 Files.write(dir.resolve("water-" + s.name + ".bin"), out.array());
             }
+            // the noon block with the camera under water (the slim pass)
+            WaterModel u = model(SCENES[0]);
+            u.under = true;
+            u.high = false;
+            ByteBuffer out = ByteBuffer.allocate(WaterModel.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+            check(u.fill(out), "fill under");
+            Files.write(dir.resolve("water-under.bin"), out.array());
             System.out.println("wrote water blocks to " + dir);
         }
         System.out.println("PASS water model (" + checks + " checks)");

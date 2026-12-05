@@ -543,16 +543,18 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   darkness skip the pass.
 - Water underside (slim water pass, Medium and High, camera in water in the overworld, MetalFX Temporal as for phase 8): the sky model is computed without
   drawing the sky (the sky stays vanilla in fluids; its fog color, vanilla's being the water's there, is the sky color x 1.25), the phase 8 marking runs, no
-  snapshot (the prep pass is drawn only when the mark buffer needs its clear), no SSR, no clouds in the hemisphere map. WaterModel.under sets blk.w; P1.5
+  snapshot (when the mark buffer needs its clear a blit fills it with zeros, no prep pass), no SSR, no clouds in the hemisphere map. WaterModel.under sets blk.w; P1.5
   then uses the under water pipelines (function constant 23, [21..24]; the above water pipelines compile with it false, so the above water output is bit
   identical: raw looks of the HEAD and the new build compared classic and OIT, Metal 3 and 4). The underside (face 1, the marked surface seen from below):
   Snell's window, the hemisphere sky refracted inside the critical angle (48.6 degrees), Fresnel on the air side, its rim softened over kk 0..0.25 (about 41
   to 48.6 degrees, a rough surface's blur; without it a half pixel move changed 8x8 blocks by 9 %, now 0.2 %); outside it total internal reflection, the
   water fog color x 1.8; normals from the two swell layers at half slope with the footprint fade; vanilla's water fog over it. Other faces under water:
-  classic keeps vanilla's pixel, OIT (water discarded there, flag 4 when armed) gets vanilla's look from the floor term. Cost (test stand-in, looking up,
+  classic keeps vanilla's pixel, OIT (water discarded there, flag 4 when armed) gets vanilla's look from the floor term,
+  which under water is never faded by day (WaterModel: the floor weight is 1 under water, `night` above). Cost (test stand-in, looking up,
   surface over 60 % of the view, 2940x1846): underside 0.67 ms, marking 0.45 ms, about 1.1 ms total, over the 0.35..0.5 ms target (no waves: underside
   0.29 ms; all four layers: 0.83 ms). Tests: test_under and bench_under in tools/test_shaders_water.m (the window edge within half a degree of the
-  critical angle, finite on classic and OIT, a half pixel move 0.3 % max). Not verified without the game: the real underside's face code, the
+  critical angle, Snell's discriminant sign (debug view 3) crossing zero within 0.5 degrees of it, an OIT side face by day with the production flags
+  drawn back near vanilla's luminance at the water's depth, finite on classic and OIT, a half pixel move 0.3 % max; TestWaterModel writes water-under.bin). Not verified without the game: the real underside's face code, the
   look and the cost in game.
 - Flags: -Dpuremetal.shadersHaze=false, -Dpuremetal.shadersShafts=false, -Dpuremetal.shadersBloom=false; F3+K (isolate) modes 16..19 "haze off",
   "shafts off", "bloom off", "view bloom"; -Dpuremetal.shadersDebug=shafts shows the shaft visibility. PASS-TIMING: "Pure Metal haze" (the composite),

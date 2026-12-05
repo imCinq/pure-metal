@@ -34,6 +34,7 @@ static const char *NAMES[NSC] = { "noon", "golden", "sunset", "night", "rain", "
 typedef struct { PMSkyParams sky; float grade[12]; PMCloudParams cloud[2]; } SceneBlock;
 static SceneBlock sb[NSC];
 static PMWaterParams wb[NSC];
+static PMWaterParams wbUnder; // TestWaterModel's noon block with the camera under water
 static NSString *helper;
 static int checks;
 
@@ -49,6 +50,11 @@ static void load_blocks(const char *dir) {
         CHECK(f && fread(&wb[i], 1, sizeof(PMWaterParams), f) == sizeof(PMWaterParams), "water block %s (run TestWaterModel with this directory)", path);
         fclose(f);
     }
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/water-under.bin", dir);
+    FILE *f = fopen(path, "rb");
+    CHECK(f && fread(&wbUnder, 1, sizeof(PMWaterParams), f) == sizeof(PMWaterParams), "water block %s (run TestWaterModel with this directory)", path);
+    fclose(f);
 }
 
 static NSString *read_text(NSString *path) {
@@ -316,6 +322,10 @@ static NSString *scene_source(void) {
      "  float3 pp = dir * (s.a.x / (up ? max(dir.y, 1e-4) : min(dir.y, -1e-4))); float3 ppx = dfdx(pp), ppy = dfdy(pp);\n"
      "  float3 gp = dir * (s.d.x / (abs(dir.z) > 1e-4 ? dir.z : 1e-4)); float3 gpx = dfdx(gp), gpy = dfdy(gp);\n"
      "  bool water = tw < s.d.w && (up || ground_y(s, pw) < s.a.x);\n"
+     // phase 9: with s.f.w > 0 under water a water side face (the wall z = s.f.z, |x| < s.f.w, from the surface 6 blocks down), not the underside
+     "  float3 sp = dir * (s.f.z / (abs(dir.z) > 1e-4 ? dir.z : 1e-4)); float3 spx = dfdx(sp), spy = dfdy(sp);\n"
+     "  if (up && s.f.w > 0.0 && dir.z * s.f.z > 0.0 && abs(sp.x) < s.f.w && sp.y < s.a.x && sp.y > s.a.x - 6.0 && s.f.z / dir.z < tw) {\n"
+     "    tw = s.f.z / dir.z; pw = sp; ppx = spx; ppy = spy; water = true; }\n"
      "  float tg = 1e9;\n"
      "  if (s.d.y > 0.0 && dir.z * s.d.x > 0.0) { float t = s.d.x / dir.z; float3 q = dir * t; if (abs(q.x) < s.d.y && q.y > s.a.x - 1.0 && q.y < s.a.x + 4.0) tg = t; }\n"
      "  float zw = 0.0, zg = 0.0;\n"
@@ -478,13 +488,13 @@ static void setup(const Look *L, int w, int h, float dx, float dz, double second
 
 static int inpassResult;
 // One pass with one draw of `pipe` (nil: none); `inpass` 1 runs P1.5 after the draw (classic), 2 before it (the OIT composite pass: P1.5 first, then the glass
-// the composite would bring).
+// the composite would bring; flag 4 as in the game).
 static void draw(PMDevice *d, id<MTLRenderPipelineState> pipe, void *ds, void *color, void *depth, int w, int h, const float *clear, Frame *f, bool load,
                  bool bindWater, const char *label, int inpass) {
     void *colors[1] = { color };
     int ld[1] = { load ? 0 : 1 };
     CHECK(pm_pass_begin(d, 1, colors, ld, clear, depth, load ? 0 : 1, 0.0, w, h, 0, 0, w, h, label) == 1, "pass");
-    if (inpass == 2) inpassResult = pm_shaders_water_inpass(d, 0);
+    if (inpass == 2) inpassResult = pm_shaders_water_inpass(d, 4); // the production flags of the OIT path (MetalShaders.waterInPass with oit)
     if (pipe) {
         pm_pass_set_pipeline(d, (__bridge void *)pipe, ds, 0, 0, 0.0f, 0.0f);
         pm_pass_set_viewport(d, 0, 0, w, h);
@@ -988,7 +998,9 @@ static const Look UNDER = { "underwater-up", NOON, 0.3f, 0.9f, -3.0f, { 0.25f, 0
 static const float UNDER_FOG[3] = { 0.05f, 0.15f, 0.35f };
 static void under_setup(const Look *L, int w, int h, float dx, Frame *f) {
     setup(L, w, h, dx, 0, 1234.5, f);
-    f->w.blk[3] = 1.0f;
+    // the model's under water values: the flag (blk.w) and the floor (offs[3], the look of the discarded faces that are not the underside)
+    f->w.blk[3] = wbUnder.blk[3];
+    memcpy(&f->w.offs[12], &wbUnder.offs[12], 16);
     for (int i = 0; i < 3; i++) f->w.fogCol[i] = UNDER_FOG[i];
 }
 static void test_under(PMDevice *d, uint64_t *seq, Ctx *x) {
@@ -1000,7 +1012,9 @@ static void test_under(PMDevice *d, uint64_t *seq, Ctx *x) {
     under_setup(&UNDER, W, H, 0, &f);
     // 1. the window, flat surface (no waves)
     const float flat[4] = { 0, 0, 0, 0 };
+    d->shWaterDirty = 1; // the slim pass's clear (a blit fill of the mark buffer, no snapshot) runs first
     int r = frame(d, seq, x, &UNDER, &f, a.color, a.depth, W, H, MODE_CLASSIC, 1, 0, flat, NULL, false, false);
+    CHECK(d->shWaterDirty == 0, "the slim clear ran");
     CHECK(r == 1, "under water shading ran (%d)", r);
     img_read(d, seq, &a);
     check_finite(a.px, n, "under water");
@@ -1022,11 +1036,76 @@ static void test_under(PMDevice *d, uint64_t *seq, Ctx *x) {
     printf("  %s under water: window (< 47 deg) %d px, %d look like the mirror; total reflection (> 49.1 deg) %d px, %d differ from the fog mirror\n",
            d->m4 ? "Metal 4" : "Metal 3", nIn, badIn, nOut, badOut);
     CHECK(nIn > 1000 && nOut > 1000 && badIn == 0 && badOut == 0, "Snell's window edge (in %d bad %d, out %d bad %d)", nIn, badIn, nOut, badOut);
+    // 1b. the window's edge itself, independent of the softened rim: the sign of Snell's discriminant (debug view 3, red) flips within 0.5 degrees of
+    // asin(1 / 1.333); no pixel inside is outside the window and none outside is inside.
+    r = frame(d, seq, x, &UNDER, &f, a.color, a.depth, W, H, MODE_CLASSIC, 1, 3, flat, NULL, false, false);
+    CHECK(r == 1, "under water debug view ran");
+    img_read(d, seq, &a);
+    const double crit = asin(1.0 / 1.333) * 180.0 / M_PI;
+    double maxIn = 0, minOut = 90;
+    int nUnder = 0, wrong = 0;
+    for (int y = 0; y < H; y++) for (int xx = 0; xx < W; xx++) {
+        size_t i = (size_t)y * W + xx;
+        if (!(a.px[i * 4 + 1] > 0.5f)) continue; // the underside only
+        simd_float2 ndc = { (xx + 0.5f) / W * 2.0f - 1.0f, (y + 0.5f) / H * 2.0f - 1.0f };
+        simd_float4 pa = simd_mul(inv, (simd_float4){ ndc.x, ndc.y, 1.0f, 1.0f }), pb = simd_mul(inv, (simd_float4){ ndc.x, ndc.y, 0.5f, 1.0f });
+        simd_float3 dir = simd_normalize(pb.xyz / pb.w - pa.xyz / pa.w);
+        double ang = acos(fmin(fmax(dir.y, -1.0), 1.0)) * 180.0 / M_PI;
+        nUnder++;
+        if (a.px[i * 4] > 0.5f) maxIn = fmax(maxIn, ang); else minOut = fmin(minOut, ang);
+        if ((a.px[i * 4] > 0.5f) != (ang < crit)) wrong++;
+    }
+    printf("  %s under water: Snell's discriminant crosses zero between %.2f and %.2f deg (critical %.2f), %d of %d underside px on the wrong side\n",
+           d->m4 ? "Metal 4" : "Metal 3", maxIn, minOut, crit, wrong, nUnder);
+    CHECK(nUnder > 10000 && fabs(maxIn - crit) < 0.5 && fabs(minOut - crit) < 0.5 && wrong <= nUnder / 2000,
+          "Snell's window edge at %.2f..%.2f deg, not %.2f (%d wrong)", maxIn, minOut, crit, wrong);
     // 2. finite with waves, classic and OIT
     r = frame(d, seq, x, &UNDER, &f, a.color, a.depth, W, H, MODE_OIT, 2, 0, NULL, NULL, false, false);
     CHECK(r == 1, "under water OIT shading ran");
     img_read(d, seq, &a);
     check_finite(a.px, n, "under water OIT");
+    // 2b. OIT by day, a water side face (not the underside, discarded by the OIT stages too): drawn back by P1.5 with vanilla's look (the floor term, close to
+    // the vanilla draw), never black, at the water's depth.
+    {
+        Frame g;
+        under_setup(&UNDER, W, H, 0, &g);
+        g.s.f[2] = g.dir.z > 0 ? 2.0f : -2.0f; g.s.f[3] = 8.0f;
+        Img v;
+        img_init(d, &v, W, H);
+        frame(d, seq, x, &UNDER, &g, v.color, v.depth, W, H, MODE_VANILLA, 1, 0, NULL, NULL, false, false);
+        img_read(d, seq, &v);
+        r = frame(d, seq, x, &UNDER, &g, a.color, a.depth, W, H, MODE_OIT, 1, 0, NULL, NULL, false, false);
+        CHECK(r == 1, "under water OIT side face shading ran");
+        img_read(d, seq, &a);
+        simd_float4x4 gi = simd_inverse(g.s.vp);
+        int nWall = 0, dark = 0, off = 0, badZ = 0;
+        double sumV = 0, sumO = 0;
+        for (int y = 1; y < H - 1; y++) for (int xx = 1; xx < W - 1; xx++) {
+            bool all = true;
+            for (int k = 0; k < 9 && all; k++) {
+                int px = xx + k % 3 - 1, py = y + k / 3 - 1;
+                simd_float2 ndc = { (px + 0.5f) / W * 2.0f - 1.0f, (py + 0.5f) / H * 2.0f - 1.0f };
+                simd_float4 pa = simd_mul(gi, (simd_float4){ ndc.x, ndc.y, 1.0f, 1.0f }), pb = simd_mul(gi, (simd_float4){ ndc.x, ndc.y, 0.5f, 1.0f });
+                simd_float3 dir = simd_normalize(pb.xyz / pb.w - pa.xyz / pa.w);
+                float sa = g.s.a[0], tw = dir.y > 1e-6f ? sa / dir.y : 1e9f, ts = dir.z * g.s.f[2] > 0 ? g.s.f[2] / dir.z : 1e9f;
+                simd_float3 q = dir * ts;
+                all = ts < tw && fabsf(q.x) < g.s.f[3] && q.y < sa && q.y > sa - 6.0f;
+            }
+            if (!all) continue;
+            size_t i = (size_t)y * W + xx;
+            nWall++;
+            double lv = luma3(v.px + i * 4), lo = luma3(a.px + i * 4);
+            sumV += lv; sumO += lo;
+            if (lo < 0.02) dark++;
+            if (lo < 0.6 * lv || lo > 1.5 * lv) off++;
+            if (fabsf(a.z[i] - v.z[i]) > 1e-5f * fmaxf(fabsf(v.z[i]), 1e-3f) + 1e-7f) badZ++;
+        }
+        printf("  %s under water OIT side face by day: %d px, luminance %.3f (vanilla %.3f), %d black, %d off by more than -40/+50 %%, %d at the wrong depth\n",
+               d->m4 ? "Metal 4" : "Metal 3", nWall, nWall ? sumO / nWall : 0.0, nWall ? sumV / nWall : 0.0, dark, off, badZ);
+        CHECK(nWall > 2000 && dark == 0 && off <= nWall / 200 && badZ == 0 && sumO > 0.85 * sumV && sumO < 1.2 * sumV,
+              "under water OIT side face (%d px, %d black, %d off, %d depth)", nWall, dark, off, badZ);
+        img_free(&v);
+    }
     // 3. stability: a half pixel camera move (at the surface 3 blocks up, straight above: 3 x blocks per pixel / 2)
     float *p0 = malloc(n * 16);
     frame(d, seq, x, &UNDER, &f, a.color, a.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);

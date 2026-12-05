@@ -144,7 +144,9 @@ public final class WaterModel {
         for (int i = 0; i < 3; i++) {
             vec4(out, o + 144 + i * 16, offsets[4 * i], offsets[4 * i + 1], offsets[4 * i + 2], offsets[4 * i + 3]);
         }
-        vec4(out, o + 192, vanillaSky[0] * FLOOR * night, vanillaSky[1] * FLOOR * night, vanillaSky[2] * FLOOR * night, FLOOR_SEABED * night);
+        // Under water the floor is the whole look of the water faces the OIT stages discarded (sides, the top seen from above): never faded out by day.
+        double floor = under ? 1.0 : night;
+        vec4(out, o + 192, vanillaSky[0] * FLOOR * floor, vanillaSky[1] * FLOOR * floor, vanillaSky[2] * FLOOR * floor, FLOOR_SEABED * floor);
         vec4(out, o + 208, ABSORPTION, TURBIDITY, SCATTER, REFRACTION);
         vec4(out, o + 224, debugView, REACTIVE_CAP, 0.0, high ? SSR_DISTANCE : 0.0);
         vec4(out, o + 240, fog[0], fog[1], fog[2], fog[3]);
