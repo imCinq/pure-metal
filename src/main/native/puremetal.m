@@ -7623,14 +7623,28 @@ struct SunCls { float3 n; uint face; bool leaf; };
 // Leaves are full cubes whose faces lie on whole block planes, so the face a leaf pixel shows follows from its own position: the coordinate nearest a whole block,
 // the normal toward the camera, confirmed by a leaf voxel right behind it. World locked and exact per pixel, unlike the depth normal across cutout holes (which flips
 // between faces, or misses the leaf voxel and reads as a plant, as the camera moves). Returns face 8 when the pixel is not on a leaf face.
+// Near a block edge two planes qualify (the position's error can make the perpendicular plane look nearer than the rendered face): then the face with no leaf or solid
+// block right in front of it wins (the rendered one; the other would put the receiver in the neighbouring leaf, whose trace skips it and counts the real receiver).
 uint sun_leaf_face(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float3 P, float w) {
     float3 fr = abs(vb - round(vb));
-    uint ax = (fr.x <= fr.y && fr.x <= fr.z) ? 0u : ((fr.y <= fr.z) ? 1u : 2u);
-    float dm = ax == 0u ? fr.x : (ax == 1u ? fr.y : fr.z);
-    if (dm > 0.002 + 0.0005 * w) return 8u;
-    float pc = ax == 0u ? P.x : (ax == 1u ? P.y : P.z);
-    uint fe = ax * 2u + (pc < 0.0 ? 0u : 1u);
-    return sun_is_leaf(sun_probe(p, vol, vb - sun_face_n(fe) * (0.02 + 0.0006 * w))) ? fe : 8u;
+    uint a0 = (fr.x <= fr.y && fr.x <= fr.z) ? 0u : ((fr.y <= fr.z) ? 1u : 2u);
+    uint a1 = a0 == 0u ? (fr.y <= fr.z ? 1u : 2u) : (a0 == 1u ? (fr.x <= fr.z ? 0u : 2u) : (fr.x <= fr.y ? 0u : 1u));
+    float tol = 0.002 + 0.0005 * w;
+    float e = 0.02 + 0.0006 * w;
+    bool edge = fr[a1] <= 0.001 + 0.0001 * w; // the position's own error is far below the plane tolerance
+    uint best = 8u;
+    for (uint i = 0u; i < 2u; i++) {
+        uint ax = i == 0u ? a0 : a1;
+        if (fr[ax] > tol) break;
+        uint fe = ax * 2u + (P[ax] < 0.0 ? 0u : 1u);
+        float3 n = sun_face_n(fe);
+        if (!sun_is_leaf(sun_probe(p, vol, vb - n * e))) continue;
+        if (!edge) return fe;
+        if (best == 8u) best = fe;
+        uint fid = sun_probe(p, vol, vb + n * e);
+        if (!sun_is_leaf(fid) && fid != 1u) return fe;
+    }
+    return best;
 }
 // The trace origin of a leaf receiver, world locked: on its face plane, the two in-plane coordinates snapped to the centre of a grid cell at least twice the shadow
 // texel's footprint (1/16 block close up, the leaf texture's own texel; up to one block far away), so every pixel and texel of a cell traces the same ray and a far
@@ -7641,13 +7655,11 @@ float3 sun_leaf_anchor(float3 vb, uint face, float fp) {
     uint ax = face >> 1;
     return float3(ax == 0u ? vb.x : q.x, ax == 1u ? vb.y : q.y, ax == 2u ? vb.z : q.z);
 }
-SunCls sun_classify(constant VoxP &p, constant SunP &s, texture2d<float, access::read> depth, texture3d<uint, access::read> vol, int2 f, Surf c0, bool has, float3 vb) {
+// The receiver class from the depth normal (after the exact leaf face test failed): axis face, then the voxel behind it decides (leaf, plant, ground cover). The trace
+// and the relight both use it, so a pixel is a leaf in both or in neither (an inset leaf model off the whole block plane included).
+SunCls sun_classify_normal(constant VoxP &p, constant SunP &s, texture2d<float, access::read> depth, texture3d<uint, access::read> vol, int2 f, Surf c0, bool has, float3 vb) {
     SunCls r;
     r.leaf = false;
-    if (has) {
-        uint lf = sun_leaf_face(p, vol, vb, c0.p, c0.w);
-        if (lf < 6u) { r.n = sun_face_n(lf); r.face = lf; r.leaf = true; return r; }
-    }
     float3 raw = sun_normal_raw(s, depth, f, c0);
     if (!has) { r.n = raw; r.face = 7u; return r; }
     float3 a = abs(raw);
@@ -7664,6 +7676,13 @@ SunCls sun_classify(constant VoxP &p, constant SunP &s, texture2d<float, access:
     r.n = an;
     r.face = face;
     return r;
+}
+SunCls sun_classify(constant VoxP &p, constant SunP &s, texture2d<float, access::read> depth, texture3d<uint, access::read> vol, int2 f, Surf c0, bool has, float3 vb) {
+    if (has) {
+        uint lf = sun_leaf_face(p, vol, vb, c0.p, c0.w);
+        if (lf < 6u) { SunCls r; r.n = sun_face_n(lf); r.face = lf; r.leaf = true; return r; }
+    }
+    return sun_classify_normal(p, s, depth, vol, f, c0, has, vb);
 }
 bool sun_mbit(constant SunP &s, uint slot, int x, int y) {
     uint word = uint(y) >> 1;
@@ -7947,6 +7966,7 @@ fragment uint4 pm_sh_sun_filter_fs(SunV in [[stage_in]], texture2d<uint, access:
     float rc = sun_radius_px(s, c.y, dist) * rScale;
     float rSearch = clamp(0.5 * s.pen.y / max(dist, 0.5), 0.5, s.pen.z) * rScale;
     float tol = face < 6u ? 0.03 + 0.006 * dist : 0.12 + 0.02 * dist;
+    if ((c.z & 8u) != 0u && face < 6u) tol = min(tol, 0.45); // leaf layers one block apart stay apart
     float sumV = float(c.x);
     float sumW = 1.0;
     uint maxB = c.y;
@@ -8331,7 +8351,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         if (lf < 6u) {
             uint ax = lf >> 1;
             float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
-            float tolL = 0.03 + 0.006 * c0.w;
+            float tolL = min(0.03 + 0.006 * c0.w, 0.45); // cube leaf planes are whole blocks apart: never the next layer (the half float key errs by 0.25 at most)
             float lv = 0.0, lw = 0.0;
             for (int k = 0; k < 4; k++) {
                 uint4 u = k == 0 ? u0 : (k == 1 ? u1 : (k == 2 ? u2 : u3));
@@ -8341,6 +8361,23 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                 float bw = ((k & 1) != 0 ? fr.x : 1.0 - fr.x) * ((k >> 1) != 0 ? fr.y : 1.0 - fr.y) + 1.0e-3;
                 lv += sun_tv(s, u) * bw;
                 lw += bw;
+            }
+            if (!(lw > 0.0)) {
+                // None of the four: the 12 texels around them (Gaussian weights of the screen distance). A far back layer seen through the front layer's holes
+                // mostly has its own texels nearby; the generic search below would hand it the front layer's light.
+                for (int k = 0; k < 16; k++) {
+                    int2 o = int2(k & 3, k >> 2) - 1;
+                    if (o.x >= 0 && o.x <= 1 && o.y >= 0 && o.y <= 1) continue;
+                    int2 t = h0 + o;
+                    if (t.x < 0 || t.y < 0 || t.x >= lim.x || t.y >= lim.y) continue;
+                    uint4 u = pk.read(uint2(t));
+                    if ((u.z & 79u) != (72u | lf)) continue;
+                    if (abs(cp - td.read(uint2(t)).x) > tolL) continue;
+                    float2 dd2 = float2(o) - fr;
+                    float bw = exp(-0.5 * dot(dd2, dd2));
+                    lv += sun_tv(s, u) * bw;
+                    lw += bw;
+                }
             }
             if (lw > 0.0) { vis = lv / lw; face = lf; leafPix = true; leafDone = true; }
         }
@@ -8443,7 +8480,8 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                 vis = sw2 > 1.0e-3 ? sv / sw2 : sun_tv(s, bu);
                 face = bu.z & 7u;
                 leafPix = (bu.z & 8u) != 0u;
-                if (bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u) { // plants and leaves keep the nearest texel's face (their depth normals are noise)
+                if (bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u && has && lf == 9u) lf = sun_leaf_face(p, vol, vb, c0.p, c0.w); // a thin canopy edge between non-leaf texels
+                if (bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u && lf >= 6u) { // plants and leaves keep the nearest texel's face (their depth normals are noise)
                     // No texel lies on this pixel's plane (a thin silhouette between texels): keep the nearest texel's visibility and take the face from the full resolution normal.
                     float3 raw = sun_normal_raw(s, depth, f, c0);
                     float3 ar = abs(raw);
@@ -8453,11 +8491,11 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         }
     if (lf < 6u) { face = lf; leafPix = true; } // a leaf pixel with no texel on its plane: the generic visibility, its own face
     else if (lf == 8u && leafPix) {
-        // not on a leaf (a trunk or the ground seen through a gap): never a leaf texel's face
-        float3 raw = sun_normal_raw(s, depth, f, c0);
-        float3 ar = abs(raw);
-        face = (ar.x >= ar.y && ar.x >= ar.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((ar.y >= ar.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
-        leafPix = false;
+        // Off the whole block planes: the trace's own depth normal class decides (an inset leaf model stays foliage; a trunk or the ground seen through a gap never
+        // takes a leaf texel's face).
+        SunCls cn = sun_classify_normal(p, s, depth, vol, f, c0, has, vb);
+        face = cn.face;
+        leafPix = cn.leaf;
     }
     }
     }

@@ -193,6 +193,75 @@ static void test_flicker(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, in
     CHECK(flo.blk <= kFace * van.blk + 0.001, "%s: far leaf faces flicker in the relight without shadows (8x8 block change %.4f, vanilla %.4f)", pn, flo.blk, van.blk);
     CHECK(lit.blk <= kLit * van.blk + 0.001, "%s: far foliage dapple flickers (8x8 block change %.4f, vanilla %.4f)", pn, lit.blk, van.blk);
     CHECK(vis.blk <= maxVis, "%s: far foliage visibility flickers (8x8 block change %.4f)", pn, vis.blk);
+    // The fixture must hold both lit and shadowed far foliage (visibility forced to 1 would pass the bounds above).
+    {
+        g_aoMode = preset;
+        SunCfg c = default_cfg();
+        set_light_elevation(&c, 40.0, 60.0);
+        c.div = preset == 2 ? 2 : 4; c.taps = preset == 2 ? 16 : 12; c.passes = preset == 2 ? 2 : 1; c.debug = 1; c.top = 110;
+        int res = 0;
+        Out o = run_sun(d, seq, scene, &fr[0], &c, g_rgb[0], &res, NULL);
+        g_aoMode = 0;
+        long n = 0, litN = 0, darkN = 0;
+        for (int i = 0; i < FW * FH; i++) if (far_leaf(&fr[0], i)) { n++; litN += o.rgba[i * 4] > 0.9f; darkN += o.rgba[i * 4] < 0.5f; }
+        free_out(&o);
+        printf("  %s %s far foliage visibility: %.1f %% lit (> 0.9), %.1f %% shadowed (< 0.5)\n", mode_name(d), pn, 100.0 * litN / fmax(n, 1), 100.0 * darkN / fmax(n, 1));
+        CHECK(litN > n / 10 && darkN > n / 10, "%s: the fixture needs lit and shadowed far foliage (%ld lit, %ld shadowed of %ld)", pn, litN, darkN, n);
+    }
+}
+
+// Review cases at a distance (pixel size of 2940 x 1846 at fovy 70), Medium and High:
+//   a. a leaf wall's sunlit +X face near the edges between its blocks is never shadowed by its own neighbour (an edge must not pick the perpendicular plane);
+//   b. the back one of two adjacent leaf layers 190 blocks away, seen through the front layer's holes, stays in the front layer's shade (no blend across layers);
+//   c. lone leaf blocks in front of a stone wall (between non-leaf shadow texels) get their exact leaf face.
+static void build_review_scene(void) {
+    build_flat_floor();
+    for (int z = -60; z <= -20; z++) for (int y = 64; y <= 67; y++) put(-20, y, z, 2);                  // a: wall, +X face at x -19
+    for (int x = 0; x <= 40; x++) for (int y = 64; y <= 70; y++) { put(x, y, -100, 2); put(x, y, -101, 2); } // b: layers, front face z -99, back plane z -100
+    for (int x = -70; x <= -30; x++) for (int y = 64; y <= 72; y++) put(x, y, -75, 1);                  // c: stone wall
+    for (int x = -66; x <= -34; x += 4) put(x, 67, -60, 2);                                              //    lone leaves before it
+    finish_scene();
+    fill_heightmap();
+}
+static int vox_behind(const Frame *f, int i) {
+    const double *h = f->hit + i * 3, *n = f->nrm + i * 3;
+    return get((int)floor(h[0] - n[0] * 0.01) + g_win[0], (int)floor(h[1] - n[1] * 0.01) + g_win[1], (int)floor(h[2] - n[2] * 0.01) + g_win[2]);
+}
+static void test_review(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f, int preset) {
+    const char *pn = preset == 2 ? "High" : "Medium";
+    SunCfg c = default_cfg();
+    set_light_elevation(&c, 40.0, 60.0);
+    c.div = preset == 2 ? 2 : 4; c.taps = preset == 2 ? 16 : 12; c.passes = preset == 2 ? 2 : 1; c.top = 110;
+    g_aoMode = preset;
+    int res = 0;
+    c.debug = 1;
+    Out ov = run_sun(d, seq, scene, f, &c, NULL, &res, NULL);
+    c.debug = 2;
+    Out on = run_sun(d, seq, scene, f, &c, NULL, &res, NULL);
+    g_aoMode = 0;
+    long nA = 0, badA = 0, nB = 0, badB = 0, nC = 0, badC = 0;
+    for (int i = 0; i < f->W * f->H; i++) {
+        if (f->depth[i] <= 0.0f || vox_behind(f, i) != 2) continue;
+        const double *h = f->hit + i * 3, *n = f->nrm + i * 3;
+        double wx = h[0] + g_win[0], wz = h[2] + g_win[2];
+        float v = ov.rgba[i * 4];
+        if (n[0] > 0.5 && fabs(wx + 19.0) < 1e-6) { nA++; badA += v < 0.85f; }
+        else if (n[2] > 0.5 && fabs(wz + 100.0) < 1e-6) { nB++; badB += v > 0.6f; }
+        else if (wz > -61.0 && wz < -58.9 && wx < -30.0) {
+            nC++;
+            float ex[3] = { (float)n[0], (float)n[1], (float)n[2] };
+            int ok = 1;
+            for (int k = 0; k < 3; k++) ok &= fabsf(on.rgba[i * 4 + k] - (ex[k] * 0.5f + 0.5f)) < 0.02f;
+            badC += !ok;
+        }
+    }
+    free_out(&ov); free_out(&on);
+    printf("  %s %s review cases: wall face near block edges shadowed %ld of %ld; back leaf layer at 190 blocks lit %ld of %ld; lone leaves with a wrong face %ld of %ld\n",
+           mode_name(d), pn, badA, nA, badB, nB, badC, nC);
+    CHECK(nA > 2000 && nB > 300 && nC > 100, "%s: review scene too small (%ld %ld %ld)", pn, nA, nB, nC);
+    CHECK(badA <= nA / 100, "%s: a leaf face shadows itself at block edges (%ld of %ld)", pn, badA, nA);
+    CHECK(badB <= nB / 10, "%s: the back leaf layer takes the front layer's light (%ld of %ld)", pn, badB, nB);
+    CHECK(badC <= nC * 8 / 100, "%s: lone far leaves get a wrong face (%ld of %ld)", pn, badC, nC);
 }
 
 int main(void) {
@@ -222,6 +291,8 @@ int main(void) {
                 for (int j = 0; j < 3; j++) g_rgb[k][i * 3 + j] = 0.5f * sh;
             }
         }
+        int ran = 0;
+        Frame rf;
         for (int m4 = 0; m4 <= 1; m4++) {
             PMDevice *d = pm_device_create(1, m4);
             if (!d) { printf("SKIP %s (Metal unavailable)\n", m4 ? "Metal 4" : "Metal 3"); continue; }
@@ -230,10 +301,23 @@ int main(void) {
             Scene scene = upload_scene(d, &seq);
             for (int preset = 1; preset <= 2; preset++) test_flicker(d, &seq, &scene, fr, preset);
             free_scene(&scene);
+            build_review_scene();
+            {
+                double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * FH / 1846.0) * 180.0 / M_PI;
+                Cam c = { { 10.5, 76.6, 90.5 }, -8.0, -3.0, fovy };
+                make_frame(&rf, FW, FH, &c, 0.0, 0.0);
+            }
+            scene = upload_scene(d, &seq);
+            for (int preset = 1; preset <= 2; preset++) test_review(d, &seq, &scene, &rf, preset);
+            free_frame(&rf);
+            free_scene(&scene);
+            build_forest();
+            ran++;
             printf("PASS shaders flicker (%s), %d checks\n", d->m4 ? "Metal 4" : "Metal 3", g_checks);
             pm_device_destroy(d);
         }
         for (int k = 0; k < NSTEP; k++) { free_frame(&fr[k]); free(g_rgb[k]); }
+        if (!ran) { printf("FAIL no Metal backend ran\n"); return 1; }
     }
     return 0;
 }

@@ -345,6 +345,14 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   bilinear or "neighbours agree" fallbacks (no better than the old search); fading the leaf mask to its mean coverage by footprint (no change). A world space cache of
   leaf cell visibility written by the trace would give the per pixel quality cheaply; not built.
 - Not verified without the game: the look in a real forest (real leaf masks, mipmapped cutouts, sky light under canopies), whether the remaining flicker is still visible.
+- Review fixes: near a block edge two planes can qualify for the exact face; the one with no leaf or solid block right in front wins (the other put the receiver in
+  the neighbouring leaf, which then shadowed the real one). The relight classifies like the trace (sun_classify_normal when the exact face test fails: inset leaf models
+  stay foliage) and also tests the exact leaf face of thin canopy edges between non-leaf texels. Leaf plane matching (relight and filter) is capped at 0.45 blocks, so
+  two leaf layers one block apart never blend at a distance; a leaf pixel with no texel on its plane among the four searches the 12 around before the generic search.
+  Tests (tools/test_shaders_flicker.m review cases, Medium / High): wall face pixels self-shadowed at block edges 23 -> 0 of 2453; back leaf layer at 190 blocks lit
+  2289 -> 108 / 72 of 3093; lone far leaves with a wrong face 48 -> 33 / 5 of 565 (the rest are block edges where both faces are exposed); the fixture must contain lit
+  and shadowed foliage and at least one backend must run. Far foliage 8 x 8 change 0.0102 / 0.0079 -> 0.0079 / 0.0072. Cost against the first fix: relight +0.1 to
+  +0.14 ms (Medium about 2.0 -> 2.1, High 2.0 -> 2.14; the 12 texel search is most of it, five texels saved nothing and lost quality), trace unchanged.
 
 ## Volumetric clouds (P1)
 
