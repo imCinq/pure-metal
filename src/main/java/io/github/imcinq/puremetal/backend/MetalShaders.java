@@ -122,7 +122,7 @@ public final class MetalShaders {
         return resolve(source, destination, frame, frameIndex, dither, keepDepth, null);
     }
 
-    /** As above with the phase 6 grading ({@code grade}: 8 floats, see SkyModel.grading; null: no grading, the plain resolve). */
+    /** As above with the phase 6 grading ({@code grade}: 12 floats, see SkyModel.grading; null: no grading, the plain resolve). */
     public static boolean resolve(
         final GpuTextureView source, final GpuTextureView destination, final float[] frame, final int frameIndex, final float dither,
         final boolean keepDepth, final float @org.jspecify.annotations.Nullable [] grade
@@ -135,11 +135,11 @@ public final class MetalShaders {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             FloatBuffer data = stack.mallocFloat(FRAME_FLOATS);
             data.put(frame, 0, FRAME_FLOATS).flip();
-            if (grade == null || grade.length < 8) {
+            if (grade == null || grade.length < 12) {
                 return MetalNative.shadersResolve(device.handle(), src.handle(), dst.handle(), MemoryUtil.memAddress(data), frameIndex, dither, keepDepth ? 1 : 0) == 1;
             }
-            FloatBuffer g = stack.mallocFloat(8);
-            g.put(grade, 0, 8).flip();
+            FloatBuffer g = stack.mallocFloat(12);
+            g.put(grade, 0, 12).flip();
             return MetalNative.shadersResolveGraded(device.handle(), src.handle(), dst.handle(), MemoryUtil.memAddress(data), frameIndex, dither, keepDepth ? 1 : 0,
                 MemoryUtil.memAddress(g)) == 1;
         }

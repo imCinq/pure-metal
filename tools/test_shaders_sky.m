@@ -1,6 +1,6 @@
 // Offscreen regression for the Shaders phase 6 sky (folded into the P1 light pass) and the P2b grading (pm_shaders_resolve_graded), on the real entry points
 // (the file includes puremetal.m), Metal 3 and Metal 4; run it with the debug layer. The sky parameter blocks come from the Java model (tools/TestSkyModel.java
-// writes noon, sunset, night and rain to a directory: PM_SKY_DIR). Checks:
+// writes noon, golden, sunset, night and rain to a directory: PM_SKY_DIR). Checks:
 //   1. the sky function over a 0.25 degree panorama per scene: finite, continuous (adjacent pixels, across the horizon and around the sun), plausible colors
 //      (noon blue zenith and a horizon at the fog color, a warm sun side at sunset, a dark night, a greyer rain);
 //   2. the real light pass with the sky flag on a perspective frame (ground drawn with depth and packed light, sky pixels holding the clear color plus additive
@@ -23,9 +23,10 @@
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); exit(1); } } while (0)
 
-static const char *SCENES[4] = { "noon", "sunset", "night", "rain" };
-typedef struct { PMSkyParams sky; float grade[8]; } SceneBlock;
-static SceneBlock blocks[4];
+enum { NOON, GOLDEN, SUNSET, NIGHT, RAIN, NSCENES };
+static const char *SCENES[NSCENES] = { "noon", "golden", "sunset", "night", "rain" };
+typedef struct { PMSkyParams sky; float grade[12]; } SceneBlock;
+static SceneBlock blocks[NSCENES];
 
 static void submit_and_wait(PMDevice *d, uint64_t *seq) {
     pm_submit(d, ++(*seq));
@@ -43,7 +44,7 @@ static float h2f(uint16_t bits) { _Float16 h; memcpy(&h, &bits, 2); return (floa
 static uint16_t f2h(float f) { _Float16 h = (_Float16)f; uint16_t b; memcpy(&b, &h, 2); return b; }
 
 static void load_blocks(const char *dir) {
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < NSCENES; i++) {
         char path[1024];
         snprintf(path, sizeof(path), "%s/%s.bin", dir, SCENES[i]);
         FILE *f = fopen(path, "rb");
@@ -183,14 +184,23 @@ static void test_panorama(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, int sc
         c[i * 3 + j] = h2f(px[i * 4 + j]);
         CHECK(isfinite(c[i * 3 + j]) && c[i * 3 + j] >= 0.0f, "%s: non-finite or negative sky at %d", SCENES[scene], i);
     }
-    // Continuity: no step between neighbours beyond what a smooth sky gives at 0.25 degrees.
-    float worst = 0.0f; int wx = 0, wy = 0;
-    for (int y = 0; y < PH; y++) for (int x = 0; x < PW; x++) for (int j = 0; j < 3; j++) {
-        float v = c[(y * PW + x) * 3 + j];
-        if (x + 1 < PW) { float dd = fabsf(v - c[(y * PW + x + 1) * 3 + j]); if (dd > worst) { worst = dd; wx = x; wy = y; } }
-        if (y + 1 < PH) { float dd = fabsf(v - c[((y + 1) * PW + x) * 3 + j]); if (dd > worst) { worst = dd; wx = x; wy = y; } }
+    // Continuity: no step between neighbours beyond what a smooth sky gives at 0.25 degrees. Within 16 degrees of the sun the halo is steep by design (a
+    // bloom-like core under the sprite), so a looser bound applies there.
+    float worst = 0.0f, worstSun = 0.0f; int wx = 0, wy = 0;
+    float sunEl = asinf(fminf(1.0f, k.sun[1]));
+    for (int y = 0; y < PH; y++) for (int x = 0; x < PW; x++) {
+        float az = ((x + 0.5f) / PW - 0.5f) * 2.0f * (float)M_PI, el = (-10.0f + (400.0f - y - 0.5f) * 0.25f) * (float)M_PI / 180.0f;
+        bool nearSun = sinf(el) * sinf(sunEl) + cosf(el) * cosf(sunEl) * cosf(az) > cosf(16.0f * (float)M_PI / 180.0f);
+        for (int j = 0; j < 3; j++) {
+            float v = c[(y * PW + x) * 3 + j], dd = 0.0f;
+            if (x + 1 < PW) dd = fmaxf(dd, fabsf(v - c[(y * PW + x + 1) * 3 + j]));
+            if (y + 1 < PH) dd = fmaxf(dd, fabsf(v - c[((y + 1) * PW + x) * 3 + j]));
+            if (nearSun) worstSun = fmaxf(worstSun, dd);
+            else if (dd > worst) { worst = dd; wx = x; wy = y; }
+        }
     }
     CHECK(worst < 0.03f, "%s: sky step %.4f at %d,%d (elevation %.2f)", SCENES[scene], worst, wx, wy, -10.0 + (400 - wy - 0.5) * 0.25);
+    CHECK(worstSun < 0.08f, "%s: sky step %.4f near the sun", SCENES[scene], worstSun);
     // Across the horizon (rows at -0.125 and +0.125 degrees): continuous.
     int hRow = 400 - 40; // elevation 0 sits between rows 359 (+0.125) and 360 (-0.125)
     // Near a setting sun the corona itself is steep, so the step across the horizon is compared with the steps of the rows next to it.
@@ -201,22 +211,27 @@ static void test_panorama(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, int sc
         near = fmaxf(near, fabsf(c[(hRow * PW + x) * 3 + j] - c[((hRow + 1) * PW + x) * 3 + j]));
     }
     CHECK(hz < fmaxf(0.01f, 1.5f * near), "%s: horizon seam %.4f (neighbour rows %.4f)", SCENES[scene], hz, near);
+    // At and below the horizon (rows from -0.375 degrees down) the sky is exactly vanilla's fog color: the fogged far terrain meets it without a seam.
+    float belowErr = 0.0f;
+    for (int y = hRow + 1; y < PH; y++) for (int x = 0; x < PW; x++) for (int j = 0; j < 3; j++) belowErr = fmaxf(belowErr, fabsf(c[(y * PW + x) * 3 + j] - k.fog[j]));
+    CHECK(belowErr < 2e-3f, "%s: below the horizon the sky differs from the fog color by %.4f", SCENES[scene], belowErr);
     #define AT(az, el) (&c[(((int)(400 - ((el) + 10.0) * 4.0)) * PW + (int)(((az) / 360.0 + 0.5) * PW) % PW) * 3])
     const float *F = k.fog;
     const float *zen = AT(180.0, 80.0), *hor = AT(180.0, 1.0), *sunSide = AT(0.0, 3.0), *antiSide = AT(180.0, 3.0), *mid = AT(120.0, 30.0);
-    printf("  %s %s: zenith (%.3f %.3f %.3f) mid (%.3f %.3f %.3f) horizon (%.3f %.3f %.3f) sun side 3 deg (%.3f %.3f %.3f) fog (%.3f %.3f %.3f); max step %.4f, horizon %.4f\n",
+    printf("  %s %s: zenith (%.3f %.3f %.3f) mid (%.3f %.3f %.3f) horizon (%.3f %.3f %.3f) sun side 3 deg (%.3f %.3f %.3f) fog (%.3f %.3f %.3f); max step %.4f (near the sun %.4f), horizon %.4f\n",
            d->m4 ? "Metal 4" : "Metal 3", SCENES[scene], zen[0], zen[1], zen[2], mid[0], mid[1], mid[2], hor[0], hor[1], hor[2], sunSide[0], sunSide[1], sunSide[2],
-           F[0], F[1], F[2], worst, hz);
-    if (scene == 0) {
+           F[0], F[1], F[2], worst, worstSun, hz);
+    if (scene == NOON) {
         CHECK(zen[2] > zen[1] && zen[1] > zen[0], "noon zenith is blue");
         CHECK(fabsf(hor[0] - F[0]) < 0.08f && fabsf(hor[2] - F[2]) < 0.08f, "noon horizon is the fog color");
     }
-    if (scene == 1) {
+    if (scene == SUNSET || scene == GOLDEN) {
         CHECK(sunSide[0] / fmaxf(sunSide[2], 1e-3f) > 1.3f * antiSide[0] / fmaxf(antiSide[2], 1e-3f), "sunset: the sun side is warmer");
         CHECK(zen[2] > zen[0], "sunset: the zenith stays blue");
     }
-    if (scene == 2) CHECK(luma3(mid) < 0.05f && luma3(zen) < 0.05f, "night is dark");
-    if (scene == 3) {
+    // Night: dark, but a navy floor (vanilla's night sky color is 0).
+    if (scene == NIGHT) CHECK(luma3(mid) < 0.08f && luma3(zen) < 0.08f && zen[2] > 0.05f && zen[2] > 2.0f * zen[0], "night is dark navy");
+    if (scene == RAIN) {
         PMSkyParams kn = blocks[0].sky;
         (void)kn;
         CHECK(sat3(mid) < 0.3f, "rain is grey (saturation %.3f)", sat3(mid));
@@ -234,19 +249,19 @@ static void test_panorama(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, int sc
 static void scene_camera(int scene, float w, float h, Cam *cam, PMSkyParams *k) {
     simd_float3 sun = { k->sun[0], k->sun[1], k->sun[2] };
     simd_float3 moon = { k->moon[0], k->moon[1], k->moon[2] };
-    simd_float3 body = scene == 2 ? moon : sun;
+    simd_float3 body = scene == NIGHT ? moon : sun;
     simd_float3 look = simd_normalize((simd_float3){ body.x, 0, body.z });
-    float pitch = scene == 1 ? 0.10f : 0.40f;
-    if (scene == 0 || scene == 3) look = simd_normalize((simd_float3){ body.x, 0, body.z }); // toward the sun's azimuth
+    float pitch = scene == SUNSET || scene == GOLDEN ? 0.10f : 0.40f;
+    if (scene == NOON || scene == RAIN) look = simd_normalize((simd_float3){ body.x, 0, body.z }); // toward the sun's azimuth
     simd_float3 fwd = simd_normalize(look + (simd_float3){ 0, pitch, 0 });
     cam->vp = camera_vp(fwd, 70.0f * (float)M_PI / 180.0f, w / h);
     simd_float4x4 inv = simd_inverse(cam->vp);
     memcpy(k->invViewProj, &inv, 64);
     k->size[0] = w; k->size[1] = h;
     cam->a[0] = 1.62f; cam->a[1] = 192.0f; cam->a[2] = 192.0f * 0.9f; cam->a[3] = 0.0f;
-    cam->b[0] = scene == 3 ? 0.0f : (scene == 2 ? 0.0f : 1.0f);
-    cam->b[1] = scene == 2 ? 1.0f : 0.0f;
-    cam->b[2] = scene == 2 ? 0.8f : 0.0f;
+    cam->b[0] = scene == RAIN || scene == NIGHT ? 0.0f : 1.0f;
+    cam->b[1] = scene == NIGHT ? 1.0f : 0.0f;
+    cam->b[2] = scene == NIGHT ? 0.8f : 0.0f;
 }
 
 static void test_view(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, int scene, const char *dir) {
@@ -341,7 +356,7 @@ static void resolve_buffer(PMDevice *d, uint64_t *seq, const uint16_t *src, uint
 }
 
 static float curve(float x) {
-    const float k = 0.8f;
+    const float k = 0.70f;
     if (x <= k) return x;
     float t = fminf((x - k) / (2.0f * (1.0f - k)), 1.0f);
     return k + (1.0f - k) * (1.0f - (1.0f - t) * (1.0f - t));
@@ -363,7 +378,7 @@ static void test_grading(PMDevice *d, uint64_t *seq) {
         for (int j = 0; j < 3; j++) p[j] = f2h(v * tint[j]);
         p[3] = f2h(1.0f);
     }
-    for (int s = 0; s < 4; s++) {
+    for (int s = 0; s < NSCENES; s++) {
         resolve_buffer(d, seq, src, a, blocks[s].grade, 0.0f, 1);
         for (int y = 0; y < GH; y++) for (int x = 1; x < GW; x++) for (int j = 0; j < 3; j++) {
             CHECK(a[((size_t)y * GW + x) * 4 + j] >= a[((size_t)y * GW + x - 1) * 4 + j], "%s grading not monotonic at %d,%d channel %d", SCENES[s], x, y, j);
@@ -390,7 +405,7 @@ static void test_grading(PMDevice *d, uint64_t *seq) {
         }
     }
     // Banding: a dark gradient (0.02..0.06, 10 LSB over 1024 columns) with neutral grading.
-    const float neutral[8] = { 1, 1, 1, 1, 1, 1, 1, 0 };
+    const float neutral[12] = { 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0 };
     for (int y = 0; y < GH; y++) for (int x = 0; x < GW; x++) {
         float v = 0.02f + 0.04f * x / (GW - 1);
         uint16_t *p = src + ((size_t)y * GW + x) * 4;
@@ -425,6 +440,29 @@ static void test_grading(PMDevice *d, uint64_t *seq) {
     CHECK(pixErr <= 1.5f + 1e-3f, "dither error above its bound: %.3f", pixErr);
     CHECK(colErr[1] < 0.15f, "dithered gradient bands: mean error %.3f", colErr[1]);
     CHECK(colErr[0] > 0.4f, "the banding test cannot fail (undithered mean error %.3f)", colErr[0]);
+    // Night sky banding with the night grading (gain, cool balance): the navy gradient from the zenith to the low sky (0.020 0.032 0.075 -> 0.05 0.075 0.15,
+    // about 19 LSB of blue over 1024 columns) keeps a local mean (64 rows x 8 frames) that steps by at most 0.25 LSB per column in every channel with dither;
+    // without dither the same mean jumps by whole steps (the test can fail).
+    float nightStep[2] = { 0, 0 };
+    for (int y = 0; y < GH; y++) for (int x = 0; x < GW; x++) {
+        float t = (float)x / (GW - 1);
+        uint16_t *p = src + ((size_t)y * GW + x) * 4;
+        p[0] = f2h(0.020f + 0.030f * t); p[1] = f2h(0.032f + 0.043f * t); p[2] = f2h(0.075f + 0.075f * t);
+        p[3] = f2h(1.0f);
+    }
+    static double nmean[GW][3];
+    for (int dith = 0; dith < 2; dith++) {
+        memset(nmean, 0, sizeof(nmean));
+        for (int f = 0; f < 8; f++) {
+            resolve_buffer(d, seq, src, a, blocks[NIGHT].grade, dith ? 1.0f / 255.0f : 0.0f, 300 + f);
+            for (int x = 0; x < GW; x++) for (int y = 0; y < GH; y++) for (int j = 0; j < 3; j++) nmean[x][j] += a[((size_t)y * GW + x) * 4 + j] / (8.0 * GH);
+        }
+        for (int x = 1; x < GW; x++) for (int j = 0; j < 3; j++) nightStep[dith] = fmaxf(nightStep[dith], (float)fabs(nmean[x][j] - nmean[x - 1][j]));
+    }
+    printf("  %s night sky gradient, night grading: max step of the local mean %.3f LSB with dither (%.3f without)\n", d->m4 ? "Metal 4" : "Metal 3",
+           nightStep[1], nightStep[0]);
+    CHECK(nightStep[1] <= 0.25f, "night gradient bands: local mean step %.3f LSB", nightStep[1]);
+    CHECK(nightStep[0] >= 0.99f, "the night banding test cannot fail (%.3f)", nightStep[0]);
     // Grading off is byte identical to the ungraded resolve (same frame, same dither).
     for (int i = 0; i < GW * GH; i++) {
         uint16_t *p = src + (size_t)i * 4;
@@ -433,10 +471,10 @@ static void test_grading(PMDevice *d, uint64_t *seq) {
     resolve_buffer(d, seq, src, a, NULL, 1.0f / 255.0f, 77);
     resolve_buffer(d, seq, src, b, (const float *)1, 1.0f / 255.0f, 77);
     CHECK(memcmp(a, b, (size_t)GW * GH * 4) == 0, "grading off differs from the ungraded resolve");
-    // Grading on changes the image (the test can fail), and the curve maps 1.0 to 0.95.
+    // Grading on changes the image (the test can fail), and the curve maps 1.0 to 0.925.
     resolve_buffer(d, seq, src, b, neutral, 0.0f, 77);
     CHECK(memcmp(a, b, (size_t)GW * GH * 4) != 0, "grading had no effect");
-    CHECK(fabsf(curve(1.0f) - 0.95f) < 1e-6f, "curve(1)");
+    CHECK(fabsf(curve(1.0f) - 0.925f) < 1e-6f, "curve(1)");
     free(src); free(a); free(b);
 }
 
@@ -449,7 +487,7 @@ static void test_hdr_weight(PMDevice *d, uint64_t *seq) {
     void *up = pm_buffer_create(d, HW * HH * 8), *rb = pm_buffer_create(d, HW * HH * 4);
     uint16_t *p = pm_buffer_contents(up);
     for (int i = 0; i < HW * HH; i++) { p[i * 4] = p[i * 4 + 1] = p[i * 4 + 2] = f2h(1.0f); p[i * 4 + 3] = f2h(1.0f); }
-    const float neutral[8] = { 1, 1, 1, 1, 1, 1, 1, 0 };
+    const float neutral[12] = { 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0 };
     float frame[40] = { 0 };
     uint8_t alpha[3];
     for (int path = 0; path < 3; path++) {
@@ -465,7 +503,7 @@ static void test_hdr_weight(PMDevice *d, uint64_t *seq) {
         pm_copy_texture_to_buffer(d, out, 0, 0, 0, 0, HW, HH, rb, 0, HW * 4);
         submit_and_wait(d, seq);
         const uint8_t *o = pm_buffer_contents(rb);
-        CHECK(o[0] == 242, "1.0 graded to %d", o[0]);
+        CHECK(o[0] == 236, "1.0 graded to %d", o[0]);
         alpha[path] = o[3];
     }
     printf("  %s HDR weight of a graded 1.0 (pre-tonemap white): alpha %d folded, %d separate pass, %d from the graded value (ungraded weight)\n",
@@ -575,8 +613,8 @@ int main(void) {
             NSError *err = nil;
             id<MTLLibrary> lib = pm_new_library(d, scene_source(), shaders_safe_options(), &err);
             CHECK(lib, "scene library: %s", err.localizedDescription.UTF8String);
-            for (int s = 0; s < 4; s++) test_panorama(d, &seq, lib, s, m4 ? NULL : dir);
-            for (int s = 0; s < 4; s++) test_view(d, &seq, lib, s, m4 ? NULL : dir);
+            for (int s = 0; s < NSCENES; s++) test_panorama(d, &seq, lib, s, m4 ? NULL : dir);
+            for (int s = 0; s < NSCENES; s++) test_view(d, &seq, lib, s, m4 ? NULL : dir);
             test_grading(d, &seq);
             test_hdr_weight(d, &seq);
             if (!getenv("PM_SKY_BENCH") || strcmp(getenv("PM_SKY_BENCH"), "0") != 0) bench(d, &seq, lib);

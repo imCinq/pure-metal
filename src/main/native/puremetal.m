@@ -468,10 +468,10 @@ typedef struct {
 // Shaders phase 6 sky parameter block (see PM_SKY_FN).
 typedef struct {
     float invViewProj[16];
-    float size[4], sun[4], moon[4], zenith[4], fog[4], glow[4], sunCol[4], moonCol[4], misc[4];
+    float size[4], sun[4], moon[4], zenith[4], fog[4], gold[4], pink[4], belt[4], sunCol[4], moonCol[4], lobes[4], misc[4];
     float lut[128][4];
 } PMSkyParams;
-_Static_assert(sizeof(PMSkyParams) == 64 + 9 * 16 + 128 * 16, "PMSkyParams layout (SkyModel.PARAM_BYTES)");
+_Static_assert(sizeof(PMSkyParams) == 64 + 12 * 16 + 128 * 16, "PMSkyParams layout (SkyModel.PARAM_BYTES)");
 
 typedef struct PMDevice {
     void *device;            // id<MTLDevice>
@@ -547,7 +547,7 @@ typedef struct PMDevice {
     // this frame is taken from the graded image (pm_clear_alpha_graded), so the passes that compute it undo the tone curve first.
     PMSkyParams shSky;
     int shSkyValid, shSkyDrawn;
-    float shGrade[8];
+    float shGrade[12];
     int shGradeOn, hdrGraded;
     void *alphaZeroGradedPipelines[3];
     MTLPixelFormat alphaZeroGradedColorFormats[3];
@@ -5679,9 +5679,9 @@ static NSString *const PRESENT_SHADER =
 // so subsequent HUD alpha blending (dstA = srcA + dstA*(1-srcA)) multiplies w by (1 - hudCoverage) and translucent HUD pixels
 // over non-highlight world pixels can never create false highlights.
 // Shaders phase 6 tone curve (P2b grading), per channel: the identity up to the knee (the toe and the midtones are exactly vanilla's), then a quadratic shoulder
-// that reaches 1 with slope 0 at the white point 2 - knee (1.2): C1, monotonic, 0 stays 0, everything at or above the white point is exactly 1. Its inverse
+// that reaches 1 with slope 0 at the white point 2 - knee (1.3): C1, monotonic, 0 stays 0, everything at or above the white point is exactly 1. Its inverse
 // lets the HDR Highlights weight be taken from the pre-tonemap value in every pass that computes it (pm_hdr_world_weight_graded).
-#define PM_GRADE_KNEE "0.8"
+#define PM_GRADE_KNEE "0.70"
 #define PM_GRADE_CURVE_FN \
     "float3 pm_grade_curve(float3 x) {\n" \
     "  const float k = " PM_GRADE_KNEE ";\n" \
@@ -7003,18 +7003,21 @@ static void dispatch_temporal(id<MTLComputeCommandEncoder> e, id<MTLComputePipel
 // bind_texture (m4_read), and the encoder is the same kind every fullscreen pass uses.
 // Shaders phase 6: the analytic sky. The parameter block (PMSkyParams, filled per frame by visual/SkyModel.java; the byte layout is shared and checked on
 // both sides): the camera relative inverse view-projection of the level draw (camera rule: ShaderPasses.effectiveViewProjection), then vec4 rows
-//   size (render width, height), sun (direction, corona strength), moon (direction, corona strength), zenith (vanilla sky color, horizon band k),
-//   fog (vanilla fog = clear color, sunrise glow alpha), glow (vanilla sunrise color, desaturation), sunCol (corona color, brightness), moonCol, misc (xy: unit sun azimuth),
+//   size (render width, height), sun (direction, corona strength), moon (direction, corona strength), zenith (zenith color: vanilla's sky color times a tint
+//   plus a floor, horizon band k), fog (vanilla fog = clear color, sunset band alpha), gold, pink, belt (the three sunset layers: color, strength),
+//   sunCol (corona color, brightness), moonCol (moon halo color, weather desaturation), lobes (sun corona lobe weights at g 0.90, 0.76, 0.55, horizon cut),
+//   misc (xy: unit sun azimuth),
 // and a 64 bin table over the view elevation (u = 0.5 + 0.5 sign(s) sqrt(|s|), s = sin(elevation)): per bin the sky profile (Rayleigh + Mie single scattering
-// relative to the zenith, gamma 0.5, computed on the CPU from the sun or moon elevation) and the Mie profile (the corona brightness by elevation).
-// pm_sky_color(dir, k) is the reusable sky function (later: water reflections, cloud lighting): vanilla's sky color shaped by the profile, blended to the fog
-// color toward the horizon exactly like vanilla's sky disc fog (band k = 16 / sky fog end), plus the sun and moon corona and the sunrise glow on the sun side,
-// then the weather desaturation. Every term is a smooth function of the direction (no per pixel switch), the horizon is continuous (fog weight 1 at and
+// relative to the zenith, computed on the CPU from the sun or moon elevation) and the Mie profile (the corona brightness by elevation).
+// pm_sky_color(dir, k) is the reusable sky function (later: water reflections, cloud lighting): the zenith color shaped by the profile, blended to the fog
+// color toward the horizon exactly like vanilla's sky disc fog (band k = 16 / sky fog end), plus the sun and moon corona, the sunset band (gold low and near
+// the sun, peach-pink wider, a pink belt opposite the sun), then the weather desaturation toward a cool grey. Every term is a smooth function of the direction (no per pixel switch), the horizon is continuous (fog weight 1 at and
 // below it), and the result is finite for finite parameters.
 // (PMSkyParams is declared next to PMShFrame, before PMDevice.)
 
 #define PM_SKY_FN \
-    "struct PMSky { float4x4 invViewProj; float4 size; float4 sun; float4 moon; float4 zenith; float4 fog; float4 glow; float4 sunCol; float4 moonCol; float4 misc;\n" \
+    "struct PMSky { float4x4 invViewProj; float4 size; float4 sun; float4 moon; float4 zenith; float4 fog; float4 gold; float4 pink; float4 belt; float4 sunCol;\n" \
+    "  float4 moonCol; float4 lobes; float4 misc;\n" \
     "  float4 lut[128]; };\n" \
     "bool pm_sky_finite(float3 v) { return all((as_type<uint3>(v) & 0x7f800000u) != 0x7f800000u); }\n" \
     /* Direction of the pixel's view ray (world axes, camera relative): two points of the ray, z 1 (near, reverse Z) and 0.5. */ \
@@ -7047,23 +7050,39 @@ static void dispatch_temporal(id<MTLComputeCommandEncoder> e, id<MTLComputePipel
     "  float s2 = s * s, k2 = k.zenith.w * k.zenith.w;\n" \
     "  float fogW = s > 0.0 ? min(k.zenith.w * rsqrt(sqrt(s2 * s2 + k2 * k2)), 1.0) : 1.0;\n" \
     "  float3 c = mix(k.zenith.rgb * prof, k.fog.rgb, fogW);\n" \
-    "  float above = pm_sky_ramp(s, -0.10, 1.0 / 0.12);\n" \
+    /* The corona, the moon halo and the gold layer start at the horizon (0 just below it): there the sky is exactly the fog color, like the fogged far */ \
+    /* terrain it meets (no seam); they rise over about 6 degrees, like a glow set behind the horizon. */ \
+    "  float above = pm_sky_ramp(s, -0.005, 1.0 / 0.11);\n" \
     /* The terms below are skipped as a whole when their strength is 0 this frame (uniform branches, no divergence). */ \
     "  if (k.sun.w > 0.0) {\n" \
     "    float cs = dot(dir, k.sun.xyz);\n" \
-    "    c += k.sunCol.rgb * mie * ((0.55 * pm_sky_lobe(cs, 0.82) + 0.30 * pm_sky_lobe(cs, 0.45)) * k.sun.w * above * (1.0 - 0.6 * fogW));\n" \
+    "    float lob = k.lobes.x * pm_sky_lobe(cs, 0.90) + k.lobes.y * pm_sky_lobe(cs, 0.76) + k.lobes.z * pm_sky_lobe(cs, 0.55);\n" \
+    "    c += k.sunCol.rgb * mie * (lob * k.sun.w * above * (1.0 - k.lobes.w * fogW));\n" \
     "  }\n" \
-    "  if (k.moon.w > 0.0) c += k.moonCol.rgb * (pm_sky_lobe(dot(dir, k.moon.xyz), 0.86) * k.moon.w * above);\n" \
-    /* Sunrise and sunset glow (vanilla's sunrise color and alpha): around the sun's azimuth (misc.xy, unit), hugging the horizon. exp(3 (a - 1)) and */ \
-    /* exp(-6 s) as exp2. */ \
+    "  if (k.moon.w > 0.0) {\n" \
+    "    float cm = dot(dir, k.moon.xyz);\n" \
+    "    c += k.moonCol.rgb * ((0.6 * pm_sky_lobe(cm, 0.92) + 0.4 * pm_sky_lobe(cm, 0.70)) * k.moon.w * above);\n" \
+    "  }\n" \
+    /* The sunset band (fog.w: its alpha this frame), smooth in elevation: gold exp2(-15 s) close to the sun's azimuth (exp(2.6 (a - 1))), peach-pink */ \
+    /* (exp2(-10 s) - exp2(-25 s), normalized to 1 at its peak, s 0.09; 0.2 at s 0.4, so the upper sky stays the mauve-blue zenith) wide in azimuth */ \
+    /* (exp(1.3 (a - 1))), and the pink belt opposite the sun at the */ \
+    /* same height. All three are 0 at the horizon. Exponentials as exp2. */ \
     "  if (k.fog.w > 0.0) {\n" \
     "    float2 hz = dir.xz * rsqrt(max(dot(dir.xz, dir.xz), 1e-12));\n" \
-    "    float wAz = exp2(4.3280851 * (dot(hz, k.misc.xy) - 1.0));\n" \
-    "    float wEl = exp2(-8.6561702 * max(s, 0.0)) * pm_sky_ramp(s, -0.06, 1.0 / 0.08);\n" \
-    "    c = mix(c, k.glow.rgb, clamp(k.fog.w * wAz * wEl, 0.0, 1.0));\n" \
+    "    float ca = dot(hz, k.misc.xy) - 1.0;\n" \
+    "    float sp = max(s, 0.0);\n" \
+    /* One exp2 per term: e5 = 2^(-5 s), and its powers 10, 15, 25. */ \
+    "    float e5 = exp2(-5.0 * sp), e10 = e5 * e5, e15 = e10 * e5;\n" \
+    "    float band = (e10 - e15 * e10) * 3.07;\n" \
+    "    float azP = exp2(1.8755203 * ca);\n" \
+    "    c = mix(c, k.pink.rgb, clamp(k.fog.w * k.pink.w * band * azP, 0.0, 1.0));\n" \
+    "    c = mix(c, k.belt.rgb, clamp(k.fog.w * k.belt.w * band * (1.0 - azP), 0.0, 1.0));\n" \
+    "    c = mix(c, k.gold.rgb, clamp(k.fog.w * k.gold.w * e15 * above * (azP * azP), 0.0, 1.0));\n" \
     "  }\n" \
-    "  if (k.glow.w > 0.0) c = mix(c, float3(dot(c, float3(0.2126, 0.7152, 0.0722))), k.glow.w);\n" \
-    "  return max(c * k.sunCol.w, 0.0);\n" \
+    /* Weather desaturation (toward a cool grey) and thunder darkening fade out with the fog weight: the horizon stays the fog color. */ \
+    "  float sw = 1.0 - fogW;\n" \
+    "  if (k.moonCol.w > 0.0) c = mix(c, dot(c, float3(0.2126, 0.7152, 0.0722)) * float3(0.93, 0.98, 1.08), k.moonCol.w * sw);\n" \
+    "  return max(c * (1.0 + (k.sunCol.w - 1.0) * sw), 0.0);\n" \
     "}\n"
 
 static NSString *const SHADERS_LIGHT_SHADER =
@@ -9347,19 +9366,30 @@ static NSString *const SHADERS_RESOLVE_SHADER =
      "struct V { float4 pos [[position]]; };\n"
      // zeroAlpha: HDR Highlights asked for its weight in alpha (the same replacement the folded upscale draw makes).
      "struct R { float amp; uint frame; uint zeroAlpha; uint grade; };\n"
-     // Phase 6 grading (grade != 0): white balance (luma normalized gains) and saturation, the cool tint of the shade, then the tone curve.
-     "struct G { float4 wb; float4 cool; };\n"
+     // Phase 6 grading (grade != 0; 12 floats: wb gains rgb and vibrance, shade tint rgb and strength, contrast and 3 unused): white balance, contrast on the
+     // luminance (the toe), vibrance, the cool tint of the shade, then the tone curve (knee PM_GRADE_KNEE, white point 2 - knee).
+     "struct G { float4 wb; float4 cool; float4 tone; };\n"
      "float pm_ramp(float x, float e0, float inv) { float t = clamp((x - e0) * inv, 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }\n"
      "float3 pm_grade(float3 x, constant G &g) {\n"
      "  const float3 lw = float3(0.2126, 0.7152, 0.0722);\n"
-     "  x = max(x, 0.0) * g.wb.rgb;\n"
+     "  x = max(x, 0.0);\n"
+     // Chroma of the input: vibrance spares colors that are already strong, and the warm white balance caps its red gain at 1.12 on them (badlands, desert).
+     "  float mx = max(x.r, max(x.g, x.b)), ir = rsqrt(max(mx, 1e-4));\n"
+     "  float chroma = (mx - min(x.r, min(x.g, x.b))) * (ir * ir);\n"
+     "  float3 wb = g.wb.rgb;\n"
+     "  wb.r -= max(wb.r - 1.12, 0.0) * pm_ramp(chroma, 0.5, 1.0 / 0.2);\n"
+     "  x *= wb;\n"
      "  float l = dot(x, lw);\n"
-     "  x = max(l + (x - l) * g.wb.w, 0.0);\n"
-     // The shade: darker than mid grey, not black, and not warm (torch light keeps its amber); smooth weights only, no per pixel switch.
+     // Contrast on the luminance around 0.40: l' = 0.40 (l / 0.40)^c, the color scaled by l' / l (powr of a positive base; 1 when c is 1).
+     "  float lc = max(l, 1e-6);\n"
+     "  float f = powr(lc * 2.5, g.tone.x - 1.0);\n"
+     "  x *= f; l *= f;\n"
+     "  x = max(l + (x - l) * (1.0 + (g.wb.w - 1.0) * (1.0 - chroma)), 0.0);\n"
+     // The shade: darker than about 0.6, not black, and not warm (torch light keeps its amber); smooth weights only, no per pixel switch.
      // Safe math keeps every divide (smoothstep's too): constant reciprocals and one rsqrt instead.
      "  float il = rsqrt(max(l, 1e-3));\n"
      "  float warm = (x.r - x.b) * (il * il);\n"
-     "  float shade = (1.0 - pm_ramp(l, 0.10, 1.0 / 0.40)) * pm_ramp(l, 0.005, 1.0 / 0.035) * (1.0 - pm_ramp(warm, 0.05, 1.0 / 0.30));\n"
+     "  float shade = (1.0 - pm_ramp(l, 0.10, 1.0 / 0.50)) * pm_ramp(l, 0.005, 1.0 / 0.035) * (1.0 - pm_ramp(warm, 0.05, 1.0 / 0.30));\n"
      "  x *= 1.0 + (g.cool.w * shade) * (g.cool.rgb - 1.0);\n"
      "  return pm_grade_curve(x);\n"
      "}\n"
@@ -9503,7 +9533,7 @@ PM_EXPORT int pm_shaders_resolve(PMDevice *d, void *srcView, void *dstView, cons
     return pm_shaders_resolve_graded(d, srcView, dstView, frame, frameIndex, ditherAmp, keepDepth, NULL);
 }
 
-// As pm_shaders_resolve, with the phase 6 grading when `grade` is not NULL: 8 floats, white balance gains rgb + saturation, cool shade tint rgb + strength
+// As pm_shaders_resolve, with the phase 6 grading when `grade` is not NULL: 12 floats, white balance gains rgb + vibrance, cool shade tint rgb + strength, contrast + 3 unused
 // (see pm_grade). Non-finite or absurd values turn the grading off for this resolve. Graded own passes are named "Pure Metal grading" (PASS-TIMING), and with
 // pass timing on the graded resolve is not folded, so its GPU time is measured on its own (timing runs only).
 PM_EXPORT int pm_shaders_resolve_graded(PMDevice *d, void *srcView, void *dstView, const float *frame, uint32_t frameIndex, float ditherAmp, int keepDepth,
@@ -9514,7 +9544,7 @@ PM_EXPORT int pm_shaders_resolve_graded(PMDevice *d, void *srcView, void *dstVie
         d->shGradeOn = 0;
         if (grade) {
             bool ok = true;
-            for (int i = 0; i < 8; i++) ok = ok && isfinite(grade[i]) && grade[i] >= 0.0f && grade[i] <= 4.0f;
+            for (int i = 0; i < 12; i++) ok = ok && isfinite(grade[i]) && grade[i] >= 0.0f && grade[i] <= 4.0f;
             if (ok) {
                 memcpy(d->shGrade, grade, sizeof(d->shGrade));
                 d->shGradeOn = 1;

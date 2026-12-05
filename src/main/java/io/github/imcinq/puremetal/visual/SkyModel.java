@@ -7,16 +7,15 @@ import java.nio.ByteBuffer;
  * ({@link ShaderPasses}) sets the inputs from the frame (vanilla's sky color, fog color, sunrise color, the sun and moon directions the sky sprites are drawn
  * at, weather) and calls {@link #compute}; {@link #fill} writes the native parameter block (PMSkyParams in puremetal.m, {@link #PARAM_BYTES}).
  *
- * <p>The sky is vanilla's sky, shaped by physics: vanilla's sky color (biome tint, time of day, rain, thunder) times a profile over the view elevation from a
- * Rayleigh and Mie single scattering integral (Earth atmosphere, ozone, planet shadow; the table is computed here once per frame, 64 bins), blended to vanilla's
- * fog color toward the horizon the way vanilla's sky disc fog does (so the far terrain, fogged to the same color, meets the sky without a seam), plus a sun and
- * moon corona and vanilla's sunrise color as a glow on the sun side. Only the shape comes from the physics (the profile is normalized at the zenith and
- * softened by a square root); the colors stay Minecraft's.
+ * <p>The sky is vanilla's sky, reshaped: a zenith color from vanilla's sky color (biome tint, time of day, weather) times a tint plus a floor by the sun's
+ * elevation, times a profile over the view elevation from a Rayleigh and Mie single scattering integral (Earth atmosphere, ozone, planet shadow; 64 bins),
+ * blended to vanilla's fog color toward the horizon (exactly the fog color at and below it, so the fogged far terrain meets the sky without a seam), plus a sun
+ * and moon corona and a three layer sunset band (gold, peach-pink, the belt opposite the sun) driven by vanilla's sunrise alpha.
  */
 public final class SkyModel {
-    /** Bytes of PMSkyParams: the inverse view-projection, nine vec4 and the table (64 bins, two vec4 each). */
+    /** Bytes of PMSkyParams: the inverse view-projection, twelve vec4 and the table (64 bins, two vec4 each). */
     public static final int LUT_BINS = 64;
-    public static final int PARAM_BYTES = 64 + 9 * 16 + LUT_BINS * 2 * 16;
+    public static final int PARAM_BYTES = 64 + 12 * 16 + LUT_BINS * 2 * 16;
 
     // Atmosphere (meters, per meter): Earth radius and top, Rayleigh and Mie scattering, Mie extinction, scale heights, ozone absorption (tent at 25 km).
     private static final double R_GROUND = 6360e3;
@@ -35,15 +34,39 @@ public final class SkyModel {
      * Profile softening: with r = radiance / zenith radiance per channel and L its luminance ratio, the profile is (r / L)^HUE_GAMMA x L^LUMA_GAMMA, clamped to
      * [PROFILE_MIN, PROFILE_MAX] (the corona profile likewise with MIE_LUMA_GAMMA).
      */
-    private static final double HUE_GAMMA = 0.3;
-    private static final double LUMA_GAMMA = 0.06;
+    private static final double HUE_GAMMA = 0.65;
+    private static final double LUMA_GAMMA = 0.30;
     private static final double MIE_LUMA_GAMMA = 0.3;
     private static final double PROFILE_MIN = 0.3;
-    private static final double PROFILE_MAX = 3.0;
-    /** Corona strength at a high sun and of the moon (times the phase brightness). */
-    public static final double SUN_CORONA = 0.35;
-    public static final double MOON_CORONA = 0.10;
-    private static final double[] MOON_CORONA_COLOR = {0.72, 0.82, 1.00};
+    private static final double PROFILE_MAX = 2.2;
+    /**
+     * Sun corona strength at a high sun (30 degrees and up) and a low one (0 to 10 degrees), for the lobes 0.50 HG(0.90) + 0.45 HG(0.76) + 0.20 HG(0.55)
+     * (half widths about 5, 12 and 25 degrees): 6 degrees from the sun the halo adds about 0.35 at noon, and the center goes above 1 so the shoulder rounds
+     * the square sprite into a white core. (A wide lobe at g 0.40, weight 0.30, washed the whole noon sky: +0.08 at 40 degrees from the sun.) Moon: 0.6 HG(0.92) + 0.4 HG(0.70), times the phase brightness with a floor (a new moon keeps a faint halo).
+     */
+    public static final double SUN_CORONA = 0.45;
+    public static final double SUN_CORONA_LOW = 0.68;
+    private static final double[] SUN_LOBES = {0.50, 0.45, 0.20};
+    public static final double MOON_CORONA = 0.20;
+    private static final double MOON_PHASE_FLOOR = 0.35;
+    private static final double[] MOON_CORONA_COLOR = {0.62, 0.76, 1.00};
+    /** Corona color at a sun elevation of 0, 10 and 30 degrees and up. */
+    private static final double[][] CORONA_COLOR = {{1.00, 0.66, 0.34}, {1.00, 0.85, 0.60}, {1.00, 0.97, 0.90}};
+    /**
+     * The zenith is vanilla's sky color times a tint plus a floor (T, F), by sun elevation at the anchors below: night, blue hour, sunset, golden hour, noon.
+     * The floor gives the night a navy sky (vanilla's night sky color is 0, a tint alone cannot lift it) and keeps the sunset zenith blue-violet, never grey.
+     */
+    private static final double[] ANCHORS = {-14.0, -7.0, 1.0, 12.0, 30.0};
+    private static final double[][] ZENITH_TINT = {{1.0, 1.0, 1.0}, {0.60, 0.80, 1.30}, {0.75, 0.80, 1.15}, {0.55, 0.72, 0.92}, {0.50, 0.76, 0.96}};
+    private static final double[] RAIN_TINT = {0.70, 0.72, 0.75};
+    private static final double[][] ZENITH_FLOOR = {{0.020, 0.032, 0.075}, {0.03, 0.05, 0.14}, {0.02, 0.02, 0.05}, {0, 0, 0}, {0, 0, 0}};
+    /** Sunset band layers: gold near the horizon and the sun (sunset and sunrise), peach-pink wider, dusty rose in rain, the pink belt opposite the sun. */
+    private static final double[] GOLD_SUNSET = {1.00, 0.66, 0.28};
+    private static final double[] GOLD_SUNRISE = {1.00, 0.74, 0.40};
+    private static final double[] PINK = {0.96, 0.52, 0.42};
+    private static final double[] PINK_RAIN = {0.55, 0.38, 0.36};
+    private static final double[] BELT = {0.62, 0.48, 0.60};
+    private static final double BELT_STRENGTH = 0.35;
 
     // ---- inputs ----
     /** Unit directions to the sun and the moon (world axes, as the sky renderer draws the sprites: tilted on Medium and High, see SunModel.direction). */
@@ -65,6 +88,12 @@ public final class SkyModel {
     /** Per bin: the sky profile rgb and the Mie (corona) profile rgb. */
     public final float[] lut = new float[LUT_BINS * 8];
     public final double[] sunCoronaColor = new double[3];
+    /** Zenith color (vanilla's sky color times the tint plus the floor), the sun lobe weights and the horizon cut, and the sunset layers (rgb, strength). */
+    public final double[] zenith = new double[3];
+    public final double[] sunLobes = new double[4];
+    public final double[] gold = new double[4];
+    public final double[] pink = new double[4];
+    public final double[] belt = new double[4];
     public double sunCorona;
     public double moonCorona;
     public double horizonBand;
@@ -195,8 +224,7 @@ public final class SkyModel {
         for (int i = 0; i < LUT_BINS; i++) {
             double s = binSine(i);
             inscatter(s, cosSun, this.scratchR, this.scratchM);
-            // Separate brightness and hue: the hue of the scattering follows with a square root, the brightness only gently (vanilla's own gradient, through
-            // its fog color, already brightens toward the horizon).
+            // Separate brightness and hue: the hue of the scattering follows with HUE_GAMMA, the brightness with LUMA_GAMMA.
             double[] all = this.view;
             double[] zen = this.sunOd;
             for (int c = 0; c < 3; c++) {
@@ -214,6 +242,11 @@ public final class SkyModel {
             out[i * 8 + 3] = 0.0F;
             out[i * 8 + 7] = 0.0F;
         }
+        // Below the horizon the view rays hit the ground and the integral changes abruptly; the sky there is the fog color anyway, but the corona still uses
+        // the Mie profile a little below the horizon, so the bins below it repeat the first bin above it (no jump across the horizon).
+        for (int i = 0; i < LUT_BINS / 2; i++) {
+            System.arraycopy(out, (LUT_BINS / 2) * 8, out, i * 8, 8);
+        }
     }
 
     private static double ratio(final double a, final double b) {
@@ -224,19 +257,25 @@ public final class SkyModel {
         return Math.max(lo, Math.min(hi, v));
     }
 
-    /** Transmittance of sunlight to the observer for a body at {@code elevationDegrees} (below the horizon: the horizon's), normalized to a maximum of 1. */
-    static void sunColor(final double elevationDegrees, final double[] out) {
-        double e = Math.max(elevationDegrees, 0.5);
-        double[] od = new double[3];
-        sunDepth(OBSERVER, Math.sin(Math.toRadians(e)), od);
-        double m = 0.0;
-        for (int i = 0; i < 3; i++) {
-            out[i] = Math.exp(-od[i]);
-            m = Math.max(m, out[i]);
+    /** Interpolates rows given at {@link #ANCHORS} (smoothly between neighbours, held beyond the ends) at sun elevation {@code e}. */
+    static void anchored(final double e, final double[][] rows, final double[] out) {
+        int n = ANCHORS.length;
+        if (e <= ANCHORS[0] || e >= ANCHORS[n - 1]) {
+            System.arraycopy(rows[e <= ANCHORS[0] ? 0 : n - 1], 0, out, 0, out.length);
+            return;
         }
-        for (int i = 0; i < 3; i++) {
-            out[i] = m > 1e-12 ? out[i] / m : 1.0;
+        int i = 0;
+        while (e > ANCHORS[i + 1]) {
+            i++;
         }
+        double t = SunModel.smoothstep(ANCHORS[i], ANCHORS[i + 1], e);
+        for (int c = 0; c < out.length; c++) {
+            out[c] = rows[i][c] + (rows[i + 1][c] - rows[i][c]) * t;
+        }
+    }
+
+    private static double lerp(final double a, final double b, final double t) {
+        return a + (b - a) * t;
     }
 
     /** Computes the outputs from the inputs. */
@@ -260,16 +299,58 @@ public final class SkyModel {
             float b = day < 1.0 ? this.nightLut[i] : 0.0F;
             this.lut[i] = (float)(b + (a - b) * day);
         }
-        double weather = (1.0 - 0.85 * rainL) * (1.0 - 0.5 * thunderL);
-        sunColor(sunEl, this.sunCoronaColor);
-        this.sunCorona = SUN_CORONA * SunModel.smoothstep(-6.0, 4.0, sunEl) * weather;
+        double phase = SunModel.moonPhaseBrightness(this.moonPhase);
+        // Zenith: vanilla's sky color times the tint plus the floor (the night floor follows the moon phase and halves in rain).
+        double[] t = new double[3];
+        double[] f = new double[3];
+        anchored(sunEl, ZENITH_TINT, t);
+        // Rain: vanilla already greys its sky color, so the clear sky tint (deep blue) gives way to a cool grey one (rain zenith about 0.30 0.34 0.40).
+        for (int c = 0; c < 3; c++) {
+            t[c] = lerp(t[c], RAIN_TINT[c], rainL);
+        }
+        anchored(sunEl, ZENITH_FLOOR, f);
+        double nightW = 1.0 - SunModel.smoothstep(ANCHORS[0], ANCHORS[1], sunEl);
+        double floorScale = lerp(1.0, (0.6 + 0.4 * phase) * (1.0 - 0.5 * rainL), nightW);
+        for (int c = 0; c < 3; c++) {
+            this.zenith[c] = this.skyColor[c] * t[c] + f[c] * floorScale;
+        }
+        // Sun corona: stronger at a low sun; below -2 degrees only the wide lobe stays (afterglow); rain leaves a soft white patch (the wide lobe, 0.15).
+        double fade = SunModel.smoothstep(-6.0, 4.0, sunEl);
+        double strength = lerp(SUN_CORONA_LOW, SUN_CORONA, SunModel.smoothstep(10.0, 30.0, sunEl));
+        double after = 1.0 - SunModel.smoothstep(-4.0, -1.0, sunEl);
+        for (int i = 0; i < 3; i++) {
+            double w = SUN_LOBES[i] * (i == 2 ? 1.0 - 0.6 * after : 1.0 - after);
+            this.sunLobes[i] = lerp(w, i == 2 ? 1.0 : 0.0, rainL);
+        }
+        // The horizon cut keeps the low sun's glow (0.2 below 10 degrees, 0.6 at noon).
+        this.sunLobes[3] = 0.2 + 0.4 * SunModel.smoothstep(10.0, 30.0, sunEl);
+        this.sunCorona = lerp(strength, 0.15, rainL) * fade * (1.0 - 0.5 * thunderL);
+        double ce = clamp(sunEl, 0.0, 30.0);
+        double[] lo = ce <= 10.0 ? CORONA_COLOR[0] : CORONA_COLOR[1];
+        double[] hi = ce <= 10.0 ? CORONA_COLOR[1] : CORONA_COLOR[2];
+        double ct = ce <= 10.0 ? ce / 10.0 : (ce - 10.0) / 20.0;
+        for (int c = 0; c < 3; c++) {
+            this.sunCoronaColor[c] = lerp(lerp(lo[c], hi[c], ct), 1.0, rainL);
+        }
         double night = 1.0 - SunModel.smoothstep(-8.0, 0.0, sunEl);
-        this.moonCorona = MOON_CORONA * SunModel.moonPhaseBrightness(this.moonPhase) * SunModel.smoothstep(-4.0, 6.0, moonEl) * night * weather;
+        this.moonCorona = MOON_CORONA * Math.max(phase, MOON_PHASE_FLOOR) * SunModel.smoothstep(-4.0, 6.0, moonEl) * night * (1.0 - 0.8 * rainL);
         double end = this.skyEnd > 1.0 ? this.skyEnd : 192.0;
-        this.horizonBand = clamp(16.0 / end, 0.015, 0.15);
-        this.glowAlpha = clamp(this.sunriseColor[3], 0.0, 1.0) * (1.0 - 0.7 * rainL);
-        this.desaturation = clamp(0.35 * rainL + 0.2 * thunderL, 0.0, 0.6);
-        this.brightness = 1.0 - 0.15 * thunderL;
+        // The fog band above the horizon, narrower than vanilla's sky disc (16 / end) so the gradient above it reads; at and below the horizon the fog weight
+        // is 1 for any band, so the sky still meets the fogged terrain without a seam.
+        this.horizonBand = clamp(10.0 / end, 0.012, 0.07);
+        // Sunset band: vanilla's sunrise alpha drives it (remapped to alpha^0.6), gone by -9 degrees; rain keeps a quarter of it, dusty rose, without gold.
+        this.glowAlpha = Math.pow(clamp(this.sunriseColor[3], 0.0, 1.0), 0.6) * SunModel.smoothstep(-9.0, -1.0, sunEl) * (1.0 - 0.75 * rainL);
+        double rise = SunModel.smoothstep(-0.3, 0.3, this.sunDir[0]);
+        for (int c = 0; c < 3; c++) {
+            this.gold[c] = lerp(GOLD_SUNSET[c], GOLD_SUNRISE[c], rise);
+            this.pink[c] = lerp(PINK[c], PINK_RAIN[c], rainL);
+            this.belt[c] = BELT[c];
+        }
+        this.gold[3] = 1.0 - rainL;
+        this.pink[3] = 1.0 - 0.2 * rise;
+        this.belt[3] = BELT_STRENGTH;
+        this.desaturation = clamp(0.55 * rainL + 0.15 * thunderL, 0.0, 0.7);
+        this.brightness = 1.0 - 0.35 * thunderL;
     }
 
     /** Writes PMSkyParams. False (nothing usable written) when a value is not finite. */
@@ -282,11 +363,14 @@ public final class SkyModel {
         o = vec4(out, o, width, height, 0.0, 0.0);
         o = vec4(out, o, this.sunDir[0], this.sunDir[1], this.sunDir[2], this.sunCorona);
         o = vec4(out, o, this.moonDir[0], this.moonDir[1], this.moonDir[2], this.moonCorona);
-        o = vec4(out, o, this.skyColor[0], this.skyColor[1], this.skyColor[2], this.horizonBand);
+        o = vec4(out, o, this.zenith[0], this.zenith[1], this.zenith[2], this.horizonBand);
         o = vec4(out, o, this.fogColor[0], this.fogColor[1], this.fogColor[2], this.glowAlpha);
-        o = vec4(out, o, this.sunriseColor[0], this.sunriseColor[1], this.sunriseColor[2], this.desaturation);
+        o = vec4(out, o, this.gold[0], this.gold[1], this.gold[2], this.gold[3]);
+        o = vec4(out, o, this.pink[0], this.pink[1], this.pink[2], this.pink[3]);
+        o = vec4(out, o, this.belt[0], this.belt[1], this.belt[2], this.belt[3]);
         o = vec4(out, o, this.sunCoronaColor[0], this.sunCoronaColor[1], this.sunCoronaColor[2], this.brightness);
-        o = vec4(out, o, MOON_CORONA_COLOR[0], MOON_CORONA_COLOR[1], MOON_CORONA_COLOR[2], 0.0);
+        o = vec4(out, o, MOON_CORONA_COLOR[0], MOON_CORONA_COLOR[1], MOON_CORONA_COLOR[2], this.desaturation);
+        o = vec4(out, o, this.sunLobes[0], this.sunLobes[1], this.sunLobes[2], this.sunLobes[3]);
         // misc.xy: the sun's azimuth as a unit vector (x, z) for the sunrise glow, once per frame instead of per pixel; 0 with the sun at the zenith.
         double az = Math.hypot(this.sunDir[0], this.sunDir[2]);
         o = vec4(out, o, az > 1e-6 ? this.sunDir[0] / az : 0.0, az > 1e-6 ? this.sunDir[2] / az : 0.0, 0.0, 0.0);
@@ -299,7 +383,8 @@ public final class SkyModel {
             ok &= Float.isFinite(inverseViewProjection[i]);
         }
         return ok && finite(this.sunDir) && finite(this.moonDir) && finite(this.skyColor) && finite(this.fogColor) && finite(this.sunriseColor)
-            && finite(this.sunCoronaColor) && Double.isFinite(this.sunCorona + this.moonCorona + this.glowAlpha + this.desaturation + this.horizonBand);
+            && finite(this.sunCoronaColor) && finite(this.zenith) && finite(this.sunLobes) && finite(this.gold) && finite(this.pink) && finite(this.belt)
+            && Double.isFinite(this.sunCorona + this.moonCorona + this.glowAlpha + this.desaturation + this.horizonBand);
     }
 
     private static boolean finite(final double[] v) {
@@ -321,46 +406,61 @@ public final class SkyModel {
 
     // ---- P2b grading --------------------------------------------------------------------------------------------------------------------------------
 
-    private static final double[] WB_WARM = {1.07, 1.00, 0.88};
-    private static final double[] WB_COOL = {0.90, 0.97, 1.12};
-    private static final double[] SHADE_TINT = {0.86, 0.97, 1.22};
-    public static final double SAT_DAY = 1.08;
-    public static final double SAT_NIGHT = 0.88;
-    public static final double SAT_RAIN = 0.92;
-    public static final double SHADE_STRENGTH = 0.55;
+    // Rows at ANCHORS (night, blue hour, sunset, golden hour, noon): white balance, vibrance, contrast, shade tint and strength, overall gain.
+    private static final double[][] WB = {{0.80, 0.93, 1.22}, {0.86, 0.95, 1.18}, {1.16, 0.98, 0.76}, {1.12, 1.00, 0.80}, {1.03, 1.00, 0.96}};
+    private static final double[][] VIBRANCE = {{0.80}, {1.00}, {1.15}, {1.20}, {1.25}};
+    private static final double[][] CONTRAST = {{1.00}, {1.05}, {1.08}, {1.10}, {1.12}};
+    private static final double[][] SHADE_TINT = {{0.86, 0.95, 1.20}, {0.86, 0.95, 1.20}, {0.88, 0.86, 1.30}, {0.78, 0.90, 1.32}, {0.80, 0.94, 1.28}};
+    private static final double[][] SHADE_STRENGTH = {{0.20}, {0.40}, {0.75}, {0.80}, {0.70}};
+    private static final double[][] GAIN = {{1.12}, {1.0}, {1.0}, {1.0}, {1.0}};
+    private static final double[] WB_RAIN = {0.96, 1.00, 1.05};
+    public static final double VIBRANCE_MAX = 1.25;
+    public static final int GRADE_FLOATS = 12;
 
     /**
-     * The grading block of the P2b resolve (8 floats: white balance gains rgb, saturation, shade tint rgb, shade strength): white balance by the time of day
-     * (warm at sunrise and sunset, neutral at noon, cool at night; the gains keep the luminance), gentle saturation, and the cool blue of the shade by day. Rain
-     * pulls everything toward neutral. Outside the overworld sky only the saturation stays (dimension looks come later).
+     * The grading block of the P2b resolve ({@link #GRADE_FLOATS} floats: white balance gains rgb (luminance normalized, times the night gain), vibrance, shade
+     * tint rgb (luminance normalized), shade strength, contrast, 3 unused), by the time of day from the rows above. Rain pulls the white balance 70 % toward a
+     * cool neutral, the vibrance to 0.85 (thunder 0.75), the contrast to 0.95 and halves the shade tint. Outside the overworld sky: neutral, vibrance 1.04.
      */
-    public static void grading(final double sunElevationDegrees, final double rain, final boolean overworld, final float[] out) {
+    public static void grading(final double sunElevationDegrees, final double rain, final double thunder, final boolean overworld, final float[] out) {
         double r = clamp(rain, 0.0, 1.0);
+        double th = clamp(thunder, 0.0, 1.0);
         double[] g = {1.0, 1.0, 1.0};
+        double[] tint = {1.0, 1.0, 1.0};
+        double[] one = new double[1];
         double sat = 1.04;
+        double contrast = 1.0;
         double shade = 0.0;
+        double gain = 1.0;
         if (overworld) {
             double e = sunElevationDegrees;
-            double warm = SunModel.smoothstep(-6.0, 2.0, e) * (1.0 - SunModel.smoothstep(6.0, 30.0, e));
-            double night = 1.0 - SunModel.smoothstep(-12.0, -3.0, e);
+            anchored(e, WB, g);
+            anchored(e, SHADE_TINT, tint);
+            anchored(e, VIBRANCE, one);
+            sat = one[0];
+            anchored(e, CONTRAST, one);
+            contrast = one[0];
+            anchored(e, SHADE_STRENGTH, one);
+            shade = one[0];
+            anchored(e, GAIN, one);
+            gain = one[0];
             for (int i = 0; i < 3; i++) {
-                double v = 1.0 + (WB_WARM[i] - 1.0) * warm;
-                v += (WB_COOL[i] - v) * night;
-                g[i] = v + (1.0 - v) * 0.6 * r;
+                g[i] = lerp(g[i], WB_RAIN[i], 0.7 * r);
             }
-            sat = SAT_DAY + (SAT_NIGHT - SAT_DAY) * night;
-            sat += (SAT_RAIN - sat) * r;
-            shade = SHADE_STRENGTH * SunModel.smoothstep(-2.0, 10.0, e) * (1.0 - 0.6 * r);
+            sat = lerp(sat, 0.85 - 0.10 * th, r);
+            contrast = lerp(contrast, 0.95, r);
+            shade *= 1.0 - 0.5 * r;
         }
         double l = lumaOf(g);
-        double[] tint = SHADE_TINT.clone();
         double lt = lumaOf(tint);
         for (int i = 0; i < 3; i++) {
-            out[i] = (float)(g[i] / l);
+            out[i] = (float)(g[i] / l * gain);
             out[4 + i] = (float)(tint[i] / lt);
         }
-        out[3] = (float)sat;
+        out[3] = (float)Math.min(sat, VIBRANCE_MAX);
         out[7] = (float)shade;
+        out[8] = (float)contrast;
+        out[9] = out[10] = out[11] = 0.0F;
     }
 
     static double lumaOf(final double[] c) {

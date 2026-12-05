@@ -32,7 +32,7 @@ public final class SunModel {
     /** Sun color, sky ambient color and level facing up, at the golden hour (low) and at noon (high); ambient is blue and scaled by the level. */
     private static final double[] SUN_LOW = {1.00, 0.55, 0.25};
     private static final double[] SUN_HIGH = {1.00, 0.86, 0.62};
-    private static final double[] AMB_LOW = {0.86, 0.92, 1.25};
+    private static final double[] AMB_LOW = {0.80, 0.84, 1.30};
     private static final double[] AMB_HIGH = {0.80, 0.96, 1.22};
     private static final double AMB_LEVEL_LOW = 0.28;
     private static final double AMB_LEVEL_HIGH = 0.42;

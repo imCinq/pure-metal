@@ -516,6 +516,53 @@ Needs the game:
 - The pop when blindness or darkness switches to the vanilla sky.
 - OIT path, MetalFX, HDR Highlights on an HDR screen, and in-game cost.
 
+### Phase 6 bolder look (art direction, 2026-12-05)
+
+The first look was too close to vanilla to see in game. The art direction (zenith tint and floor, a strong halo, a layered sunset band, rain gradient,
+per-time grading) was applied with these changes from its starting numbers, each checked in the offline tests and images:
+- Zenith = vanilla sky x T + F by sun elevation (anchors -14, -7, 1, 12, 30 degrees: night, blue hour, sunset, golden hour, noon). Noon zenith (0.235,
+  0.498, 0.960) for plains; night floor (0.020, 0.032, 0.075) x (0.6 + 0.4 moon phase), halved in rain. Rain blends T to a grey {0.70, 0.72, 0.75}
+  (vanilla already greys its rain sky; the clear-sky blue tint made rain too blue).
+- Profile: HUE_GAMMA 0.65, LUMA_GAMMA 0.30, PROFILE_MAX 2.2. Table bins below the horizon repeat the first bin above it: the ground-hit integral jumped
+  there, which the stronger corona made visible (a step at the horizon).
+- Horizon band k = 10 / sky fog end clamped to 0.012..0.07 (was 16 / end, 0.015..0.15), so the gradient above it reads. The seam rule is now exact:
+  at and below the horizon the sky is the fog color. The corona, moon halo and gold layer rise from 0 at the horizon over about 6 degrees, and
+  the weather desaturation and thunder darkening fade with the fog weight (test: rows below -0.375 degrees equal the fog color within 0.002).
+- Sun corona: 0.50 HG(0.90) + 0.45 HG(0.76) + 0.20 HG(0.55), strength 0.45 at noon and 0.68 at 0..10 degrees. That gives +0.33 at 6 degrees from the
+  noon sun, with the center above 1. The suggested wide lobe HG(0.40) x 0.30 at strength 1.0 washed the whole noon sky white (+0.08 at 40 degrees).
+  Corona color by elevation 0 / 10 / 30: {1, 0.66, 0.34} / {1, 0.85, 0.60} / {1, 0.97, 0.90}. Horizon cut 0.2 below 10 degrees, 0.6 at noon. Below
+  -2 degrees only the wide lobe x 0.4 (afterglow). Rain: only the wide lobe, 0.15, white.
+- Moon: 0.20 (not 0.30; 0.30 gave +0.17 next to the sprite) x max(phase, 0.35), 0.6 HG(0.92) + 0.4 HG(0.70), {0.62, 0.76, 1.00}.
+- Sunset band: alpha = vanilla sunrise alpha^0.6 x smoothstep(-9, -1, sun elevation) x (1 - 0.75 rain).
+  - Gold {1, 0.66, 0.28} (sunrise {1, 0.74, 0.40}): 2^(-15 s), azimuth exp(2.6 (cos - 1)).
+  - Peach-pink {0.96, 0.52, 0.42}: 2^(-10 s) - 2^(-25 s), peak at s 0.09. The suggested 2^(-5 s) - 2^(-14 s) painted pink up to 40 degrees. Azimuth
+    exp(1.3 (cos - 1)). Sunrise x 0.8. Rain: dusty rose, no gold.
+  - Belt {0.62, 0.48, 0.60} x 0.35 opposite the sun, same height.
+  - One exp2 per term (powers of 2^(-5 s)).
+- Weather: desaturation 0.55 rain + 0.15 thunder toward a cool grey {0.93, 0.98, 1.08}; thunder darkens 35 %.
+- Grading (12 floats; rows at the same anchors):
+  - White balance: {0.80, 0.93, 1.22} {0.86, 0.95, 1.18} {1.16, 0.98, 0.76} {1.12, 1.00, 0.80} {1.03, 1.00, 0.96}. The night has a 1.12 gain, and
+    the red gain is capped at 1.12 on strong colors (chroma > 0.6).
+  - Vibrance (1 + (S - 1)(1 - chroma)): S 0.80 / 1.00 / 1.15 / 1.20 / 1.25, capped at 1.25.
+  - Contrast on luma around 0.40: 1.00 / 1.05 / 1.08 / 1.10 / 1.12.
+  - Shade tint {0.86 0.95 1.20} x 0.20 / x 0.40, {0.88 0.86 1.30} x 0.75, {0.78 0.90 1.32} x 0.80, {0.80 0.94 1.28} x 0.70. The upper ramp of the shade
+    weight is 0.10..0.60.
+  - Rain: white balance 70 % toward {0.96, 1, 1.05}, S 0.85 (thunder 0.75), contrast 0.95, shade x 0.5.
+  - Knee 0.70 (white point 1.3, curve(1) = 0.925).
+- Relight (SunModel): AMB_LOW {0.80, 0.84, 1.30} (violet shade at a low sun) is applied. SUN_INTENSITY_LOW stays 0.70: 0.90 (and 0.80 with the
+  violet ambient) breaks the exposure model's lit-ground floor at a low sun (TestSunModel: 0.355 at 8 degrees, floor 0.38). The exposure gain shrinks,
+  so the ground gets darker, not warmer.
+- Tests: the scenes use the 26.3 day timeline colors (data/minecraft/timeline/day.json) at noon 6000, golden 11902 (12 degrees), sunset 12493 (4),
+  night 18000 and rain. A night sky gradient with the night grading keeps a local-mean step of 0.14 LSB with dither (1.0 without). Near the sun
+  (16 degrees) the continuity bound is 0.08 per 0.25 degrees (the halo is steep by design).
+- Cost at 2940 x 1846, all sky, clean GPU, p10 of interleaved runs:
+  - Sky: noon +0.33 ms (was +0.28), sunset +0.43 ms (was +0.34).
+  - Grading: +0.14 ms (was +0.10).
+  - In the sunset sky, the corona costs 0.09 and the band 0.10. A normalizing divide in a merged band blend cost +0.12 (safe-math divides are slow),
+    and fast exp2 gave nothing.
+- Needs the game: the look across biomes (jungle, badlands, cherry, mushroom, swamp) and real weather fog colors. The offline rain fog is an
+  approximation, and with the darker sky the bluish fog band shows more. Also the blue hour and sunrise, and the violet ambient on Medium and High.
+
 ## MetalFX Temporal
 
 A shader reactive texture (R8) collects water (Fresnel and glint weighted), cloud parallax, shafts and bloom; the motion /

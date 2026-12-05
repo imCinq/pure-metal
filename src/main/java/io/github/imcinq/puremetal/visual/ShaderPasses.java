@@ -293,6 +293,7 @@ public final class ShaderPasses {
         // Phase 6: the grading's time of day comes from the sun as the sky draws it; the analytic sky replaces vanilla's sky disc and sunrise fan (Low and up).
         gradeOverworld = overworldSky;
         gradeRain = rain;
+        gradeThunder = thunder;
         double tilt = skyTilt ? SunModel.TILT_DEGREES : 0.0;
         SunModel.direction(sky.sunAngle, tilt, SKY.sunDir);
         gradeSunElevation = SunModel.elevationOf(SKY.sunDir);
@@ -385,9 +386,10 @@ public final class ShaderPasses {
     private static boolean loggedSky;
     private static boolean gradeOverworld;
     private static double gradeRain;
+    private static double gradeThunder;
     private static double gradeSunElevation;
     private static boolean gradedFrame;
-    private static final float[] GRADE = new float[8];
+    private static final float[] GRADE = new float[SkyModel.GRADE_FLOATS];
 
     /**
      * Underwater, in lava and powder snow (fog type), with blindness or darkness, in the Nether and the End vanilla's sky stays: the dimension and effect looks are
@@ -625,7 +627,7 @@ public final class ShaderPasses {
         fillFrame(width, height, camera);
         float[] grade = null;
         if (Shaders.grading()) {
-            SkyModel.grading(gradeSunElevation, gradeRain, gradeOverworld, GRADE);
+            SkyModel.grading(gradeSunElevation, gradeRain, gradeThunder, gradeOverworld, GRADE);
             grade = GRADE;
         }
         boolean ok = MetalShaders.resolve(source, destination, FRAME, ++frameIndex, DITHER, keepDepth, grade);
