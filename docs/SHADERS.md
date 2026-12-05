@@ -395,6 +395,19 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   now turns off both leaf fixes (exact face and far foliage).
 - Not verified without the game: the look and stability in a real forest (MetalFX, mipmapped cutouts, real sky light), and whether the uniform far canopy (holes no
   longer darker in the sun term) reads well.
+- Beyond the voxel window (in game 2026-12-05, mode 7 at XYZ 67.7 / 73 / 16.9 facing south: "nothing changed"): only the trees up to the far lake shore
+  (about 120 blocks out) were grey, the hill behind kept the per face mix. The window ends 8 chunks past the camera chunk (z 144 there, about 127 to 140 blocks
+  along the view), where sun_probe reads 255 (unknown) and the far path ended. Reproduced offline (review case d: trees in unknown columns at about 130 blocks,
+  heightmap without leaves like MOTION_BLOCKING_NO_LEAVES): 8109 of 8109 far leaf pixels not grey, 3 of 8109 with the columns known. Fix: in an unknown column the
+  heightmap decides, a surface more than one block above it is foliage (canopies; short grass, flowers and snow stay below), lit as the block right behind its
+  surface: 40 of 8109 not grey (bottom faces at the height limit). Not checked in game yet.
+- Review fixes (Sol, 2026-12-05): far texels of blocks with the same key (keys alias every 16 blocks in x and z, 8 in y) no longer match: td.y of a far texel is
+  its block's distance from the camera (sun_far_dist, equal for all texels of a block), and the key match needs it within 2 blocks (such blocks are at least
+  about 8 apart when their texels are neighbours). A leaf pixel at a grazing edge whose view ray leaves into a log right away tests the block behind its face
+  plane (one voxel read) instead of being dropped. Ground or a trunk seen through a gap with only far leaf texels around took visibility 1 below about 44 blocks
+  (the 1e9 plane penalty lost to the initial best score); it now takes the nearest texel like it already did beyond 44 (case e checks shadowed ground in canopy
+  gaps at 145 blocks: 0 of 350 lit; near range below 16 blocks: about 35 Medium and 7 High silhouette pixels in front of far foliage with only far texels in
+  reach now take the nearest of them instead of 1). The game-like flicker check has a real limit (1.4 x Low; 1.16 x measured).
 
 ## Volumetric clouds (P1)
 

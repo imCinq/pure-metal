@@ -7669,13 +7669,38 @@ float sun_far_t(constant SunP &s, float w) {
 }
 // The leaf block a far pixel is lit as: the leaf block its surface belongs to, found along the view ray (the surface lies on a face of the block it shows,
 // whichever face that is: no normal), then back along the ray to the front block of that run of leaf blocks, so a pixel that sees an inner face through
-// a cutout hole takes the block of the canopy surface in front of it (at most 6 blocks back). False when no leaf voxel lies right behind the surface (a solid block ends the search at once).
-bool sun_far_leaf_block(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float3 P, float w, thread int3 &blk) {
+// a cutout hole takes the block of the canopy surface in front of it (at most 6 blocks back). False when no leaf voxel lies right behind the surface.
+// Beyond the voxel window (8 chunks around the camera chunk, about 128 to 140 blocks ahead) or in a column not fed yet the voxels are unknown: there the
+// heightmap decides (MOTION_BLOCKING_NO_LEAVES, so leaves never raise it): a surface more than one block above it is foliage (canopies; short grass, flowers and
+// snow stay below), its block the one right behind the surface. Before this the far path ended at the window edge and every far tree beyond it kept the per face light.
+bool sun_far_leaf_block(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture2d<uint, access::read> hmap, float3 vb, float3 P, float w,
+                        thread int3 &blk) {
     float3 d = P * rsqrt(max(dot(P, P), 1.0e-12));
     float e = 0.03 + 0.0008 * w;
     float3 q = vb + d * e;
     uint id = sun_probe(p, vol, q);
-    if (id != 0u && id != 255u && !sun_is_leaf(id)) return false;
+    if (id == 255u) {
+        int bx = int(floor(q.x)) + p.winMin.x;
+        int bz = int(floor(q.z)) + p.winMin.z;
+        int ix = bx - s.hMin.x;
+        int iz = bz - s.hMin.z;
+        if (s.hMin.y == 0 || ix < 0 || ix >= 512 || iz < 0 || iz >= 512) return false;
+        uint raw = hmap.read(uint2(as_type<uint>(bx) & 511u, as_type<uint>(bz) & 511u)).x;
+        if (raw == 0u || q.y < float(raw)) return false; // raw - 1 is the top face of the highest block
+        blk = int3(floor(q));
+        return true;
+    }
+    if (id != 0u && !sun_is_leaf(id)) {
+        // A solid block right behind: the ground or a trunk, unless the surface is a leaf face whose view ray leaves the leaf block at once into the solid
+        // block (a grazing pixel at the edge next to a log): the block behind the face plane nearest the surface decides.
+        float3 fp = abs(vb - round(vb));
+        uint ax = (fp.x <= fp.y && fp.x <= fp.z) ? 0u : (fp.y <= fp.z ? 1u : 2u);
+        float3 q2 = vb;
+        q2[ax] += (d[ax] >= 0.0 ? 1.0 : -1.0) * (0.02 + 0.0006 * w);
+        if (!sun_is_leaf(sun_probe(p, vol, q2))) return false;
+        q = q2;
+        id = 2u;
+    }
     if (!sun_is_leaf(id)) {
         q = vb + d * min(3.0 * e, 0.45);
         if (!sun_is_leaf(sun_probe(p, vol, q))) {
@@ -7706,6 +7731,10 @@ bool sun_far_leaf_block(constant VoxP &p, texture3d<uint, access::read> vol, flo
 // Block key of a far leaf texel (td.x): negative, so it never matches a plant's sun_pid (0..1023); every integer down to -2048 is exact in half float. Blocks
 // alias every 16 along x and z and every 8 along y, far beyond the 4 x 4 texels a pixel searches.
 float sun_far_key(int3 b) { return -1.0 - float((b.x & 15) + (b.z & 15) * 16 + (b.y & 7) * 256); }
+// The second channel of a far leaf texel: the distance of its block's centre from the camera, the same for every pixel of the block (a pixel's own depth can be
+// up to 6 blocks deeper, see sun_far_leaf_block). Blocks with the same key are at least 8 apart along the view ray when their texels are neighbours, so the key
+// match also checks this distance (2 blocks).
+float sun_far_dist(int3 b, float3 camVb) { return length(float3(b) + 0.5 - camVb); }
 // The world locked trace origin of a far leaf block: the centre of its camera facing face that is most exposed (projected area toward the camera; a face against
 // another leaf or solid block counts 5 %), from the view direction to the block centre, so every texel of the block traces the same ray. N returns that face's normal.
 float3 sun_far_anchor(constant VoxP &p, texture3d<uint, access::read> vol, int3 blk, float3 camVb, thread float3 &N) {
@@ -7969,7 +7998,7 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
     int3 fblk = int3(0);
     if (has && exact) {
         tFar = sun_far_t(s, c0.w);
-        if (tFar > 0.0 && !sun_far_leaf_block(p, vol, vb, c0.p, c0.w, fblk)) tFar = 0.0;
+        if (tFar > 0.0 && !sun_far_leaf_block(p, s, vol, hmap, vb, c0.p, c0.w, fblk)) tFar = 0.0;
     }
     bool farOnly = tFar >= 0.999;
     SunCls cl;
@@ -8018,7 +8047,7 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
     }
     if (farOnly) {
         res.a = sun_pack(vis, blocker, 6u, true, has, ld.x, 0.0);
-        res.d = float2(sun_far_key(fblk), c0.w);
+        res.d = float2(sun_far_key(fblk), sun_far_dist(fblk, vb - c0.p));
         return res;
     }
     res.a = sun_pack(vis, blocker, cl.face, cl.leaf, has, ld.x, occ);
@@ -8449,7 +8478,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         // Every pixel beyond the fade is tested (one voxel read for solid ground): a lone far leaf block between non-leaf texels must be far foliage too. In the
         // fade the pixel's own leaf class decides (below), with no voxel search.
         float tF = sun_far_t(s, c0.w);
-        if (tF >= 0.999) { if (sun_far_leaf_block(p, vol, vb, c0.p, c0.w, fblk)) tFar = tF; }
+        if (tF >= 0.999) { if (sun_far_leaf_block(p, s, vol, hmap, vb, c0.p, c0.w, fblk)) tFar = tF; }
         else bandT = tF;
     }
     if (has && (tFar > 0.0 || ((u0.z | u1.z | u2.z | u3.z) & 8u) != 0u) && (flags & 8u) == 0u) {
@@ -8464,14 +8493,15 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
             // Near: cube leaf planes are whole blocks apart, never the next layer (the half float key errs by 0.25 at most). Far: the exact block key.
             float tolL = farM ? 0.25 : min(0.03 + 0.006 * c0.w, 0.45);
             float tolD = 0.25 + 0.002 * c0.w;
+            float dB = farM ? sun_far_dist(fblk, vb - c0.p) : c0.w; // far: compared with the texels' block distance (sun_far_dist)
             float lv = 0.0, lw = 0.0, ov = 0.0, ow = 0.0; // ov, ow: far leaf texels of other blocks at the pixel's depth (used when its own block has none)
             for (int k = 0; k < 4; k++) {
                 uint4 u = k == 0 ? u0 : (k == 1 ? u1 : (k == 2 ? u2 : u3));
                 if ((u.z & 79u) != want) continue;
                 float2 tdv = td.read(uint2(min(h0 + int2(k & 1, k >> 1), lim - 1))).xy;
                 float bw = ((k & 1) != 0 ? fr.x : 1.0 - fr.x) * ((k >> 1) != 0 ? fr.y : 1.0 - fr.y) + 1.0e-3;
-                if (abs(cp - tdv.x) <= tolL) { lv += sun_tv(s, u) * bw; lw += bw; }
-                else if (farM) { float dz = (tdv.y - c0.w) / tolD; float ww = bw * exp(-dz * dz); ov += sun_tv(s, u) * ww; ow += ww; }
+                if (abs(cp - tdv.x) <= tolL && (!farM || abs(tdv.y - dB) <= 2.0)) { lv += sun_tv(s, u) * bw; lw += bw; }
+                else if (farM) { float dz = (tdv.y - dB) / tolD; float ww = bw * exp(-dz * dz); ov += sun_tv(s, u) * ww; ow += ww; }
             }
             if (!(lw > 0.0)) {
                 // None of the four: the 12 texels around them (Gaussian weights of the screen distance). A far back layer seen through the front layer's holes
@@ -8486,8 +8516,8 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                     float2 tdv = td.read(uint2(t)).xy;
                     float2 dd2 = float2(o) - fr;
                     float bw = exp(-0.5 * dot(dd2, dd2));
-                    if (abs(cp - tdv.x) <= tolL) { lv += sun_tv(s, u) * bw; lw += bw; }
-                    else if (farM) { float dz = (tdv.y - c0.w) / tolD; float ww = bw * exp(-dz * dz); ov += sun_tv(s, u) * ww; ow += ww; }
+                    if (abs(cp - tdv.x) <= tolL && (!farM || abs(tdv.y - dB) <= 2.0)) { lv += sun_tv(s, u) * bw; lw += bw; }
+                    else if (farM) { float dz = (tdv.y - dB) / tolD; float ww = bw * exp(-dz * dz); ov += sun_tv(s, u) * ww; ow += ww; }
                 }
             }
             if (!(lw > 0.0)) { lv = ov; lw = ow; } // far: no texel of the pixel's own block (a sliver of it seen): its neighbours at the same depth
@@ -8574,7 +8604,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                     uint ax = tf >> 1;
                     float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
                     float pd = tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5;
-                    if (tf == 6u && (wallPix || tdv.x != pid)) pd = 1.0e9;
+                    if (tf == 6u && (wallPix || tdv.x != pid)) pd = (u.z & 79u) == 78u ? 1.0e6 : 1.0e9; // a far leaf texel stays the nearest texel (1e9 lost to bestScore below 44 blocks: visibility 1)
                     float score = pd / (tf < 6u ? tolP : tolB);
                     bool tHas = (u.z & 32u) != 0u;
                     float sw = tHas == has ? (has ? exp(-abs(float(ld.x) - float(u.w & 15u)) * 0.35) : 1.0) : 0.02;

@@ -227,8 +227,24 @@ static void build_review_scene(void) {
     for (int x = 0; x <= 40; x++) for (int y = 64; y <= 70; y++) { put(x, y, -100, 2); put(x, y, -101, 2); } // b: layers, front face z -99, back plane z -100
     for (int x = -70; x <= -30; x++) for (int y = 64; y <= 72; y++) put(x, y, -75, 1);                  // c: stone wall
     for (int x = -66; x <= -34; x += 4) put(x, 67, -60, 2);                                              //    lone leaves before it
+    for (int tx = 3; tx <= 23; tx += 5) {                                                               // d: trees beyond the voxel window (columns unknown below)
+        for (int y = 64; y <= 67; y++) put(tx, y, -40, 1);
+        for (int dy = 0; dy <= 2; dy++) for (int dz = -2; dz <= 2; dz++) for (int dx = -2; dx <= 2; dx++) if (abs(dx) + abs(dz) + dy < 5 && !get(tx + dx, 68 + dy, -40 + dz)) put(tx + dx, 68 + dy, -40 + dz, 2);
+    }
+    for (int x = 22; x <= 38; x++) for (int z = -60; z <= -50; z++) for (int y = 72; y <= 73; y++)      // e: a canopy with one block gaps, 145 blocks out
+        if (x % 3 != 0 || z % 3 != 0) put(x, y, z, 2);
     finish_scene();
     fill_heightmap();
+}
+// Case d of the review scene: after the frame is made, the chunks of the trees become unknown columns (the game's view beyond the 8 chunk voxel window, where only
+// the heightmap is known), and their heightmap is the game's MOTION_BLOCKING_NO_LEAVES (leaves do not count).
+static void review_unknown(void) {
+    for (int cx = 0; cx <= 1; cx++) for (int cz = -3; cz <= -3; cz++) set_column_known(cx, cz, 0);
+    for (int wz = -48; wz < -32; wz++) for (int wx = 0; wx < 32; wx++) {
+        int h = 0;
+        for (int y = VY - 1; y >= 0; y--) { int id = get(wx, y, wz); if (id != 0 && id != 2) { h = y + 1; break; } }
+        g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)(h + 1);
+    }
 }
 static int vox_behind(const Frame *f, int i) {
     const double *h = f->hit + i * 3, *n = f->nrm + i * 3;
@@ -246,7 +262,8 @@ static void test_review(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f
     c.debug = 2;
     Out on = run_sun(d, seq, scene, f, &c, NULL, &res, NULL);
     g_aoMode = 0;
-    long nA = 0, badA = 0, nB = 0, badB = 0, nC = 0, badC = 0;
+    long nA = 0, badA = 0, nB = 0, badB = 0, nC = 0, badC = 0, nD = 0, badD = 0, nE = 0, badE = 0;
+    const double L[3] = { c.light[0], c.light[1], c.light[2] };
     double frontV = 0.0; long nF = 0;
     for (int i = 0; i < f->W * f->H; i++) {
         if (f->depth[i] <= 0.0f || vox_behind(f, i) != 2) continue;
@@ -255,9 +272,14 @@ static void test_review(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f
     }
     frontV /= fmax(nF, 1);
     for (int i = 0; i < f->W * f->H; i++) {
-        if (f->depth[i] <= 0.0f || vox_behind(f, i) != 2) continue;
+        if (f->depth[i] <= 0.0f) continue;
         const double *h = f->hit + i * 3, *n = f->nrm + i * 3;
         double wx = h[0] + g_win[0], wz = h[2] + g_win[2];
+        if (vox_behind(f, i) == 1 && n[1] > 0.5 && wx >= 22.0 && wx < 39.0 && wz >= -60.0 && wz < -49.0 && ref_shadow(h, n, L, f->view[i])) {
+            nE++; badE += ov.rgba[i * 4] > 0.75f; // ground seen through a gap, in the canopy's shadow (the reference counts leaves solid; two leaf layers stay dark)
+            continue;
+        }
+        if (vox_behind(f, i) != 2) continue;
         float v = ov.rgba[i * 4];
         if (n[0] > 0.5 && fabs(wx + 19.0) < 1e-6) { nA++; badA += v < 0.85f; if (v < 0.85f && getenv("PM_FLICKER_WHERE")) printf("    wall px %d %d v %.3f w %.2f y %.2f z %.2f\n", i % f->W, i / f->W, v, f->view[i], h[1] + g_win[1], wz); }
         else if (n[2] > 0.5 && fabs(wz + 100.0) < 1e-6) { nB++; badB += fabs(v - frontV) > 0.15; }
@@ -266,15 +288,22 @@ static void test_review(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f
             int ok = 1;
             for (int k = 0; k < 3; k++) ok &= fabsf(on.rgba[i * 4 + k] - 0.5f) < 0.02f;
             badC += !ok;
+        } else if (wx >= 0.0 && wx < 32.0 && wz >= -48.0 && wz < -32.0) {
+            nD++;
+            int ok = 1;
+            for (int k = 0; k < 3; k++) ok &= fabsf(on.rgba[i * 4 + k] - 0.5f) < 0.02f;
+            badD += !ok;
         }
     }
     free_out(&ov); free_out(&on);
     printf("  %s %s review cases: wall face near block edges shadowed %ld of %ld; back leaf layer at 190 blocks off the front layer's light (%.3f) %ld of %ld; "
-           "lone far leaves not face independent %ld of %ld\n", mode_name(d), pn, badA, nA, frontV, badB, nB, badC, nC);
-    CHECK(nA > 2000 && nB > 300 && nC > 100, "%s: review scene too small (%ld %ld %ld)", pn, nA, nB, nC);
+           "lone far leaves not face independent %ld of %ld; far leaves beyond the voxel window not face independent %ld of %ld; shadowed ground in canopy gaps lit %ld of %ld\n", mode_name(d), pn, badA, nA, frontV, badB, nB, badC, nC, badD, nD, badE, nE);
+    CHECK(nA > 2000 && nB > 300 && nC > 100 && nD > 300, "%s: review scene too small (%ld %ld %ld %ld)", pn, nA, nB, nC, nD);
     CHECK(badA == 0, "%s: a leaf face shadows itself at block edges (%ld of %ld)", pn, badA, nA); // 23 of 2453 before the review fixes
     CHECK(badB <= nB / 20, "%s: the back leaf layer does not take the front layer's light (%ld of %ld)", pn, badB, nB);
     CHECK(badC <= nC / 20, "%s: lone far leaves are lit by their face (%ld of %ld)", pn, badC, nC);
+    CHECK(nE > 100 && badE <= nE / 20, "%s: shadowed ground seen through canopy gaps is lit (%ld of %ld)", pn, badE, nE);
+    CHECK(badD <= nD / 20, "%s: far leaves beyond the voxel window are lit by their face (%ld of %ld)", pn, badD, nD);
 }
 
 // Game-like far foliage (the in-game diagnosis of 2026-12-05: with AO and sun shadows off, Medium still flickered on a far forest where Low is flat and stable).
@@ -371,7 +400,7 @@ static void test_game(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, int p
            mLow[0], mLow[1], mLow[2], mV1[0], mV1[1], mV1[2], mFull[0], mFull[1], mFull[2]);
     g_sunEl = 40.0; g_sunAz = 60.0;
     CHECK(low.n > 20000 && low.nb > 300, "%s: too few game-like far foliage samples (%ld px, %ld blocks)", pn, low.n, low.nb);
-    double kG = getenv("PM_FLICKER_MAX_GAME") ? atof(getenv("PM_FLICKER_MAX_GAME")) : 1e9;
+    double kG = getenv("PM_FLICKER_MAX_GAME") ? atof(getenv("PM_FLICKER_MAX_GAME")) : 1.4; // 1.16 x Low measured with the far foliage path
     CHECK(v1.blk <= kG * low.blk + 0.001, "%s: game-like far foliage flickers with visibility 1 (8x8 block change %.4f, Low %.4f)", pn, v1.blk, low.blk);
 }
 
@@ -531,6 +560,7 @@ int main(void) {
                 Cam c = { { 10.5, 76.6, 90.5 }, -8.0, -3.0, fovy };
                 make_frame(&rf, FW, FH, &c, 0.0, 0.0);
             }
+            if (!getenv("PM_FLICKER_KNOWN")) review_unknown();
             scene = upload_scene(d, &seq);
             for (int preset = 1; preset <= 2; preset++) test_review(d, &seq, &scene, &rf, preset);
             free_frame(&rf);
