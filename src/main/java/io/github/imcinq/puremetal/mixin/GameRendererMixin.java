@@ -173,6 +173,8 @@ public abstract class GameRendererMixin {
     // The hand clears the depth, so the motion vectors are derived from it just before it is drawn.
     @Inject(method = "renderLevel", require = 0, at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GameRenderer;render3dHud(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/OptionsRenderState;Z)V"))
     private void puremetal$prepareTemporal(final CallbackInfo ci) {
+        // Shaders phase 9, P2a: haze, light shafts, bloom and the dimension looks on the finished world, before the hand (one static check with Shaders Off).
+        ShaderPasses.atmosphere(this.mainRenderTarget);
         TemporalUpscaler.hookRan(TemporalUpscaler.HOOK_PREPARE);
         if (RenderScale.temporalFrame()) {
             RenderScale.prepareTemporal(this.mainRenderTarget, this.hud3DTarget, !this.appliedPostEffects.isEmpty());

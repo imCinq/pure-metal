@@ -14,7 +14,7 @@ public final class ShadersIsolate {
     private static final String[] NAMES = {
         "normal", "AO off", "sun shadows off", "AO and sun shadows off", "leaf face fixes off (exact face, far foliage)", "view sun visibility", "view AO",
         "view relight face normal", "grading off", "view sky (under relight, water, clouds)", "clouds off", "cloud shadows off",
-        "view cloud transmittance", "water off", "view water normals", "view water reflection"
+        "view cloud transmittance", "water off", "view water normals", "view water reflection", "haze off", "shafts off", "bloom off", "view bloom"
     };
     private static final int MODE_GRADING_OFF = 8;
     private static final int MODE_VIEW_SKY = 9;
@@ -24,6 +24,10 @@ public final class ShadersIsolate {
     private static final int MODE_WATER_OFF = 13;
     private static final int MODE_WATER_NORMALS = 14;
     private static final int MODE_WATER_REFLECTION = 15;
+    private static final int MODE_HAZE_OFF = 16;
+    private static final int MODE_SHAFTS_OFF = 17;
+    private static final int MODE_BLOOM_OFF = 18;
+    private static final int MODE_VIEW_BLOOM = 19;
     private static volatile int mode;
 
     private ShadersIsolate() {
@@ -84,6 +88,26 @@ public final class ShadersIsolate {
     static int waterView() {
         int m = mode;
         return !ENABLED ? 0 : m == MODE_WATER_NORMALS ? 2 : m == MODE_WATER_REFLECTION ? 3 : 0;
+    }
+
+    /** Phase 9 A/B: the haze and dimension looks off (mode 16). */
+    static boolean hazeOff() {
+        return ENABLED && mode == MODE_HAZE_OFF;
+    }
+
+    /** Phase 9 A/B: the light shafts off (mode 17). */
+    static boolean shaftsOff() {
+        return ENABLED && mode == MODE_SHAFTS_OFF;
+    }
+
+    /** Phase 9 A/B: the bloom off (mode 18). */
+    static boolean bloomOff() {
+        return ENABLED && mode == MODE_BLOOM_OFF;
+    }
+
+    /** Phase 9: the bloom texture alone over the world (mode 19). */
+    static boolean viewBloom() {
+        return ENABLED && mode == MODE_VIEW_BLOOM;
     }
 
     /** Applies the active mode to the sun pass parameters, after the game's own settings were filled. */

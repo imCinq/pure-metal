@@ -606,6 +606,12 @@ typedef struct PMDevice {
     int shCloudFailWait; // interleave phase: each frame traces one pixel of every 2x2 block of the trace grid
     PMCloudParams shCloud;
     PMSkyParams shCloudSky;
+    // Shaders phase 9 (pm_shaders_atmos): the library and pipelines (ensure_atmos_pipeline), the bloom chain (down and up levels, RG11B10Float, half resolution
+    // and below), the three quarter resolution shaft targets (mask and the radial blur ping-pong, R16Float) and 1x1 dummies bound in place of unused inputs.
+    // shCloudFresh and shLightFresh: this frame's cloud history and light texture were written (set by their passes, consumed by the atmosphere pass).
+    void *shAtLibrary, *shAtPipe[8], *shAtBloomD[6], *shAtBloomU[6], *shAtShaft[3], *shAtDummyF, *shAtDummyU;
+    int shAtLibFailed, shAtPipeFailed[8], shAtLevels, shAtFailWait, shAtDummyFailed, shAtDrawn, shCloudFresh, shLightFresh;
+    NSUInteger shAtBloomW, shAtBloomH, shAtShaftW, shAtShaftH, shAtFailW, shAtFailH;
     // Shaders phase 8 (pm_shaders_water*): the library and pipelines (ensure_water_pipeline), the sideband mark buffer (two words per pixel: the nearest water
     // depth bits and the info word, see WaterMarkPatch), the P1 snapshot (color RGBA16F and depth R32Float, taken after the sun pass and before the clouds),
     // the Hi-Z max pyramid (High; R32Float with mips, one view per level), the sky and cloud hemisphere map, the wave tile (baked once). The parameter block
@@ -827,6 +833,8 @@ static void ao_release_textures(PMDevice *d);  // Shaders phase 5 AO targets
 static void cloud_release_all(PMDevice *d);    // Shaders phase 7 cloud textures, noise and job
 static void water_release_targets(PMDevice *d); // Shaders phase 8 water mark buffer, snapshot, Hi-Z, hemisphere map
 static void cloud_release_targets(PMDevice *d); // Shaders phase 7 cloud trace and history targets
+static void atmos_release_all(PMDevice *d);     // Shaders phase 9 atmosphere targets, pipelines and dummies
+static void atmos_release_targets(PMDevice *d); // Shaders phase 9 bloom chain and shaft targets
 
 
 static void reset_temporal(PMDevice *d);
@@ -2579,10 +2587,11 @@ static int pass_time_key(PMDevice *d, const char *label, int width, int height, 
     }
     clean[n] = 0;
     // The Shaders sun and AO passes get size-less names and a reserved tail of the table, so window resizes (new sizes make new keys) can never push them into
-    // "(more passes)". Sixteen keys today (sun trace, filter, filter 2, relight; ao, ao blur; phase 6 sky, grading; phase 7 cloud shadow, clouds, clouds temporal,
-    // cloud upsample; phase 8 water mark, water sky, water ssr, water), twenty reserved.
+    // "(more passes)". Nineteen keys today (sun trace, filter, filter 2, relight; ao, ao blur; phase 6 sky, grading; phase 7 cloud shadow, clouds, clouds temporal,
+    // cloud upsample; phase 8 water mark, water sky, water ssr, water; phase 9 haze, shafts, bloom), twenty reserved.
     bool sun = strncmp(clean, "Pure Metal sun", 14) == 0 || strncmp(clean, "Pure Metal ao", 13) == 0 || strcmp(clean, "Pure Metal sky") == 0
-        || strcmp(clean, "Pure Metal grading") == 0 || strncmp(clean, "Pure Metal cloud", 16) == 0 || strncmp(clean, "Pure Metal water", 16) == 0;
+        || strcmp(clean, "Pure Metal grading") == 0 || strncmp(clean, "Pure Metal cloud", 16) == 0 || strncmp(clean, "Pure Metal water", 16) == 0
+        || strcmp(clean, "Pure Metal haze") == 0 || strcmp(clean, "Pure Metal shafts") == 0 || strcmp(clean, "Pure Metal bloom") == 0;
     if (sun) snprintf(name, sizeof(name), "%s", clean);
     else snprintf(name, sizeof(name), "%s %dx%d%s", clean, width, height, depth ? "+d" : "");
     int count = atomic_load(&d->passKeyCount);
@@ -4083,6 +4092,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         for (int f = 0; f < 8; f++) { pm_release(d->shCloudPipe[f]); d->shCloudPipe[f] = NULL; }
         pm_release(d->shCloudLibrary);
         d->shCloudLibrary = NULL;
+        atmos_release_all(d);
         pm_release(d->shResolvePipeline);
         pm_release(d->shResolveDepthPipeline);
         pm_release(d->shResolveLibrary);
@@ -7278,6 +7288,7 @@ PM_EXPORT void pm_shaders_light_release(PMDevice *d) {
     d->shCloudShadowMap = NULL;
     d->shSunFailW = d->shSunFailH = 0;
     water_release_targets(d);
+    atmos_release_targets(d);
 }
 
 // Stages the phase 6 sky parameter block (PMSkyParams) for the next pm_shaders_light_pass with flags bit 1. Refused (0, nothing staged) for a wrong size or a
@@ -7303,6 +7314,7 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
         if (!d || !colorView || !depthView) return 0;
+        d->shCloudFresh = 0; // phase 9: a new frame's P1; the clouds mark their history again when they run after this pass
         id<MTLTexture> color = PM_OBJ(id<MTLTexture>, colorView);
         id<MTLTexture> depth = PM_OBJ(id<MTLTexture>, depthView);
         // Same depth contract as pm_temporal_prepare: readable as a plain depth plane, never memoryless, one sample.
@@ -7390,6 +7402,7 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
         PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
         [e endEncoding];
         d->shSkyDrawn = sky;
+        d->shLightFresh = 1; // phase 9: the bloom and haze read this frame's light data
         // Debug mode only (device labels on): one line per second, never per frame.
         if (d->debugLabels) {
             d->shProbes++;
@@ -10430,6 +10443,7 @@ PM_EXPORT int pm_shaders_clouds(PMDevice *d, void *colorView, void *depthView) {
             cloud_close(d, e);
         }
         d->shWaterClouds = 1; // phase 8: the water pass recomposites these clouds over the water it draws
+        d->shCloudFresh = 1;  // phase 9: the shafts read this frame's transmittance
         return 1;
     }
 }
@@ -11426,6 +11440,564 @@ PM_EXPORT void pm_shaders_water_release(PMDevice *d) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Shaders phase 9, P2a (before the hand, the existing Temporal prepare hook): aerial haze, light shafts, bloom and the dimension looks, on the RGBA16F world.
+// One composite pass over the world color (Load / Store, rgb written, alpha kept: it carries the reactive and HDR marks) does everything per pixel; before it,
+// at reduced resolution: the bloom mip chain (half resolution prefilter with a Karis average and the emissive / HDR source boost, 13-tap downsamples, tent
+// upsamples, each up level a normalized mix with the next, so the chain is a normalized blur) and the shaft mask (quarter resolution: the fraction of sky
+// pixels in each 4x4 footprint times the phase 7 cloud transmittance, no per pixel binary decision) blurred toward the sun by three radial passes of 8 taps
+// (steps of reach / 512, / 64, / 8: a gapless 512 tap average along the segment to the sun, no noise, so nothing crawls).
+// Composite: haze = exponential height fog integrated along the ray toward vanilla's fog color plus a forward glow (overworld: tapered by vanilla's own fog
+// and by the pixel's sky light; Nether: warm tint and lava glow; End: violet, ending on the End sky's horizon color; underwater: Beer-Lambert per channel
+// toward vanilla's water fog color), the End sky (violet gradient, nebula, stars at least one pixel wide), shafts (sky visibility toward the sun x a forward
+// phase x the air in front of the pixel), then bloom mixed in as (1 - s) color + s bloom. Parameter block: PMAtmosParams (visual/AtmosModel.java).
+// The library is compiled with fast math; every non-finite result falls back to the pixel's own value (integer bit tests).
+static NSString *const SHADERS_ATMOS_SHADER = @"#include <metal_stdlib>\nusing namespace metal;\n" PM_MSL(
+struct AtP {
+    float4x4 invVP; float4x4 vp; float4x4 cloudVP;
+    float4 size; float4 mode; float4 cam; float4 haze; float4 hazeCol; float4 glow; float4 sun; float4 sunCol; float4 fog; float4 bloom;
+    float4 dim; float4 dim2; float4 shaft;
+};
+struct AtV { float4 pos [[position]]; float4 a [[center_no_perspective]]; float4 b [[center_no_perspective]]; };
+constexpr sampler at_lin(coord::normalized, address::clamp_to_edge, filter::linear);
+bool at_fin3(float3 v) { return all((as_type<uint3>(v) & 0x7f800000u) != 0x7f800000u); }
+float at_luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+// A value safe to blur: non-finite -> 0, clamped to [0, 64].
+float3 at_sane(float3 c) { return at_fin3(c) ? clamp(c, 0.0, 64.0) : float3(0.0); }
+vertex AtV pm_at_vs(uint vid [[vertex_id]], constant AtP &p [[buffer(0)]]) {
+    float2 q = float2((vid << 1) & 2, vid & 2);
+    AtV o; o.pos = float4(q * 2.0 - 1.0, 0.0, 1.0);
+    // The game's ndc has pixel row 0 at y -1: clip y flipped (as the phase 6 sky).
+    float2 ndc = float2(o.pos.x, -o.pos.y);
+    o.a = p.invVP * float4(ndc, 1.0, 1.0); o.b = p.invVP * float4(ndc, 0.5, 1.0);
+    return o;
+}
+// The view ray from two points of it (directions only: the view bob's translation cancels, w 0 rule).
+float3 at_ray(float4 a, float4 b) {
+    float3 d = (b.xyz * a.w - a.xyz * b.w) * sign(a.w * b.w);
+    return d * rsqrt(max(dot(d, d), 1e-30));
+}
+// Henyey-Greenstein shape with peak 1 toward the body.
+float at_lobe(float c, float g) { float r = rsqrt(max(1.0 + g * g - 2.0 * g * c, 1e-6)); float a = 1.0 - g; return a * a * a * r * r * r; }
+
+// ---- bloom ----
+float3 at_tap(texture2d<float> t, float2 uv) { return t.sample(at_lin, uv).rgb; }
+// 13 taps around uv (t: source texel size): the 4 inner taps cover the 4x4 source block, the 9 outer ones the ring (Jimenez 2014 weights).
+struct At13 { float3 a, b, c, d, e, f, g, h, i, j, k, l, m; };
+At13 at_13(texture2d<float> s, float2 uv, float2 t) {
+    At13 o;
+    o.a = at_tap(s, uv + t * float2(-2.0, -2.0)); o.b = at_tap(s, uv + t * float2(0.0, -2.0)); o.c = at_tap(s, uv + t * float2(2.0, -2.0));
+    o.d = at_tap(s, uv + t * float2(-2.0, 0.0)); o.e = at_tap(s, uv); o.f = at_tap(s, uv + t * float2(2.0, 0.0));
+    o.g = at_tap(s, uv + t * float2(-2.0, 2.0)); o.h = at_tap(s, uv + t * float2(0.0, 2.0)); o.i = at_tap(s, uv + t * float2(2.0, 2.0));
+    o.j = at_tap(s, uv + t * float2(-1.0, -1.0)); o.k = at_tap(s, uv + t * float2(1.0, -1.0));
+    o.l = at_tap(s, uv + t * float2(-1.0, 1.0)); o.m = at_tap(s, uv + t * float2(1.0, 1.0));
+    return o;
+}
+// One Karis group: the average of four taps and its weight base / (1 + luma).
+float4 at_kg(float3 a, float3 b, float3 c, float3 d, float base) {
+    float3 m = (at_sane(a) + at_sane(b) + at_sane(c) + at_sane(d)) * 0.25;
+    float w = base / (1.0 + at_luma(m));
+    return float4(m * w, w);
+}
+// Prefilter: full resolution world -> half resolution. Karis average of the five 2x2 groups (a lone bright pixel cannot dominate: no fireflies), plus the source
+// boost over the texel's own 2x2 footprint: emissive blocks (light data: block light 14..15, bright) and HDR values above 1 add color x weight (capped per pixel).
+// cfg.x: the light texture of this frame is valid.
+fragment float4 pm_at_bloom_pre_fs(AtV in [[stage_in]], texture2d<float> src [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
+                                   constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]]) {
+    float2 t = p.size.zw;
+    float2 uv = floor(in.pos.xy) * 2.0 * t + t; // the shared corner of this texel's 2x2 source pixels
+    At13 s = at_13(src, uv, t);
+    float4 g = at_kg(s.j, s.k, s.l, s.m, 0.5) + at_kg(s.a, s.b, s.d, s.e, 0.125) + at_kg(s.b, s.c, s.e, s.f, 0.125) + at_kg(s.d, s.e, s.g, s.h, 0.125)
+             + at_kg(s.e, s.f, s.h, s.i, 0.125);
+    float3 col = g.rgb * (1.0 / max(g.w, 1e-6));
+    int2 base = int2(floor(in.pos.xy)) * 2;
+    int2 lim = int2(p.size.xy) - 1;
+    float3 extra = float3(0.0);
+    for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+        uint2 q = uint2(min(base + int2(i, j), lim));
+        float3 c = at_sane(src.read(q).rgb);
+        float l = at_luma(c);
+        float e = 0.0;
+        if (cfg.x != 0u) {
+            uint2 ld = light.read(q).xy;
+            e = ld.y == 15u && ld.x <= 15u ? smoothstep(0.30, 0.75, l) : 0.0;
+        }
+        float w = p.bloom.y * e + p.bloom.z * smoothstep(1.0, 2.0, l);
+        extra += c * (w * min(1.0, 4.0 / max(l, 1e-4)));
+    }
+    float3 o = col + extra * 0.25;
+    return float4(at_fin3(o) ? o : float3(0.0), 1.0);
+}
+// Downsample: 13 taps of the previous level (st.xy its texel size, st.zw this level's).
+fragment float4 pm_at_bloom_down_fs(AtV in [[stage_in]], texture2d<float> src [[texture(0)]], constant float4 &st [[buffer(1)]]) {
+    float2 uv = in.pos.xy * st.zw;
+    At13 s = at_13(src, uv, st.xy);
+    float3 o = s.e * 0.125 + (s.a + s.c + s.g + s.i) * 0.03125 + (s.b + s.d + s.f + s.h) * 0.0625 + (s.j + s.k + s.l + s.m) * 0.125;
+    return float4(at_sane(o), 1.0);
+}
+// Upsample: this level (cur, read at its own texel) mixed with a 3x3 tent of the next coarser result (st.xy its texel size): (1 - r) cur + r tent.
+fragment float4 pm_at_bloom_up_fs(AtV in [[stage_in]], texture2d<float> low [[texture(0)]], texture2d<float> cur [[texture(1)]], constant AtP &p [[buffer(0)]],
+                                  constant float4 &st [[buffer(1)]]) {
+    float2 uv = in.pos.xy * st.zw;
+    float2 t = st.xy;
+    float3 u = at_tap(low, uv) * 4.0
+             + (at_tap(low, uv + float2(t.x, 0.0)) + at_tap(low, uv - float2(t.x, 0.0)) + at_tap(low, uv + float2(0.0, t.y)) + at_tap(low, uv - float2(0.0, t.y))) * 2.0
+             + at_tap(low, uv + t) + at_tap(low, uv - t) + at_tap(low, uv + float2(t.x, -t.y)) + at_tap(low, uv + float2(-t.x, t.y));
+    float3 c = cur.read(uint2(in.pos.xy)).rgb;
+    float3 o = mix(c, u * (1.0 / 16.0), p.bloom.w);
+    return float4(at_sane(o), 1.0);
+}
+
+// ---- shafts ----
+// Mask (quarter resolution): the fraction of sky pixels (depth exactly 0) in the texel's 4x4 footprint, times the cloud transmittance along the texel's ray
+// (cfg.y: the phase 7 history of this frame is bound, mapped through the unjittered cloud camera like the cloud composite).
+fragment float4 pm_at_mask_fs(AtV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<float> hc [[texture(1)]],
+                              constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]]) {
+    int2 base = int2(floor(in.pos.xy)) * 4;
+    int2 lim = int2(p.size.xy) - 1;
+    float n = 0.0;
+    for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) n += depth.read(uint2(min(base + int2(i, j), lim))).r > 0.0 ? 0.0 : 1.0;
+    float v = n * (1.0 / 16.0);
+    if (v > 0.0 && cfg.y != 0u) {
+        float3 dir = at_ray(in.a, in.b);
+        float4 clip = p.cloudVP * float4(dir, 0.0);
+        if (clip.w > 1e-6) v *= saturate(hc.sample(at_lin, clip.xy / clip.w * 0.5 + 0.5).a);
+    }
+    return float4(v);
+}
+// Radial blur toward the sun (shaft.xy in this texture's uv): 8 taps at steps of st.x of the way, weighted exp2(-st.y t), normalized.
+fragment float4 pm_at_shaft_blur_fs(AtV in [[stage_in]], texture2d<float> src [[texture(0)]], constant AtP &p [[buffer(0)]], constant float4 &st [[buffer(1)]]) {
+    float2 uv = in.pos.xy * st.zw;
+    float2 dv = p.shaft.xy - uv;
+    float acc = 0.0, ws = 0.0;
+    for (int j = 0; j < 8; j++) {
+        float t = float(j) * st.x;
+        float w = exp2(-st.y * t);
+        acc += w * src.sample(at_lin, uv + dv * t).r;
+        ws += w;
+    }
+    float o = acc / ws;
+    return float4((as_type<uint>(o) & 0x7f800000u) != 0x7f800000u ? o : 0.0);
+}
+
+// ---- End sky ----
+float at_hash(int3 q) {
+    uint h = uint(q.x) * 73856093u ^ uint(q.y) * 19349663u ^ uint(q.z) * 83492791u;
+    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+    return float(h >> 8) * (1.0 / 16777216.0);
+}
+float at_vnoise(float3 x) {
+    float3 i = floor(x), f = x - i;
+    f = f * f * (3.0 - 2.0 * f);
+    int3 q = int3(i);
+    float a = mix(at_hash(q), at_hash(q + int3(1, 0, 0)), f.x), b = mix(at_hash(q + int3(0, 1, 0)), at_hash(q + int3(1, 1, 0)), f.x);
+    float c = mix(at_hash(q + int3(0, 0, 1)), at_hash(q + int3(1, 0, 1)), f.x), d = mix(at_hash(q + int3(0, 1, 1)), at_hash(q + int3(1, 1, 1)), f.x);
+    return mix(mix(a, b, f.y), mix(c, d, f.y), f.z);
+}
+// The End's base gradient: a lighter violet band at the horizon, dark violet above, a deeper void below.
+float3 at_end_base(float3 dir) {
+    float s = dir.y;
+    float3 hor = float3(0.095, 0.050, 0.140), zen = float3(0.026, 0.013, 0.050), vo = float3(0.014, 0.007, 0.028);
+    return s >= 0.0 ? mix(hor, zen, smoothstep(0.0, 0.75, s)) : mix(hor, vo, smoothstep(0.0, 0.4, -s));
+}
+// dim.x stars, dim.y nebula; pixA the angle of one pixel (radians).
+float3 at_end_sky(float3 dir, float pixA, constant AtP &p) {
+    float3 c = at_end_base(dir);
+    if (p.dim.y > 0.0) {
+        float n = at_vnoise(dir * 2.2) * 0.5 + at_vnoise(dir * 4.7 + 3.1) * 0.3 + at_vnoise(dir * 9.8 + 7.3) * 0.2;
+        float m = at_vnoise(dir * 1.3 + 11.0);
+        float neb = smoothstep(0.42, 0.85, n);
+        c += (float3(0.13, 0.04, 0.20) * (neb * (0.5 + 0.8 * m)) + float3(0.02, 0.05, 0.12) * (smoothstep(0.55, 0.95, m) * n)) * p.dim.y;
+    }
+    if (p.dim.x > 0.0) {
+        // Stars on a 3D cell grid around the unit sphere (about 0.8 degrees per cell), the 8 cells nearest the ray. Each star is a gaussian at least 1.1 pixels
+        // wide whose peak shrinks as it widens (constant energy), so no star is ever a sub-pixel feature.
+        const float K = 72.0;
+        float r0 = 0.0009, r = max(r0, pixA * 1.1);
+        float inv = 1.0 / (r * r), norm = (r0 * r0) * inv;
+        int3 b = int3(floor(dir * K - 0.5));
+        float3 acc = float3(0.0);
+        for (int z = 0; z < 2; z++) for (int y = 0; y < 2; y++) for (int x = 0; x < 2; x++) {
+            int3 q = b + int3(x, y, z);
+            float h0 = at_hash(q);
+            if (h0 > 0.42) continue;
+            float3 sp = float3(q) + 0.2 + 0.6 * float3(at_hash(q + int3(17, 3, 5)), at_hash(q + int3(7, 29, 11)), at_hash(q + int3(13, 5, 31)));
+            float3 sd = normalize(sp);
+            float3 dd = dir - sd;
+            float d2 = dot(dd, dd);
+            float h1 = at_hash(q + int3(41, 43, 47));
+            float bright = 0.06 + 1.6 * h1 * h1 * h1 * h1;
+            acc += mix(float3(0.70, 0.62, 1.00), float3(1.0, 0.96, 0.92), h1) * (bright * exp(-d2 * inv));
+        }
+        c += acc * (norm * p.dim.x) * smoothstep(-0.25, 0.05, dir.y);
+    }
+    return c;
+}
+
+// ---- haze ----
+// Optical depth of exponential height fog (rho at height base, 1 / scale height ih) along a ray of length dist rising py from the camera at camY. The density
+// is capped about e^2 above the base value (deep valleys, caves are gated by the sky light).
+float at_od(float rho, float ih, float base, float camY, float py, float dist) {
+    if (!(rho > 0.0)) return 0.0;
+    float x = clamp(ih * py, -1.0, 40.0);
+    float f = abs(x) < 1e-3 ? 1.0 - 0.5 * x : (1.0 - exp(-x)) / x;
+    return rho * exp(-clamp((camY - base) * ih, -1.0, 40.0)) * f * dist;
+}
+// Vanilla's fog value at a camera relative position (shaders/include/fog.glsl: max of the spherical environmental and the cylindrical render distance fog, times
+// the fog color's alpha).
+float at_vfog(float3 P, float dist, constant AtP &p) {
+    float cyl = max(length(P.xz), abs(P.y));
+    float e = saturate((dist - p.fog.x) / (p.fog.y - p.fog.x));
+    float r = saturate((cyl - p.fog.z) / (p.fog.w - p.fog.z));
+    return max(e, r) * p.hazeCol.w;
+}
+
+// Composite. cfg.x: the effects encoded this frame (bit 0 haze, 1 shafts, 2 bloom, 3 End sky); cfg.y: the light texture is valid. ex.xy: bloom uv scale (pixel
+// to the half resolution chain), ex.zw: shaft uv scale (pixel to the quarter resolution mask).
+fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
+                                   texture2d<float> bloomT [[texture(1)]], texture2d<float> shaftT [[texture(2)]], texture2d<uint, access::read> light [[texture(3)]],
+                                   constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], constant float4 &ex [[buffer(2)]]) {
+    uint2 pix = uint2(in.pos.xy);
+    float z = depth.read(pix).r;
+    bool sky = !(z > 0.0);
+    uint mode = uint(p.mode.x + 0.5), fl = cfg.x, dbg = uint(p.mode.z + 0.5);
+    float3 c = dst.rgb;
+    float3 dir = at_ray(in.a, in.b);
+    float3 P = dir * 1.0e5;
+    float dist = 1.0e5;
+    if (!sky) {
+        float2 ndc = in.pos.xy * p.size.zw * 2.0 - 1.0;
+        float4 hp = p.invVP * float4(ndc, z, 1.0);
+        P = hp.xyz / hp.w;
+        dist = max(length(P), 1e-3);
+    }
+    if ((fl & 1u) != 0u && !sky) {
+        if (mode == 3u) {
+            float3 T = exp(-p.dim.rgb * dist);
+            c = c * T + p.hazeCol.rgb * (1.0 - T);
+        } else {
+            float od = at_od(p.haze.x, p.haze.y, p.cam.y, p.cam.x, P.y, dist);
+            if (mode == 0u) od += at_od(p.haze.z, p.haze.w, p.dim2.x, p.cam.x, P.y, dist);
+            float a = 1.0 - exp(-od);
+            float vf = at_vfog(P, dist, p);
+            float3 H = p.hazeCol.rgb;
+            if (mode == 0u) {
+                // Outdoor air only: the pixel's own sky light (no haze in caves), the camera's for pixels without light data (entities, water).
+                float vis = p.cam.w;
+                if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) vis = smoothstep(3.0, 13.0, float(ld.x)); }
+                a *= (1.0 - vf) * vis;
+                H += p.glow.rgb * at_lobe(dot(dir, p.sun.xyz), p.glow.w);
+            } else if (mode == 1u) {
+                a *= 1.0 - vf;
+                float y0 = p.cam.x, y1 = p.cam.x + P.y;
+                H += p.dim.rgb * (p.dim.w * 0.5 * (exp(-max(y0 - 31.0, 0.0) * (1.0 / 24.0)) + exp(-max(y1 - 31.0, 0.0) * (1.0 / 24.0))));
+            } else {
+                // End: toward the End sky's horizon color, fully at vanilla's fog end (the sky behind is ours, not vanilla's fog color).
+                a = max(a, vf);
+                H = at_end_base(dir);
+            }
+            c = mix(c, H, min(a, 0.97));
+        }
+    }
+    if ((fl & 8u) != 0u && sky) {
+        float3 e = at_end_sky(dir, p.cam.z, p);
+        // Vanilla's End sky texture shows through faintly; bright pixels (particles, the End flash) stay vanilla.
+        float wv = smoothstep(0.22, 0.45, at_luma(dst.rgb));
+        c = mix(e + max(dst.rgb, 0.0) * p.dim.z, dst.rgb, wv);
+    }
+    float sh = 0.0;
+    if ((fl & 2u) != 0u) {
+        sh = shaftT.sample(at_lin, in.pos.xy * ex.zw).r;
+        float air = sky ? 1.0 : 1.0 - exp(-dist * (1.0 / 40.0));
+        float ph = 0.8 * at_lobe(dot(dir, p.sun.xyz), 0.70) + 0.2 * at_lobe(dot(dir, p.sun.xyz), 0.30);
+        c += p.sunCol.rgb * (p.sun.w * p.shaft.w * sh * ph * air);
+    }
+    if ((fl & 4u) != 0u) {
+        float3 B = bloomT.sample(at_lin, in.pos.xy * ex.xy).rgb;
+        c = dbg == 1u ? B : mix(c, B, p.bloom.x);
+    }
+    if (dbg == 2u) c = float3(sh);
+    if (!at_fin3(c)) c = dst.rgb;
+    return float4(c, dst.a);
+}
+);
+
+typedef struct {
+    float invViewProj[16], viewProj[16], cloudViewProj[16];
+    float size[4], mode[4], cam[4], haze[4], hazeCol[4], glow[4], sun[4], sunCol[4], fog[4], bloom[4], dim[4], dim2[4], shaft[4];
+} PMAtmosParams;
+_Static_assert(sizeof(PMAtmosParams) == 192 + 13 * 16, "PMAtmosParams layout (AtmosModel.PARAM_BYTES)");
+
+#define PM_AT_LEVELS 6
+enum { PM_AT_PRE, PM_AT_DOWN, PM_AT_UP, PM_AT_MASK, PM_AT_BLUR, PM_AT_COMPOSITE, PM_AT_PIPES };
+
+static id<MTLRenderPipelineState> ensure_atmos_pipeline(PMDevice *d, int which) {
+    if (d->shAtPipe[which]) return PM_OBJ(id<MTLRenderPipelineState>, d->shAtPipe[which]);
+    if (d->shAtPipeFailed[which] || d->shAtLibFailed) return nil;
+    NSError *error = nil;
+    if (!d->shAtLibrary) {
+        id<MTLLibrary> lib = pm_new_library(d, SHADERS_ATMOS_SHADER, shaders_sun_options(), &error);
+        if (!lib) {
+            d->shAtLibFailed = 1;
+            NSLog(@"Pure Metal: the atmosphere shader failed to compile (%@); haze, shafts and bloom are off", error.localizedDescription);
+            return nil;
+        }
+        d->shAtLibrary = pm_retain(lib);
+    }
+    id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shAtLibrary);
+    static NSString *const fs[PM_AT_PIPES] = { @"pm_at_bloom_pre_fs", @"pm_at_bloom_down_fs", @"pm_at_bloom_up_fs", @"pm_at_mask_fs", @"pm_at_shaft_blur_fs",
+                                               @"pm_at_composite_fs" };
+    static NSString *const labels[PM_AT_PIPES] = { @"Pure Metal bloom", @"Pure Metal bloom", @"Pure Metal bloom", @"Pure Metal shafts", @"Pure Metal shafts",
+                                                   @"Pure Metal haze" };
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.label = labels[which];
+    p.vertexFunction = [lib newFunctionWithName:@"pm_at_vs"];
+    p.fragmentFunction = [lib newFunctionWithName:fs[which]];
+    p.colorAttachments[0].pixelFormat = which <= PM_AT_UP ? MTLPixelFormatRG11B10Float : which <= PM_AT_BLUR ? MTLPixelFormatR16Float : MTLPixelFormatRGBA16Float;
+    if (which == PM_AT_COMPOSITE) p.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+    id<MTLRenderPipelineState> state = p.fragmentFunction ? [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error] : nil;
+    if (!state) {
+        d->shAtPipeFailed[which] = 1;
+        NSLog(@"Pure Metal: the atmosphere pipeline %d failed to build (%@); haze, shafts and bloom are off", which, error.localizedDescription);
+        return nil;
+    }
+    d->shAtPipe[which] = pm_retain(state);
+    return state;
+}
+
+static void atmos_release_targets(PMDevice *d) {
+    for (int i = 0; i < PM_AT_LEVELS; i++) {
+        pm_release(d->shAtBloomD[i]); pm_release(d->shAtBloomU[i]);
+        d->shAtBloomD[i] = d->shAtBloomU[i] = NULL;
+    }
+    for (int i = 0; i < 3; i++) { pm_release(d->shAtShaft[i]); d->shAtShaft[i] = NULL; }
+    d->shAtBloomW = d->shAtBloomH = d->shAtShaftW = d->shAtShaftH = 0;
+    d->shAtLevels = 0;
+}
+
+static void atmos_release_all(PMDevice *d) {
+    atmos_release_targets(d);
+    for (int i = 0; i < 8; i++) { pm_release(d->shAtPipe[i]); d->shAtPipe[i] = NULL; }
+    pm_release(d->shAtLibrary);
+    pm_release(d->shAtDummyF); pm_release(d->shAtDummyU);
+    d->shAtLibrary = d->shAtDummyF = d->shAtDummyU = NULL;
+}
+
+// The bloom chain (half resolution down to PM_AT_LEVELS levels, each at least 2 x 2) and the three quarter resolution shaft targets, for a world of w x h.
+static int ensure_atmos_targets(PMDevice *d, NSUInteger w, NSUInteger h, bool bloom, bool shafts) {
+    if (!d->shAtDummyF && !d->shAtDummyFailed) {
+        id<MTLTexture> f = sun_target(d, MTLPixelFormatR16Float, 1, 1, @"Pure Metal atmosphere dummy");
+        id<MTLTexture> u = sun_target(d, MTLPixelFormatRG8Uint, 1, 1, @"Pure Metal atmosphere dummy light");
+        if (!f || !u) { d->shAtDummyFailed = 1; return 0; }
+        d->shAtDummyF = pm_retain(f);
+        d->shAtDummyU = pm_retain(u);
+    }
+    if (!d->shAtDummyF) return 0;
+    NSUInteger bw = (w + 1) / 2, bh = (h + 1) / 2, qw = (w + 3) / 4, qh = (h + 3) / 4;
+    if ((bloom && !(d->shAtBloomW == bw && d->shAtBloomH == bh && d->shAtLevels > 0)) || (shafts && !(d->shAtShaftW == qw && d->shAtShaftH == qh))) {
+        if (d->shAtFailW == w && d->shAtFailH == h && d->shAtFailWait > 0) { d->shAtFailWait--; return 0; }
+        bool ok = true;
+        if (bloom && !(d->shAtBloomW == bw && d->shAtBloomH == bh && d->shAtLevels > 0)) {
+            for (int i = 0; i < PM_AT_LEVELS; i++) {
+                pm_release(d->shAtBloomD[i]); pm_release(d->shAtBloomU[i]);
+                d->shAtBloomD[i] = d->shAtBloomU[i] = NULL;
+            }
+            int levels = 0;
+            NSUInteger lw = bw, lh = bh;
+            for (int i = 0; i < PM_AT_LEVELS && lw >= 2 && lh >= 2 && ok; i++) {
+                id<MTLTexture> dn = sun_target(d, MTLPixelFormatRG11B10Float, lw, lh, @"Pure Metal bloom down");
+                id<MTLTexture> up = i + 1 < PM_AT_LEVELS ? sun_target(d, MTLPixelFormatRG11B10Float, lw, lh, @"Pure Metal bloom up") : nil;
+                if (!dn || (i + 1 < PM_AT_LEVELS && !up)) { ok = false; break; }
+                d->shAtBloomD[i] = pm_retain(dn);
+                d->shAtBloomU[i] = up ? pm_retain(up) : NULL;
+                levels++;
+                lw = (lw + 1) / 2; lh = (lh + 1) / 2;
+            }
+            d->shAtLevels = ok ? levels : 0;
+            d->shAtBloomW = ok ? bw : 0;
+            d->shAtBloomH = ok ? bh : 0;
+        }
+        if (ok && shafts && !(d->shAtShaftW == qw && d->shAtShaftH == qh)) {
+            for (int i = 0; i < 3 && ok; i++) {
+                pm_release(d->shAtShaft[i]);
+                d->shAtShaft[i] = NULL;
+                id<MTLTexture> t = sun_target(d, MTLPixelFormatR16Float, qw, qh, @"Pure Metal shafts");
+                if (!t) ok = false;
+                else d->shAtShaft[i] = pm_retain(t);
+            }
+            d->shAtShaftW = ok ? qw : 0;
+            d->shAtShaftH = ok ? qh : 0;
+        }
+        if (!ok) {
+            atmos_release_targets(d);
+            d->shAtFailW = w; d->shAtFailH = h; d->shAtFailWait = 240;
+            NSLog(@"Pure Metal: could not allocate the atmosphere targets (%lux%lu); haze, shafts and bloom are skipped at this size", (unsigned long)w, (unsigned long)h);
+            return 0;
+        }
+        d->shAtFailW = d->shAtFailH = 0;
+    }
+    return 1;
+}
+
+static id<MTLRenderCommandEncoder> atmos_open(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> target, bool load, const char *label, int which,
+                                              const PMAtmosParams *p) {
+    id<MTLRenderPipelineState> pipe = ensure_atmos_pipeline(d, which);
+    if (!pipe) return nil;
+    id<MTLRenderCommandEncoder> e = sun_open_pass4(d, cb, target, nil, nil, nil, load, label, pipe);
+    if (e) bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, p, sizeof(*p), 0);
+    return e;
+}
+
+// Frees the atmosphere targets (bloom and shafts turned off, Low or Off); the library, pipelines and 1x1 dummies stay until the device goes.
+PM_EXPORT void pm_shaders_atmos_release(PMDevice *d) {
+    if (!d) return;
+    atmos_release_targets(d);
+    d->shAtFailW = d->shAtFailH = 0;
+}
+
+// P2a: haze, shafts, bloom and the dimension looks over `colorView` (the RGBA16Float world, a render target, loaded and stored, rgb written) with `depthView`
+// (read as a texture), `params` a PMAtmosParams for this size (mode.y: flags bit 0 haze, 1 shafts, 2 bloom, 3 End sky). The sun's screen position and its
+// fade are derived here from viewProj; the cloud camera from this frame's phase 7 block when the clouds ran; the light texture when this frame's light pass ran.
+// Runs outside any render pass (the parked world pass ends with its normal store actions). Returns the bits of what was encoded (0: nothing; every refusal comes
+// before the first encoder). Consumes the per frame cloud and light marks.
+PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, const void *params, int bytes) {
+    PM_ENC_SCOPE(PM_ENC_UPSCALE);
+    @autoreleasepool {
+        if (!d) return 0;
+        int cloudFresh = d->shCloudFresh, lightFresh = d->shLightFresh;
+        d->shCloudFresh = d->shLightFresh = 0;
+        d->shAtDrawn = 0;
+        if (!colorView || !depthView || !params || bytes != (int)sizeof(PMAtmosParams)) return 0;
+        const uint32_t *wv = (const uint32_t *)params;
+        for (size_t i = 0; i < sizeof(PMAtmosParams) / 4; i++) if ((wv[i] & 0x7f800000u) == 0x7f800000u) return 0;
+        id<MTLTexture> color = PM_OBJ(id<MTLTexture>, colorView);
+        id<MTLTexture> depth = PM_OBJ(id<MTLTexture>, depthView);
+        if (!temporal_depth_ok(depth.pixelFormat) || !(depth.usage & MTLTextureUsageShaderRead) || depth.storageMode == MTLStorageModeMemoryless
+                || depth.sampleCount != 1 || depth.textureType != MTLTextureType2D) return 0;
+        if (color.sampleCount != 1 || color.textureType != MTLTextureType2D || color.width != depth.width || color.height != depth.height
+                || color.pixelFormat != MTLPixelFormatRGBA16Float || !(color.usage & MTLTextureUsageRenderTarget) || !(color.usage & MTLTextureUsageShaderRead)
+                || color.storageMode == MTLStorageModeMemoryless) return 0;
+        PMAtmosParams p;
+        memcpy(&p, params, sizeof(p));
+        NSUInteger w = color.width, h = color.height;
+        if (p.size[0] != (float)w || p.size[1] != (float)h) return 0;
+        int mode = (int)(p.mode[0] + 0.5f), flags = (int)(p.mode[1] + 0.5f);
+        if (mode < 0 || mode > 3 || flags < 0 || flags > 15) return 0;
+        if (mode != 2) flags &= ~8;
+        if (mode != 0) flags &= ~2;
+        // The sun on screen: its direction (w 0) through the effective view-projection; shafts fade out as it leaves the screen and stop behind the camera.
+        if ((flags & 2) && p.sun[3] > 0.0f) {
+            const float *m = p.viewProj;
+            float cx = m[0] * p.sun[0] + m[4] * p.sun[1] + m[8] * p.sun[2];
+            float cy = m[1] * p.sun[0] + m[5] * p.sun[1] + m[9] * p.sun[2];
+            float cw = m[3] * p.sun[0] + m[7] * p.sun[1] + m[11] * p.sun[2];
+            float fade = 0.0f;
+            float u = 0.5f, v = 0.5f;
+            if (cw > 1e-4f) {
+                u = cx / cw * 0.5f + 0.5f;
+                v = cy / cw * 0.5f + 0.5f;
+                float out = fmaxf(fmaxf(fmaxf(-u, u - 1.0f), fmaxf(-v, v - 1.0f)), 0.0f);
+                float t = fminf(fmaxf((out - 0.10f) / 0.50f, 0.0f), 1.0f);
+                fade = 1.0f - t * t * (3.0f - 2.0f * t);
+                // Clamp the radial center (a far off-screen sun only fades; its taps stay inside a bounded region).
+                u = fminf(fmaxf(u, -1.0f), 2.0f);
+                v = fminf(fmaxf(v, -1.0f), 2.0f);
+            }
+            NSUInteger qw = (w + 3) / 4, qh = (h + 3) / 4;
+            p.shaft[0] = u * (float)w / (float)(qw * 4);
+            p.shaft[1] = v * (float)h / (float)(qh * 4);
+            p.shaft[3] = fade;
+            if (!(fade > 0.0f)) flags &= ~2;
+        } else {
+            flags &= ~2;
+        }
+        if (!flags && (int)(p.mode[2] + 0.5f) == 0) return 0;
+        bool bloom = (flags & 4) != 0, shafts = (flags & 2) != 0;
+        if (!ensure_atmos_targets(d, w, h, bloom, shafts)) return 0;
+        if (bloom && d->shAtLevels < 2) { flags &= ~4; bloom = false; }
+        for (int i = 0; i < PM_AT_PIPES; i++) if (!ensure_atmos_pipeline(d, i)) return 0;
+        bool cloudOk = shafts && cloudFresh && d->shCloudHistValid && d->shCloudHistC[d->shCloudCur];
+        if (cloudOk) memcpy(p.cloudViewProj, d->shCloud.viewProj, sizeof(p.cloudViewProj));
+        bool lightOk = lightFresh && d->shLight && d->shLightW == w && d->shLightH == h;
+        end_blit(d);
+        id<MTLCommandBuffer> cb = current_cb(d);
+        if (!cb) return 0;
+        id<MTLTexture> dummyF = PM_OBJ(id<MTLTexture>, d->shAtDummyF), dummyU = PM_OBJ(id<MTLTexture>, d->shAtDummyU);
+        id<MTLTexture> lightT = lightOk ? PM_OBJ(id<MTLTexture>, d->shLight) : dummyU;
+        uint32_t cfg[4] = { (uint32_t)flags, lightOk ? 1u : 0u, cloudOk ? 1u : 0u, 0u };
+        id<MTLTexture> bloomOut = dummyF;
+        if (bloom) {
+            int L = d->shAtLevels;
+            id<MTLTexture> D[PM_AT_LEVELS], U[PM_AT_LEVELS];
+            for (int i = 0; i < L; i++) { D[i] = PM_OBJ(id<MTLTexture>, d->shAtBloomD[i]); U[i] = PM_OBJ(id<MTLTexture>, d->shAtBloomU[i]); }
+            id<MTLRenderCommandEncoder> e = atmos_open(d, cb, D[0], false, "Pure Metal bloom", PM_AT_PRE, &p);
+            if (!e) return 0;
+            bind_texture(d, e, PM_STAGE_FRAGMENT, color, 0);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, lightT, 1);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, cfg, sizeof(cfg), 1);
+            sun_close_pass(d, e);
+            for (int i = 1; i < L; i++) {
+                float st[4] = { 1.0f / (float)D[i - 1].width, 1.0f / (float)D[i - 1].height, 1.0f / (float)D[i].width, 1.0f / (float)D[i].height };
+                e = atmos_open(d, cb, D[i], false, "Pure Metal bloom", PM_AT_DOWN, &p);
+                if (!e) return 0;
+                bind_texture(d, e, PM_STAGE_FRAGMENT, D[i - 1], 0);
+                bind_bytes(d, e, PM_STAGE_FRAGMENT, st, sizeof(st), 1);
+                sun_close_pass(d, e);
+            }
+            // Up: U[L-2] = mix(D[L-2], tent(D[L-1])), ..., U[0] = mix(D[0], tent(U[1])).
+            for (int i = L - 2; i >= 0; i--) {
+                id<MTLTexture> low = i == L - 2 ? D[L - 1] : U[i + 1];
+                float st[4] = { 1.0f / (float)low.width, 1.0f / (float)low.height, 1.0f / (float)U[i].width, 1.0f / (float)U[i].height };
+                e = atmos_open(d, cb, U[i], false, "Pure Metal bloom", PM_AT_UP, &p);
+                if (!e) return 0;
+                bind_texture(d, e, PM_STAGE_FRAGMENT, low, 0);
+                bind_texture(d, e, PM_STAGE_FRAGMENT, D[i], 1);
+                bind_bytes(d, e, PM_STAGE_FRAGMENT, st, sizeof(st), 1);
+                sun_close_pass(d, e);
+            }
+            bloomOut = U[0];
+        }
+        id<MTLTexture> shaftOut = dummyF;
+        if (shafts) {
+            id<MTLTexture> S[3] = { PM_OBJ(id<MTLTexture>, d->shAtShaft[0]), PM_OBJ(id<MTLTexture>, d->shAtShaft[1]), PM_OBJ(id<MTLTexture>, d->shAtShaft[2]) };
+            id<MTLRenderCommandEncoder> e = atmos_open(d, cb, S[0], false, "Pure Metal shafts", PM_AT_MASK, &p);
+            if (!e) return 0;
+            bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, cloudOk ? PM_OBJ(id<MTLTexture>, d->shCloudHistC[d->shCloudCur]) : dummyF, 1);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, cfg, sizeof(cfg), 1);
+            sun_close_pass(d, e);
+            float reach = fminf(fmaxf(p.shaft[2], 0.0f), 1.0f);
+            float steps[3] = { reach / 512.0f, reach / 64.0f, reach / 8.0f };
+            int src = 0;
+            for (int k = 0; k < 3; k++) {
+                int dstI = src == 1 ? 2 : 1;
+                float st[4] = { steps[k], p.sunCol[3], 1.0f / (float)S[dstI].width, 1.0f / (float)S[dstI].height };
+                e = atmos_open(d, cb, S[dstI], false, "Pure Metal shafts", PM_AT_BLUR, &p);
+                if (!e) return 0;
+                bind_texture(d, e, PM_STAGE_FRAGMENT, S[src], 0);
+                bind_bytes(d, e, PM_STAGE_FRAGMENT, st, sizeof(st), 1);
+                sun_close_pass(d, e);
+                src = dstI;
+            }
+            shaftOut = S[src];
+        }
+        float ex[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        if (bloom) { ex[0] = 1.0f / (2.0f * (float)bloomOut.width); ex[1] = 1.0f / (2.0f * (float)bloomOut.height); }
+        if (shafts) { ex[2] = 1.0f / (4.0f * (float)shaftOut.width); ex[3] = 1.0f / (4.0f * (float)shaftOut.height); }
+        id<MTLRenderCommandEncoder> e = atmos_open(d, cb, color, true, "Pure Metal haze", PM_AT_COMPOSITE, &p);
+        if (!e) return 0;
+        bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, bloomOut, 1);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, shaftOut, 2);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, lightT, 3);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, cfg, sizeof(cfg), 1);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, ex, sizeof(ex), 2);
+        sun_close_pass(d, e);
+        d->shAtDrawn = flags | 16;
+        return d->shAtDrawn;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Shaders phase 1, P2b: resolves the RGBA16F world into the 8-bit target (one fullscreen pass, frame-local). With Shaders on the
 // level and the hand are drawn into a 16F texture holding the very same quantity the 8-bit main target holds (RGBA8Unorm, no
 // transfer function: vanilla shaders write display-referred values and the hardware does not encode), so the neutral operator
@@ -11617,6 +12189,7 @@ PM_EXPORT int pm_shaders_resolve_graded(PMDevice *d, void *srcView, void *dstVie
     @autoreleasepool {
         if (!d || !srcView || !dstView) return 0;
         d->shGradeOn = 0;
+        d->shLightFresh = d->shCloudFresh = 0; // phase 9: the frame ends; marks the atmosphere pass did not consume never reach the next frame
         if (grade) {
             bool ok = true;
             for (int i = 0; i < 12; i++) ok = ok && isfinite(grade[i]) && grade[i] >= 0.0f && grade[i] <= 4.0f;

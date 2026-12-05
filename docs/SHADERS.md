@@ -297,7 +297,7 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   AO allocation failure, so a preset toggle retries.
 - Known limits (screen space): occluders seen at a grazing angle (a ceiling from below, a floor strip at the far foot of a wall) cover less than an AO texel and give
   weak AO (shelter back wall under the ceiling 0.77 Medium, 0.83 High); a roof two blocks up gives none with this radius; floors far away at a grazing angle get none
-  (the stability fade); no AO where the sun pass does not run (Nether, End, underwater view: planned for phase 9). Not verified without the game: the look and strength against real textures, shimmer while moving in grass
+  (the stability fade); no AO underwater (the Nether and End get an AO only sun pass since phase 9). Not verified without the game: the look and strength against real textures, shimmer while moving in grass
   and leaves, the in-game cost, Sodium and Distant Horizons together, MetalFX Temporal on AO edges.
 
 ### Phase 5 speed round (no visible change)
@@ -506,6 +506,39 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   transmittance, not a voxel DDA per step; per-texel step offsets, depth-matched history taps, unjittered final pass (flicker
   lessons from the reference).
 - Dimension looks: Nether ember haze and glow, End violet ambient; no sun features there.
+
+### Phase 9 as built (haze, shafts, bloom, Nether, End, underwater)
+
+- One native entry, pm_shaders_atmos, at P2a (GameRendererMixin.puremetal$prepareTemporal, before the hand and the upscaler) on the RGBA16F world, Medium and
+  High only (both run the same passes). Model: visual/AtmosModel.java (PMAtmosParams, 400 bytes); Java side: ShaderPasses.captureAtmosphere and atmosphere.
+  Order: bloom chain, shaft mask and blur, then one full screen composite (haze, shafts, bloom mix, dimension looks). Deviation from the design above: bloom
+  runs at P2a with the rest, not P2b, so the hand is drawn over the halo and gets no bloom of its own; MetalFX, render scale and HDR Highlights see the result
+  like any world pixel.
+- Haze: exponential height fog integrated along the view ray (density 1/600 per block at y 64, scale height 60; rain x (1 + 3 rain + 1.5 thunder)),
+  toward vanilla's fog color (the phase 6 sky at the horizon is that color) plus a forward glow of the sun (0.45 x HG 0.72, weaker in rain). It is tapered by
+  vanilla's own fog, (1 - vanilla fog), so the render distance edge and the sky are exactly vanilla's (test: pixels at 98 %+ vanilla fog change by 0); DH far
+  terrain gets it through the same depth. Clear mornings add ground mist (0.018 per block at y 62, scale height 9, sun -8..22 degrees in the east). Pixels
+  with low sky light (caves, under roofs) fade it out by smoothstep(3, 13, sky light); pixels without light data use the camera's smoothed sky light.
+- Shafts: quarter resolution mask (sky share of each 4x4 footprint x the phase 7 cloud transmittance), three radial blur passes of 8 taps toward the tilted
+  sun's screen position (computed natively from the view-projection with w 0), added as sun color x strength x phase x (1 - exp(-distance / 40)). Strength
+  0.55 at a low sun, 0.22 at noon, 0 below 0.5 degrees and from rain 0.85, faded out when the sun is off screen by more than 0.1..0.6 of the screen.
+  Overworld only (none underwater).
+- Bloom: 6 levels; half resolution prefilter = 13 taps with the Karis weight per 2x2 group (no fireflies) plus a capped boost of emissive blocks (block light
+  14..15, x7) and HDR values above 1 (x2); 13-tap downsamples, tent upsamples mixed at 0.62; composite mix(color, bloom, 0.06), energy conserving (test:
+  mean within 0.3 %, a lone HDR pixel's halo energy within 0.3 % over 16 sub-positions, NaN and infinity do not spread).
+- Nether: denser uniform haze (1/90) toward the biome fog color tinted warm (1.25, 1, 0.8), lava glow rising toward y 31, tapered by vanilla fog. End: a
+  dark violet sky with a nebula and stars (3D star grid, energy normalized per pixel so stars do not flicker) on sky pixels, violet haze (1/260). Both keep
+  AO: the sun pass runs AO only there (no sun, no ambient, relight flag only), which also replaces the "no AO in the Nether and End" limit of phase 5.
+- Underwater: per channel extinction from the biome water fog color (0.012 x -ln(fog color) + 0.004 per block, reds first), blended toward that color; no
+  shafts. Lava and powder snow keep vanilla (bloom only); blindness and darkness skip the pass.
+- Flags: -Dpuremetal.shadersHaze=false, -Dpuremetal.shadersShafts=false, -Dpuremetal.shadersBloom=false; F3+K (isolate) modes 16..19 "haze off",
+  "shafts off", "bloom off", "view bloom"; -Dpuremetal.shadersDebug=shafts shows the shaft visibility. PASS-TIMING: "Pure Metal haze" (the composite),
+  "Pure Metal shafts", "Pure Metal bloom".
+- Cost offline at 2940x1846 (Metal 3 and 4, median): composite 0.50..0.65 ms, bloom chain 0.82..1.00 ms, shafts 0.18 ms; about 1.4..1.6 ms total, over the
+  0.6 / 1.0 ms targets (left for the final speed round; a 4 tap prefilter saved only about 0.1 ms and halved small highlights, rejected).
+- Tests: tools/test_shaders_atmos.m (looks, haze edge and banding, bloom, shafts, state switching, cost), tools/TestAtmosModel.java. Not verified without the
+  game: real fog colors and DH depth, the AO only pass in the Nether and End, the look against real textures, bloom and haze on the phase 8 notes (sunset
+  cloud banding, dark backlit foreground).
 
 ## Post (P2b) and grading
 
@@ -719,7 +752,7 @@ approves each feature visually. Performance with pass timing and whole-frame GPU
 3. Voxel volume (3D textures, feed, uploads, coarse grid, heightmap). Built, offline tests pass; in-game check of the debug views pending.
 4. Sun shadows (trace, contact, filter) and full relight; moon; foliage. Built, offline tests pass; in-game check and the 2 ms target pending.
 5. GTAO (built, offline tests pass; in-game check pending). 6. Analytic sky and grading (built, offline tests pass; in-game check pending). 7. Volumetric clouds and cloud shadows (built, offline tests pass; in-game check and the cost target pending). 8. Water (sideband, P1.5, SSR; built, offline tests pass; in-game check and the cost target pending).
-9. Haze, shafts, bloom, dimension looks. 10. Presets, tooltip (rewritten from what ships and short enough to fit Sodium's
+9. Haze, shafts, bloom, dimension looks, underwater (built, offline tests pass; in-game check and the cost target pending). 10. Presets, tooltip (rewritten from what ships and short enough to fit Sodium's
 tooltip box; the phase 0 text is cut off there and still says colors stay vanilla), tuning, performance, full review, owner sign-off.
 Phase 1 also adds a one-time Java log line when the segment first runs (the phase 0 stats line needs device labels and NSLog,
 so the 2026-12-03 launch could not prove the probe ran; the image was unchanged).

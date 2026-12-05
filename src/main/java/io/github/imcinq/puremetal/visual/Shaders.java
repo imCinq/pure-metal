@@ -79,13 +79,25 @@ public final class Shaders {
         return preset != Preset.OFF;
     }
 
+    private static final boolean HAZE_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersHaze"));
+    private static final boolean SHAFTS_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersShafts"));
+    private static final boolean BLOOM_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersBloom"));
+
+    /**
+     * Phase 9 bloom (P2a): Medium and High, unless -Dpuremetal.shadersBloom=false or the F3+K "bloom off" mode (A/B). Off and Low: false (nothing is allocated).
+     */
     public static boolean bloom() {
-        return preset != Preset.OFF;
+        Preset p = preset;
+        return !BLOOM_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && !ShadersIsolate.bloomOff();
     }
 
+    /**
+     * Phase 9 haze and the dimension looks (aerial haze, Nether and End, underwater fog; P2a): Medium and High, unless -Dpuremetal.shadersHaze=false or the
+     * F3+K "haze off" mode. Off and Low: false.
+     */
     public static boolean haze() {
         Preset p = preset;
-        return p == Preset.MEDIUM || p == Preset.HIGH;
+        return !HAZE_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && !ShadersIsolate.hazeOff();
     }
 
     private static final boolean SHADOWS_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersShadows"));
@@ -155,8 +167,10 @@ public final class Shaders {
         return water() && preset == Preset.HIGH;
     }
 
+    /** Phase 9 light shafts (P2a, overworld sun): Medium and High, unless -Dpuremetal.shadersShafts=false or the F3+K "shafts off" mode. */
     public static boolean shafts() {
-        return preset == Preset.HIGH;
+        Preset p = preset;
+        return !SHAFTS_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && !ShadersIsolate.shaftsOff();
     }
 
     public static String label(final Preset value) {

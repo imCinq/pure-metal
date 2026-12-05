@@ -187,6 +187,31 @@ public final class MetalShaders {
         }
     }
 
+    /**
+     * Phase 9, P2a (before the hand, outside any render pass): haze, light shafts, bloom and the dimension looks over the RGBA16F world {@code color} with
+     * {@code depth}, from the parameter block {@code params} (PMAtmosParams, {@code bytes} long, direct). Returns the bits of what was encoded (0: nothing).
+     */
+    public static int atmosphere(final GpuTextureView color, final GpuTextureView depth, final java.nio.ByteBuffer params, final int bytes) {
+        if (!(color instanceof MetalTextureView c) || !(depth instanceof MetalTextureView d) || c.isClosed() || d.isClosed() || !params.isDirect()) {
+            return 0;
+        }
+        MetalDevice device = MetalDevice.current;
+        if (device == null) {
+            return 0;
+        }
+        // The color is loaded and written: a presented target must be on its current native texture first (same as a pass that loads it).
+        c.metalTexture().beforeWrite(false);
+        return MetalNative.shadersAtmos(device.handle(), c.handle(), d.handle(), MemoryUtil.memAddress(params), bytes);
+    }
+
+    /** Phase 9: frees the bloom and shaft targets (haze, shafts and bloom all off). */
+    public static void releaseAtmos() {
+        MetalDevice device = MetalDevice.current;
+        if (device != null) {
+            MetalNative.shadersAtmosRelease(device.handle());
+        }
+    }
+
     /** Releases the half resolution sun targets (reallocated on demand). */
     public static void releaseSun() {
         MetalDevice device = MetalDevice.current;

@@ -290,6 +290,7 @@ public final class ShaderPasses {
         skyWanted = false;
         skySuppressed = false;
         gradeOverworld = false;
+        atmosWanted = false;
         if (!enabled()) {
             return;
         }
@@ -384,20 +385,32 @@ public final class ShaderPasses {
         } else if (!Shaders.water()) {
             releaseWater();
         }
-        if (!shadows || !atmospheric || !overworldSky || !lmOk) {
-            return;
-        }
-        SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), rain, thunder);
-        if (!SUN_LIGHT.active && SUN_DEBUG == SunPass.DEBUG_NONE && !ShadersIsolate.viewActive()) {
+        captureAtmosphere(level, camera, sky, dimension, overworldSky, rain, thunder);
+        // Phase 9: dimensions without sky light (Nether, End) keep the GTAO: the sun pass runs with no sun and no ambient, where its relight is the AO alone.
+        boolean aoOnly = !dimension.hasSkyLight() && Shaders.gtao();
+        if (!shadows || !atmospheric || !(overworldSky || aoOnly) || !lmOk) {
             return;
         }
         SunPass p = SUN_PASS;
-        for (int i = 0; i < 3; i++) {
-            p.lightDir[i] = (float)SUN_LIGHT.dir[i];
-            p.lightColor[i] = (float)SUN_LIGHT.color[i];
+        if (aoOnly) {
+            p.lightDir[0] = 0.0F;
+            p.lightDir[1] = 1.0F;
+            p.lightDir[2] = 0.0F;
+            p.lightColor[0] = p.lightColor[1] = p.lightColor[2] = 0.0F;
+            p.dayness = 0.0F;
+            p.shadowFloor = 0.0F;
+        } else {
+            SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), rain, thunder);
+            if (!SUN_LIGHT.active && SUN_DEBUG == SunPass.DEBUG_NONE && !ShadersIsolate.viewActive()) {
+                return;
+            }
+            for (int i = 0; i < 3; i++) {
+                p.lightDir[i] = (float)SUN_LIGHT.dir[i];
+                p.lightColor[i] = (float)SUN_LIGHT.color[i];
+            }
+            p.dayness = (float)SUN_LIGHT.dayness;
+            p.shadowFloor = (float)SUN_LIGHT.shadowFloor;
         }
-        p.dayness = (float)SUN_LIGHT.dayness;
-        p.shadowFloor = (float)SUN_LIGHT.shadowFloor;
         set3(p.ambientColor, lm.ambientColor);
         p.skyFactor = lm.skyFactor;
         set3(p.skyLightColor, lm.skyLightColor);
@@ -409,9 +422,9 @@ public final class ShaderPasses {
         p.darknessScale = lm.darknessEffectScale;
         p.bossDarkening = lm.bossOverlayWorldDarkening;
         for (int i = 0; i < 3; i++) {
-            p.ambient[i] = (float)SUN_LIGHT.ambient[i];
+            p.ambient[i] = aoOnly ? 0.0F : (float)SUN_LIGHT.ambient[i];
         }
-        p.bounce = (float)SUN_LIGHT.bounce;
+        p.bounce = aoOnly ? 0.0F : (float)SUN_LIGHT.bounce;
         boolean high = Shaders.preset() == Shaders.Preset.HIGH;
         p.divisor = high ? 2 : 4;
         p.taps = high ? 16 : 12;
@@ -428,7 +441,8 @@ public final class ShaderPasses {
             p.fogColor[1] = camera.fogData.color.y();
             p.fogColor[2] = camera.fogData.color.z();
         }
-        p.flags = SunPass.FLAG_TRACE | SunPass.FLAG_CONTACT | SunPass.FLAG_RELIGHT;
+        // AO only: no trace and no contact shadows (there is no light to shadow); the relight with zero sun and ambient applies the AO to vanilla's own light.
+        p.flags = aoOnly ? SunPass.FLAG_RELIGHT : SunPass.FLAG_TRACE | SunPass.FLAG_CONTACT | SunPass.FLAG_RELIGHT;
         p.debugMode = SUN_DEBUG;
         ShadersIsolate.apply(p);
         sunFrameReady = true;
@@ -458,8 +472,8 @@ public final class ShaderPasses {
     private static final float[] GRADE = new float[SkyModel.GRADE_FLOATS];
 
     /**
-     * Underwater, in lava and powder snow (fog type), with blindness or darkness, in the Nether and the End vanilla's sky stays: the dimension and effect looks are
-     * phase 9. Logged once when the sky first runs.
+     * Underwater, in lava and powder snow (fog type), with blindness or darkness, in the Nether and the End vanilla's sky stays (phase 9 draws the End sky and the
+     * underwater and Nether looks in P2a instead). Logged once when the sky first runs.
      */
     private static boolean blindOrDark() {
         net.minecraft.world.entity.Entity e = Minecraft.getInstance().getCameraEntity();
@@ -579,6 +593,140 @@ public final class ShaderPasses {
             CLOUDS.invalidate();
             cloudsAllocated = false;
             MetalShaders.releaseClouds();
+        }
+    }
+
+    // ---- Phase 9: haze, light shafts, bloom and the dimension looks (P2a, before the hand) ------------------------------------------------------------
+
+    private static final AtmosModel ATMOS = new AtmosModel();
+    /** The atmosphere pass runs this frame (captureFrame): Medium or High, a mode and at least one effect. */
+    private static boolean atmosWanted;
+    private static boolean atmosAllocated;
+    private static java.nio.@Nullable ByteBuffer atmosBlock;
+    private static boolean loggedAtmos;
+    private static boolean warnedAtmos;
+    /** Sky light at the camera, smoothed over frames (0..1): the haze weight of pixels without light data. */
+    private static double cameraSky = 1.0;
+
+    /**
+     * Decides this frame's atmosphere: the dimension look (overworld, Nether, End, underwater), which effects run and their inputs. Lava, powder snow, blindness and
+     * darkness keep vanilla's look (bloom alone stays in lava and powder snow). Medium and High only; Off and Low never get here with anything to do.
+     */
+    private static void captureAtmosphere(final ClientLevel level, final CameraRenderState camera, final SkyRenderState sky, final DimensionType dimension,
+                                          final boolean overworldSky, final double rain, final double thunder) {
+        boolean haze = Shaders.haze();
+        boolean shafts = Shaders.shafts();
+        boolean bloom = Shaders.bloom();
+        if (!haze && !shafts && !bloom) {
+            releaseAtmos();
+            return;
+        }
+        if (blindOrDark()) {
+            return;
+        }
+        AtmosModel m = ATMOS;
+        FogType fogType = camera.fogType;
+        boolean vanillaFog = fogType == FogType.LAVA || fogType == FogType.POWDER_SNOW;
+        if (fogType == FogType.WATER) {
+            m.mode = AtmosModel.MODE_UNDERWATER;
+        } else if (sky.skybox == DimensionType.Skybox.END) {
+            m.mode = AtmosModel.MODE_END;
+        } else if (overworldSky) {
+            m.mode = AtmosModel.MODE_OVERWORLD;
+        } else {
+            m.mode = AtmosModel.MODE_NETHER;
+        }
+        int flags = 0;
+        if (haze && !vanillaFog) {
+            flags |= AtmosModel.FLAG_HAZE;
+            if (m.mode == AtmosModel.MODE_END) {
+                flags |= AtmosModel.FLAG_END_SKY;
+            }
+        }
+        if (shafts && !vanillaFog && m.mode == AtmosModel.MODE_OVERWORLD) {
+            flags |= AtmosModel.FLAG_SHAFTS;
+        }
+        if (bloom) {
+            flags |= AtmosModel.FLAG_BLOOM;
+        }
+        m.flags = flags;
+        m.debugView = ShadersIsolate.viewBloom() ? AtmosModel.DEBUG_BLOOM : DEBUG_SHAFTS ? AtmosModel.DEBUG_SHAFTS : AtmosModel.DEBUG_NONE;
+        m.high = Shaders.preset() == Shaders.Preset.HIGH;
+        m.rain = rain;
+        m.thunder = thunder;
+        System.arraycopy(SKY.sunDir, 0, m.sunDir, 0, 3);
+        m.fog[0] = camera.fogData.environmentalStart;
+        m.fog[1] = camera.fogData.environmentalEnd;
+        m.fog[2] = camera.fogData.renderDistanceStart;
+        m.fog[3] = camera.fogData.renderDistanceEnd;
+        if (camera.fogData.color != null) {
+            m.fogColor[0] = camera.fogData.color.x();
+            m.fogColor[1] = camera.fogData.color.y();
+            m.fogColor[2] = camera.fogData.color.z();
+            m.fogColor[3] = camera.fogData.color.w();
+        }
+        m.camY = camera.pos.y;
+        int skyLight = level.getBrightness(net.minecraft.world.level.LightLayer.SKY, net.minecraft.core.BlockPos.containing(camera.pos.x, camera.pos.y, camera.pos.z));
+        cameraSky += (Math.max(0, Math.min(15, skyLight)) / 15.0 - cameraSky) * 0.08;
+        m.cameraSky = cameraSky;
+        m.compute();
+        atmosWanted = flags != 0;
+    }
+
+    /** -Dpuremetal.shadersDebug=shafts: the shaft visibility alone (white = open sky toward the sun). */
+    private static final boolean DEBUG_SHAFTS = "shafts".equals(System.getProperty("puremetal.shadersDebug"));
+
+    /**
+     * P2a (GameRenderer, before the hand; the Temporal prepare hook): haze, shafts, bloom and the dimension looks over the RGBA16F world of {@code main}. Does
+     * nothing unless captureFrame asked for it and the HDR world target is in place. One static check with Shaders Off.
+     */
+    public static void atmosphere(final com.mojang.blaze3d.pipeline.RenderTarget main) {
+        if (!atmosWanted) {
+            return;
+        }
+        atmosWanted = false;
+        if (!WorldHdr.active()) {
+            return;
+        }
+        GpuTextureView color = main.getColorTextureView();
+        GpuTextureView depth = main.getDepthTextureView();
+        if (color == null || depth == null) {
+            return;
+        }
+        AtmosModel m = ATMOS;
+        if (!effectiveViewProjection(m.viewProjection) || !EffectiveCamera.inverse(m.viewProjection, m.inverseViewProjection)) {
+            return;
+        }
+        m.width = color.getWidth(0);
+        m.height = color.getHeight(0);
+        m.projectionY = LEVEL_PROJECTION[5];
+        m.seconds = System.nanoTime() * 1.0e-9;
+        java.nio.ByteBuffer block = atmosBlock;
+        if (block == null) {
+            block = java.nio.ByteBuffer.allocateDirect(AtmosModel.PARAM_BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            atmosBlock = block;
+        }
+        if (!m.fill(block)) {
+            return;
+        }
+        int done = MetalShaders.atmosphere(color, depth, block, AtmosModel.PARAM_BYTES);
+        atmosAllocated |= done != 0;
+        if (done != 0 && !loggedAtmos) {
+            loggedAtmos = true;
+            LOGGER.info("Pure Metal: shaders atmosphere active ({}x{}, haze {}, shafts {}, bloom {})", m.width, m.height, (done & 1) != 0, (done & 2) != 0,
+                (done & 4) != 0);
+        }
+        if (done == 0 && !warnedAtmos) {
+            warnedAtmos = true;
+            LOGGER.warn("Pure Metal: the shaders atmosphere pass (haze, shafts, bloom) could not run this frame (logged once)");
+        }
+    }
+
+    /** Haze, shafts and bloom all off (preset, properties, F3+K): frees the bloom and shaft targets. One static check when nothing is allocated. */
+    private static void releaseAtmos() {
+        if (atmosAllocated) {
+            atmosAllocated = false;
+            MetalShaders.releaseAtmos();
         }
     }
 
@@ -920,6 +1068,7 @@ public final class ShaderPasses {
         lightAllocated = false;
         sunAllocated = false;
         cloudsAllocated = false;
+        atmosAllocated = false;
         CLOUDS.invalidate();
         releaseWater();
         MetalShaders.releaseLight();
