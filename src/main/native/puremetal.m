@@ -11675,7 +11675,7 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
     if ((fl & 1u) != 0u && !sky) {
         if (mode == 3u) {
             float3 T = exp(-p.dim.rgb * dist);
-            c = c * T + p.hazeCol.rgb * (1.0 - T);
+            c = c * T + p.hazeCol.rgb * (1.0 + p.dim.w) * (1.0 - T); // dim.w: in-scatter gain over the fog color
         } else {
             float od = at_od(p.haze.x, p.haze.y, p.cam.y, p.cam.x, P.y, dist);
             if (mode == 0u) od += at_od(p.haze.z, p.haze.w, p.dim2.x, p.cam.x, P.y, dist);

@@ -285,6 +285,7 @@ typedef struct {
     void *ds;
 } Pipes;
 
+static int g_lookUp; // test_underwater: the underwater camera looks up at the surface
 static simd_float3 scene_forward(int scene, const PMAtmosParams *at) {
     simd_float3 sun = { at->sun[0], at->sun[1], at->sun[2] };
     simd_float3 az = simd_normalize((simd_float3){ sun.x, 0, sun.z });
@@ -293,7 +294,7 @@ static simd_float3 scene_forward(int scene, const PMAtmosParams *at) {
         case NIGHT: return simd_normalize((simd_float3){ 0.45f, -0.42f, -1.0f });
         case NETHER: return simd_normalize((simd_float3){ 1.0f, -0.25f, -0.4f });
         case END: return simd_normalize((simd_float3){ 0.2f, 0.06f, -1.0f });
-        case UNDERWATER: return simd_normalize((simd_float3){ 1.0f, -0.06f, -0.3f });
+        case UNDERWATER: return simd_normalize(g_lookUp ? (simd_float3){ 1.0f, 0.75f, -0.3f } : (simd_float3){ 1.0f, -0.06f, -0.3f });
         default: return simd_normalize((simd_float3){ 1.0f, -0.04f, -0.35f });
     }
 }
@@ -732,6 +733,69 @@ static void test_shafts(PMDevice *d, uint64_t *seq, Pipes *P) {
     free_targets(d, &T);
 }
 
+// ---- 4b: underwater brightness ---------------------------------------------------------------------------------------------------------------------
+// The mean luminance of the seabed at mid distance (8..24 blocks) against vanilla's fogged image and against the first phase 9 look (extinction
+// 0.012 x -ln(fog) + 0.004, in-scatter = the fog color): the owner asked for about +25 to 35 % over the first look. Also writes underwater_up_before_after.png
+// (vanilla | first look | now, looking up at the surface).
+static void test_underwater(PMDevice *d, uint64_t *seq, Pipes *P, const char *dir) {
+    Targets T = make_targets(d, VW, VH);
+    size_t n = (size_t)VW * VH;
+    float *img[3]; for (int k = 0; k < 3; k++) img[k] = malloc(n * 12);
+    uint8_t *png8[3]; for (int k = 0; k < 3; k++) png8[k] = malloc(n * 4);
+    void *db = pm_buffer_create(d, n * 4);
+    for (int up = 0; up < 2; up++) {
+        g_lookUp = up;
+        double lum[3] = { 0, 0, 0 }; long cnt = 0;
+        PMAtmosParams at;
+        for (int k = 0; k < 3; k++) {
+            render_world(d, seq, P, UNDERWATER, VW, VH, 0, 0, T.color, T.depth, T.hist, &at, 0.0f);
+            int r = 1;
+            if (k == 1) { // the first phase 9 look
+                for (int i = 0; i < 3; i++) at.dim[i] = 0.012f * -logf(fminf(fmaxf(at.hazeCol[i], 0.02f), 1.0f)) + 0.004f;
+                at.dim[3] = 0.0f;
+            }
+            if (k > 0) r = pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at));
+            CHECK(r != 0, "underwater atmosphere ran");
+            readback16(d, seq, T.color, VW, VH, img[k]);
+            resolve8(d, seq, T.color, T.out8, VW, VH, blocks[UNDERWATER].grade, png8[k], 1.0f / 255.0f);
+            for (size_t i = 0; i < n * 3; i++) CHECK(isfinite(img[k][i]), "underwater NaN");
+            if (k == 0 && !up) {
+                pm_copy_texture_to_buffer(d, T.depth, 0, 0, 0, 0, VW, VH, db, 0, VW * 4);
+                submit_and_wait(d, seq);
+            }
+        }
+        if (!up) {
+            const float *z = pm_buffer_contents(db);
+            simd_float4x4 inv; memcpy(&inv, at.invViewProj, 64);
+            for (int y = 0; y < VH; y++) for (int x = 0; x < VW; x++) {
+                size_t i = (size_t)y * VW + x;
+                if (!(z[i] > 0.0f)) continue;
+                simd_float4 h = simd_mul(inv, (simd_float4){ (x + 0.5f) / VW * 2.0f - 1.0f, (y + 0.5f) / VH * 2.0f - 1.0f, z[i], 1.0f });
+                float dist = simd_length(h.xyz / h.w);
+                if (dist < 8.0f || dist > 24.0f) continue;
+                for (int k = 0; k < 3; k++) lum[k] += 0.2126 * img[k][i * 3] + 0.7152 * img[k][i * 3 + 1] + 0.0722 * img[k][i * 3 + 2];
+                cnt++;
+            }
+            CHECK(cnt > 1000, "no seabed at mid distance (%ld)", cnt);
+            double g = lum[2] / lum[1];
+            printf("  %s underwater mid distance (8..24 blocks, %ld px): luminance vanilla %.4f, first look %.4f, now %.4f (%+.1f %%)\n",
+                   d->m4 ? "Metal 4" : "Metal 3", cnt, lum[0] / cnt, lum[1] / cnt, lum[2] / cnt, 100.0 * (g - 1.0));
+            CHECK(g > 1.22 && g < 1.38, "underwater mid distance brightness %+.1f %% (wanted about +25..35 %%)", 100.0 * (g - 1.0));
+        } else if (dir) {
+            uint8_t *tri = malloc(n * 12);
+            for (int y = 0; y < VH; y++) for (int k = 0; k < 3; k++) memcpy(tri + (size_t)y * VW * 12 + (size_t)k * VW * 4, png8[k] + (size_t)y * VW * 4, VW * 4);
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/underwater_up_before_after.png", dir);
+            write_png(path, tri, VW * 3, VH);
+            free(tri);
+        }
+    }
+    g_lookUp = 0;
+    pm_release(db);
+    for (int k = 0; k < 3; k++) { free(img[k]); free(png8[k]); }
+    free_targets(d, &T);
+}
+
 // ---- 5: underwater and back: no state --------------------------------------------------------------------------------------------------------------
 static void test_switch(PMDevice *d, uint64_t *seq, Pipes *P) {
     Targets T = make_targets(d, VW, VH);
@@ -859,6 +923,7 @@ int main(void) {
             test_bloom(d, &seq, &P);
             test_shafts(d, &seq, &P);
             test_switch(d, &seq, &P);
+            test_underwater(d, &seq, &P, m4 ? NULL : dir);
             if (!getenv("PM_ATMOS_BENCH") || strcmp(getenv("PM_ATMOS_BENCH"), "0") != 0) bench(d, &seq, &P);
             pm_release(P.ds);
             pm_wait_idle(d);

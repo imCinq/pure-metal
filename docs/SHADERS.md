@@ -536,8 +536,12 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
 - Nether: denser uniform haze (1/90) toward the biome fog color tinted warm (1.25, 1, 0.8), lava glow rising toward y 31, tapered by vanilla fog. End: a
   dark violet sky with a nebula and stars (3D star grid, energy normalized per pixel so stars do not flicker) on sky pixels, violet haze (1/260). Both keep
   AO: the sun pass runs AO only there (no sun, no ambient, relight flag only), which also replaces the "no AO in the Nether and End" limit of phase 5.
-- Underwater: per channel extinction from the biome water fog color (0.012 x -ln(fog color) + 0.004 per block, reds first), blended toward that color; no
-  shafts. Lava and powder snow keep vanilla (bloom only); blindness and darkness skip the pass.
+- Underwater: per channel extinction from the biome water fog color (0.0045 x -ln(fog color) + 0.0015 per block, reds first), blended toward that color x
+  1.8 (in-scatter gain 0.8: same tint, lighter far water); no shafts. The first build (0.012, 0.004, gain 0) read too dark in game (navy, far seabed near
+  black); now +26 % luminance at 8..24 blocks on the test seabed (test bound +22..38 %). Lava and powder snow keep vanilla (bloom only); blindness and
+  darkness skip the pass. The water surface seen from below stays vanilla: the phase 8 water path does not run underwater (it is gated on the analytic sky,
+  which stays vanilla in a fluid), and running it there (snapshot, marking and P1.5 for the underside) costs about the phase 8 water budget, far over 0.15 ms,
+  so a Snell's window is deferred (options in the phase 9 review notes).
 - Flags: -Dpuremetal.shadersHaze=false, -Dpuremetal.shadersShafts=false, -Dpuremetal.shadersBloom=false; F3+K (isolate) modes 16..19 "haze off",
   "shafts off", "bloom off", "view bloom"; -Dpuremetal.shadersDebug=shafts shows the shaft visibility. PASS-TIMING: "Pure Metal haze" (the composite),
   "Pure Metal shafts", "Pure Metal bloom".

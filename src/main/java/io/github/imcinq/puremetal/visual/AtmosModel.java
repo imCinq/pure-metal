@@ -52,8 +52,10 @@ public final class AtmosModel {
     /** End: a light violet haze toward the horizon color of the End sky (see PM_ATMOS_FN). */
     public static final double END_DENSITY = 1.0 / 260.0;
     /** Underwater: extinction per block = UNDERWATER_SIGMA x -ln(fog color) + UNDERWATER_BASE (reds die first). */
-    public static final double UNDERWATER_SIGMA = 0.012;
-    public static final double UNDERWATER_BASE = 0.004;
+    public static final double UNDERWATER_SIGMA = 0.0045;
+    public static final double UNDERWATER_BASE = 0.0015;
+    /** Underwater: the in-scatter is the fog color x (1 + this): the far water reads lighter than vanilla's navy, same tint. */
+    public static final double UNDERWATER_SCATTER = 0.8;
     /** Shafts: strength at a low sun and at noon, the reach toward the sun (fraction of the way) and the decay along it. */
     public static final double SHAFT_LOW = 0.55;
     public static final double SHAFT_NOON = 0.22;
@@ -181,6 +183,7 @@ public final class AtmosModel {
                 for (int i = 0; i < 3; i++) {
                     dim[i] = UNDERWATER_SIGMA * -Math.log(clamp(fc[i], 0.02, 1.0)) + UNDERWATER_BASE;
                 }
+                dim[3] = UNDERWATER_SCATTER;
             }
             default -> {
                 density = HAZE_DENSITY * (1.0 + HAZE_RAIN * rr + HAZE_THUNDER * th);
