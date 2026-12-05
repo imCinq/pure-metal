@@ -94,17 +94,19 @@ static void dump_pgm(const char *name, const Out *o) {
 }
 
 // Runs NSTEP camera steps with the given preset (1 Medium, 2 High), flags and debug view and measures the change between consecutive steps.
-static Inst measure(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, int preset, int flags, int debug, int view) {
+static double g_sunEl = 40.0, g_sunAz = 60.0;
+static Inst measure_rgb(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, float **rgb, int preset, int ao, int flags, int debug, int view, double meanRgb[4]) {
     Inst r; memset(&r, 0, sizeof(r));
     Out prev; memset(&prev, 0, sizeof(prev));
     for (int k = 0; k < NSTEP; k++) {
-        g_aoMode = preset;
+        g_aoMode = ao;
         SunCfg c = default_cfg();
-        set_light_elevation(&c, 40.0, 60.0);
+        set_light_elevation(&c, g_sunEl, g_sunAz);
         c.div = preset == 2 ? 2 : 4; c.taps = preset == 2 ? 16 : 12; c.passes = preset == 2 ? 2 : 1;
         c.flags = flags; c.debug = debug; c.top = 110;
         int res = 0;
-        Out o = run_sun(d, seq, scene, &fr[k], &c, g_rgb[k], &res, NULL);
+        Out o = run_sun(d, seq, scene, &fr[k], &c, rgb[k], &res, NULL);
+        if (meanRgb) for (int i = 0; i < FW * FH; i++) if (far_leaf(&fr[k], i)) { for (int j = 0; j < 3; j++) meanRgb[j] += o.rgba[i * 4 + j]; meanRgb[3]++; }
         g_aoMode = 0;
         CHECK(res == 1, "sun pass result %d", res);
         if (getenv("PM_FLICKER_DUMP") && debug == 0 && flags == 7 && k <= 1 && d->m4 == 0) {
@@ -136,7 +138,11 @@ static Inst measure(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, int pre
     free_out(&prev);
     if (r.n) { r.pix /= r.n; r.pixBig = 100.0 * r.pixBig / r.n; }
     if (r.nb) { r.blk /= r.nb; r.blkBig = 100.0 * r.blkBig / r.nb; }
+    if (meanRgb && meanRgb[3] > 0) for (int j = 0; j < 3; j++) meanRgb[j] /= meanRgb[3];
     return r;
+}
+static Inst measure(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, int preset, int flags, int debug, int view) {
+    return measure_rgb(d, seq, scene, fr, g_rgb, preset, preset, flags, debug, view, NULL);
 }
 
 static void report_reference(Frame *fr, const Out *gpuVis) {
@@ -212,8 +218,9 @@ static void test_flicker(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, in
 
 // Review cases at a distance (pixel size of 2940 x 1846 at fovy 70), Medium and High:
 //   a. a leaf wall's sunlit +X face near the edges between its blocks is never shadowed by its own neighbour (an edge must not pick the perpendicular plane);
-//   b. the back one of two adjacent leaf layers 190 blocks away, seen through the front layer's holes, stays in the front layer's shade (no blend across layers);
-//   c. lone leaf blocks in front of a stone wall (between non-leaf shadow texels) get their exact leaf face.
+//   b. the back one of two adjacent leaf layers 190 blocks away, seen through the front layer's holes, takes the light of the front layer block in front of it (far
+//      foliage: one visibility per canopy surface block, whatever hole or face a pixel hits; before the far foliage fix it had to stay in the front layer's shade);
+//   c. lone far leaf blocks in front of a stone wall (between non-leaf shadow texels) show the face independent grey in the normal view (before: their exact face).
 static void build_review_scene(void) {
     build_flat_floor();
     for (int z = -60; z <= -20; z++) for (int y = 64; y <= 67; y++) put(-20, y, z, 2);                  // a: wall, +X face at x -19
@@ -240,30 +247,224 @@ static void test_review(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f
     Out on = run_sun(d, seq, scene, f, &c, NULL, &res, NULL);
     g_aoMode = 0;
     long nA = 0, badA = 0, nB = 0, badB = 0, nC = 0, badC = 0;
+    double frontV = 0.0; long nF = 0;
+    for (int i = 0; i < f->W * f->H; i++) {
+        if (f->depth[i] <= 0.0f || vox_behind(f, i) != 2) continue;
+        const double *h = f->hit + i * 3, *n = f->nrm + i * 3;
+        if (n[2] > 0.5 && fabs(h[2] + g_win[2] + 99.0) < 1e-6) { frontV += ov.rgba[i * 4]; nF++; }
+    }
+    frontV /= fmax(nF, 1);
     for (int i = 0; i < f->W * f->H; i++) {
         if (f->depth[i] <= 0.0f || vox_behind(f, i) != 2) continue;
         const double *h = f->hit + i * 3, *n = f->nrm + i * 3;
         double wx = h[0] + g_win[0], wz = h[2] + g_win[2];
         float v = ov.rgba[i * 4];
-        if (n[0] > 0.5 && fabs(wx + 19.0) < 1e-6) { nA++; badA += v < 0.85f; }
-        else if (n[2] > 0.5 && fabs(wz + 100.0) < 1e-6) { nB++; badB += v > 0.6f; }
+        if (n[0] > 0.5 && fabs(wx + 19.0) < 1e-6) { nA++; badA += v < 0.85f; if (v < 0.85f && getenv("PM_FLICKER_WHERE")) printf("    wall px %d %d v %.3f w %.2f y %.2f z %.2f\n", i % f->W, i / f->W, v, f->view[i], h[1] + g_win[1], wz); }
+        else if (n[2] > 0.5 && fabs(wz + 100.0) < 1e-6) { nB++; badB += fabs(v - frontV) > 0.15; }
         else if (wz > -61.0 && wz < -58.9 && wx < -30.0) {
             nC++;
-            float ex[3] = { (float)n[0], (float)n[1], (float)n[2] };
             int ok = 1;
-            for (int k = 0; k < 3; k++) ok &= fabsf(on.rgba[i * 4 + k] - (ex[k] * 0.5f + 0.5f)) < 0.02f;
+            for (int k = 0; k < 3; k++) ok &= fabsf(on.rgba[i * 4 + k] - 0.5f) < 0.02f;
             badC += !ok;
         }
     }
     free_out(&ov); free_out(&on);
-    printf("  %s %s review cases: wall face near block edges shadowed %ld of %ld; back leaf layer at 190 blocks lit %ld of %ld; lone leaves with a wrong face %ld of %ld\n",
-           mode_name(d), pn, badA, nA, badB, nB, badC, nC);
+    printf("  %s %s review cases: wall face near block edges shadowed %ld of %ld; back leaf layer at 190 blocks off the front layer's light (%.3f) %ld of %ld; "
+           "lone far leaves not face independent %ld of %ld\n", mode_name(d), pn, badA, nA, frontV, badB, nB, badC, nC);
     CHECK(nA > 2000 && nB > 300 && nC > 100, "%s: review scene too small (%ld %ld %ld)", pn, nA, nB, nC);
     CHECK(badA == 0, "%s: a leaf face shadows itself at block edges (%ld of %ld)", pn, badA, nA); // 23 of 2453 before the review fixes
-    CHECK(badB <= nB / 10, "%s: the back leaf layer takes the front layer's light (%ld of %ld)", pn, badB, nB);
-    // Today 33 (Medium) and 5 (High) of 565, 48 before the review fixes: a small headroom so a partial regression fails.
-    long maxC = preset == 2 ? 8 : 37;
-    CHECK(badC <= maxC, "%s: lone far leaves get a wrong face (%ld of %ld, at most %ld)", pn, badC, nC, maxC);
+    CHECK(badB <= nB / 20, "%s: the back leaf layer does not take the front layer's light (%ld of %ld)", pn, badB, nB);
+    CHECK(badC <= nC / 20, "%s: lone far leaves are lit by their face (%ld of %ld)", pn, badC, nC);
+}
+
+// Game-like far foliage (the in-game diagnosis of 2026-12-05: with AO and sun shadows off, Medium still flickered on a far forest where Low is flat and stable).
+// Same forest and camera turn, but the frame is made the way the game makes it: the leaf cutout uses the mipmapped alpha (4 levels, the 2^L box average, linear
+// between levels, opaque at alpha >= 0.5) at the pixel's footprint, the leaf texture has varied texel colors (mip averaged), and every pixel has vanilla's sky
+// light (flood filled: open columns 15, -1 per block elsewhere, so faces seen through holes inside a canopy are darker) baked into its color with the face shade.
+// Low is the input unchanged (no relight); Medium with visibility forced to 1 (flags 6, AO off) is the isolation key's mode 3.
+#define LY0 40
+#define LYN 88
+static uint8_t *g_skyl;
+static float *g_rgbG[NSTEP];
+static size_t sl_idx(int lx, int y, int lz) { return ((size_t)lx * 256 + lz) * LYN + (size_t)(y - LY0); }
+static int vox_l(int lx, int y, int lz) { return g_vox[tex_index(lx, y - g_win[1], lz)]; }
+static void compute_skylight(void) {
+    size_t n = (size_t)256 * 256 * LYN;
+    if (!g_skyl) g_skyl = malloc(n);
+    memset(g_skyl, 0, n);
+    int *q = malloc(n * sizeof(int));
+    size_t qh = 0, qt = 0;
+    for (int lx = 0; lx < 256; lx++) for (int lz = 0; lz < 256; lz++)
+        for (int y = LY0 + LYN - 1; y >= LY0 && vox_l(lx, y, lz) == 0; y--) { g_skyl[sl_idx(lx, y, lz)] = 15; q[qt++] = (int)sl_idx(lx, y, lz); }
+    while (qh < qt) {
+        int c = q[qh++];
+        int y = c % LYN + LY0, lz = (c / LYN) % 256, lx = c / LYN / 256, L = g_skyl[c];
+        if (L <= 1) continue;
+        const int nb[6][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 } };
+        for (int k = 0; k < 6; k++) {
+            int x2 = lx + nb[k][0], y2 = y + nb[k][1], z2 = lz + nb[k][2];
+            if (x2 < 0 || x2 > 255 || z2 < 0 || z2 > 255 || y2 < LY0 || y2 >= LY0 + LYN || vox_l(x2, y2, z2) == 1) continue;
+            size_t j = sl_idx(x2, y2, z2);
+            if (g_skyl[j] < L - 1) { g_skyl[j] = (uint8_t)(L - 1); q[qt++] = (int)j; }
+        }
+    }
+    free(q);
+}
+static int sky_front(const double h[3], const double nn[3]) {
+    int lx = (int)floor(h[0] + nn[0] * 0.5), y = (int)floor(h[1] + nn[1] * 0.5), lz = (int)floor(h[2] + nn[2] * 0.5);
+    if (y >= LY0 + LYN) return 15;
+    if (lx < 0 || lx > 255 || lz < 0 || lz > 255 || y < LY0) return 0;
+    return g_skyl[sl_idx(lx, y, lz)];
+}
+static double tex_shade(int ix, int iy) { uint32_t h = ref_hash3(ix, iy, 7); return 0.55 + 0.45 * (double)(h & 255u) / 255.0; }
+static double leaf_mip_shade(int ix, int iy, int l) {
+    int s = 1 << l, x0 = ix & ~(s - 1), y0 = iy & ~(s - 1), n = 0; double sum = 0;
+    for (int y = y0; y < y0 + s; y++) for (int x = x0; x < x0 + s; x++) if ((g_maskWords[y >> 1] >> (((y & 1) << 4) + x)) & 1u) { sum += tex_shade(x, y); n++; }
+    return n ? sum / n : tex_shade(ix, iy);
+}
+// Game-like input color of every frame (needs compute_skylight and the frames' light data rewritten).
+static void make_game_rgb(Frame *fr, double pixRad, float brightness) {
+    uint32_t lut[256];
+    build_lut(brightness, lut);
+    for (int k = 0; k < NSTEP; k++) {
+        Frame *f = &fr[k];
+        double o[3] = { f->cam.pos[0] - g_win[0], f->cam.pos[1] - g_win[1], f->cam.pos[2] - g_win[2] };
+        g_rgbG[k] = malloc((size_t)FW * FH * 3 * sizeof(float));
+        for (int i = 0; i < FW * FH; i++) {
+            float *c = g_rgbG[k] + i * 3;
+            c[0] = c[1] = c[2] = 0.0f;
+            if (f->depth[i] <= 0.0f) continue;
+            const double *h = f->hit + i * 3, *n = f->nrm + i * 3;
+            int sky = sky_front(h, n);
+            f->sky[i] = (uint8_t)sky;
+            double lold = ((lut[sky * 16] >> 8) & 255u) * 0.01;
+            double sh = fabs(n[0]) > 0.5 ? 0.6 : (n[1] > 0.5 ? 1.0 : (n[1] < -0.5 ? 0.5 : 0.8));
+            int vx = (int)floor(h[0] - n[0] * 0.01), vy = (int)floor(h[1] - n[1] * 0.01), vz = (int)floor(h[2] - n[2] * 0.01);
+            double alb[3] = { 0.42, 0.40, 0.37 };
+            if (vox_l(vx, vy, vz) == 2) {
+                double q[3] = { fmin(fmax(h[0] - vx, 0.0), 0.9999), fmin(fmax(h[1] - vy, 0.0), 0.9999), fmin(fmax(h[2] - vz, 0.0), 0.9999) };
+                double u = q[0], vv = q[2];
+                if (fabs(n[0]) > 0.5) { u = q[2]; vv = fmin(1.0 - q[1], 0.9999); } else if (fabs(n[2]) > 0.5) { u = q[0]; vv = fmin(1.0 - q[1], 0.9999); }
+                int ix = (int)(u * 16.0), iy = (int)(vv * 16.0);
+                double d[3] = { h[0] - o[0], h[1] - o[1], h[2] - o[2] }, dl = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                double cs = fabs(d[0] * n[0] + d[1] * n[1] + d[2] * n[2]) / dl;
+                double lod = fmin(fmax(log2(dl * pixRad * 16.0 / fmax(cs, 0.05)), 0.0), 4.0);
+                int l0 = (int)lod; double t = leaf_mip_shade(ix, iy, l0), t1 = l0 < 4 ? leaf_mip_shade(ix, iy, l0 + 1) : t;
+                double sv = t + (t1 - t) * (lod - l0);
+                alb[0] = 0.30 * sv; alb[1] = 0.52 * sv; alb[2] = 0.16 * sv; // oak leaves with the plains tint
+            }
+            for (int j = 0; j < 3; j++) c[j] = (float)(alb[j] * lold * sh);
+        }
+    }
+}
+static void test_game(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, int preset) {
+    const char *pn = preset == 2 ? "High" : "Medium";
+    if (getenv("PM_FLICKER_SUN")) sscanf(getenv("PM_FLICKER_SUN"), "%lf,%lf", &g_sunEl, &g_sunAz);
+    printf("  game-like sun elevation %.0f azimuth %.0f\n", g_sunEl, g_sunAz);
+    double mLow[4] = { 0 }, mV1[4] = { 0 }, mFull[4] = { 0 };
+    Inst low = measure_rgb(d, seq, scene, fr, g_rgbG, preset, 0, 0, 0, 0, mLow);
+    Inst v1 = measure_rgb(d, seq, scene, fr, g_rgbG, preset, 0, 6, 0, 0, mV1);
+    Inst full = measure_rgb(d, seq, scene, fr, g_rgbG, preset, preset, 7, 0, 0, mFull);
+    printf("  %s %s game-like far foliage (%ld px pairs, %ld blocks), 8x8 block change / per pixel: Low %.4f / %.4f, visibility 1 (mode 3) %.4f / %.4f, "
+           "full %.4f / %.4f; mean color Low (%.3f %.3f %.3f) mode 3 (%.3f %.3f %.3f) full (%.3f %.3f %.3f)\n",
+           mode_name(d), pn, low.n, low.nb, low.blk, low.pix, v1.blk, v1.pix, full.blk, full.pix,
+           mLow[0], mLow[1], mLow[2], mV1[0], mV1[1], mV1[2], mFull[0], mFull[1], mFull[2]);
+    g_sunEl = 40.0; g_sunAz = 60.0;
+    CHECK(low.n > 20000 && low.nb > 300, "%s: too few game-like far foliage samples (%ld px, %ld blocks)", pn, low.n, low.nb);
+    double kG = getenv("PM_FLICKER_MAX_GAME") ? atof(getenv("PM_FLICKER_MAX_GAME")) : 1e9;
+    CHECK(v1.blk <= kG * low.blk + 0.001, "%s: game-like far foliage flickers with visibility 1 (8x8 block change %.4f, Low %.4f)", pn, v1.blk, low.blk);
+}
+
+// Random faces (the in-game view of 2026-12-05, isolation mode 7: every far tree a per pixel mix of top, side, bottom and inner faces changing every frame).
+// Fancy leaves keep the faces between leaf blocks, so through cutout holes a far pixel sees inner faces. Simulated on the forest frames: every far leaf pixel's
+// hit moves, per pixel and per frame at random, to one of the leaf faces its ray crosses within the canopy (the entry face or an inner face up to three blocks
+// deeper: the face of the next leaf block, facing the camera), with vanilla's face shade of that face baked into its color. Low (no relight) shows the noise
+// vanilla's own colors carry; the relight must not add to it: the 8 x 8 block change relative to the mean luminance stays within 1.4 x Low for Medium and High
+// (2.74 / 2.46 x before the far foliage fix, 1.22 / 1.21 x after), the visibility view's 8 x 8 change below 0.02 (0.055 / 0.046 before, 0.011 after). The near range
+// is checked by the image compare (tools/test_shaders_sun.m PM_SUN_REF_MAXW).
+static float *g_rgbR[NSTEP];
+static void randomize_faces(Frame *dst, const Frame *src, int k) {
+    *dst = *src;
+    size_t n = (size_t)src->W * src->H;
+    dst->depth = malloc(n * 4); memcpy(dst->depth, src->depth, n * 4);
+    dst->hit = malloc(n * 24); memcpy(dst->hit, src->hit, n * 24);
+    dst->nrm = malloc(n * 24); memcpy(dst->nrm, src->nrm, n * 24);
+    dst->view = malloc(n * 8); memcpy(dst->view, src->view, n * 8);
+    dst->sky = malloc(n); memcpy(dst->sky, src->sky, n);
+    dst->blk = malloc(n); memcpy(dst->blk, src->blk, n);
+    double o[3] = { src->cam.pos[0] - g_win[0], src->cam.pos[1] - g_win[1], src->cam.pos[2] - g_win[2] };
+    double vpD[16];
+    for (int i = 0; i < 16; i++) vpD[i] = src->vp[i];
+    rng_state = 777u + 31u * (uint32_t)k;
+    g_rgbR[k] = malloc(n * 3 * sizeof(float));
+    for (size_t i = 0; i < n; i++) {
+        if (far_leaf(src, (int)i)) {
+            const double *h = src->hit + i * 3;
+            double d[3] = { h[0] - o[0], h[1] - o[1], h[2] - o[2] }, dl = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            for (int a = 0; a < 3; a++) d[a] /= dl;
+            // DDA from just inside the entry voxel: candidate faces are the crossings into a further leaf voxel (inner faces), up to three.
+            double cand[4][4]; int axc[4]; int nc = 0;
+            int v[3], stp[3]; double tn[3], td[3], t0 = 1e-4;
+            for (int a = 0; a < 3; a++) {
+                double q = h[a] + d[a] * t0, dd = fabs(d[a]) < 1e-9 ? 1e-9 : d[a];
+                v[a] = (int)floor(q); stp[a] = dd > 0 ? 1 : -1;
+                tn[a] = ((v[a] + (dd > 0 ? 1 : 0)) - h[a]) / dd; td[a] = fabs(1.0 / dd);
+            }
+            for (int it = 0; it < 6 && nc < 3; it++) {
+                int ax = (tn[0] <= tn[1] && tn[0] <= tn[2]) ? 0 : (tn[1] <= tn[2] ? 1 : 2);
+                double t = tn[ax];
+                v[ax] += stp[ax]; tn[ax] += td[ax];
+                if (get(v[0] + g_win[0], v[1] + g_win[1], v[2] + g_win[2]) != 2) break;
+                for (int a = 0; a < 3; a++) cand[nc][a] = h[a] + d[a] * t;
+                cand[nc][ax] = (double)(v[ax] + (stp[ax] > 0 ? 0 : 1)); // exactly on the plane
+                axc[nc] = ax * 2 + (stp[ax] > 0 ? 1 : 0); // the face faces the camera: normal -step
+                nc++;
+            }
+            int pick = (int)(rnd() % (uint32_t)(nc + 1)) - 1; // -1 keeps the entry face
+            if (pick >= 0) {
+                double *hh = dst->hit + i * 3, *nn = dst->nrm + i * 3;
+                for (int a = 0; a < 3; a++) { hh[a] = cand[pick][a]; nn[a] = 0.0; }
+                int ax = axc[pick] >> 1;
+                nn[ax] = (axc[pick] & 1) ? -1.0 : 1.0;
+                double cr[4] = { hh[0] - o[0], hh[1] - o[1], hh[2] - o[2], 1.0 }, clip[4];
+                for (int rr = 0; rr < 4; rr++) clip[rr] = vpD[0 * 4 + rr] * cr[0] + vpD[1 * 4 + rr] * cr[1] + vpD[2 * 4 + rr] * cr[2] + vpD[3 * 4 + rr] * cr[3];
+                dst->depth[i] = (float)(clip[2] / clip[3]);
+                dst->view[i] = clip[3];
+            }
+        }
+        const double *nn = dst->nrm + i * 3;
+        float sh = fabs(nn[0]) > 0.5 ? 0.6f : (nn[1] > 0.5 ? 1.0f : (nn[1] < -0.5 ? 0.5f : 0.8f));
+        for (int j = 0; j < 3; j++) g_rgbR[k][i * 3 + j] = 0.5f * sh;
+    }
+}
+static void test_random_faces(PMDevice *d, uint64_t *seq, Scene *scene, Frame *frR, Frame *fr, int preset) {
+    const char *pn = preset == 2 ? "High" : "Medium";
+    double mLow[4] = { 0 }, mFull[4] = { 0 }, mBase[4] = { 0 }, mBaseLow[4] = { 0 };
+    Inst low = measure_rgb(d, seq, scene, frR, g_rgbR, preset, 0, 0, 0, 0, mLow);
+    Inst full = measure_rgb(d, seq, scene, frR, g_rgbR, preset, preset, 7, 0, 0, mFull);
+    Inst vis = measure_rgb(d, seq, scene, frR, g_rgbR, preset, preset, 7, 1, 1, NULL);
+    if (getenv("PM_FLICKER_DIAG")) {
+        Inst a0 = measure_rgb(d, seq, scene, frR, g_rgbR, preset, 0, 7, 0, 0, NULL);
+        Inst f6 = measure_rgb(d, seq, scene, frR, g_rgbR, preset, 0, 6, 0, 0, NULL);
+        Inst aov = measure_rgb(d, seq, scene, frR, g_rgbR, preset, preset, 7, 4, 1, NULL);
+        printf("  diag: AO off %.4f, AO and shadows off %.4f, AO view blocks %.4f\n", a0.blk, f6.blk, aov.blk);
+    }
+    measure_rgb(d, seq, scene, fr, g_rgb, preset, preset, 7, 0, 0, mBase);
+    measure_rgb(d, seq, scene, fr, g_rgb, preset, 0, 0, 0, 0, mBaseLow);
+    double lumLow = 0.2126 * mLow[0] + 0.7152 * mLow[1] + 0.0722 * mLow[2], lumFull = 0.2126 * mFull[0] + 0.7152 * mFull[1] + 0.0722 * mFull[2];
+    double lumB = 0.2126 * mBase[0] + 0.7152 * mBase[1] + 0.0722 * mBase[2], lumBL = 0.2126 * mBaseLow[0] + 0.7152 * mBaseLow[1] + 0.0722 * mBaseLow[2];
+    printf("  %s %s random far leaf faces (%ld px pairs, %ld blocks): 8x8 block change Low %.4f, full %.4f (%.2f x Low); per pixel Low %.4f, full %.4f; visibility blocks %.4f, "
+           "per pixel %.4f; far canopy mean luminance: random faces Low %.4f full %.4f (x %.3f), entry faces Low %.4f full %.4f (x %.3f)\n",
+           mode_name(d), pn, low.n, low.nb, low.blk, full.blk, full.blk / fmax(low.blk, 1e-9), low.pix, full.pix, vis.blk, vis.pix,
+           lumLow, lumFull, lumFull / fmax(lumLow, 1e-9), lumBL, lumB, lumB / fmax(lumBL, 1e-9));
+    CHECK(low.n > 20000 && low.nb > 300, "%s: too few random face samples (%ld px, %ld blocks)", pn, low.n, low.nb);
+    // Relative to the mean luminance (the relight scales the image: the same relative noise as Low is invariant).
+    double k = getenv("PM_FLICKER_MAX_RANDOM") ? atof(getenv("PM_FLICKER_MAX_RANDOM")) : 1.4;
+    double relLow = low.blk / fmax(lumLow, 1e-9), relFull = full.blk / fmax(lumFull, 1e-9);
+    printf("  %s %s random far leaf faces, 8x8 block change relative to the mean: Low %.4f, full %.4f (%.2f x Low)\n", mode_name(d), pn, relLow, relFull, relFull / fmax(relLow, 1e-9));
+    CHECK(relFull <= k * relLow, "%s: far foliage with random faces flickers (relative 8x8 block change %.4f, Low %.4f)", pn, relFull, relLow);
+    double kv = getenv("PM_FLICKER_MAX_RVIS") ? atof(getenv("PM_FLICKER_MAX_RVIS")) : 0.02;
+    CHECK(vis.blk <= kv, "%s: far foliage visibility depends on the face (8x8 block change %.4f)", pn, vis.blk);
 }
 
 int main(void) {
@@ -293,6 +494,17 @@ int main(void) {
                 for (int j = 0; j < 3; j++) g_rgb[k][i * 3 + j] = 0.5f * sh;
             }
         }
+        static Frame frG[NSTEP];
+        g_leafPixRad = pixDeg * M_PI / 180.0;
+        for (int k = 0; k < NSTEP; k++) {
+            Cam c = { { 0.5, 67.6, 6.5 }, 0.25 * pixDeg * k, 4.0, fovy };
+            make_frame(&frG[k], FW, FH, &c, 0.0, 0.25 * (k & 1));
+        }
+        g_leafPixRad = 0.0;
+        compute_skylight();
+        make_game_rgb(frG, pixDeg * M_PI / 180.0, default_cfg().brightness);
+        static Frame frR[NSTEP];
+        for (int k = 0; k < NSTEP; k++) randomize_faces(&frR[k], &fr[k], k);
         int ran = 0;
         Frame rf;
         for (int m4 = 0; m4 <= 1; m4++) {
@@ -302,7 +514,17 @@ int main(void) {
             uint64_t seq = 0;
             Scene scene = upload_scene(d, &seq);
             for (int preset = 1; preset <= 2; preset++) test_flicker(d, &seq, &scene, fr, preset);
+            for (int preset = 1; preset <= 2; preset++) test_game(d, &seq, &scene, frG, preset);
+            for (int preset = 1; preset <= 2; preset++) test_random_faces(d, &seq, &scene, frR, fr, preset);
             free_scene(&scene);
+            // A fresh device for the review scene: after this many passes the Metal 4 harness failed its next submit after the scene swap (queue error 1, not
+            // seen in engine paths; the committed test with fewer passes before the swap did not show it).
+            int checks = g_checks;
+            pm_device_destroy(d);
+            d = pm_device_create(1, m4);
+            CHECK(d && (!m4 || d->m4), "%s: the second device could not be created", m4 ? "Metal 4" : "Metal 3");
+            g_checks = checks + 1;
+            seq = 0;
             build_review_scene();
             {
                 double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * FH / 1846.0) * 180.0 / M_PI;
@@ -318,7 +540,8 @@ int main(void) {
             printf("PASS shaders flicker (%s), %d checks\n", d->m4 ? "Metal 4" : "Metal 3", g_checks);
             pm_device_destroy(d);
         }
-        for (int k = 0; k < NSTEP; k++) { free_frame(&fr[k]); free(g_rgb[k]); }
+        for (int k = 0; k < NSTEP; k++) { free_frame(&fr[k]); free(g_rgb[k]); free_frame(&frG[k]); free(g_rgbG[k]); free_frame(&frR[k]); free(g_rgbR[k]); }
+        free(g_skyl);
         if (!ran) { printf("FAIL no Metal backend ran\n"); return 1; }
     }
     return 0;

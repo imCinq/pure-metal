@@ -12,7 +12,8 @@ public final class ShadersIsolate {
     /** The key is active (the mixin plugin applies the key mixin under the same test). */
     public static final boolean ENABLED = System.getProperty("puremetal.shadersDebug") != null;
     private static final String[] NAMES = {
-        "normal", "AO off", "sun shadows off", "AO and sun shadows off", "leaf exact face off", "view sun visibility", "view AO", "view relight face normal"
+        "normal", "AO off", "sun shadows off", "AO and sun shadows off", "leaf face fixes off (exact face, far foliage)", "view sun visibility", "view AO",
+        "view relight face normal"
     };
     private static volatile int mode;
 
@@ -32,6 +33,11 @@ public final class ShadersIsolate {
     public static String debugText() {
         int m = mode;
         return !ENABLED || m == 0 ? null : "isolate " + m + ": " + NAMES[m];
+    }
+
+    /** A debug view (modes 5 to 7) is shown: the sun pass must run even when neither the sun nor the moon gives light (sundown). */
+    static boolean viewActive() {
+        return ENABLED && mode >= 5;
     }
 
     /** Applies the active mode to the sun pass parameters, after the game's own settings were filled. */

@@ -359,6 +359,43 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   ("SHADERS-ISOLATE mode N: name"), shown as a debug chat line and on the F3 Shaders line. Mode 0 is bit identical to fd11d2e; modes 2 to 7 use the generic relight.
   The key mixin is not applied without the property. Tests: the review cases now require 0 self-shadowed wall faces and at most 37 / 8 wrong lone leaf faces.
 
+### Far foliage, face independent (Medium and High)
+
+- Cause (seen in game with the isolation key, 2026-12-05): modes 1 to 4 did not stop the flicker; mode 7 showed every far tree as a per pixel mix of top, side,
+  bottom and inner faces changing every frame, mode 5 a black canopy with white salt and pepper. Fancy leaves keep the faces between leaves, so through cutout holes a
+  far pixel sees inner faces (unlike the offline voxel raycast), and the relight lit each pixel by its face (N.L, face shade undo, side ratio, translucency) and
+  took a per hole visibility: face noise became brightness noise, and the many bottom and inner faces made the far canopy darker.
+- Fade: sun_far_t, over the full resolution pixel footprint in leaf texels from 0.2 to 0.4 (a one texel hole spans 5 down to 2.5 pixels; a Medium shadow texel 0.8
+  to 1.6 leaf texels): 16.5 to 33 blocks at 2940 x 1846, fovy 70, nearer at lower render scales. Nearer pixels take exactly the old path.
+- Class: a far pixel is foliage when the voxel right behind its surface along the view ray is a leaf (no normal; the exact face test only for grazing silhouettes),
+  and it is lit as the FRONT block of that run of leaf blocks (up to 6 back toward the camera, sun_far_leaf_block): an inner face seen through a hole takes the
+  canopy surface block in front of it. In the fade range the relight uses the pixel's own leaf class (no voxel search), the trace the view ray class.
+- Visibility: one trace per far leaf block from a world locked origin, the centre of its camera facing face with the most exposure (projected area; a face
+  against another leaf or solid block counts 5 %, so a leaf wall seen at a grazing angle traces from its open side), sun_far_anchor. Far texels are stored as
+  class 6 + leaf with the block key in td.x (negative, never a plant id); the filter only merges texels of the same block. The relight takes the texels of the
+  pixel's block (bilinear, then the 12 around), else the far leaf texels of other blocks at its depth. In the fade the trace origin slides from the leaf face anchor
+  to the block origin (one trace, no switch). The far classification skips sun_classify in the trace.
+- Lighting: every face dependent term (sky hemisphere, bounce, wrap, vanilla's face shade divided out) is replaced by its average over the three camera facing
+  faces weighted by projected area, faded in with sun_far_t; the color keeps vanilla's own per pixel face shade, as Low shows it. The AO of far foliage fades out the
+  same way (it followed the depth of whatever hole a pixel hit). The normal view (mode 7) fades to grey there.
+- Tests (tools/test_shaders_flicker.m, Medium / High): far forest 8 x 8 luminance change 0.0079 / 0.0072 -> 0.0043 / 0.0042 (vanilla 0.0031), visibility blocks
+  0.038 / 0.032 -> 0.011 / 0.011. New random face case (every far leaf pixel moves per frame to the entry face or an inner face up to three blocks deeper, with its
+  vanilla face shade): 8 x 8 change relative to the mean luminance 2.74 / 2.46 x Low before, 1.22 / 1.21 x Low after (limit 1.4), visibility blocks 0.055 / 0.046 ->
+  0.011 / 0.011 (limit 0.02). Far canopy mean luminance against Low: random faces 0.850 / 0.849 -> 1.000 / 0.998, entry faces 0.957 / 0.952 -> 0.999 / 0.998 (no
+  longer darker). Review cases changed meaning: the back leaf layer at 190 blocks now takes the front layer's light (2 of 3093 off), lone far leaves show the face
+  independent grey (0 of 565). Near range (image compare of the realistic bench below 16 blocks, PM_SUN_REF_MAXW=16): identical except about 50 silhouette
+  pixels of 5.4 million in front of far foliage that have no shadow texel of their own (they took another texel's value before too); final colors of the cave
+  variants identical; the High cave visibility view differs on about 700 near entity pixels (trace code generation, the color is identical).
+- Cost (realistic bench, 2940 x 1846, GPU ms, measured while another game used the GPU, interleaved, best of 4): Medium trace 1.335 -> 1.363 (+0.03), relight
+  2.93 -> 3.07 (+0.14, median +0.2), filter and AO unchanged; High too noisy to read (relight +0.1 to +0.6). Cut on the way: one trace in the fade instead of two,
+  no sun_classify for far texels, no AO upsample for far foliage, no voxel search in the fade; the relight's far block search and its 12 texel ring are the
+  remaining cost (the ring alone about 0.1; without it the far 8 x 8 change rose 0.0043 -> 0.0046). Needs a clean timing run.
+- Review fixes: the production trace no longer reads flag 8 (function constant 13, set only on the debug trace pipelines, spec 3, chosen when the flag is sent);
+  isolation views 5 to 7 render when neither sun nor moon gives light; holding F3 + K no longer repeats (keyPress records the action, only a press cycles). Mode 4
+  now turns off both leaf fixes (exact face and far foliage).
+- Not verified without the game: the look and stability in a real forest (MetalFX, mipmapped cutouts, real sky light), and whether the uniform far canopy (holes no
+  longer darker in the sun term) reads well.
+
 ## Volumetric clouds (P1)
 
 - Rendered in P1 so water, glass, particles and rain draw in front naturally and water reflections see them. Vanilla cloud

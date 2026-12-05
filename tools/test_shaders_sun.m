@@ -172,6 +172,12 @@ static int ref_box(int id, const double ro[3], const double inv[3], const double
 static int g_plantQuads = 0;
 static uint32_t ref_hash3(int a, int b, int c) { uint32_t h = (uint32_t)a * 73856093u ^ (uint32_t)b * 19349663u ^ (uint32_t)c * 83492791u; h ^= h >> 13; h *= 0x5bd1e995u; return h ^ (h >> 15); }
 static const uint32_t *g_leafCutMask = NULL; // when set (tools/test_shaders_flicker.m): leaf cutouts follow this 16 x 16 mask (slot layout of SunP.masks) on the entry face
+static double g_leafPixRad = 0.0; // when set (tools/test_shaders_flicker.m game-like case): pixel angle in radians, cutouts use the mipmapped alpha
+static double leaf_mip_alpha(int ix, int iy, int l) {
+    int s = 1 << l, x0 = ix & ~(s - 1), y0 = iy & ~(s - 1), n = 0;
+    for (int y = y0; y < y0 + s; y++) for (int x = x0; x < x0 + s; x++) n += (g_leafCutMask[y >> 1] >> (((y & 1) << 4) + x)) & 1u;
+    return (double)n / (s * s);
+}
 static int ref_leaf_opaque(const double o[3], const double dd[3], double t, const int v[3]) {
     double q[3] = { o[0] + dd[0] * t - v[0], o[1] + dd[1] * t - v[1], o[2] + dd[2] * t - v[2] };
     if (g_leafCutMask) {
@@ -182,6 +188,16 @@ static int ref_leaf_opaque(const double o[3], const double dd[3], double t, cons
         double u = g[0], vv = g[2];
         if (ax == 0) { u = g[2]; vv = fmin(1.0 - g[1], 0.9999); } else if (ax == 2) { u = g[0]; vv = fmin(1.0 - g[1], 0.9999); }
         int ix = (int)(u * 16.0), iy = (int)(vv * 16.0);
+        if (g_leafPixRad > 0.0) {
+            // the game's mipmapped cutout: alpha from the 2^L texel box average, linear between levels (nearest within a level), opaque at alpha >= 0.5
+            double lod = log2(fmax(t * g_leafPixRad * 16.0 / fmax(fabs(dd[ax]), 0.05), 1e-6));
+            if (lod > 0.0) {
+                lod = fmin(lod, 4.0);
+                int l0 = (int)lod; double fr = lod - l0;
+                double a0 = leaf_mip_alpha(ix, iy, l0), a1 = l0 < 4 ? leaf_mip_alpha(ix, iy, l0 + 1) : a0;
+                return a0 + (a1 - a0) * fr >= 0.5;
+            }
+        }
         return (g_leafCutMask[iy >> 1] >> (((iy & 1) << 4) + ix)) & 1u;
     }
     int a = (int)fmin(fmax(q[0] * 16.0, 0.0), 15.0), b = (int)fmin(fmax(q[1] * 16.0, 0.0), 15.0), c = (int)fmin(fmax(q[2] * 16.0, 0.0), 15.0);
@@ -574,6 +590,7 @@ static Out run_sun(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f, con
     fill_params(f, c, vp, sp);
     int r = pm_shaders_sun_pass(d, color, depth, scene->vol, scene->crs, scene->hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp));
     if (sunResult) *sunResult = r;
+    if (pm_device_failed(d)) printf("device failed: %s\n", d->error);
     assert(!pm_device_failed(d));
     pm_copy_texture_to_buffer(d, color, 0, 0, 0, 0, W, H, rb, 0, W * pixel);
     submit_and_wait(d, seq);
@@ -1535,9 +1552,19 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
             CHECK(got == (size_t)W * H, "reference %s missing or short", nm);
             if (got == (size_t)W * H) {
                 double maxAbs = 0.0; size_t diffHalf = 0, diff8 = 0, n8x = 0, nonFinite = 0;
+                // PM_SUN_REF_MAXW=w compares only pixels nearer than view depth w (a change meant for far pixels must leave the near range as it was).
+                double maxW = getenv("PM_SUN_REF_MAXW") && realistic ? atof(getenv("PM_SUN_REF_MAXW")) : 0.0;
                 for (size_t i = 0; i < (size_t)W * H * 4; i++) {
                     if ((i & 3) == 3) continue; // alpha is not written by the sun pass
+                    if (maxW > 0.0 && !(f.depth[i >> 2] > 0.0f && f.view[i >> 2] < maxW)) continue;
                     if (px[i] == ref[i]) continue;
+                    static int nWhere = 0;
+                    if (getenv("PM_SUN_REF_WHERE") && nWhere < 12 && fabs(half_to_float(px[i]) - half_to_float(ref[i])) > atof(getenv("PM_SUN_REF_WHERE"))) {
+                        nWhere++;
+                        size_t q = i >> 2; int x = (int)(q % (size_t)W), y = (int)(q / (size_t)W); double wmax = 0;
+                        for (int dy = -8; dy <= 8; dy++) for (int dx = -8; dx <= 8; dx++) { int xx = x + dx, yy = y + dy; if (xx >= 0 && yy >= 0 && xx < W && yy < H) wmax = fmax(wmax, f.depth[(size_t)yy * W + xx] > 0 ? f.view[(size_t)yy * W + xx] : 1e9); }
+                        printf("    diff at %d %d w %.2f, max w within 8 px %.2f, %.4f vs %.4f\n", x, y, f.view[q], wmax, half_to_float(px[i]), half_to_float(ref[i]));
+                    }
                     diffHalf++;
                     float a = half_to_float(px[i]), b = half_to_float(ref[i]);
                     if (!isfinite(a) || !isfinite(b)) { nonFinite++; continue; } // a NaN would pass the distance tests below

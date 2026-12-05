@@ -280,7 +280,7 @@ public final class ShaderPasses {
         SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), level.getRainLevel(partial), level.getThunderLevel(partial));
         // The sky renderer tilts the sun and moon sprites the same way the shadows are traced, whenever the sun pass can run (even at night, the moon follows too).
         skyTilt = SunModel.TILT_DEGREES != 0.0;
-        if (!SUN_LIGHT.active && SUN_DEBUG == SunPass.DEBUG_NONE) {
+        if (!SUN_LIGHT.active && SUN_DEBUG == SunPass.DEBUG_NONE && !ShadersIsolate.viewActive()) {
             return;
         }
         SunPass p = SUN_PASS;
