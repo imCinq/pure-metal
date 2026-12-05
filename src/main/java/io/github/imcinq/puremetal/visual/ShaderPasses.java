@@ -147,8 +147,10 @@ public final class ShaderPasses {
             sun = passSize != 0L && prepareSun((int)(passSize >>> 32), (int)(passSize & 0xFFFFFFFFL));
         }
         boolean cloudsStaged = skyStaged && !voxelDebug && prepareClouds((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL));
+        boolean waterStaged = skyStaged && !voxelDebug && prepareWater((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL), false);
         boolean done = pass instanceof FrontendRenderPassAccessor accessor
             && MetalShaders.segmentLight(accessor.puremetal$backend(), lightFlags() | skyFlags(skyStaged), voxelDebug, sun);
+        openWaterWindow(waterStaged, false);
         noteSkyResult(skyStaged, done);
         noteCloudResult(cloudsStaged, done && MetalShaders.cloudsDrawn());
         if (done && !loggedSegment) {
@@ -183,7 +185,9 @@ public final class ShaderPasses {
         boolean voxelDebug = voxelDebugWanted() && prepareVoxelDebug(depth.getWidth(0), depth.getHeight(0));
         boolean sun = !voxelDebug && sunWanted() && prepareSun(depth.getWidth(0), depth.getHeight(0));
         boolean cloudsStaged = skyStaged && !voxelDebug && prepareClouds(depth.getWidth(0), depth.getHeight(0));
+        boolean waterStaged = skyStaged && !voxelDebug && prepareWater(depth.getWidth(0), depth.getHeight(0), true);
         long size = MetalShaders.standaloneLight(color, depth, lightFlags() | skyFlags(skyStaged), voxelDebug, sun);
+        openWaterWindow(waterStaged, true);
         noteSkyResult(skyStaged, size != 0);
         noteCloudResult(cloudsStaged, size != 0 && MetalShaders.cloudsDrawn());
         if (size != 0 && !loggedSegmentOit) {
@@ -242,6 +246,10 @@ public final class ShaderPasses {
 
     /** After the level (GameRenderer): a window still open here means the P1 hook never ran after the opaque draws. */
     public static void endLevel() {
+        if (waterOpen) {
+            // P1.5 never ran (no translucent stage this frame): the native prep stays open and the next prep clears the marks.
+            waterOpen = false;
+        }
         if (packOpen || packedPipelines > 0) {
             if (closeWindow()) {
                 breakPacking("the P1 hook did not run after the opaque draws");
@@ -273,6 +281,7 @@ public final class ShaderPasses {
         skyTilt = false;
         boolean cloudsBefore = cloudsWanted;
         cloudsWanted = false;
+        waterWanted = false;
         skyWanted = false;
         skySuppressed = false;
         gradeOverworld = false;
@@ -344,6 +353,20 @@ public final class ShaderPasses {
             } else if (cloudsBefore) {
                 CLOUDS.invalidate(); // paused (vanilla option, dimension, fog type): the next cloud frame starts a new history
             }
+        }
+        // Phase 8: the water needs this frame's sky block (the analytic sky runs: overworld, not in a fluid, no blindness) and the temporal camera rule.
+        if (skyWanted && Shaders.water() && io.github.imcinq.puremetal.backend.MetalUpscaler.active()) {
+            waterWanted = true;
+            WATER.fog[0] = camera.fogData.environmentalStart;
+            WATER.fog[1] = camera.fogData.environmentalEnd;
+            WATER.fog[2] = camera.fogData.renderDistanceStart;
+            WATER.fog[3] = camera.fogData.renderDistanceEnd;
+            WATER.fogColor[0] = camera.fogData.color.x();
+            WATER.fogColor[1] = camera.fogData.color.y();
+            WATER.fogColor[2] = camera.fogData.color.z();
+            WATER.fogColor[3] = camera.fogData.color.w();
+        } else if (!Shaders.water()) {
+            releaseWater();
         }
         if (!shadows || !atmospheric || !overworldSky || !lmOk) {
             return;
@@ -543,6 +566,154 @@ public final class ShaderPasses {
         }
     }
 
+    // ---- Phase 8: water (T in the translucent terrain draws, P1 prep, P1.5 in the world pass) --------------------------------------------------------
+
+    private static final WaterModel WATER = new WaterModel();
+    private static final double[] WATER_CAMERA = new double[3];
+    /** The water runs this frame (captureFrame): Medium or High, the analytic sky staged, temporal camera rule. */
+    private static boolean waterWanted;
+    private static boolean waterAllocated;
+    private static java.nio.@Nullable ByteBuffer waterBlock;
+    /**
+     * The water window (render thread only): open from the P1 prep to P1.5, while terrain pipelines draw through their water mark variant. Variants that
+     * discard (OIT stages) are used only when armed: the previous OIT frame had every discarding variant ready, so one frame never mixes discarded and
+     * vanilla water inside the OIT stages (the first frames, while the variants build on a worker, stay vanilla).
+     */
+    private static boolean waterOpen;
+    private static boolean waterOit;
+    private static boolean waterArmed;
+    private static boolean waterDiscardMiss;
+    private static boolean loggedWater;
+    private static boolean warnedWater;
+    /** -Dpuremetal.shadersDebug=water: the mark view (green: marked water, tinted by its sky light). */
+    private static final boolean DEBUG_WATER = "water".equals(System.getProperty("puremetal.shadersDebug"));
+
+    /** Stages the water block for a world of the given size (the sky block of this frame is staged); false when the water does not run this frame. */
+    private static boolean prepareWater(final int width, final int height, final boolean oit) {
+        java.nio.ByteBuffer sky = skyBlock;
+        if (!waterWanted || sky == null || width <= 0 || height <= 0 || !haveBaseProjection || !cameraPosition(WATER_CAMERA)) {
+            return false;
+        }
+        WaterModel m = WATER;
+        // The camera rule: the effective (jittered) view-projection the level drew with, so the water's depth matches the terrain's exactly.
+        if (!effectiveViewProjection(m.viewProjection) || !EffectiveCamera.inverse(m.viewProjection, m.inverseViewProjection)) {
+            return false;
+        }
+        if (!waterSprites(m)) {
+            return false;
+        }
+        m.projectionY = BASE_PROJECTION[5];
+        m.width = width;
+        m.height = height;
+        m.camX = WATER_CAMERA[0];
+        m.camY = WATER_CAMERA[1];
+        m.camZ = WATER_CAMERA[2];
+        System.arraycopy(SKY.sunDir, 0, m.sunDir, 0, 3);
+        System.arraycopy(SKY.moonDir, 0, m.moonDir, 0, 3);
+        m.moonPhase = SKY.moonPhase;
+        m.rain = gradeRain;
+        m.thunder = gradeThunder;
+        m.seconds = System.nanoTime() * 1.0e-9;
+        m.high = Shaders.waterSsr();
+        int view = ShadersIsolate.waterView();
+        m.debugView = view != 0 ? view : DEBUG_WATER ? 1 : 0;
+        // The reactive mask of MetalFX Temporal: only on the classic path, where the alpha clear before P1.5 ran last frame (OIT keeps the mask zero).
+        m.reactive = !oit && io.github.imcinq.puremetal.scale.TemporalUpscaler.reactiveMarked();
+        m.compute();
+        java.nio.ByteBuffer block = waterBlock;
+        if (block == null) {
+            block = java.nio.ByteBuffer.allocateDirect(WaterModel.PARAM_BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            waterBlock = block;
+        }
+        boolean ok = m.fill(block) && MetalShaders.waterParams(block, WaterModel.PARAM_BYTES, sky, SkyModel.PARAM_BYTES);
+        if (ok) {
+            waterAllocated = true;
+        }
+        return ok;
+    }
+
+    /** The atlas rectangles of the still, flowing and overlay water sprites (the ones the terrain draws water with). */
+    private static boolean waterSprites(final WaterModel m) {
+        net.minecraft.client.renderer.block.FluidStateModelSet set = Minecraft.getInstance().getModelManager().getFluidStateModelSet();
+        net.minecraft.client.renderer.block.FluidModel model = set == null ? null
+            : set.get(net.minecraft.world.level.material.Fluids.WATER.defaultFluidState());
+        if (model == null) {
+            return false;
+        }
+        return rect(model.stillMaterial(), m.still) && rect(model.flowingMaterial(), m.flow) && rect(model.overlayMaterial(), m.over);
+    }
+
+    private static boolean rect(final net.minecraft.client.resources.model.sprite.Material.@Nullable Baked material, final float[] out) {
+        net.minecraft.client.renderer.texture.TextureAtlasSprite sprite = material == null ? null : material.sprite();
+        if (sprite == null) {
+            return false;
+        }
+        out[0] = sprite.getU0();
+        out[1] = sprite.getV0();
+        out[2] = sprite.getU1();
+        out[3] = sprite.getV1();
+        return true;
+    }
+
+    /** After the P1 step: opens the water window when the water was prepared. */
+    private static void openWaterWindow(final boolean staged, final boolean oit) {
+        waterOpen = staged && MetalShaders.waterReady();
+        waterOit = oit;
+        waterDiscardMiss = false;
+        if (waterOpen && !loggedWater) {
+            loggedWater = true;
+            LOGGER.info("Pure Metal: shaders water active ({}{})", Shaders.waterSsr() ? "with SSR" : "without SSR", oit ? ", OIT" : "");
+        }
+        if (staged && !waterOpen && !warnedWater) {
+            warnedWater = true;
+            LOGGER.warn("Pure Metal: the shaders water was staged but could not be prepared this frame; the water stays vanilla (logged once)");
+        }
+    }
+
+    /** One static boolean read: false whenever the water is off (the window only opens after a successful P1 prep). */
+    public static boolean waterWindowOpen() {
+        return waterOpen;
+    }
+
+    /** A pipeline's water variant is ready: may it draw? Marking only variants always; discarding (OIT) ones once armed. */
+    public static boolean waterUse(final boolean discards) {
+        return !discards || waterArmed;
+    }
+
+    /** A water candidate drew without its variant (not built yet, or not armed, or the binding failed). */
+    public static void noteWaterMiss(final boolean discards, final boolean ready) {
+        if (discards && !ready) {
+            waterDiscardMiss = true;
+        }
+    }
+
+    /**
+     * P1.5 (classic: after the translucent terrain, in the same pass; OIT: first thing in the composite pass). Closes the window and shades the water. The
+     * OIT path arms the discarding variants for the next frame when every one of them was ready in this one.
+     */
+    public static void waterPass(final RenderPass pass, final boolean oit) {
+        if (!waterOpen || oit != waterOit) {
+            return;
+        }
+        waterOpen = false;
+        if (oit) {
+            waterArmed = !waterDiscardMiss;
+        }
+        if (pass instanceof FrontendRenderPassAccessor accessor) {
+            MetalShaders.waterInPass(accessor.puremetal$backend());
+        }
+    }
+
+    /** Water turned off (preset, property, F3+K) or Shaders off: frees the water targets. One static check when nothing is allocated. */
+    private static void releaseWater() {
+        waterOpen = false;
+        waterArmed = false;
+        if (waterAllocated) {
+            waterAllocated = false;
+            MetalShaders.releaseWater();
+        }
+    }
+
     private static boolean prepareSky(final int width, final int height) {
         if (!skySuppressed || !Shaders.sky() || width <= 0 || height <= 0 || !effectiveViewProjection(SKY_VIEW_PROJECTION)
             || !EffectiveCamera.inverse(SKY_VIEW_PROJECTION, SKY_INVERSE)) {
@@ -728,6 +899,7 @@ public final class ShaderPasses {
         sunAllocated = false;
         cloudsAllocated = false;
         CLOUDS.invalidate();
+        releaseWater();
         MetalShaders.releaseLight();
     }
 

@@ -41,7 +41,9 @@ public final class MetalShaders {
                     MetalVoxels.sunPass(device, color, depth);
                 }
             }
+            boolean water = light && !voxelDebug && waterPrep(device, color, depth);
             cloudsDrawn = MetalNative.shadersClouds(device, color, depth) == 1;
+            waterSky(device, water);
             return light;
         });
     }
@@ -82,7 +84,9 @@ public final class MetalShaders {
                 MetalVoxels.sunPass(device.handle(), c.handle(), d.handle());
             }
         }
+        boolean water = !voxelDebug && waterPrep(device.handle(), c.handle(), d.handle());
         cloudsDrawn = MetalNative.shadersClouds(device.handle(), c.handle(), d.handle()) == 1;
+        waterSky(device.handle(), water);
         return ((long)d.getWidth(0) << 32) | (d.getHeight(0) & 0xFFFFFFFFL);
     }
 
@@ -118,6 +122,58 @@ public final class MetalShaders {
         MetalDevice device = MetalDevice.current;
         if (device != null) {
             MetalNative.shadersCloudsRelease(device.handle());
+        }
+    }
+
+    // ---- Phase 8: water ----------------------------------------------------------------------------------------------------------------------------
+
+    /** A water block was staged for this frame's P1 step (consumed by it). */
+    private static boolean waterStaged;
+    /** The last P1 step prepared the water (snapshot, hemisphere map, Hi-Z): the mark window may open and P1.5 may run. */
+    private static boolean waterReady;
+
+    /** Phase 8: stages the water block and the sky block (both copied) for this frame's P1 step. False: refused (nothing staged). */
+    public static boolean waterParams(final java.nio.ByteBuffer block, final int bytes, final java.nio.ByteBuffer sky, final int skyBytes) {
+        MetalDevice device = MetalDevice.current;
+        waterStaged = device != null && block.isDirect() && sky.isDirect()
+            && MetalNative.shadersWaterParams(device.handle(), MemoryUtil.memAddress(block), bytes, MemoryUtil.memAddress(sky), skyBytes) == 1;
+        return waterStaged;
+    }
+
+    private static boolean waterPrep(final long device, final long color, final long depth) {
+        waterReady = false;
+        if (!waterStaged) {
+            return false;
+        }
+        waterStaged = false;
+        return MetalNative.shadersWaterPrep(device, color, depth) == 1;
+    }
+
+    private static void waterSky(final long device, final boolean prepared) {
+        waterReady = prepared && MetalNative.shadersWaterSky(device) == 1;
+    }
+
+    /** Phase 8: true when the last P1 step prepared the water (read once per frame right after it). */
+    public static boolean waterReady() {
+        return waterReady;
+    }
+
+    /**
+     * Phase 8, P1.5: shades the marked water inside the open pass behind {@code backend} (classic: after the translucent terrain; OIT: first thing in the
+     * composite pass), then replays the frontend's state. Always closes the native prep. False when nothing was drawn.
+     */
+    public static boolean waterInPass(final RenderPassBackend backend) {
+        waterReady = false;
+        return backend instanceof MetalRenderPass pass && pass.inPass(device -> MetalNative.shadersWaterInpass(device) == 1);
+    }
+
+    /** Phase 8: frees the water targets (water turned off). */
+    public static void releaseWater() {
+        waterStaged = false;
+        waterReady = false;
+        MetalDevice device = MetalDevice.current;
+        if (device != null) {
+            MetalNative.shadersWaterRelease(device.handle());
         }
     }
 

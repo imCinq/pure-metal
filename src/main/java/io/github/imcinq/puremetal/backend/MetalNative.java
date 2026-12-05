@@ -56,7 +56,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterPrep, H_passBindWater, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease;
 
     private MetalNative() {
     }
@@ -237,6 +237,12 @@ public final class MetalNative {
         H_shadersCloudShadow = fn("pm_shaders_cloud_shadow", false, I, L);
         H_shadersClouds = fn("pm_shaders_clouds", false, I, L, L, L);
         H_shadersCloudsRelease = fn("pm_shaders_clouds_release", false, null, L);
+        H_shadersWaterParams = fn("pm_shaders_water_params", false, I, L, L, I, L, I);
+        H_shadersWaterPrep = fn("pm_shaders_water_prep", false, I, L, L, L);
+        H_passBindWater = fn("pm_pass_bind_water", false, I, L);
+        H_shadersWaterSky = fn("pm_shaders_water_sky", false, I, L);
+        H_shadersWaterInpass = fn("pm_shaders_water_inpass", false, I, L);
+        H_shadersWaterRelease = fn("pm_shaders_water_release", false, null, L);
     }
 
     /**
@@ -1048,6 +1054,59 @@ public final class MetalNative {
     static int shadersClouds(final long device, final long color, final long depth) {
         try {
             return (int) H_shadersClouds.invokeExact(device, color, depth);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Phase 8: stages the water block and a copy of the sky block for this frame's water. 1 = staged. */
+    static int shadersWaterParams(final long device, final long params, final int bytes, final long sky, final int skyBytes) {
+        try {
+            return (int) H_shadersWaterParams.invokeExact(device, params, bytes, sky, skyBytes);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Phase 8, P1 after the sun pass: the color and depth snapshot and the mark clear; opens the mark binding. 1 = prepared. */
+    static int shadersWaterPrep(final long device, final long color, final long depth) {
+        try {
+            return (int) H_shadersWaterPrep.invokeExact(device, color, depth);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Phase 8: binds the water mark buffer and info block in the open pass for a water variant draw. 1 = bound. */
+    static int passBindWater(final long device) {
+        try {
+            return (int) H_passBindWater.invokeExact(device);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Phase 8, P1 after the clouds: the sky and cloud hemisphere map and (High) the Hi-Z pyramid. 1 = encoded. */
+    static int shadersWaterSky(final long device) {
+        try {
+            return (int) H_shadersWaterSky.invokeExact(device);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Phase 8, P1.5 in the open world pass: shades the marked water. 1 = drawn. The encoder state is unknown afterwards (the caller replays its own). */
+    static int shadersWaterInpass(final long device) {
+        try {
+            return (int) H_shadersWaterInpass.invokeExact(device);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    static void shadersWaterRelease(final long device) {
+        try {
+            H_shadersWaterRelease.invokeExact(device);
         } catch (Throwable t) {
             throw rethrow(t);
         }

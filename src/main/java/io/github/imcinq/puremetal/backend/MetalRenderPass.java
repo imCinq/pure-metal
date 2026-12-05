@@ -247,6 +247,26 @@ final class MetalRenderPass implements RenderPassBackend {
                 }
             }
         }
+        this.replayState();
+    }
+
+    /**
+     * Runs native {@code work} that draws into this open pass with its own state (Shaders phase 8: the P1.5 water), then replays every piece of state the
+     * frontend set, as after a segment (pipeline, viewport, scissor, vertex and index buffers, push constants, bindings at the next draw): the work leaves
+     * the native binding cache reset. False, with nothing run, when the pass is closed or inside a segment.
+     */
+    boolean inPass(final java.util.function.LongPredicate work) {
+        if (this.closed || this.inSegment) {
+            return false;
+        }
+        try {
+            return work.test(this.device);
+        } finally {
+            this.replayState();
+        }
+    }
+
+    private void replayState() {
         MetalPipeline replayPipeline = this.pipeline;
         if (replayPipeline != null) {
             this.applyPipeline(replayPipeline, true);
@@ -325,6 +345,17 @@ final class MetalRenderPass implements RenderPassBackend {
             state = metalPipeline.packState(this.depthFormat, this.colorHdr);
             if (state != 0L) {
                 io.github.imcinq.puremetal.visual.ShaderPasses.notePackedPipeline();
+            }
+        }
+        // Shaders phase 8 (T): between the P1 water prep and the P1.5 water pass, terrain pipelines that may draw water draw through their water mark
+        // variant once it is built (the mark binding first: without it the variant must not draw). Off: one static boolean read.
+        if (state == 0L && io.github.imcinq.puremetal.visual.ShaderPasses.waterWindowOpen() && metalPipeline.waterCandidate()) {
+            long water = metalPipeline.waterState(this.depthFormat, this.colorHdr);
+            if (water != 0L && io.github.imcinq.puremetal.visual.ShaderPasses.waterUse(metalPipeline.waterDiscards())
+                && MetalNative.passBindWater(this.device) == 1) {
+                state = water;
+            } else {
+                io.github.imcinq.puremetal.visual.ShaderPasses.noteWaterMiss(metalPipeline.waterDiscards(), water != 0L);
             }
         }
         if (state == 0L) {

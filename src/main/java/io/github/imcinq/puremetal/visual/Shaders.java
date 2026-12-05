@@ -140,6 +140,21 @@ public final class Shaders {
         return clouds() && !ShadersIsolate.cloudShadowsOff();
     }
 
+    private static final boolean WATER_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersWater"));
+
+    /**
+     * Phase 8 water (T + P1.5): Medium (waves, absorption, sky and cloud reflection, glint) and High (adds SSR), unless -Dpuremetal.shadersWater=false or the
+     * F3+K "water off" mode (A/B). Off and Low: false (vanilla water, nothing is allocated, no terrain variant is used).
+     */
+    public static boolean water() {
+        return !WATER_FORCED_OFF && (preset == Preset.MEDIUM || preset == Preset.HIGH) && !ShadersIsolate.waterOff();
+    }
+
+    /** Phase 8 screen space reflections on the water: High only. */
+    public static boolean waterSsr() {
+        return water() && preset == Preset.HIGH;
+    }
+
     public static boolean shafts() {
         return preset == Preset.HIGH;
     }

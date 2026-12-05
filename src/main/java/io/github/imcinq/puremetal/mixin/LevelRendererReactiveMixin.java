@@ -13,6 +13,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /** Marks the solid pass, then clears world alpha after translucent terrain so particles, clouds and weather (not water, glass or translucent entities drawn before them) feed MetalFX's reactive mask. */
@@ -52,8 +53,15 @@ public abstract class LevelRendererReactiveMixin {
 
     @Inject(method = "executeClassicTransparency", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;executeTranslucentAfterTerrain(Lcom/mojang/renderpearl/api/commands/RenderPass;)V"), require = 0)
-    private void puremetal$markTranslucentTerrainForTemporal(final CallbackInfo ci) {
+    private void puremetal$markTranslucentTerrainForTemporal(
+        final ChunkSectionsToRender chunkSections, final FeatureRenderDispatcher.PreparedFrame frame, final RenderPass pass, final CallbackInfo ci
+    ) {
         RenderScale.afterTranslucentTerrain(this.gameRenderer.mainRenderTarget());
+        // Shaders phase 8, P1.5 on the classic path: the water is shaded in this pass right after the translucent terrain (and after the reactive alpha
+        // clear above, so the water's own reactive weight survives). Off: one static boolean read.
+        if (ShaderPasses.waterWindowOpen()) {
+            ShaderPasses.waterPass(pass, false);
+        }
     }
 
     @Inject(method = "executeOit", at = @At("HEAD"), require = 0)
@@ -66,6 +74,20 @@ public abstract class LevelRendererReactiveMixin {
      * {@code executeOit} is called, and {@code executeOit} runs first thing (before its water mask pass and every OIT translucent
      * pass). So at its head all opaque draws are done and no translucent draw has happened: a real pass boundary, no segment needed.
      */
+    /**
+     * Shaders phase 8, P1.5 on the OIT path: the composite pass (world color and depth) has just been created and is about to get the default uniforms (the
+     * only bindDefaultUniforms call in executeOit): the water is shaded first in it, then the composite brings the OIT translucents on top. Off: one static
+     * boolean read.
+     */
+    @ModifyArg(method = "executeOit", at = @At(value = "INVOKE",
+        target = "Lcom/mojang/blaze3d/systems/RenderSystem;bindDefaultUniforms(Lcom/mojang/renderpearl/api/commands/RenderPass;)V"), index = 0, require = 0)
+    private RenderPass puremetal$shadersWaterOit(final RenderPass pass) {
+        if (ShaderPasses.waterWindowOpen()) {
+            ShaderPasses.waterPass(pass, true);
+        }
+        return pass;
+    }
+
     @Inject(method = "executeOit", at = @At("HEAD"), require = 0)
     private void puremetal$shadersAfterOpaqueOit(final CallbackInfo ci) {
         if (ShaderPasses.enabled()) {

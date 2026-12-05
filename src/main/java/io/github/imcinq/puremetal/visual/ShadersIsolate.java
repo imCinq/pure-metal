@@ -14,13 +14,16 @@ public final class ShadersIsolate {
     private static final String[] NAMES = {
         "normal", "AO off", "sun shadows off", "AO and sun shadows off", "leaf face fixes off (exact face, far foliage)", "view sun visibility", "view AO",
         "view relight face normal", "grading off", "view sky (under relight, water, clouds)", "clouds off", "cloud shadows off",
-        "view cloud transmittance"
+        "view cloud transmittance", "water off", "view water normals", "view water reflection"
     };
     private static final int MODE_GRADING_OFF = 8;
     private static final int MODE_VIEW_SKY = 9;
     private static final int MODE_CLOUDS_OFF = 10;
     private static final int MODE_CLOUD_SHADOWS_OFF = 11;
     private static final int MODE_VIEW_CLOUD_T = 12;
+    private static final int MODE_WATER_OFF = 13;
+    private static final int MODE_WATER_NORMALS = 14;
+    private static final int MODE_WATER_REFLECTION = 15;
     private static volatile int mode;
 
     private ShadersIsolate() {
@@ -70,6 +73,17 @@ public final class ShadersIsolate {
     /** Phase 7: the cloud transmittance over the world (mode 12; white = clear sky). */
     static boolean viewCloudTransmittance() {
         return ENABLED && mode == MODE_VIEW_CLOUD_T;
+    }
+
+    /** Phase 8 A/B: the water shading off (mode 13; vanilla water, no terrain variant). */
+    static boolean waterOff() {
+        return ENABLED && mode == MODE_WATER_OFF;
+    }
+
+    /** Phase 8 water debug view of this mode: 0 none, 2 the wave normal (mode 14), 3 the reflection alone (mode 15); see WaterModel.DEBUG_*. */
+    static int waterView() {
+        int m = mode;
+        return !ENABLED ? 0 : m == MODE_WATER_NORMALS ? 2 : m == MODE_WATER_REFLECTION ? 3 : 0;
     }
 
     /** Applies the active mode to the sun pass parameters, after the game's own settings were filled. */

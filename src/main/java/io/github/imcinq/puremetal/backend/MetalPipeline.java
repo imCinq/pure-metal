@@ -119,6 +119,20 @@ final class MetalPipeline implements BackendRenderPipeline {
     private volatile java.util.concurrent.atomic.AtomicLongArray packStates; // allocated by the first packState request (never for pipelines that never pack)
     /** Render thread only: pack states already queued for a background build. */
     private boolean[] packStateQueued;
+    /**
+     * Shaders phase 8 (T): the translated stages of a terrain pipeline that may draw water (vanilla core/terrain or Sodium's block_layer_opaque, any shape but
+     * the opaque one), else null. The water variant (both stages patched by WaterMarkPatch, so the draw also writes the water mark) is built lazily on a worker
+     * the first time a draw in the water window asks for it ({@link #waterState}), never while the water is off.
+     */
+    private volatile @Nullable List<StageSource> waterSources;
+    /** The variant also discards water fragments (OIT stage pipelines: P1.5 draws the water before the OIT composite instead). */
+    private boolean waterDiscards;
+    private final Object waterLock = new Object();
+    private long vertexFunctionWater;
+    private long fragmentFunctionWater;
+    private boolean waterFunctionsFailed;
+    private volatile java.util.concurrent.atomic.@Nullable AtomicLongArray waterStates;
+    private boolean[] waterStateQueued;
     /** Strict worker jobs running on this pipeline; guarded by strictLock. The last one releases a pipeline closed meanwhile. */
     private int strictJobs;
     final int primitive;
@@ -250,6 +264,8 @@ final class MetalPipeline implements BackendRenderPipeline {
         boolean relaxedBase = terrain && !ab && !MathGroups.AB;
         List<StageSource> strictSources = relaxedBase ? new java.util.ArrayList<>() : null;
         List<StageSource> packList = new java.util.ArrayList<>(2);
+        List<StageSource> waterList = new java.util.ArrayList<>(2);
+        boolean waterCandidate = waterCandidate(info);
         if (MathGroups.AB) {
             MathGroups.record(mathGroup, info.name(), shaderNames);
         }
@@ -265,6 +281,9 @@ final class MetalPipeline implements BackendRenderPipeline {
                 boolean fragment = shader.module().type() != ShaderType.VERTEX;
                 if (relaxedBase) {
                     strictSources.add(new StageSource(msl, label, constant, fragment));
+                }
+                if (waterCandidate) {
+                    waterList.add(new StageSource(msl, label, constant, fragment));
                 }
                 if (msl.source().contains("function_constant(" + io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID + ")")) {
                     packList.add(new StageSource(msl, label, io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID, fragment));
@@ -304,6 +323,11 @@ final class MetalPipeline implements BackendRenderPipeline {
             if (packList.size() == 2 && packList.get(0).fragment() != packList.get(1).fragment() && packEligible(info)
                 && !ab && !mathAb && fragmentFunctionOff == 0L && fragmentFunctionFast == 0L && !io.github.imcinq.puremetal.bench.Bench.abRequested()) {
                 pipeline.packSources = packList;
+            }
+            if (waterCandidate && waterList.size() == 2 && waterList.get(0).fragment() != waterList.get(1).fragment()
+                && !ab && !mathAb && fragmentFunctionOff == 0L && fragmentFunctionFast == 0L && !io.github.imcinq.puremetal.bench.Bench.abRequested()) {
+                pipeline.waterSources = waterList;
+                pipeline.waterDiscards = waterDiscards(info);
             }
             if (relaxedBase) {
                 LOGGER.info("Pure Metal: relaxed terrain math (vertex and fragment) compiled for {}", info.name());
@@ -346,6 +370,122 @@ final class MetalPipeline implements BackendRenderPipeline {
         }
         ColorTargetState color = colors.get(0);
         return color.blendFunction().isEmpty() && color.writeMask() == ColorTargetState.WRITE_ALL && color.format() == com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM;
+    }
+
+    /** Phase 8: vanilla or Sodium terrain programs in any shape but the opaque one (translucent, the OIT stages): the pipelines that may draw water. */
+    private static boolean waterCandidate(final CreateInfo info) {
+        boolean terrain = false;
+        for (CreateInfo.Shader shader : info.shaders()) {
+            String name = String.valueOf(shader.name());
+            terrain |= name.contains("core/terrain") || name.contains("blocks/block_layer_opaque");
+        }
+        return terrain && !packEligible(info);
+    }
+
+    /** Phase 8: anything but the classic translucent shape (one blended RGBA8 color target) is an OIT stage, whose water variant discards the water. */
+    private static boolean waterDiscards(final CreateInfo info) {
+        List<@Nullable ColorTargetState> colors = info.colorTargetStates();
+        return !(colors.size() == 1 && colors.get(0) != null && colors.get(0).blendFunction().isPresent()
+            && colors.get(0).format() == com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM);
+    }
+
+    /** Phase 8: this pipeline has a water mark variant (its draws in the water window ask {@link #waterState}). */
+    boolean waterCandidate() {
+        return this.waterSources != null;
+    }
+
+    boolean waterDiscards() {
+        return this.waterDiscards;
+    }
+
+    /**
+     * The state of the water mark variant for a pass with this depth format, or 0 when it is not (yet) available (the caller draws the plain state). The
+     * first call per format queues the build on a worker. Never for a pipeline whose family waits, drew strict, or that is closed. Render thread only.
+     */
+    long waterState(final int depthFormat, final boolean hdrColor) {
+        if (this.waterSources == null || this.closed || (this.waitFamily != null && !this.waitFamily.strict()) || (this.terrain && this.family.strict())) {
+            return 0L;
+        }
+        int key = hdrColor ? depthFormat + HDR_KEY : depthFormat;
+        int slot = key + 1;
+        java.util.concurrent.atomic.AtomicLongArray states = this.waterStates;
+        if (states == null) {
+            this.waterStateQueued = new boolean[2 * (MetalConst.FORMAT_NAMES.size() + 1)];
+            this.waterStates = states = new java.util.concurrent.atomic.AtomicLongArray(2 * (MetalConst.FORMAT_NAMES.size() + 1));
+        }
+        long state = states.get(slot);
+        if (state > 0L) {
+            return state;
+        }
+        if (state == 0L && !this.waterStateQueued[slot]) {
+            this.waterStateQueued[slot] = true;
+            STRICT_WORKERS.execute(() -> this.buildWaterState(key));
+        }
+        return 0L;
+    }
+
+    /** Worker thread: patches and compiles the water functions once, then builds the state for one state key and publishes it. */
+    private void buildWaterState(final int key) {
+        if (!this.beginStrictJob()) {
+            return;
+        }
+        java.util.concurrent.atomic.AtomicLongArray states = this.waterStates;
+        try {
+            int slot = key + 1;
+            if (!this.ensureWaterFunctions()) {
+                states.set(slot, STATE_FAILED);
+                return;
+            }
+            long state = this.createState(key, this.vertexFunctionWater, this.fragmentFunctionWater);
+            states.set(slot, state == 0L ? STATE_FAILED : state);
+            if (state != 0L) {
+                LOGGER.info("Pure Metal: water mark variant ready for {} (state key {}{})", this.name, key, this.waterDiscards ? ", discards" : "");
+            }
+        } catch (RuntimeException e) {
+            states.set(key + 1, STATE_FAILED);
+            LOGGER.error("Pure Metal couldn't build the water mark variant for {}; its water stays vanilla: {}", this.name, Redact.home(e.getMessage()));
+        } finally {
+            this.endStrictJob();
+        }
+    }
+
+    private boolean ensureWaterFunctions() {
+        synchronized (this.waterLock) {
+            if (this.waterFunctionsFailed) {
+                return false;
+            }
+            if (this.vertexFunctionWater != 0L && this.fragmentFunctionWater != 0L) {
+                return true;
+            }
+            List<StageSource> sources = this.waterSources;
+            try {
+                for (StageSource stage : sources) {
+                    String text = stage.fragment()
+                        ? io.github.imcinq.puremetal.visual.WaterMarkPatch.fragment(stage.msl().source(), this.waterDiscards)
+                        : io.github.imcinq.puremetal.visual.WaterMarkPatch.vertex(stage.msl().source());
+                    if (text == null) {
+                        this.waterFunctionsFailed = true;
+                        LOGGER.info("Pure Metal: the water mark patch does not fit {} ({}); its water stays vanilla", this.name, stage.label());
+                        return false;
+                    }
+                    MetalShaderTranslator.Result patched = new MetalShaderTranslator.Result(text, stage.msl().entryPoint());
+                    String label = stage.label() + " water";
+                    long function = stage.constant() >= 0
+                        ? this.device.compileFunction(patched, label, stage.constant(), 1, this.relaxedBase)
+                        : this.device.compileFunction(patched, label, -1, 0, this.relaxedBase);
+                    if (stage.fragment()) {
+                        this.fragmentFunctionWater = function;
+                    } else {
+                        this.vertexFunctionWater = function;
+                    }
+                }
+                return this.vertexFunctionWater != 0L && this.fragmentFunctionWater != 0L;
+            } catch (RuntimeException e) {
+                this.waterFunctionsFailed = true;
+                LOGGER.error("Pure Metal couldn't compile the water mark functions for {}: {}", this.name, Redact.home(e.getMessage()));
+                return false;
+            }
+        }
     }
 
     /** True when this pipeline has a light packing variant (its draws in the opaque window may ask {@link #packState}). */
@@ -762,6 +902,17 @@ final class MetalPipeline implements BackendRenderPipeline {
         synchronized (this.packLock) {
             this.device.releaseFunction(this.vertexFunctionPack);
             this.device.releaseFunction(this.fragmentFunctionPack);
+        }
+        java.util.concurrent.atomic.AtomicLongArray water = this.waterStates;
+        for (int i = 0; water != null && i < water.length(); i++) {
+            long state = water.get(i);
+            if (state != 0L && state != STATE_FAILED) {
+                MetalNative.release(state);
+            }
+        }
+        synchronized (this.waterLock) {
+            this.device.releaseFunction(this.vertexFunctionWater);
+            this.device.releaseFunction(this.fragmentFunctionWater);
         }
     }
 }

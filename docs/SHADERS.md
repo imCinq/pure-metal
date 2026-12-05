@@ -435,6 +435,40 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   Vertical and downward faces and underwater views skip reflections.
 - Medium: waves, absorption, sky/cloud reflection and glint (no SSR). High: adds SSR.
 
+### Phase 8 as built (water)
+
+- Medium and High only (`Shaders.water()`, `-Dpuremetal.shadersWater=false` for A/B, F3+K "water off", "view water normals", "view water reflection";
+  `-Dpuremetal.shadersDebug=water` shows the mark). Off and Low run no water code (Off dumps byte identical to 55bebf7). Gate: the phase 6 sky runs this frame
+  (Overworld, not in a fluid, no blindness) and MetalFX Temporal is the scaler. Underwater stays vanilla (vanilla fog, no Snell's window).
+- T: WaterMarkPatch patches the MSL of vanilla core/terrain and Sodium block_layer_opaque in every non-opaque shape (classic translucent, the three OIT
+  stages; Fast Terrain math kept). The variant is built on a worker on first use and drawn only inside the water window (P1 prep to P1.5). A fragment whose UV is
+  in the still, flow or overlay water sprite does an atomic max of its depth bits into a 2-word-per-pixel buffer (buffer 28) and, when it holds the max, writes
+  an info word (biome tint, sky and block light, face, flowing). LOD water tops go through the same pipelines. OIT stage variants also discard the water (P1.5
+  draws it first in the composite pass); they are used only when every one of them was built in the previous OIT frame, so no frame mixes the two. DH water is
+  not marked (vanilla look).
+- P1 (classic segment and OIT standalone): after the sun pass a snapshot of color and depth (seabed and SSR source, without the clouds) and the mark clear when
+  needed ("water mark"); after the clouds the 96x96 sky and cloud hemisphere map ("water sky", 24 cloud steps) and on High the Hi-Z max pyramid at half size in
+  two alternating R32F textures, up to 7 levels ("water ssr").
+- P1.5 is drawn inside the open world pass (classic: right after the translucent terrain and the reactive alpha clear; OIT: first in the composite pass), as a
+  fullscreen triangle with programmable blending, depth out = the water's depth and test greater-or-equal, so glass, boats and anything nearer keep their pixel
+  with no depth texture read. It clears the mark words it reads. The pass state is replayed afterwards (MetalRenderPass.inPass). A separate pass cost 0.75 ms of
+  load and store alone; in the pass it is 0.08 ms.
+- Waves: 6 layers of one baked 256^2 slope tile (|k| 4..12, 1/k^2 spectrum, mipped), each mapped by an integer matrix (k from (24,7) to (-1300,1330), slopes
+  0.20 to 0.035) so the camera wrap at 1024 blocks is seamless; drift on a real-time clock kept as fractional offsets. Layers fade by footprint (3 to 6 texels per
+  wavelength), and the lost slope variance widens the glint (Toksvig style) instead of sparkling. Still 0.55, flowing 0.9, ripple layers 0.6, rain adds 0.8.
+  Waves only on upward faces (face up or sloped). The flow direction is not used (the mark has no direction): flowing water only gets rougher.
+- Light: Schlick Fresnel (F0 0.02); reflection = hemisphere map times sky visibility from the sky light (no bright sky in caves); High mixes in Hi-Z SSR (48
+  steps, thickness 0.6 + 0.03 per block, 5 bisection steps, edge, length and grazing fades, only where F > 0.035, 96 blocks). GGX glint (a = 0.035 widening at
+  grazing angles) from the sun color at the ground (orange at sunset), zero below the horizon, in rain and under the cloud shadow map (else the hemisphere's
+  cloud transmittance); moon 0.12 by phase, zero at new moon. Body: Beer-Lambert with sigma = 0.22 * -ln(biome tint) + 0.012 per block over the snapshot
+  depth, refraction 0.35 blocks per unit slope (bilinear), scatter 0.22 of the sky and sun light. Vanilla fog on top, then the clouds are recomposited over the
+  water. MetalFX reactive alpha = max(alpha, min(1, 1.5 F + 0.25 glint) * 0.6), classic path only (OIT keeps the mask zero).
+- Cost at 2940x1846 (M5, standalone bench with a large water area, Metal 3 and 4 alike): Medium 1.8 ms (snapshot 0.22, sky 0.03, T marking 0.30, P1.5 1.24),
+  High 5.0 ms (Hi-Z 0.47, P1.5 4.0). Over the 0.6 and 1.5 ms targets: SSR costs about 0.1 ms per march step over that much water; the next steps would be a
+  half resolution SSR pass, fewer wave layers (3 layers saved 0.12 ms) and a half resolution snapshot. P1.5 has no pass timing label of its own (it is part of the
+  world pass).
+- Known limits: under OIT, translucents behind the water are composited over it; the sun glint's cloud gate only covers the 1024 block cloud shadow map.
+
 ## Atmosphere (P2a)
 
 - Analytic sky on sky pixels in P1: Rayleigh/Mie single scattering (small per-frame LUT), sun and moon corona, matched to
@@ -656,7 +690,7 @@ approves each feature visually. Performance with pass timing and whole-frame GPU
 2. P0 light packing patch (vanilla + Sodium, Fast Terrain proof) and the neutral relight.
 3. Voxel volume (3D textures, feed, uploads, coarse grid, heightmap). Built, offline tests pass; in-game check of the debug views pending.
 4. Sun shadows (trace, contact, filter) and full relight; moon; foliage. Built, offline tests pass; in-game check and the 2 ms target pending.
-5. GTAO (built, offline tests pass; in-game check pending). 6. Analytic sky and grading (built, offline tests pass; in-game check pending). 7. Volumetric clouds and cloud shadows (built, offline tests pass; in-game check and the cost target pending). 8. Water (sideband, P1.5, SSR).
+5. GTAO (built, offline tests pass; in-game check pending). 6. Analytic sky and grading (built, offline tests pass; in-game check pending). 7. Volumetric clouds and cloud shadows (built, offline tests pass; in-game check and the cost target pending). 8. Water (sideband, P1.5, SSR; built, offline tests pass; in-game check and the cost target pending).
 9. Haze, shafts, bloom, dimension looks. 10. Presets, tooltip (rewritten from what ships and short enough to fit Sodium's
 tooltip box; the phase 0 text is cut off there and still says colors stay vanilla), tuning, performance, full review, owner sign-off.
 Phase 1 also adds a one-time Java log line when the segment first runs (the phase 0 stats line needs device labels and NSLog,

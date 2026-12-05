@@ -147,6 +147,11 @@ public final class TemporalUpscaler {
         }
     }
     private static boolean reactiveLogged;
+
+    /** Shaders phase 8: the world alpha was cleared after the translucent terrain (classic path) in the last frame, so the water may write its reactive weight. */
+    public static boolean reactiveMarked() {
+        return active && opaqueMarked;
+    }
     // This frame reached a known translucent path: the classic hook above, or OIT (which keeps the mask zero by design).
     private static boolean translucentPathSeen;
     private static int translucentHookMisses;
