@@ -933,10 +933,13 @@ static MTL4FunctionDescriptor *pm_mtl4_function(id<MTLFunction> fn) {
     MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new];
     f.library = info[@"lib"];
     f.name = info[@"name"];
-    if (!info[@"index"]) return f;
+    if (!info[@"index"] && !info[@"spec"]) return f;
+    // A function that declares function constants must be specialized even when every default is fine (an empty value set).
     MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
-    bool v = [info[@"value"] intValue] != 0;
-    [values setConstantValue:&v type:MTLDataTypeBool atIndex:[info[@"index"] unsignedIntegerValue]];
+    if (info[@"index"]) {
+        bool v = [info[@"value"] intValue] != 0;
+        [values setConstantValue:&v type:MTLDataTypeBool atIndex:[info[@"index"] unsignedIntegerValue]];
+    }
     MTL4SpecializedFunctionDescriptor *s = [MTL4SpecializedFunctionDescriptor new];
     s.functionDescriptor = f;
     s.constantValues = values;
@@ -4291,7 +4294,8 @@ PM_EXPORT void *pm_library_function(void *library, const char *name) {
         // A function with function constants (the Shaders light pack constant in the patched terrain programs) cannot build a
         // pipeline until it is specialized, even when every constant is optional: specialize with no values, so each constant
         // takes its declared default (light packing off).
-        if (fn && fn.functionConstantsDictionary.count > 0) {
+        bool needsSpec = fn && fn.functionConstantsDictionary.count > 0;
+        if (needsSpec) {
             NSError *error = nil;
             id<MTLFunction> specialized = [lib newFunctionWithName:fnName constantValues:[MTLFunctionConstantValues new] error:&error];
             if (!specialized) {
@@ -4300,7 +4304,12 @@ PM_EXPORT void *pm_library_function(void *library, const char *name) {
             }
             fn = specialized;
         }
-        return pm_retain(pm_track_function(fn, lib, fnName, nil, nil));
+        id<MTLFunction> tracked = pm_track_function(fn, lib, fnName, nil, nil);
+        if (tracked && needsSpec) {
+            NSMutableDictionary *info = objc_getAssociatedObject(tracked, &kFunctionInfoKey);
+            info[@"spec"] = @YES;
+        }
+        return pm_retain(tracked);
     }
 }
 
