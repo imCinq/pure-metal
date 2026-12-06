@@ -20,7 +20,7 @@ import net.minecraft.world.phys.Vec3;
  * A smooth spectator camera path for side by side renderer comparisons, and a per frame time log.
  *
  * Keys (in a world, no screen open): F6 add a keyframe at the current view, F7 remove the last one, F8 preview the path once,
- * F9 record: warm-up passes (chunks load and build), a hold looking straight up (the sync cut), then the recorded pass with a
+ * Shift+F8 (or F9) record: warm-up passes (chunks load and build), a hold looking straight up (the sync cut), then the recorded pass with a
  * per frame log in showcase/. The path is a centripetal Catmull-Rom spline through the keyframes at constant speed, timed by
  * the wall clock, so every renderer shows the same camera at the same time whatever its frame rate.
  */
@@ -129,6 +129,8 @@ public final class Showcase {
                     save(mc);
                 }
                 case 2, 3 -> {
+                    // Shift+F8 records (F9 is taken by the macOS Metal HUD shortcut on some setups)
+                    if (i == 2 && (InputConstants.isKeyDown(InputConstants.KEY_LSHIFT) || InputConstants.isKeyDown(InputConstants.KEY_RSHIFT))) i = 3;
                     if (keys.isEmpty()) load(mc);
                     if (spline == null) { say(mc, "Need at least 2 keyframes (F6)."); return; }
                     hudWasHidden = mc.gui.hud.isHidden();

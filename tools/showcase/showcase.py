@@ -5,7 +5,7 @@
   python3 tools/showcase/showcase.py compose <left.mov> <left.csv> <right.mov> <right.csv> <out.mp4>
 
 Both runs share one game directory (tools/showcase/run): the same world, options and camera path. Only the mods folder and the
-renderer's own config change between runs. In the game: F6 adds a keyframe, F7 removes the last, F8 previews, F9 records.
+renderer's own config change between runs. In the game: F6 adds a keyframe, F7 removes the last, F8 previews, Shift+F8 records.
 Quit the game when the chat says the frame log was written; the screen recording stops with the game.
 """
 import json
