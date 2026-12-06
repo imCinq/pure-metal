@@ -121,7 +121,7 @@ public final class PureMetalBackend implements GpuBackend {
         if (reason != null) {
             fallback = true;
             LOGGER.warn("Pure Metal was rejected: {}", Redact.home(reason));
-            throw new BackendCreationException("Pure Metal is off because " + reason, BackendCreationException.Reason.PLATFORM_ERROR);
+            throw io.github.imcinq.puremetal.OffNotice.failed(new BackendCreationException("Pure Metal is off because " + reason, BackendCreationException.Reason.PLATFORM_ERROR));
         }
     }
 
@@ -141,7 +141,7 @@ public final class PureMetalBackend implements GpuBackend {
     public GpuDevice createDevice(final GpuDebugOptions debugOptions) throws BackendCreationException {
         if (!StartupGuard.metalStarting()) {
             fallback = true;
-            throw new BackendCreationException("Pure Metal is off because its startup marker could not be written", BackendCreationException.Reason.OTHER);
+            throw io.github.imcinq.puremetal.OffNotice.failed(new BackendCreationException("Pure Metal is off because its startup marker could not be written", BackendCreationException.Reason.OTHER));
         }
         long handle;
         try {
@@ -150,13 +150,13 @@ public final class PureMetalBackend implements GpuBackend {
             fallback = true;
             LOGGER.warn("Pure Metal could not create a Metal device: {}", Redact.error(t));
             StartupGuard.metalFailed();
-            throw new BackendCreationException("Pure Metal could not create a Metal device: " + Redact.error(t), BackendCreationException.Reason.OTHER);
+            throw io.github.imcinq.puremetal.OffNotice.failed(new BackendCreationException("Pure Metal could not create a Metal device: " + Redact.error(t), BackendCreationException.Reason.OTHER));
         }
         if (handle == 0L) {
             fallback = true;
             LOGGER.warn("Pure Metal could not create a Metal device: the native layer returned no device");
             StartupGuard.metalFailed();
-            throw new BackendCreationException("Pure Metal could not create a Metal device", BackendCreationException.Reason.OTHER);
+            throw io.github.imcinq.puremetal.OffNotice.failed(new BackendCreationException("Pure Metal could not create a Metal device", BackendCreationException.Reason.OTHER));
         }
         try {
             return new FrontendGpuDevice(new MetalDevice(handle, debugOptions));
@@ -166,7 +166,7 @@ public final class PureMetalBackend implements GpuBackend {
             MetalNative.deviceDestroy(handle);
             LOGGER.warn("Pure Metal could not start: {}", Redact.error(e));
             StartupGuard.metalFailed();
-            throw new BackendCreationException("Pure Metal could not start: " + Redact.error(e), BackendCreationException.Reason.OTHER);
+            throw io.github.imcinq.puremetal.OffNotice.failed(new BackendCreationException("Pure Metal could not start: " + Redact.error(e), BackendCreationException.Reason.OTHER));
         }
     }
 }

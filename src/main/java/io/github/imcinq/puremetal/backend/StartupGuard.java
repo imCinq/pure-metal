@@ -100,6 +100,7 @@ public final class StartupGuard {
                         && PreferredGraphicsApi.DEFAULT.name().equals(previous.setting)) {
                     if (previous.metal) {
                         LOGGER.warn("The last start with Pure Metal did not finish, so Graphics API was left on {}; set it to Default in Video Settings to try Metal again", current);
+                        io.github.imcinq.puremetal.OffNotice.set("puremetal.chat.off.unfinishedStart");
                     } else if (PureMetalBackend.unsupportedReason() == null) {
                         minecraft.options.preferredGraphicsBackend().set(PreferredGraphicsApi.DEFAULT);
                         restore = true;
@@ -151,6 +152,7 @@ public final class StartupGuard {
             return true;
         }
         LOGGER.warn("Pure Metal is not started because its startup marker could be neither written nor removed");
+        io.github.imcinq.puremetal.OffNotice.set("puremetal.chat.off.marker");
         return false;
     }
 

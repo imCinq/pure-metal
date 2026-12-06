@@ -37,11 +37,13 @@ public class PreferredGraphicsApiMixin {
             if (PUREMETAL_NOT_DEFAULT_LOGGED.compareAndSet(false, true)) {
                 PUREMETAL_LOGGER.info("Pure Metal is not used because Graphics API is set to {} in Video Settings (Minecraft also sets this itself after an unclean previous startup); set it to Default to use Metal", this);
             }
+            io.github.imcinq.puremetal.OffNotice.set("puremetal.chat.off.graphicsApi", String.valueOf(this));
             return;
         }
         String reason = PureMetalBackend.unsupportedReason();
         if (reason != null) {
             PUREMETAL_LOGGER.info("Pure Metal is off because {}; using Minecraft's own renderer", Redact.home(reason));
+            io.github.imcinq.puremetal.OffNotice.setUnsupported(reason);
             return;
         }
         GpuBackend[] vanilla = cir.getReturnValue();

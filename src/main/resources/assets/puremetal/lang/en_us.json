@@ -55,5 +55,20 @@
   "puremetal.terrainMath.reason.pack": "resource pack or mod",
   "puremetal.terrainMath.reason.sodium": "unknown Sodium version",
   "puremetal.terrainMath.reason.other": "unrecognized shaders",
-  "puremetal.terrainMath.reason.none": "unrecognized shaders"
+  "puremetal.terrainMath.reason.none": "unrecognized shaders",
+  "puremetal.chat.off.title": "[Pure Metal] Metal is not active, Minecraft is rendering with %s.",
+  "puremetal.chat.off.log": "Details: logs/latest.log (search for \"Pure Metal\").",
+  "puremetal.chat.off.unknown": "The reason is unknown. Check the log.",
+  "puremetal.chat.off.reason": "Reason: %s",
+  "puremetal.chat.off.graphicsApi": "Graphics API is set to %s in Video Settings. Set it to Default to use Metal (Minecraft also switches it after a start that did not finish).",
+  "puremetal.chat.off.unfinishedStart": "The last start with Pure Metal did not finish, so Minecraft switched Graphics API to OpenGL. Set it back to Default in Video Settings and restart.",
+  "puremetal.chat.off.marker": "Pure Metal could not write its startup marker (the game folder may be read-only).",
+  "puremetal.chat.off.dh.version": "Distant Horizons %s is not supported. Use DH 3.3.x or 3.4.x (tested: 3.3.4 and 3.4.0), or remove DH.",
+  "puremetal.chat.off.dh.iris": "Distant Horizons together with Iris is not supported. Remove Iris or DH.",
+  "puremetal.chat.off.dh.loader": "Distant Horizons support only works on Fabric. Remove DH or use Fabric.",
+  "puremetal.chat.off.dh.modified": "This Distant Horizons %s build is modified or unofficial. Use the official release from Modrinth.",
+  "puremetal.chat.off.dh.engine": "Distant Horizons is set to the %s rendering engine. Set renderingEngine to AUTO in DistantHorizons.toml (or in the DH menu) and restart.",
+  "puremetal.chat.off.dh.config_unreadable": "DistantHorizons.toml could not be read. Set DH's rendering engine to AUTO and restart.",
+  "puremetal.chat.off.dh.error": "Pure Metal's Distant Horizons check failed. Remove DH or check the log.",
+  "puremetal.chat.off.dh.off": "Distant Horizons support was turned off with -Dpuremetal.experimentalDistantHorizons=false. Remove that flag or remove DH."
 }

@@ -94,6 +94,19 @@ public final class DistantHorizonsExperiment {
     record EngineCheck(EngineState state, String value) { }
 
     private static Status status;
+    /** The DH version or engine value the off status is about, for the chat notice; null if none. */
+    private static String statusArg;
+
+    /** The preflight's outcome. */
+    public static synchronized Status status() {
+        enabled();
+        return status;
+    }
+
+    public static synchronized String statusArg() {
+        enabled();
+        return statusArg;
+    }
 
     /** Short F3 text for the current state, or null when DH is not installed or the flag is off. */
     public static synchronized String debugNote() {
@@ -126,18 +139,21 @@ public final class DistantHorizonsExperiment {
             String version = mod.get().version();
             if (!isSupportedLine(version)) {
                 LOGGER.warn("Pure Metal: Distant Horizons {} found, Pure Metal's DH support needs 3.3.x or 3.4.x (tested on {}); the game uses its normal graphics backend instead of Metal.", version, TESTED_VERSIONS);
+                statusArg = version;
                 return Status.VERSION;
             }
             var line = LINES.get(lineOf(version));
             String tested = line.getKey();
             if (!hasVerifiedClassesBytes(line.getValue(), path -> platform.readEntry("distanthorizons", path, MAX_CLASS_BYTES))) {
                 LOGGER.warn("Pure Metal: this Distant Horizons {} build is modified or unofficial or changed its key classes (they differ from the official {} release); the game uses its normal graphics backend instead of Metal.", version, tested);
+                statusArg = version;
                 return Status.MODIFIED;
             }
             EngineCheck engine = checkEngine(platform.configDir().resolve("DistantHorizons.toml"));
             if (engine.state() == EngineState.WRONG_ENGINE) {
                 LOGGER.warn("Pure Metal: Distant Horizons is set to {} rendering engine, which Pure Metal's DH support cannot use. Set DH's rendering engine to AUTO (renderingEngine in DistantHorizons.toml) and restart; until then the game uses its normal graphics backend instead of Metal.",
                     engine.value() == null ? "an unsupported" : "the " + engine.value());
+                statusArg = engine.value();
                 return Status.ENGINE;
             }
             if (engine.state() == EngineState.UNREADABLE) {

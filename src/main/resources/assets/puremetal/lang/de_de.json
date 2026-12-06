@@ -1,0 +1,17 @@
+{
+  "puremetal.chat.off.title": "[Pure Metal] Metal ist nicht aktiv, Minecraft rendert mit %s.",
+  "puremetal.chat.off.log": "Details: logs/latest.log (nach \"Pure Metal\" suchen).",
+  "puremetal.chat.off.unknown": "Der Grund ist unbekannt. Schau in den Log.",
+  "puremetal.chat.off.reason": "Grund: %s",
+  "puremetal.chat.off.graphicsApi": "Die Grafik-API steht in den Grafikeinstellungen auf %s. Stell sie auf Standard, um Metal zu nutzen (Minecraft stellt sie nach einem abgebrochenen Start auch selbst um).",
+  "puremetal.chat.off.unfinishedStart": "Der letzte Start mit Pure Metal wurde nicht abgeschlossen, deshalb hat Minecraft die Grafik-API auf OpenGL gestellt. Stell sie in den Grafikeinstellungen wieder auf Standard und starte neu.",
+  "puremetal.chat.off.marker": "Pure Metal konnte seine Startmarkierung nicht schreiben (der Spielordner ist eventuell schreibgeschützt).",
+  "puremetal.chat.off.dh.version": "Distant Horizons %s wird nicht unterstützt. Nutze DH 3.3.x oder 3.4.x (getestet: 3.3.4 und 3.4.0) oder entferne DH.",
+  "puremetal.chat.off.dh.iris": "Distant Horizons zusammen mit Iris wird nicht unterstützt. Entferne Iris oder DH.",
+  "puremetal.chat.off.dh.loader": "Die Distant-Horizons-Unterstützung gibt es nur unter Fabric. Entferne DH oder nutze Fabric.",
+  "puremetal.chat.off.dh.modified": "Dieser Build von Distant Horizons %s ist verändert oder inoffiziell. Nutze die offizielle Version von Modrinth.",
+  "puremetal.chat.off.dh.engine": "Distant Horizons nutzt die Render-Engine %s. Stell renderingEngine in DistantHorizons.toml (oder im DH-Menü) auf AUTO und starte neu.",
+  "puremetal.chat.off.dh.config_unreadable": "DistantHorizons.toml konnte nicht gelesen werden. Stell die Render-Engine von DH auf AUTO und starte neu.",
+  "puremetal.chat.off.dh.error": "Die Distant-Horizons-Prüfung von Pure Metal ist fehlgeschlagen. Entferne DH oder schau in den Log.",
+  "puremetal.chat.off.dh.off": "Die Distant-Horizons-Unterstützung wurde mit -Dpuremetal.experimentalDistantHorizons=false abgeschaltet. Entferne den Schalter oder DH."
+}
