@@ -1489,6 +1489,39 @@ static void test_flip(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
     img_free(&a);
 }
 
+// Strict look check (PM_WATER_SEQ, compare two builds with a pixel diff): a moving camera sequence at full size, graded 8-bit output per frame, written raw (W*H*4 bytes each).
+// PM_WATER_SEQ=dir: files dir/<scene>_<quality>_f<frame>.rgba8. Quality 0 Medium, 1 Ultra, 2 High.
+static void test_seq(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
+    const int W = 2940, H = 1846, NF = 6;
+    Img a;
+    img_init(d, &a, W, H);
+    void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+    uint8_t *row = malloc((size_t)W * H * 4);
+    const char *tags[2] = { "golden", "rain" };
+    for (int s = 0; s < 2; s++) {
+        for (int q = 0; q <= 2; q++) {
+            for (int k = 0; k < NF; k++) {
+                Look L = s == 0 ? LOOKS[1] : LOOKS[3];
+                L.scene = s == 0 ? GOLDEN : RAIN;
+                L.high = q;
+                L.yaw = (s == 0 ? 0.05f : 1.20f) + 0.03f * (float)k;   // pan
+                L.pitch = (s == 0 ? -0.06f : -0.14f) + 0.008f * (float)k; // pitch change
+                Frame f;
+                setup(&L, W, H, 0, 0, 1234.5, &f);
+                frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, L.clouds ? 8 : 1, 0, NULL, NULL, false, false);
+                graded8(d, seq, a.color, out8, W, H, L.scene, row);
+                char path[1024];
+                snprintf(path, sizeof(path), "%s/%s_q%d_f%d.rgba8", out, tags[s], q, k);
+                FILE *fp = fopen(path, "wb");
+                CHECK(fp, "seq write %s", path);
+                fwrite(row, 1, (size_t)W * H * 4, fp);
+                fclose(fp);
+            }
+        }
+    }
+    printf("SEQ done\n");
+}
+
 int main(void) {
     @autoreleasepool {
         const char *dir = getenv("PM_WATER_DIR"), *msl = getenv("PM_WATER_MSL");
@@ -1539,6 +1572,7 @@ int main(void) {
             if (!only || strstr(only, "flip")) test_body_height(d, &seq, &x);
             if (!only || strstr(only, "flip")) test_flip(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             if (!only || strstr(only, "look")) test_looks(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
+            if (getenv("PM_WATER_SEQ") && m4 == atoi(getenv("PM_WATER_SEQ_M4") ? getenv("PM_WATER_SEQ_M4") : "0")) test_seq(d, &seq, &x, getenv("PM_WATER_SEQ"));
             pm_release(zeroShadow);
             pm_release(x.dsAlways);
             pm_release(x.dsGe);

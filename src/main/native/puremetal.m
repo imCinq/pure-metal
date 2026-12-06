@@ -10906,9 +10906,6 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     float L = abs(w.misc.w);
     int minLevel = w.misc.w < 0.0 ? 1 : 0;
     int maxIt = 96;
-    // A ray heading back toward the camera has confidence exactly 0 (the last factor of conf below): no march, no result, exactly what it would return.
-    float dirConf = smoothstep(-0.25, 0.05, dot(R, normalize(P)));
-    if (dirConf <= 0.0) return float4(0.0);
     float4 c0 = w.vp * float4(P, 1.0);
     float4 c1 = w.vp * float4(P + R * L, 1.0);
     if (c1.w < 0.05) {
@@ -10925,9 +10922,7 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     if (n < 1.0) return float4(0.0);
     float3 st = d / n;
     float t = 1.5, tPrev = 0.0;
-    // The walk starts four levels up: an empty cell is skipped whatever its level (the result does not depend on where the walk starts), and a ray that meets
-    // something on the way goes down level by level to the same cell as before; the old start at the finest level climbed one level per empty cell first.
-    int level = min(minLevel + 4, int(levels) - 1);
+    int level = minLevel;
     bool hit = false;
     float hitT = 0.0;
     for (int it = 0; it < maxIt && t < n; it++) {
@@ -10979,7 +10974,7 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     float along = 1.0 - smoothstep(0.7, 1.0, hi / n);
     // rays heading back toward the camera leave the screen's information (what they would hit is behind what the camera sees): faded by the angle to the view
     // direction (P is camera relative). Not by R.y: near-horizontal rays are the reflections of the pillar bases and shores, the ones that must hit.
-    float conf = edge * along * dirConf;
+    float conf = edge * along * smoothstep(-0.25, 0.05, dot(R, normalize(P)));
     if (!cl_fin4(col)) return float4(0.0);
     return float4(max(col.rgb, 0.0), conf);
 }
@@ -11301,7 +11296,7 @@ fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], devi
 
 #define PM_WATER_HEMI 256
 #define PM_WATER_TILE 256
-#define PM_WATER_HIZ_LEVELS 10
+#define PM_WATER_HIZ_LEVELS 7
 // Pipelines: [0] hemisphere, [1] hemisphere with clouds, [2] prep, [3] prep with the mark clear, [4] Hi-Z, [5..20] the shading, drawn inside the open world pass:
 // 5 + (depth Depth32Float_Stencil8 ? 8 : 0) + (RGBA16F ? 4 : 0) + (SSR ? 2 : 0) + (clouds ? 1 : 0); [21..24] the shading under water (phase 9, no SSR, no
 // clouds): 21 + (depth Depth32Float_Stencil8 ? 2 : 0) + (RGBA16F ? 1 : 0).

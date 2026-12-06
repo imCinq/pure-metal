@@ -892,24 +892,27 @@ Offline measurements at 2940 x 1846 on the M5 (Metal 4), interleaved A/B, minimu
 noisier). The water scene is `tools/test_shaders_water.m` with `PM_WATER_FOREST=14 PM_WATER_YAW=0.05`: a lake with a tree covered shore and rolling hills
 (the plain scene has too little geometry for the SSR to be representative). The sun numbers are `tools/test_shaders_sun.m` (`PM_SUN_PERF_ONLY=1 PM_SUN_BIG=1`).
 
-Water, what changed:
+Water, what changed (the look is the approved one: see the check below):
 
-- **SSR walk (High and Ultra)**: the Hi-Z pyramid has 10 levels (was 7; cells up to 512 px) and the walk starts 4 levels above its finest level instead of at
-  it. An empty cell is skipped whatever its level, so the result does not depend on where the walk starts: a ray that meets something on the way goes down level by
-  level to the same cell as before. The old walk spent most of its iterations climbing one level per empty cell, then crawled at 64 px per step. Measured
-  (forest, 3 interleaved repeats, minimum): High water pass 5.42 to 2.84 ms (marking + sky + Hi-Z + pass: 6.28 to 3.74), Ultra 6.83 to 3.66 (7.99 to 4.88).
-- **Back facing rays**: a ray whose confidence factor `smoothstep(-0.25, 0.05, dot(R, normalize(P)))` is exactly 0 returns before the march (it would return
-  confidence 0 anyway). Free for steep views.
 - **Body sky light once per frame**: the 9 upward and 4 sun side hemisphere taps of the water body, and the cloud transmittance taps toward the sun and the moon, were
   evaluated for every water pixel. They are the same for all of them, so `pm_wa_vs` (a vertex stage with 3 invocations) evaluates them (same sampler, directions and
-  accumulation order) and hands them to the fragment stage flat. The hemisphere map is bound to the vertex stage too (texture 3, buffers 0 and 1). Medium
-  water pass: 2.36 ms to 1.74 ms in the forest scene (1.87 to 1.31 plain; marking + sky + pass 2.81 to 2.26).
+  accumulation order) and hands them to the fragment stage flat. The hemisphere map is bound to the vertex stage too (texture 3, buffers 0 and 1). Water
+  pass (forest scene, 3 interleaved repeats, minimum, Metal 4 / Metal 3): Medium 2.65 to 1.76 / 2.66 to 1.65 ms, High 8.07 to 6.02 / 7.24 to 6.07, Ultra 8.14 to 6.11 /
+  7.09 to 6.32 (the High and Ultra gain also comes from the cheaper shading, not from the SSR march). The result can differ from the per pixel evaluation by one code on a few pixels (float
+  rounding of the hoisted sum).
 
-Rejected: a climb of two levels per empty cell (no gain over the start level), starting 5 or 6 levels up (within 0.05 ms of 4).
+Rejected, because the graded output changed (the owner rule is no visible change):
 
-Image compare (`tools/test_shaders_water.m` look dumps, `PM_WATER_RAW_OUT`, 960 x 540, six looks, classic and OIT, Metal 3 and 4, Medium, Ultra and High; plain and forest
-scenes): every pixel within one RGBA16F step (0.00049 at 1.0) except, with the full resolution march (Ultra) in the forest scene, 3 pixels of the sunset lake
-(up to 0.28), 1 of the night look (0.016) and 2 of the rain look (0.12): rays that end in a different cell because the walk entered it at a different offset. High: 1 pixel 0.0012.
+- **SSR walk start four levels up with a 10 level Hi-Z pyramid**: about 2.6 ms faster on the High and Ultra water pass, but the 96 step cap and the per step
+  offsets mean the start level changes which samples are taken. Graded 8-bit output, 2940 x 1846, six frame moving sequence: Ultra 128 to 170 pixels per frame at
+  3 or more codes (max 197), High 84 to 120 (max 205), and the positions move every frame, so it sparkles in motion.
+- **Early out for rays heading back to the camera**: exact on paper, but it changes the generated code and with it some hit decisions (Ultra: up to 109 codes).
+- **A taller Hi-Z pyramid with the walk start unchanged (8, 9, 10 levels)**: faster, but not exact (see the table below). The pyramid stays at 7 levels.
+
+Look check (`tools/test_shaders_water.m` with `PM_WATER_SEQ=dir`, `PM_WATER_FOREST=14`, run once per build, then compare the .rgba8 files): graded 8-bit output at
+2940 x 1846, six frame moving sequence (pan and pitch), golden hour and rain, Medium, Ultra and High, Metal 3 and Metal 4, against the build before this pass:
+maximum 1 code and 0 pixels at 2 or more codes on all 36 frames (at most 8 pixels differ by 1 code per frame, from the hoist). Hi-Z level count with the walk
+start unchanged, same check, 2 or more codes over the 36 frames: 7 levels 0 pixels, 8 levels 520, 9 levels 676, 10 levels 684 (max 90 codes).
 
 ## Sun relight split pipeline (built, bit exact, rejected: slower)
 
