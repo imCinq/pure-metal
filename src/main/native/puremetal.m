@@ -612,8 +612,8 @@ typedef struct PMDevice {
     // Shaders phase 9 (pm_shaders_atmos): the library and pipelines (ensure_atmos_pipeline), the bloom chain (down and up levels, RG11B10Float, half resolution
     // and below), the three quarter resolution shaft targets (mask and the radial blur ping-pong, R16Float) and 1x1 dummies bound in place of unused inputs.
     // shCloudFresh and shLightFresh: this frame's cloud history and light texture were written (set by their passes, consumed by the atmosphere pass).
-    void *shAtLibrary, *shAtPipe[8], *shAtBloomD[6], *shAtBloomU[6], *shAtShaft[3], *shAtDummyF, *shAtDummyU;
-    int shAtLibFailed, shAtPipeFailed[8], shAtLevels, shAtFailWait, shAtDummyFailed, shAtDrawn, shCloudFresh, shLightFresh, shAtSnapFresh;
+    void *shAtLibrary, *shAtPipe[14], *shAtBloomD[6], *shAtBloomU[6], *shAtShaft[3], *shAtDummyF, *shAtDummyU;
+    int shAtLibFailed, shAtPipeFailed[14], shAtLevels, shAtFailWait, shAtDummyFailed, shAtDrawn, shCloudFresh, shLightFresh, shAtSnapFresh;
     NSUInteger shAtBloomW, shAtBloomH, shAtShaftW, shAtShaftH, shAtFailW, shAtFailH;
     // Shaders phase 8 (pm_shaders_water*): the library and pipelines (ensure_water_pipeline), the sideband mark buffer (two words per pixel: the nearest water
     // depth bits and the info word, see WaterMarkPatch), the P1 snapshot (color RGBA16F and depth R32Float, taken after the sun pass and before the clouds),
@@ -10007,10 +10007,36 @@ struct CloudP {
     float4 cam; float4 slab; float4 cov; float4 wind; float4 delta; float4 light; float4 lightCol; float4 phase; float4 march; float4 size;
     float4 shadow; float4 shadowL; float4 haze; float4 scales; float4 misc;
 };
+struct ClFrame {
+    uint4 fr;          // xy: 2x2 interleave offset, z: nlFull, w: nlHalf
+    float4 ambTop;     // xyz: ambient top, w: ms norm
+    float4 ambBot;     // xyz: ambient bottom, w: 1 / slab.y
+    float4 sphere;     // x: oy = cam.y + slab.z, y: dSafeHist, z: zSafe, w: 0.51 / slab.z
+    float4 camC;       // xyz: camera center C, w: oy * oy
+    float4 ltFull[16]; // x: tm, y: dl, z: ramp, w: 0
+    float4 ltHalf[8];  // x: tm, y: dl, z: ramp, w: 0
+};
 struct ClV { float4 pos [[position]]; };
+struct ClRayV { float4 pos [[position]]; float4 a [[center_no_perspective]]; float4 b [[center_no_perspective]]; };
+constant bool fc_cl_dbg0 [[function_constant(30)]];
+constant uint fc_cl_nl [[function_constant(31)]];
 vertex ClV pm_cl_vs(uint vid [[vertex_id]]) {
     float2 p = float2((vid << 1) & 2, vid & 2);
     ClV o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;
+}
+vertex ClRayV pm_cl_temp_vs(uint vid [[vertex_id]], constant CloudP &c [[buffer(0)]]) {
+    float2 q = float2((vid << 1) & 2, vid & 2);
+    ClRayV o; o.pos = float4(q * 2.0 - 1.0, 0.0, 1.0);
+    float2 ndc = float2(o.pos.x, -o.pos.y);
+    o.a = c.invVP * float4(ndc, 1.0, 1.0); o.b = c.invVP * float4(ndc, 0.5, 1.0);
+    return o;
+}
+vertex ClRayV pm_cl_up_vs(uint vid [[vertex_id]], constant PMSky &k [[buffer(1)]]) {
+    float2 q = float2((vid << 1) & 2, vid & 2);
+    ClRayV o; o.pos = float4(q * 2.0 - 1.0, 0.0, 1.0);
+    float2 ndc = float2(o.pos.x, -o.pos.y);
+    o.a = k.invViewProj * float4(ndc, 1.0, 1.0); o.b = k.invViewProj * float4(ndc, 0.5, 1.0);
+    return o;
 }
 constexpr sampler cl_rep(coord::normalized, address::repeat, filter::linear);
 constexpr sampler cl_clamp(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -10093,28 +10119,52 @@ fragment float pm_cl_shadow_fs(ClV in [[stage_in]], texture3d<float> shape [[tex
                                constant CloudP &c [[buffer(0)]]) {
     float3 L = c.shadowL.xyz;
     float texel = 1.0 / (c.shadow.z * 256.0);
-    float2 q = c.shadow.xy + (floor(in.pos.xy) + 0.5) * texel;
-    float B = c.slab.x, H = c.slab.y;
+    float2 q = c.shadow.xy + (floor(in.pos.xy) + 0.5) * texel + c.cam.xz - c.wind.xy;
+    float B = c.slab.x, H = c.slab.y, invH = 1.0 / H;
     float ly = max(L.y, 0.03);
     float len = H / ly;
     // At least shadowL.w steps and at most 32 blocks per step (low sun: long slanted paths), up to 32; two sub-texel rays on the diagonal with staggered
     // steps (a filter over the texel), so a cloud edge spreads over the texel and drifting clouds change the texels smoothly instead of popping.
-    uint n = uint(clamp(ceil(len / 32.0), c.shadowL.w, 32.0));
-    float ds = len / float(n);
+    uint n = uint(clamp(ceil(len * (1.0 / 32.0)), c.shadowL.w, 32.0));
+    float invN = 1.0 / float(n);
+    float ds = len * invN;
+    float2 dnx = L.xz * ds;
+    float dh = ly * ds;
+    float3 dShapeUV = float3(dnx * c.scales.x, dh * c.scales.y);
+    float2 dWeathUV = dnx * c.scales.w;
+    float2 nx0 = q - 0.25 * texel + L.xz * (0.25 * ds);
+    float2 nx1 = q + 0.25 * texel + L.xz * (0.75 * ds);
+    float h0 = B + 0.25 * dh, h1 = B + 0.75 * dh;
+    float3 sUV0 = float3(nx0 * c.scales.x, h0 * c.scales.y);
+    float3 sUV1 = float3(nx1 * c.scales.x, h1 * c.scales.y);
+    float2 wUV0 = nx0 * c.scales.w, wUV1 = nx1 * c.scales.w;
+    float covX = c.cov.x, covY = c.cov.y;
     float tau = 0.0;
-    for (uint s = 0u; s < 2u; s++) {
-        float2 qs = q + (float(s) - 0.5) * (0.5 * texel);
-        for (uint i = 0u; i < n; i++) {
-            float t = (float(i) + 0.25 + 0.5 * float(s)) * ds;
-            float2 nx = qs + L.xz * t + c.cam.xz - c.wind.xy;
-            float h = B + t * ly;
-            float hn = (h - B) / H;
-            float cv = cl_cover(c, weather, nx);
-            tau += cl_density(c, shape, shape, nx, h, hn, cv, 0.0, 10.0) * ds;   // softer edges: a shadow has a penumbra
+    for (uint i = 0u; i < n; i++) {
+        float hn0 = (float(i) + 0.25) * invN;
+        float pr0 = cl_profile(hn0);
+        if (pr0 > 0.0) {
+            float cv0 = saturate(covX + (weather.sample(cl_rep, wUV0).x - 0.5) * covY);
+            float prof0 = cv0 * pr0;
+            if (prof0 > 0.0) {
+                float e0 = shape.sample(cl_rep, sUV0).x - (1.0 - prof0);
+                if (e0 > 0.0) tau += saturate(e0 * 10.0) * (0.75 + 0.25 * hn0);
+            }
         }
+        float hn1 = (float(i) + 0.75) * invN;
+        float pr1 = cl_profile(hn1);
+        if (pr1 > 0.0) {
+            float cv1 = saturate(covX + (weather.sample(cl_rep, wUV1).x - 0.5) * covY);
+            float prof1 = cv1 * pr1;
+            if (prof1 > 0.0) {
+                float e1 = shape.sample(cl_rep, sUV1).x - (1.0 - prof1);
+                if (e1 > 0.0) tau += saturate(e1 * 10.0) * (0.75 + 0.25 * hn1);
+            }
+        }
+        sUV0 += dShapeUV; sUV1 += dShapeUV;
+        wUV0 += dWeathUV; wUV1 += dWeathUV;
     }
-    tau *= 0.5;
-    float tr = exp(-tau * c.cov.z);
+    float tr = exp(-tau * (0.5 * ds * c.cov.z));
     return cl_fin(tr) ? tr : 1.0;
 }
 struct ClTraceOut { float4 color [[color(0)]]; float4 depth [[color(1)]]; };
@@ -10171,95 +10221,138 @@ float cl_light_tau(constant CloudP &c, texture3d<float> shape, float3 p, float2 
     }
     return tau * c.cov.z;
 }
+// Precomputed light-march helper: uses CPU-tabulated step positions, lengths and ramps (eliminates per-sample pow/log2/div).
+half cl_light_tau_step(constant CloudP &c, constant ClFrame &fr, texture3d<float> shape, float3 p, float2 n, float cv, float4 st) {
+    float3 L = c.light.xyz;
+    float tm = st.x, dl = st.y, ramp = st.z;
+    float3 q = p + L * tm;
+    float3 qq = float3(q.x, q.y + fr.sphere.x, q.z);
+    float h = length(qq) - c.slab.z;
+    float hn = (h - c.slab.x) * fr.ambBot.w;
+    if (hn <= 0.0 || hn >= 1.0) return 0.0h;
+    float prof = cv * cl_profile(hn);
+    if (prof <= 0.0) return 0.0h;
+    float2 nq = n + L.xz * tm;
+    float e = shape.sample(cl_rep, float3(nq * c.scales.x, h * c.scales.y)).x - (1.0 - prof);
+    return half(saturate(0.5 + e * ramp) * (0.75 + 0.25 * hn) * saturate(prof * 12.0) * dl);
+}
+half cl_light_tau_pre(constant CloudP &c, constant ClFrame &fr, texture3d<float> shape, float3 p, float2 n, float cv, bool useHalf) {
+    half tau = 0.0h;
+    if (fc_cl_nl == 4u) {
+        if (useHalf) {
+            tau += cl_light_tau_step(c, fr, shape, p, n, cv, fr.ltHalf[0]);
+            tau += cl_light_tau_step(c, fr, shape, p, n, cv, fr.ltHalf[1]);
+        } else {
+            tau += cl_light_tau_step(c, fr, shape, p, n, cv, fr.ltFull[0]);
+            tau += cl_light_tau_step(c, fr, shape, p, n, cv, fr.ltFull[1]);
+            tau += cl_light_tau_step(c, fr, shape, p, n, cv, fr.ltFull[2]);
+            tau += cl_light_tau_step(c, fr, shape, p, n, cv, fr.ltFull[3]);
+        }
+    } else {
+        uint nl = useHalf ? fr.fr.w : fr.fr.z;
+        for (uint j = 0u; j < nl; j++) {
+            float4 st = useHalf ? fr.ltHalf[j] : fr.ltFull[j];
+            tau += cl_light_tau_step(c, fr, shape, p, n, cv, st);
+        }
+    }
+    return tau * half(c.cov.z);
+}
 // The trace: one ray per trace pixel through the unjittered camera, clamped to the terrain of the pixel's full resolution sample, step at most march.x blocks with
 // a per pixel hash offset that moves by the golden ratio every frame. Output: radiance (rgb) and transmittance (a), both with the horizon haze applied, and the
 // depths (transmittance weighted cloud distance, the march limit, the first hit).
 fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture3d<float> shape [[texture(1)]],
                                    texture3d<float> detail [[texture(2)]], texture2d<float> weather [[texture(3)]],
-                                   constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant uint4 &fr [[buffer(2)]]) {
+                                   constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant ClFrame &fr [[buffer(2)]]) {
     ClTraceOut o;
     // This frame's pixel of the 2x2 block (the last row or column of an odd size repeats its neighbour, harmless).
-    uint2 px = min(uint2(in.pos.xy) * 2u + fr.xy, uint2(c.size.xy) - 1u);
+    uint2 px = min(uint2(in.pos.xy) * 2u + fr.fr.xy, uint2(c.size.xy) - 1u);
     float2 ndc = (float2(px) + 0.5) / c.size.xy * 2.0 - 1.0;
     float3 dir = cl_ray(c, c.invVP, ndc);
     float limit = cl_limit(c, k, depth, px);
     float2 seg = cl_segment(c, dir);
     float t0 = seg.x;
     float t1 = min(min(seg.y, limit), min(c.slab.w, t0 + c.march.x * c.march.y));
-    float3 Lrad = float3(0.0);
-    float T = 1.0, wsum = 0.0, dsum = 0.0, enter = -1.0;
+    half3 Lrad = half3(0.0h);
+    half T = 1.0h;
+    float wsum = 0.0, dsum = 0.0, enter = -1.0;
     if (t1 > t0) {
         float len = t1 - t0;
-        // Steps of 2/3 march.x where the step count allows (the reach stays march.x x steps): small puffs are not skipped by a coarse step at one jitter only.
         uint n = uint(clamp(ceil(len / (c.march.x * 0.6667)), 1.0, c.march.y));
         float ds = len / float(n);
         float jit = fract(cl_hash(px, 0u) + c.march.w);
         float3 Ld = c.light.xyz;
         float cosT = dot(dir, Ld);
-        // The phase per multiple scattering octave (eccentricity halves each octave): forward lobe, silver lining (g 0.90) and back lobe, capped.
-        float ph[3];
-        float gs = 1.0;
-        for (int i = 0; i < 3; i++) {
-            float p = c.phase.y * cl_hg(cosT, c.phase.x * gs) + c.phase.z * cl_hg(cosT, 0.90 * gs) + c.phase.w * cl_hg(cosT, c.misc.w * gs);
-            ph[i] = min(p, 8.0);
-            gs *= 0.5;
-        }
-        float ms = c.misc.z;
-        float norm = 1.0 / (1.0 + ms * (0.68 + 0.4624));
-        // Ambient from the phase 6 sky (the sky function at the zenith and toward the light at a low elevation): sunsets tint the shade, night stays dark.
-        float2 lh = Ld.xz * rsqrt(max(dot(Ld.xz, Ld.xz), 1e-8));
-        float3 skyUp = pm_sky_color(float3(0.0, 1.0, 0.0), k);
-        float3 skyLow = pm_sky_color(normalize(float3(lh.x, 0.25, lh.y)), k);
-        float3 amb = 0.6 * skyUp + 0.4 * skyLow;
-        // Half desaturated: the shade of a cloud also takes light from other clouds and the ground, so it reads blue grey, not sky blue.
-        float3 ambTop = mix(float3(dot(amb, float3(0.2126, 0.7152, 0.0722))), amb, 0.65) * c.lightCol.w;
-        float3 ambBot = ambTop * c.misc.y;
-        float powderW = c.light.w * (0.5 - 0.5 * cosT);
-        // Two step sizes: coarse (ds, at most march.x blocks) through empty air; at the first density the march steps back one coarse step and continues fine
-        // (a quarter, 4 to 8 blocks) until 8 fine steps in a row find nothing (beyond 2500 blocks the coarse steps accumulate directly: a puff is a few pixels there).
-        // A dense cloud absorbs within a few blocks, so a coarse step alone would make the result depend on where the jittered sample landed (grain that the
-        // history cannot average away).
+        half ph0 = half(min(c.phase.y * cl_hg(cosT, c.phase.x) + c.phase.z * cl_hg(cosT, 0.90) + c.phase.w * cl_hg(cosT, c.misc.w), 8.0));
+        half ph1 = half(min(c.phase.y * cl_hg(cosT, c.phase.x * 0.5) + c.phase.z * cl_hg(cosT, 0.45) + c.phase.w * cl_hg(cosT, c.misc.w * 0.5), 8.0));
+        half ph2 = half(min(c.phase.y * cl_hg(cosT, c.phase.x * 0.25) + c.phase.z * cl_hg(cosT, 0.225) + c.phase.w * cl_hg(cosT, c.misc.w * 0.25), 8.0));
+        half ms = half(c.misc.z);
+        half3 ambTop = half3(fr.ambTop.xyz);
+        half3 ambBot = half3(fr.ambBot.xyz);
+        half3 lightColNorm = half3(c.lightCol.rgb * fr.ambTop.w);
+        half powderW = half(c.light.w * (0.5 - 0.5 * cosT));
         float dsf = clamp(ds * 0.25, min(ds, 4.0), 8.0);
-        uint nlFull = uint(c.march.z), nlt = nlFull;
+        float B = c.slab.x, invH = fr.ambBot.w;
+        float2 camWind = c.cam.xz - c.wind.xy;
+        float sx = c.scales.x, sy = c.scales.y, sz = c.scales.z, sw = c.scales.w;
+        float covX = c.cov.x, covY = c.cov.y, covZ = c.cov.z, covW = c.cov.w;
         float t = t0 + ds * jit;
         bool fine = false;
         uint empty = 0u;
         uint budget = n + 48u;
         for (uint i = 0u; i < budget && t < t1; i++) {
-            // Fine steps scale with the distance (the detail is resolved where it is large on screen): 3 blocks near, up to dsf far.
             float st = fine ? min(dsf, max(t * 0.02, 3.0)) : ds;
-            // Far clouds (a few pixels per puff): half the light steps.
-            nlt = t > 1500.0 ? max(nlFull / 2u, 2u) : nlFull;
             float3 p = dir * t;
             float h = cl_alt(c, p);
-            float hn = (h - c.slab.x) / c.slab.y;
+            float hn = (h - B) * invH;
             bool hit = false;
             if (hn > 0.0 && hn < 1.0) {
-                float2 nx = p.xz + c.cam.xz - c.wind.xy;
-                float cv = cl_cover(c, weather, nx) * (1.0 - 0.35 * smoothstep(3000.0, 8000.0, t)); // far band breaks up
-                float detW = c.cov.w * (1.0 - smoothstep(1500.0, 4000.0, t));
-                float dens = cl_density(c, shape, detail, nx, h, hn, cv, detW, 24.0);
-                if (dens > 0.0 && !fine && t < 2500.0) {
-                    fine = true;
-                    empty = 0u;
-                    t = max(t - ds, t0) + dsf * jit;
-                    continue;
-                }
-                if (dens > 0.0) {
-                    hit = true;
-                    float sig = dens * c.cov.z;
-                    float tau = cl_light_tau(c, shape, p, nx, cv, 0.5, nlt);
-                    float sun = ph[0] * exp(-tau) + ms * (0.68 * ph[1] * exp(-0.48 * tau) + 0.4624 * ph[2] * exp(-0.2304 * tau));
-                    float powder = mix(1.0, 1.0 - exp(-sig * 40.0), powderW);
-                    float3 S = c.lightCol.rgb * (sun * norm * powder) + mix(ambBot, ambTop, hn);
-                    float Ts = exp(-sig * st);
-                    float a = T * (1.0 - Ts);
-                    Lrad += S * a;
-                    dsum += t * a;
-                    wsum += a;
-                    if (enter < 0.0) enter = t;
-                    T *= Ts;
-                    if (T < 0.02) break;   // the last 2 % behind a dense puff is invisible; small puffs made 0.005 cost a third of the trace
+                float pr = cl_profile(hn);
+                if (pr > 0.0) {
+                    float2 nx = p.xz + camWind;
+                    float w = weather.sample(cl_rep, nx * sw).x;
+                    float cv = saturate(covX + (w - 0.5) * covY) * (1.0 - 0.35 * smoothstep(3000.0, 8000.0, t));
+                    float prof = cv * pr;
+                    if (prof > 0.0) {
+                        float e = shape.sample(cl_rep, float3(nx * sx, h * sy)).x - (1.0 - prof);
+                        if (e > 0.0) {
+                            float detW = covW * (1.0 - smoothstep(1500.0, 4000.0, t));
+                            if (detW > 0.0 && hn > 0.3) {
+                                float dt = detail.sample(cl_rep, float3(nx * sz, h * sz) * 0.5).x;
+                                e -= 0.06 * detW * dt * smoothstep(0.3, 0.9, hn);
+                            }
+                            if (e > 0.0) {
+                                if (!fine && t < 2500.0) {
+                                    fine = true;
+                                    empty = 0u;
+                                    t = max(t - ds, t0) + dsf * jit;
+                                    continue;
+                                }
+                                float base = saturate(e * 24.0);
+                                if (detW > 0.0) {
+                                    float dn = detail.sample(cl_rep, float3(nx * sz, h * sz)).x;
+                                    base *= 1.0 - detW * (1.0 - base * 0.6) * dn;
+                                }
+                                float dens = base * (0.75 + 0.25 * hn);
+                                if (dens > 0.0) {
+                                    hit = true;
+                                    half sig = half(dens * covZ);
+                                    half tau = cl_light_tau_pre(c, fr, shape, p, nx, cv, t > 1500.0);
+                                    half sun = ph0 * exp(-tau) + ms * (0.68h * ph1 * exp(-0.48h * tau) + 0.4624h * ph2 * exp(-0.2304h * tau));
+                                    half powder = mix(1.0h, 1.0h - exp(-sig * 40.0h), powderW);
+                                    half3 S = lightColNorm * (sun * powder) + mix(ambBot, ambTop, half(hn));
+                                    half Ts = exp(-sig * half(st));
+                                    half a = T * (1.0h - Ts);
+                                    Lrad += S * a;
+                                    float af = float(a);
+                                    dsum += t * af;
+                                    wsum += af;
+                                    if (enter < 0.0) enter = t;
+                                    T *= Ts;
+                                    if (T < 0.02h) break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if (fine) {
@@ -10271,18 +10364,19 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
     }
     float wd = wsum > 1e-5 ? dsum / wsum : (t1 > t0 ? t0 : min(limit, 60000.0));
     if (enter < 0.0) enter = wd;
-    // Haze: far clouds fade into the sky behind them (distance), and beyond the render fog end they fade with the sky's own horizon band (the phase 6 fog weight,
-    // here of the view elevation's magnitude, so clouds seen from above keep their contrast away from the horizon), so at the horizon they meet the fog color
-    // exactly like the sky does: no seam against the fogged terrain.
-    float s = abs(dir.y);
-    float kb = k.zenith.w;
-    float fogW = min(kb * rsqrt(max(sqrt(s * s * s * s + kb * kb * kb * kb), 1e-12)), 1.0);
-    float far = smoothstep(c.haze.x * 0.8, c.haze.x + 1.0, wd);
-    float dh = wd * c.haze.y;
-    float haze = max(1.0 - exp(-dh * dh), fogW * far);
-    T = mix(T, 1.0, haze);
-    Lrad *= 1.0 - haze;
-    float4 col = float4(Lrad, T);
+    float3 LradF = float3(Lrad);
+    float TF = float(T);
+    if (wsum > 0.0) {
+        float s = abs(dir.y);
+        float kb = k.zenith.w;
+        float fogW = min(kb * rsqrt(max(sqrt(s * s * s * s + kb * kb * kb * kb), 1e-12)), 1.0);
+        float far = smoothstep(c.haze.x * 0.8, c.haze.x + 1.0, wd);
+        float dh = wd * c.haze.y;
+        float haze = max(1.0 - exp(-dh * dh), fogW * far);
+        TF = mix(TF, 1.0, haze);
+        LradF *= 1.0 - haze;
+    }
+    float4 col = float4(LradF, TF);
     if (!cl_fin4(col)) col = float4(0.0, 0.0, 0.0, 1.0);
     o.color = clamp(col, 0.0, 60000.0);
     o.depth = float4(min(wd, 60000.0), limit, min(enter, 60000.0), 0.0);
@@ -10311,77 +10405,80 @@ struct ClHistOut { float4 color [[color(0)]]; float4 depth [[color(1)]]; };
 // the wind and the camera movement, projected with the previous unjittered view-projection), read with Catmull-Rom and clamped to the 3x3 neighborhood of the new
 // trace. Rejected (the new trace alone) on a reset (resize, preset, camera cut, time or weather jump: delta.w), off screen, and where the march limit changed by more
 // than 10 % (disocclusion or a new occluder).
-fragment ClHistOut pm_cl_temporal_fs(ClV in [[stage_in]], texture2d<float, access::read> cur [[texture(0)]], texture2d<float, access::read> curD [[texture(1)]],
+fragment ClHistOut pm_cl_temporal_fs(ClRayV in [[stage_in]], texture2d<float, access::read> cur [[texture(0)]], texture2d<float, access::read> curD [[texture(1)]],
                                      texture2d<float> hist [[texture(2)]], texture2d<float> histD [[texture(3)]],
                                      texture2d<float, access::read> depth [[texture(4)]], constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]],
-                                     constant uint4 &fr [[buffer(2)]]) {
+                                     constant ClFrame &fr [[buffer(2)]]) {
     ClHistOut o;
     int2 px = int2(in.pos.xy);
     int2 lim = int2(c.size.xy) - 1;
     // The trace holds one pixel of each 2x2 block: this pixel's own sample when it is this frame's, else its block's (a neighbour, used only without history).
     int2 q = px / 2;
     int2 qlim = int2(cur.get_width(), cur.get_height()) - 1;
-    bool traced = all(min(q * 2 + int2(fr.xy), lim) == px);
-    float4 c0 = cur.read(uint2(q));
-    float4 d0 = curD.read(uint2(q));
+    bool traced = all(min(q * 2 + int2(fr.fr.xy), lim) == px);
+    uint2 bestQ = uint2(q);
+    float4 d0 = curD.read(bestQ);
     if (!traced) {
-        // Without history this pixel takes the sample of a neighbouring block that saw the same surface (the closest march limit), so a reset or a
-        // disocclusion next to a terrain edge does not fill the sky with the terrain's empty sample (or the reverse).
+        // Without history this pixel takes the sample of a neighbouring block that saw the same surface (the closest march limit).
         float own = cl_limit(c, k, depth, uint2(px));
         float lo = log2(max(own, 1.0));
         float best = abs(log2(max(d0.y, 1.0)) - lo);
-        int2 offs[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
-        for (int n = 0; n < 4; n++) {
-            uint2 qn = uint2(clamp(q + offs[n], int2(0), qlim));
-            float4 dn = curD.read(qn);
-            float e = abs(log2(max(dn.y, 1.0)) - lo);
-            if (e < best - 0.01) { best = e; d0 = dn; c0 = cur.read(qn); }
+        if (best > 0.01) {
+            int2 offs[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+            for (int n = 0; n < 4; n++) {
+                uint2 qn = uint2(clamp(q + offs[n], int2(0), qlim));
+                float4 dn = curD.read(qn);
+                float e = abs(log2(max(dn.y, 1.0)) - lo);
+                if (e < best - 0.01) { best = e; d0 = dn; bestQ = qn; }
+            }
         }
         d0.y = own;
     }
-    o.color = c0;
     o.depth = d0;
-    if (c.delta.w > 0.5) return o;
-    float4 mn = c0, mx = c0;
-    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
-        if (i == 0 && j == 0) continue;
-        float4 v = cur.read(uint2(clamp(q + int2(i, j), int2(0), qlim)));
-        mn = min(mn, v); mx = max(mx, v);
+    // Terrain provably below the cloud slab (both this pixel's limit and its winning trace block are below dSafeHist):
+    // neither this frame nor matching history can ever hit the slab, so result is identically (0, 0, 0, 1).
+    if (d0.y < fr.sphere.y && d0.x < fr.sphere.y) {
+        o.color = float4(0.0, 0.0, 0.0, 1.0);
+        o.depth = float4(d0.y, d0.y, d0.y, 0.0);
+        return o;
     }
-    float2 ndc = (float2(px) + 0.5) / c.size.xy * 2.0 - 1.0;
-    float3 dir = cl_ray(c, c.invVP, ndc);
-    // The camera center of this frame's matrix (the view bob translates it by a fraction of a block): points on the pixel's ray start there, so the
-    // reprojection through the previous matrix does not shift the history by bob / distance.
-    float4 ch = c.invVP * float4(0.0, 0.0, 1.0, 0.0);
-    float3 C = abs(ch.w) > 1e-12 ? ch.xyz / ch.w : float3(0.0);
-    if (!cl_fin4(float4(C, 0.0)) || dot(C, C) > 64.0) C = float3(0.0);
+    if (c.delta.w > 0.5) { o.color = cur.read(bestQ); return o; }
+    float3 dRay = (in.b.xyz * in.a.w - in.a.xyz * in.b.w) * sign(in.a.w * in.b.w);
+    float3 dir = dRay * rsqrt(max(dot(dRay, dRay), 1e-30));
+    float3 C = fr.camC.xyz;
     float3 P = C + dir * d0.x;
     float3 Pp = P + c.delta.xyz - float3(c.wind.z, 0.0, c.wind.w);
     float4 clip = c.prevVP * float4(Pp, 1.0);
-    if (!(clip.w > 1e-4)) return o;
+    if (!(clip.w > 1e-4)) { o.color = cur.read(bestQ); return o; }
     float2 uv = clip.xy / clip.w * 0.5 + 0.5;
-    if (any(uv < 0.0) || any(uv > 1.0)) return o;
+    if (any(uv < 0.0) || any(uv > 1.0)) { o.color = cur.read(bestQ); return o; }
     float4 hd = histD.sample(cl_clamp, uv);
     float lr = abs(log2(max(d0.y, 1.0) / max(hd.y, 1.0)));
-    if (lr > 0.1375) return o;
+    if (lr > 0.1375) { o.color = cur.read(bestQ); return o; }
     float4 h = cl_catrom(hist, uv, c.size.xy);
-    if (!cl_fin4(h)) return o;
-    // The neighbourhood clamp only where the reprojection is uncertain: the same pixel reprojected at the first hit instead of the weighted cloud distance
-    // (camera translation parallax across the cloud's depth). Rotation, wind and a still camera reproject exactly, and there the clamp would do harm: a thin
-    // cloud that the jittered march finds in some frames only would be wiped from the history each time it is missed.
+    if (!cl_fin4(h)) { o.color = cur.read(bestQ); return o; }
+    // The neighbourhood clamp only where the reprojection is uncertain: compute 3x3 min/max only when clampW > 0.
     float3 Pz = C + dir * d0.z + c.delta.xyz - float3(c.wind.z, 0.0, c.wind.w);
     float4 clipz = c.prevVP * float4(Pz, 1.0);
     float2 uvz = clipz.w > 1e-4 ? clipz.xy / clipz.w * 0.5 + 0.5 : uv;
     float unc = length((uvz - uv) * c.size.xy);
-    float4 pad = (mx - mn) * 0.05;
-    h = mix(h, clamp(h, mn - pad, mx + pad), saturate(unc * 2.0 - 0.5));
-    // A pixel gets a new sample every 4th frame: the blend weight of that sample is what 4 frames of misc.x would give.
+    float clampW = saturate(unc * 2.0 - 0.5);
+    float4 c0 = (traced || clampW > 0.0) ? cur.read(bestQ) : float4(0.0);
+    if (clampW > 0.0) {
+        float4 mn = c0, mx = c0;
+        for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+            if (i == 0 && j == 0) continue;
+            float4 v = cur.read(uint2(clamp(q + int2(i, j), int2(0), qlim)));
+            mn = min(mn, v); mx = max(mx, v);
+        }
+        float4 pad = (mx - mn) * 0.05;
+        h = mix(h, clamp(h, mn - pad, mx + pad), clampW);
+    }
     float a = traced ? c.misc.x * 2.0 : 0.0;
-    o.color = mix(h, c0, a);
-    // Distances: the history's, carried to this frame's camera, blended like the color; the limit is this pixel's own.
+    o.color = traced ? mix(h, c0, a) : h;
     float shift = length(P - C) - length(Pp - C);
     o.depth = float4(max(mix(hd.x + shift, d0.x, a), 0.0), d0.y, max(mix(hd.z + shift, d0.z, a), 0.0), 0.0);
-    if (!cl_fin4(o.color) || !cl_fin4(o.depth)) { o.color = c0; o.depth = d0; }
+    if (!cl_fin4(o.color) || !cl_fin4(o.depth)) { o.color = (traced || clampW > 0.0) ? c0 : cur.read(bestQ); o.depth = d0; }
     return o;
 }
 // Depth aware upsample and composite at full resolution: the pixel's ray (the effective, jittered camera of the depth buffer) is mapped into the unjittered trace;
@@ -10439,20 +10536,265 @@ float4 cl_composite(constant CloudP &c, constant PMSky &k, float2 fpos, float z,
     if (!cl_fin4(cl)) cl = float4(0.0, 0.0, 0.0, 1.0);
     return float4(max(cl.rgb, 0.0), saturate(cl.a));
 }
-fragment float4 pm_cl_upsample_fs(ClV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
-                                  texture2d<float> hc [[texture(1)]], texture2d<float, access::read> hdep [[texture(2)]],
-                                  constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]]) {
-    uint dbg = uint(c.haze.w + 0.5);
-    float4 cl = cl_composite(c, k, in.pos.xy, depth.read(uint2(in.pos.xy)).x, hc, hdep, dbg);
-    if (dbg == 0u && cl.a >= 1.0 && cl.r == 0.0 && cl.g == 0.0 && cl.b == 0.0) return dst;
+fragment float4 pm_cl_upsample_fs(ClRayV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]],
+                                  texture2d<float> hc [[texture(1)]], texture2d<float> hdep [[texture(2)]],
+                                  constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant ClFrame &fr [[buffer(2)]]) {
+    uint dbg = fc_cl_dbg0 ? 0u : uint(c.haze.w + 0.5);
+    float z = depth.read(uint2(in.pos.xy)).x;
+    if (fc_cl_dbg0 && z > fr.sphere.z && z <= 1.0) discard_fragment();
+    float D = 60000.0;
+    float3 dir;
+    if (z > 0.0 && z <= 1.0) {
+        float4 hp = in.a + k.invViewProj[2] * (z - 1.0);
+        float3 p = hp.xyz / hp.w;
+        D = min(length(p), 60000.0);
+        dir = p;
+        if (fc_cl_dbg0 && c.cam.y + max(p.y, 0.0) + D * D * fr.sphere.w < c.slab.x) discard_fragment();
+    } else {
+        float3 d = (in.b.xyz * in.a.w - in.a.xyz * in.b.w) * sign(in.a.w * in.b.w);
+        dir = d * rsqrt(max(dot(d, d), 1e-30));
+    }
+    float4 clip = c.vp * float4(dir, D < 60000.0 ? 1.0 : 0.0);
+    float2 uv = clip.w > 1e-6 ? clip.xy / clip.w * 0.5 + 0.5 : float2(0.5);
+    float2 q = uv * c.size.xy - 0.5;
+    float2 b = floor(q);
+    float2 guv = (b + 1.0) / c.size.xy;
+    float4 tg = hc.gather(cl_clamp, guv, int2(0), component::w);
+    if (fc_cl_dbg0 && min(min(tg.x, tg.y), min(tg.z, tg.w)) >= 1.0) discard_fragment();
+    float4 cl;
+    if (D >= 60000.0) {
+        float4 dg = hdep.gather(cl_clamp, guv, int2(0), component::y);
+        if (min(min(dg.x, dg.y), min(dg.z, dg.w)) >= 59999.0) {
+            cl = hc.sample(cl_clamp, uv);
+        } else {
+            float2 frq = q - b;
+            int2 lim = int2(c.size.xy) - 1;
+            float lD = log2(60000.0);
+            float4 acc = float4(0.0);
+            float wsum = 0.0, bestW = -1.0;
+            float4 best = float4(0.0, 0.0, 0.0, 1.0);
+            for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+                uint2 t = uint2(clamp(int2(b) + int2(i, j), int2(0), lim));
+                float4 v = hc.read(t);
+                float4 dd = hdep.read(t);
+                float wb = (i == 0 ? 1.0 - frq.x : frq.x) * (j == 0 ? 1.0 - frq.y : frq.y);
+                float m = exp2(-abs(log2(max(dd.y, 1.0)) - lD) * 6.0);
+                float w = wb * m;
+                acc += v * w; wsum += w;
+                if (m > bestW) { bestW = m; best = v; }
+            }
+            cl = wsum > 1e-4 ? acc / wsum : best;
+        }
+    } else {
+        float2 frq = q - b;
+        int2 lim = int2(c.size.xy) - 1;
+        float lD = log2(max(D, 1.0));
+        float4 acc = float4(0.0);
+        float wsum = 0.0, bestW = -1.0;
+        float4 best = float4(0.0, 0.0, 0.0, 1.0);
+        for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+            uint2 t = uint2(clamp(int2(b) + int2(i, j), int2(0), lim));
+            float4 v = hc.read(t);
+            float4 dd = hdep.read(t);
+            float wb = (i == 0 ? 1.0 - frq.x : frq.x) * (j == 0 ? 1.0 - frq.y : frq.y);
+            float m = exp2(-abs(log2(max(dd.y, 1.0)) - lD) * 6.0);
+            if (dd.y > D * 1.02) {
+                float g = saturate((D - dd.z) / max(2.0 * (dd.x - dd.z), 8.0));
+                v = float4(v.rgb * g, 1.0 - (1.0 - v.a) * g);
+            }
+            float w = wb * m;
+            acc += v * w; wsum += w;
+            if (m > bestW) { bestW = m; best = v; }
+        }
+        cl = wsum > 1e-4 ? acc / wsum : best;
+    }
+    if (!cl_fin4(cl)) cl = float4(0.0, 0.0, 0.0, 1.0);
+    cl = float4(max(cl.rgb, 0.0), saturate(cl.a));
+    if (fc_cl_dbg0) {
+        if (cl.a >= 1.0 && cl.r == 0.0 && cl.g == 0.0 && cl.b == 0.0) discard_fragment();
+        return cl; // hardware blend: 1 * cl.rgb + cl.a * dst.rgb
+    }
     float T = cl.a;
-    float3 rgb = dst.rgb * T + cl.rgb;
-    if (dbg == 1u) rgb = cl.rgb + T * 0.25;
-    else if (dbg == 2u) rgb = float3(T);
-    if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
-    return float4(rgb, dst.a);
+    if (dbg == 1u) return float4(cl.rgb + T * 0.25, 0.0);
+    if (dbg == 2u) return float4(float3(T), 0.0);
+    return cl;
 }
 );
+
+typedef struct {
+    uint32_t fr[4];
+    float ambTop[4], ambBot[4], sphere[4], camC[4];
+    float ltFull[16][4];
+    float ltHalf[8][4];
+} PMClFrame;
+
+static float cl_sky_lobe_cpu(float c, float g) {
+    float q = fmaxf(1.0f + g * g - 2.0f * g * c, 1e-6f);
+    float r = 1.0f / sqrtf(q);
+    float a = 1.0f - g;
+    return a * a * a * r * r * r;
+}
+
+static float cl_sky_ramp_cpu(float x, float e0, float inv) {
+    float t = fminf(fmaxf((x - e0) * inv, 0.0f), 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static void cloud_sky_color_cpu(float dx, float dy, float dz, const PMSkyParams *k, float out[3]) {
+    float s = fminf(fmaxf(dy, -1.0f), 1.0f);
+    float fi = fminf(fmaxf((0.5f + 0.5f * (s >= 0.0f ? 1.0f : -1.0f) * sqrtf(fabsf(s))) * 63.0f, 0.0f), 63.0f);
+    int i0 = (int)fi; if (i0 > 62) i0 = 62;
+    float f = fi - (float)i0;
+    float prof[3], mie[3];
+    for (int i = 0; i < 3; i++) {
+        prof[i] = k->lut[2 * i0][i] * (1.0f - f) + k->lut[2 * i0 + 2][i] * f;
+        mie[i]  = k->lut[2 * i0 + 1][i] * (1.0f - f) + k->lut[2 * i0 + 3][i] * f;
+    }
+    float s2 = s * s, k2 = k->zenith[3] * k->zenith[3];
+    float fogW = s > 0.0f ? fminf(k->zenith[3] / sqrtf(sqrtf(s2 * s2 + k2 * k2)), 1.0f) : 1.0f;
+    float c[3];
+    for (int i = 0; i < 3; i++) c[i] = (k->zenith[i] * prof[i]) * (1.0f - fogW) + k->fog[i] * fogW;
+    float above = cl_sky_ramp_cpu(s, -0.005f, 1.0f / 0.11f);
+    if (k->sun[3] > 0.0f) {
+        float cs = dx * k->sun[0] + dy * k->sun[1] + dz * k->sun[2];
+        float lob = k->lobes[0] * cl_sky_lobe_cpu(cs, 0.90f) + k->lobes[1] * cl_sky_lobe_cpu(cs, 0.76f) + k->lobes[2] * cl_sky_lobe_cpu(cs, 0.55f);
+        float sc = lob * k->sun[3] * above * (1.0f - k->lobes[3] * fogW);
+        for (int i = 0; i < 3; i++) c[i] += k->sunCol[i] * mie[i] * sc;
+    }
+    if (k->moon[3] > 0.0f) {
+        float cm = dx * k->moon[0] + dy * k->moon[1] + dz * k->moon[2];
+        float sc = (0.6f * cl_sky_lobe_cpu(cm, 0.92f) + 0.4f * cl_sky_lobe_cpu(cm, 0.70f)) * k->moon[3] * above;
+        for (int i = 0; i < 3; i++) c[i] += k->moonCol[i] * sc;
+    }
+    if (k->fog[3] > 0.0f) {
+        float il = 1.0f / sqrtf(fmaxf(dx * dx + dz * dz, 1e-12f));
+        float ca = (dx * il) * k->misc[0] + (dz * il) * k->misc[1] - 1.0f;
+        float sp = fmaxf(s, 0.0f);
+        float e5 = exp2f(-5.0f * sp), e10 = e5 * e5, e15 = e10 * e5;
+        float band = (e10 - e15 * e10) * 3.07f;
+        float azP = exp2f(1.8755203f * ca);
+        float wp = fminf(fmaxf(k->fog[3] * k->pink[3] * band * azP, 0.0f), 1.0f);
+        float wb = fminf(fmaxf(k->fog[3] * k->belt[3] * band * (1.0f - azP), 0.0f), 1.0f);
+        float wg = fminf(fmaxf(k->fog[3] * k->gold[3] * e15 * above * (azP * azP), 0.0f), 1.0f);
+        for (int i = 0; i < 3; i++) {
+            c[i] = c[i] * (1.0f - wp) + k->pink[i] * wp;
+            c[i] = c[i] * (1.0f - wb) + k->belt[i] * wb;
+            c[i] = c[i] * (1.0f - wg) + k->gold[i] * wg;
+        }
+    }
+    float sw = 1.0f - fogW;
+    if (k->moonCol[3] > 0.0f) {
+        float lum = c[0] * 0.2126f + c[1] * 0.7152f + c[2] * 0.0722f;
+        float w = k->moonCol[3] * sw;
+        const float tint[3] = { 0.93f, 0.98f, 1.08f };
+        for (int i = 0; i < 3; i++) c[i] = c[i] * (1.0f - w) + (lum * tint[i]) * w;
+    }
+    float mul = 1.0f + (k->sunCol[3] - 1.0f) * sw;
+    for (int i = 0; i < 3; i++) out[i] = fmaxf(c[i] * mul, 0.0f);
+}
+
+static void cloud_fill_light_steps(float out[][4], uint32_t nl, float total) {
+    if (nl == 0u) return;
+    uint32_t nl2 = nl < 2u ? 2u : nl;
+    float k = fminf(fmaxf(log2f(12.0f / total) / log2f(1.0f / (float)nl2), 2.0f), 3.0f);
+    for (uint32_t j = 0u; j < nl; j++) {
+        float a0 = powf((float)j / (float)nl, k);
+        float a1 = powf((float)(j + 1u) / (float)nl, k);
+        float tm = total * (a0 + (a1 - a0) * 0.5f);
+        float dl = total * (a1 - a0);
+        float ramp = fminf(fmaxf(200.0f / dl, 1.5f), 24.0f);
+        out[j][0] = tm; out[j][1] = dl; out[j][2] = ramp; out[j][3] = 0.0f;
+    }
+}
+
+static void cloud_fill_frame(PMClFrame *f, const PMCloudParams *c, const PMSkyParams *k, uint32_t px, uint32_t py) {
+    memset(f, 0, sizeof(*f));
+    uint32_t nlFull = (uint32_t)c->march[2];
+    if (nlFull > 16u) nlFull = 16u;
+    uint32_t nlHalf = nlFull / 2u; if (nlHalf < 2u) nlHalf = 2u;
+    if (nlFull == 0u) nlHalf = 0u;
+    f->fr[0] = px; f->fr[1] = py; f->fr[2] = nlFull; f->fr[3] = nlHalf;
+    float lhx = c->light[0], lhz = c->light[2];
+    float ilh = 1.0f / sqrtf(fmaxf(lhx * lhx + lhz * lhz, 1e-8f));
+    lhx *= ilh; lhz *= ilh;
+    float ilow = 1.0f / sqrtf(lhx * lhx + 0.25f * 0.25f + lhz * lhz);
+    float skyUp[3], skyLow[3];
+    cloud_sky_color_cpu(0.0f, 1.0f, 0.0f, k, skyUp);
+    cloud_sky_color_cpu(lhx * ilow, 0.25f * ilow, lhz * ilow, k, skyLow);
+    float amb[3];
+    for (int i = 0; i < 3; i++) amb[i] = 0.6f * skyUp[i] + 0.4f * skyLow[i];
+    float lum = amb[0] * 0.2126f + amb[1] * 0.7152f + amb[2] * 0.0722f;
+    for (int i = 0; i < 3; i++) {
+        f->ambTop[i] = (lum * 0.35f + amb[i] * 0.65f) * c->lightCol[3];
+        f->ambBot[i] = f->ambTop[i] * c->misc[1];
+    }
+    f->ambTop[3] = 1.0f / (1.0f + c->misc[2] * (0.68f + 0.4624f));
+    f->ambBot[3] = 1.0f / c->slab[1];
+    float oy = c->cam[1] + c->slab[2];
+    float B = c->slab[0], cy = c->cam[1], R = c->slab[2];
+    // Conservative distance bound below cloud slab: cam.y + D + D^2 * 0.51 / R < B.
+    float dSafe = 0.0f;
+    if (cy < B - 4.0f) {
+        float gap = B - cy;
+        // Solve D + 0.51/R * D^2 = gap -> D = (-1 + sqrt(1 + 4*0.51*gap/R)) / (2*0.51/R), conservatively * 0.96
+        float a = 0.51f / R;
+        dSafe = ((-1.0f + sqrtf(1.0f + 4.0f * a * gap)) / (2.0f * a)) * 0.96f;
+    }
+    // For temporal: any matching history has limit <= d0.y * 2^0.1375 = d0.y * 1.10 -> safe if d0.y < dSafe / 1.12
+    float dSafeHist = dSafe > 4.0f ? dSafe * (1.0f / 1.12f) : 0.0f;
+    // Conservative reverse-Z threshold zSafe: for all 4 screen corners, z >= zSafe => length(unproj(corner, z)) <= dSafe.
+    float zSafe = 2.0f;
+    if (dSafe > 4.0f) {
+        const float *m = k->invViewProj;
+        bool ok = true;
+        float lo = 0.0f, hi = 1.0f;
+        // Verify z = 1 (near) is closer than dSafe at all 4 corners
+        for (int ci = 0; ci < 4 && ok; ci++) {
+            float nx = (ci & 1) ? 1.0f : -1.0f, ny = (ci & 2) ? 1.0f : -1.0f;
+            float hx = m[0]*nx + m[4]*ny + m[8] + m[12];
+            float hy = m[1]*nx + m[5]*ny + m[9] + m[13];
+            float hz = m[2]*nx + m[6]*ny + m[10] + m[14];
+            float hw = m[3]*nx + m[7]*ny + m[11] + m[15];
+            if (!(fabsf(hw) > 1e-6f)) { ok = false; break; }
+            float px = hx/hw, py = hy/hw, pz = hz/hw;
+            float d2 = px*px + py*py + pz*pz;
+            if (!isfinite(d2) || d2 >= dSafe * dSafe) ok = false;
+        }
+        if (ok) {
+            for (int it = 0; it < 14; it++) {
+                float mid = 0.5f * (lo + hi);
+                bool allIn = true;
+                for (int ci = 0; ci < 4; ci++) {
+                    float nx = (ci & 1) ? 1.0f : -1.0f, ny = (ci & 2) ? 1.0f : -1.0f;
+                    float hx = m[0]*nx + m[4]*ny + m[8]*mid + m[12];
+                    float hy = m[1]*nx + m[5]*ny + m[9]*mid + m[13];
+                    float hz = m[2]*nx + m[6]*ny + m[10]*mid + m[14];
+                    float hw = m[3]*nx + m[7]*ny + m[11]*mid + m[15];
+                    if (!(fabsf(hw) > 1e-6f)) { allIn = false; break; }
+                    float px = hx/hw, py = hy/hw, pz = hz/hw;
+                    float d2 = px*px + py*py + pz*pz;
+                    if (!isfinite(d2) || d2 >= dSafe * dSafe) { allIn = false; break; }
+                }
+                if (allIn) hi = mid; else lo = mid;
+            }
+            zSafe = fminf(hi * 1.02f + 1e-5f, 1.0f);
+        }
+    }
+    f->sphere[0] = oy;
+    f->sphere[1] = dSafeHist;
+    f->sphere[2] = zSafe;
+    f->sphere[3] = 0.51f / R;
+    // Camera center C = (invVP * (0,0,1,0)).xyz / w
+    float chx = c->invViewProj[8], chy = c->invViewProj[9], chz = c->invViewProj[10], chw = c->invViewProj[11];
+    float cx = 0.0f, cyc = 0.0f, cz = 0.0f;
+    if (fabsf(chw) > 1e-12f) {
+        cx = chx / chw; cyc = chy / chw; cz = chz / chw;
+        if (!isfinite(cx) || !isfinite(cyc) || !isfinite(cz) || cx * cx + cyc * cyc + cz * cz > 64.0f) cx = cyc = cz = 0.0f;
+    }
+    f->camC[0] = cx; f->camC[1] = cyc; f->camC[2] = cz; f->camC[3] = oy * oy;
+    cloud_fill_light_steps(f->ltFull, nlFull, c->haze[2]);
+    cloud_fill_light_steps(f->ltHalf, nlHalf, c->haze[2]);
+}
 
 static id<MTLRenderPipelineState> ensure_cloud_pipeline(PMDevice *d, int which) {
     if (d->shCloudPipe[which]) return PM_OBJ(id<MTLRenderPipelineState>, d->shCloudPipe[which]);
@@ -10470,21 +10812,42 @@ static id<MTLRenderPipelineState> ensure_cloud_pipeline(PMDevice *d, int which) 
     }
     id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shCloudLibrary);
     MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
-    p.vertexFunction = [lib newFunctionWithName:@"pm_cl_vs"];
     if (which == 0) {
         p.label = @"Pure Metal cloud shadow";
+        p.vertexFunction = [lib newFunctionWithName:@"pm_cl_vs"];
         p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_shadow_fs"];
         p.colorAttachments[0].pixelFormat = MTLPixelFormatR16Float;
-    } else if (which == 1 || which == 2) {
-        p.label = which == 1 ? @"Pure Metal clouds" : @"Pure Metal clouds temporal";
-        p.fragmentFunction = [lib newFunctionWithName:which == 1 ? @"pm_cl_trace_fs" : @"pm_cl_temporal_fs"];
+    } else if (which == 1 || which == 2 || which == 7) {
+        p.label = which == 2 ? @"Pure Metal clouds temporal" : @"Pure Metal clouds";
+        p.vertexFunction = [lib newFunctionWithName:which == 2 ? @"pm_cl_temp_vs" : @"pm_cl_vs"];
+        if (which == 2) {
+            p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_temporal_fs"];
+        } else {
+            uint32_t nl = which == 7 ? 4u : 0u;
+            MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+            [cv setConstantValue:&nl type:MTLDataTypeUInt atIndex:31];
+            p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_trace_fs" constantValues:cv error:&error];
+        }
         p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
         p.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
     } else {
+        // which 3/4: generic (debug views), 5/6: specialized dbg == 0 (RGBA8 / RGBA16F)
+        bool dbg0 = (which >= 5);
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        [cv setConstantValue:&dbg0 type:MTLDataTypeBool atIndex:30];
         p.label = @"Pure Metal cloud upsample";
-        p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_upsample_fs"];
-        p.colorAttachments[0].pixelFormat = which == 4 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+        p.vertexFunction = [lib newFunctionWithName:@"pm_cl_up_vs"];
+        p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_upsample_fs" constantValues:cv error:&error];
+        p.colorAttachments[0].pixelFormat = (which == 4 || which == 6) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
         p.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+        // Hardware blend: 1 * cl.rgb + cl.a * dst.rgb (avoids programmable-blending dst read stall and allows discard_fragment!).
+        p.colorAttachments[0].blendingEnabled = YES;
+        p.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+        p.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        p.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+        p.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+        p.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        p.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
     }
     id<MTLRenderPipelineState> state = p.fragmentFunction ? [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error] : nil;
     if (!state) {
@@ -10609,9 +10972,12 @@ PM_EXPORT int pm_shaders_clouds(PMDevice *d, void *colorView, void *depthView) {
         if (tw < 1 || th < 1 || tw > color.width || th > color.height) return 0;
         end_blit(d);
         if (!cloud_noise_upload(d)) return 0;
-        id<MTLRenderPipelineState> trace = ensure_cloud_pipeline(d, 1);
+        bool dbg0 = ((int)(c->haze[3] + 0.5f) == 0);
+        int upIdx = (color.pixelFormat == MTLPixelFormatRGBA16Float ? 4 : 3) + (dbg0 ? 2 : 0);
+        int trIdx = ((int)(c->march[2] + 0.5f) == 4) ? 7 : 1;
+        id<MTLRenderPipelineState> trace = ensure_cloud_pipeline(d, trIdx);
         id<MTLRenderPipelineState> temporal = ensure_cloud_pipeline(d, 2);
-        id<MTLRenderPipelineState> up = ensure_cloud_pipeline(d, color.pixelFormat == MTLPixelFormatRGBA16Float ? 4 : 3);
+        id<MTLRenderPipelineState> up = ensure_cloud_pipeline(d, upIdx);
         if (!trace || !temporal || !up || !ensure_cloud_targets(d, tw, th)) return 0;
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
@@ -10625,7 +10991,8 @@ PM_EXPORT int pm_shaders_clouds(PMDevice *d, void *colorView, void *depthView) {
         static const uint32_t phase[4][2] = { { 0, 0 }, { 1, 1 }, { 1, 0 }, { 0, 1 } };
         if (cp.delta[3] > 0.5f) d->shCloudFrame = 0; // a reset starts the cycle over (the same frame from history or from nothing is the same image)
         uint32_t ph = d->shCloudFrame++ & 3u;
-        uint32_t fr[4] = { phase[ph][0], phase[ph][1], 0, 0 };
+        PMClFrame cf;
+        cloud_fill_frame(&cf, &cp, &d->shCloudSky, phase[ph][0], phase[ph][1]);
         // 1. trace
         {
             id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, tc, tdp, false, "Pure Metal clouds", trace);
@@ -10636,7 +11003,7 @@ PM_EXPORT int pm_shaders_clouds(PMDevice *d, void *colorView, void *depthView) {
             bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudWeather), 3);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &cp, sizeof(cp), 0);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloudSky, sizeof(PMSkyParams), 1);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, fr, sizeof(fr), 2);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &cf, sizeof(cf), 2);
             cloud_close(d, e);
         }
         // 2. temporal: trace + previous history -> next history (the trace alone on a reset)
@@ -10648,9 +11015,9 @@ PM_EXPORT int pm_shaders_clouds(PMDevice *d, void *colorView, void *depthView) {
             bind_texture(d, e, PM_STAGE_FRAGMENT, hcPrev, 2);
             bind_texture(d, e, PM_STAGE_FRAGMENT, hdPrev, 3);
             bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 4);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, &cp, sizeof(cp), 0);
+            bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &cp, sizeof(cp), 0);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloudSky, sizeof(PMSkyParams), 1);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, fr, sizeof(fr), 2);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &cf, sizeof(cf), 2);
             cloud_close(d, e);
         }
         d->shCloudCur = next;
@@ -10663,7 +11030,8 @@ PM_EXPORT int pm_shaders_clouds(PMDevice *d, void *colorView, void *depthView) {
             bind_texture(d, e, PM_STAGE_FRAGMENT, hcNext, 1);
             bind_texture(d, e, PM_STAGE_FRAGMENT, hdNext, 2);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &cp, sizeof(cp), 0);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloudSky, sizeof(PMSkyParams), 1);
+            bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &d->shCloudSky, sizeof(PMSkyParams), 1);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &cf, sizeof(cf), 2);
             cloud_close(d, e);
         }
         d->shWaterClouds = 1; // phase 8: the water pass recomposites these clouds over the water it draws
@@ -11828,11 +12196,35 @@ struct AtP {
     float4 dim; float4 dim2; float4 shaft;
 };
 struct AtV { float4 pos [[position]]; float4 a [[center_no_perspective]]; float4 b [[center_no_perspective]]; };
+struct AtSV { float4 pos [[position]]; };
+struct AtCompEx {
+    float4 uvScale;   // xy: bloom uv scale, zw: shaft uv scale
+    float4 fogInv;    // x: 1/(fog.y-fog.x), y: 1/(fog.w-fog.z), z: hazeRhoEff, w: mistRhoEff
+    float4 shaftCol;  // xyz: sunCol * (sun.w * shaft.w), w: 0
+};
+struct AtBlurP {
+    float4 st;        // x: step, y: unused, zw: 1 / dstSize
+    float4 w[3];      // 12 pre-normalized radial blur weights
+};
+constant bool fc_at_light [[function_constant(40)]];
+constant uint fc_at_taps [[function_constant(41)]];
+constant bool fc_at_ow [[function_constant(42)]];
+constant bool fc_at_shafts [[function_constant(43)]];
+constant bool fc_at_bloom [[function_constant(44)]];
 constexpr sampler at_lin(coord::normalized, address::clamp_to_edge, filter::linear);
+constexpr sampler at_pt(coord::normalized, address::clamp_to_edge, filter::nearest);
 bool at_fin3(float3 v) { return all((as_type<uint3>(v) & 0x7f800000u) != 0x7f800000u); }
+bool at_fin3h(half3 v) { return all((as_type<ushort3>(v) & 0x7c00u) != 0x7c00u); }
 float at_luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+half at_lumah(half3 c) { return dot(c, half3(0.2126h, 0.7152h, 0.0722h)); }
 // A value safe to blur: non-finite -> 0, clamped to [0, 64].
 float3 at_sane(float3 c) { return at_fin3(c) ? clamp(c, 0.0, 64.0) : float3(0.0); }
+half3 at_saneh(half3 c) { return at_fin3h(c) ? clamp(c, 0.0h, 64.0h) : half3(0.0h); }
+vertex AtSV pm_at_simple_vs(uint vid [[vertex_id]]) {
+    float2 q = float2((vid << 1) & 2, vid & 2);
+    AtSV o; o.pos = float4(q * 2.0 - 1.0, 0.0, 1.0);
+    return o;
+}
 vertex AtV pm_at_vs(uint vid [[vertex_id]], constant AtP &p [[buffer(0)]]) {
     float2 q = float2((vid << 1) & 2, vid & 2);
     AtV o; o.pos = float4(q * 2.0 - 1.0, 0.0, 1.0);
@@ -11850,117 +12242,204 @@ float3 at_ray(float4 a, float4 b) {
 float at_lobe(float c, float g) { float r = rsqrt(max(1.0 + g * g - 2.0 * g * c, 1e-6)); float a = 1.0 - g; return a * a * a * r * r * r; }
 
 // ---- bloom ----
-float3 at_tap(texture2d<float> t, float2 uv) { return t.sample(at_lin, uv).rgb; }
-// 13 taps around uv (t: source texel size): the 4 inner taps cover the 4x4 source block, the 9 outer ones the ring (Jimenez 2014 weights).
-struct At13 { float3 a, b, c, d, e, f, g, h, i, j, k, l, m; };
-At13 at_13(texture2d<float> s, float2 uv, float2 t) {
-    At13 o;
-    o.a = at_tap(s, uv + t * float2(-2.0, -2.0)); o.b = at_tap(s, uv + t * float2(0.0, -2.0)); o.c = at_tap(s, uv + t * float2(2.0, -2.0));
-    o.d = at_tap(s, uv + t * float2(-2.0, 0.0)); o.e = at_tap(s, uv); o.f = at_tap(s, uv + t * float2(2.0, 0.0));
-    o.g = at_tap(s, uv + t * float2(-2.0, 2.0)); o.h = at_tap(s, uv + t * float2(0.0, 2.0)); o.i = at_tap(s, uv + t * float2(2.0, 2.0));
-    o.j = at_tap(s, uv + t * float2(-1.0, -1.0)); o.k = at_tap(s, uv + t * float2(1.0, -1.0));
-    o.l = at_tap(s, uv + t * float2(-1.0, 1.0)); o.m = at_tap(s, uv + t * float2(1.0, 1.0));
-    return o;
-}
-// One Karis group: the average of four taps and its weight base / (1 + luma).
-float4 at_kg(float3 a, float3 b, float3 c, float3 d, float base) {
-    float3 m = (at_sane(a) + at_sane(b) + at_sane(c) + at_sane(d)) * 0.25;
+half3 at_tap_h(texture2d<half> t, float2 uv) { return t.sample(at_lin, uv).rgb; }
+float3 at_tap_f(texture2d<float> t, float2 uv) { return t.sample(at_lin, uv).rgb; }
+// One Karis group of already-sanitized float3 taps: average and weight base / (1 + luma).
+float4 at_kg_f(float3 a, float3 b, float3 c, float3 d, float base) {
+    float3 m = (a + b + c + d) * 0.25;
     float w = base / (1.0 + at_luma(m));
     return float4(m * w, w);
 }
-// Prefilter: full resolution world -> half resolution. Karis average of the five 2x2 groups (a lone bright pixel cannot dominate: no fireflies), plus the source
-// boost over the texel's own 2x2 footprint: emissive blocks (light data: block light 14..15, bright) and HDR values above 1 add color x weight (capped per pixel).
-// cfg.y: the light texture of this frame is valid (otherwise a 1x1 dummy is bound).
-fragment float4 pm_at_bloom_pre_fs(AtV in [[stage_in]], texture2d<float> src [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
+struct At13 { float3 a, b, c, d, e, f, g, h, i, j, k, l, m; };
+// Quad-shared 13-tap Jimenez filter: reduces 12 outer+inner bilinear taps per pixel to 5.25 via 2x2 quad shuffles (exact).
+At13 at_13_quad(texture2d<float> src, float2 uv, float2 t, uint2 qxy, float3 se, bool sanitize) {
+    float2 t2 = t * 2.0;
+    float sx = qxy.x == 0u ? -t2.x : t2.x;
+    float sy = qxy.y == 0u ? -t2.y : t2.y;
+    float3 px = at_tap_f(src, uv + float2(sx, 0.0));
+    float3 py = at_tap_f(src, uv + float2(0.0, sy));
+    float3 pxy = at_tap_f(src, uv + float2(sx, sy));
+    if (sanitize) { px = at_sane(px); py = at_sane(py); pxy = at_sane(pxy); }
+    float3 se_x = quad_shuffle_xor(se, 1);
+    float3 se_y = quad_shuffle_xor(se, 2);
+    float3 se_xy = quad_shuffle_xor(se, 3);
+    float3 px_y = quad_shuffle_xor(px, 2);
+    float3 py_x = quad_shuffle_xor(py, 1);
+    At13 o;
+    o.e = se;
+    o.d = qxy.x == 0u ? px : se_x;
+    o.f = qxy.x == 0u ? se_x : px;
+    o.b = qxy.y == 0u ? py : se_y;
+    o.h = qxy.y == 0u ? se_y : py;
+    o.a = qxy.x == 0u ? (qxy.y == 0u ? pxy : px_y) : (qxy.y == 0u ? py_x : se_xy);
+    o.c = qxy.x == 0u ? (qxy.y == 0u ? py_x : se_xy) : (qxy.y == 0u ? pxy : px_y);
+    o.g = qxy.x == 0u ? (qxy.y == 0u ? px_y : pxy) : (qxy.y == 0u ? se_xy : py_x);
+    o.i = qxy.x == 0u ? (qxy.y == 0u ? se_xy : py_x) : (qxy.y == 0u ? px_y : pxy);
+    // 9 unique inner taps across the 2x2 quad: 4 outer corners + 4 shared edges + 1 center.
+    float ix = qxy.x == 0u ? -t.x : t.x;
+    float iy = qxy.y == 0u ? -t.y : t.y;
+    float3 qOut = at_tap_f(src, uv + float2(ix, iy));
+    // Edge taps: lane 0 -> top(+t.x,-t.y), lane 1 -> right(+t.x,+t.y), lane 2 -> left(-t.x,-t.y), lane 3 -> bottom(-t.x,+t.y)
+    float2 eOff = qxy.y == 0u ? (qxy.x == 0u ? float2(t.x, -t.y) : float2(t.x, t.y))
+                              : (qxy.x == 0u ? float2(-t.x, -t.y) : float2(-t.x, t.y));
+    float3 qEdge = at_tap_f(src, uv + eOff);
+    float3 qMid = (qxy.x == 0u && qxy.y == 0u) ? at_tap_f(src, uv + t) : float3(0.0);
+    if (sanitize) { qOut = at_sane(qOut); qEdge = at_sane(qEdge); qMid = at_sane(qMid); }
+    float3 topM = quad_broadcast(qEdge, 0);
+    float3 rgtM = quad_broadcast(qEdge, 1);
+    float3 lftM = quad_broadcast(qEdge, 2);
+    float3 botM = quad_broadcast(qEdge, 3);
+    float3 midM = quad_broadcast(qMid, 0);
+    o.j = qxy.x == 0u ? (qxy.y == 0u ? qOut : lftM) : (qxy.y == 0u ? topM : midM);
+    o.k = qxy.x == 0u ? (qxy.y == 0u ? topM : midM) : (qxy.y == 0u ? qOut : rgtM);
+    o.l = qxy.x == 0u ? (qxy.y == 0u ? lftM : qOut) : (qxy.y == 0u ? midM : botM);
+    o.m = qxy.x == 0u ? (qxy.y == 0u ? midM : botM) : (qxy.y == 0u ? rgtM : qOut);
+    return o;
+}
+// Prefilter: full resolution world -> half resolution. Karis average of the five 2x2 groups plus the source boost over the texel's own 2x2 footprint.
+// Reuses the 4 exact reads for the center tap `e` and shares outer/inner taps across the 2x2 quad via quad_shuffle (5.25 bilinear taps instead of 13).
+fragment float4 pm_at_bloom_pre_fs(AtSV in [[stage_in]], texture2d<float> src [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
                                    constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]]) {
     float2 t = p.size.zw;
-    float2 uv = floor(in.pos.xy) * 2.0 * t + t; // the shared corner of this texel's 2x2 source pixels
-    At13 s = at_13(src, uv, t);
-    float4 g = at_kg(s.j, s.k, s.l, s.m, 0.5) + at_kg(s.a, s.b, s.d, s.e, 0.125) + at_kg(s.b, s.c, s.e, s.f, 0.125) + at_kg(s.d, s.e, s.g, s.h, 0.125)
-             + at_kg(s.e, s.f, s.h, s.i, 0.125);
-    float3 col = g.rgb * (1.0 / max(g.w, 1e-6));
-    int2 base = int2(floor(in.pos.xy)) * 2;
+    int2 px = int2(floor(in.pos.xy));
+    int2 base = px * 2;
     int2 lim = int2(p.size.xy) - 1;
-    float3 extra = float3(0.0);
-    float3 exE = float3(0.0); // the emissive part of the boost
-    float emN = 0.0; // emissive pixels of the footprint
-    for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
-        uint2 q = uint2(min(base + int2(i, j), lim));
-        float3 c = at_sane(src.read(q).rgb);
-        float l = at_luma(c);
-        float e = 0.0;
-        if (cfg.y != 0u) {
-            uint2 ld = light.read(q).xy;
-            e = ld.y == 15u && ld.x <= 15u ? smoothstep(0.30, 0.75, l) : 0.0;
+    uint2 q00 = uint2(min(base, lim));
+    uint2 q10 = uint2(min(base + int2(1, 0), lim));
+    uint2 q01 = uint2(min(base + int2(0, 1), lim));
+    uint2 q11 = uint2(min(base + int2(1, 1), lim));
+    float3 c00 = at_sane(src.read(q00).rgb);
+    float3 c10 = at_sane(src.read(q10).rgb);
+    float3 c01 = at_sane(src.read(q01).rgb);
+    float3 c11 = at_sane(src.read(q11).rgb);
+    float3 se = (c00 + c10 + c01 + c11) * 0.25;
+    float2 uv = float2(base) * t + t;
+    At13 s = at_13_quad(src, uv, t, uint2(px) & 1u, se, true);
+    float4 g = at_kg_f(s.j, s.k, s.l, s.m, 0.5) + at_kg_f(s.a, s.b, s.d, s.e, 0.125) + at_kg_f(s.b, s.c, s.e, s.f, 0.125)
+             + at_kg_f(s.d, s.e, s.g, s.h, 0.125) + at_kg_f(s.e, s.f, s.h, s.i, 0.125);
+    float3 col = g.rgb * (1.0 / max(g.w, 1e-6));
+    float l00 = at_luma(c00), l10 = at_luma(c10), l01 = at_luma(c01), l11 = at_luma(c11);
+    float lmax = max(max(l00, l10), max(l01, l11));
+    if (lmax > 0.30) {
+        float3 extra = float3(0.0), exE = float3(0.0);
+        float emN = 0.0;
+        float3 cs[4] = { c00, c10, c01, c11 };
+        float ls[4] = { l00, l10, l01, l11 };
+        uint2 qs[4] = { q00, q10, q01, q11 };
+        for (int k = 0; k < 4; k++) {
+            float l = ls[k];
+            if (l <= 0.30) continue;
+            float cap = min(1.0, 4.0 / l);
+            if (fc_at_light) {
+                uint2 ld = light.read(qs[k]).xy;
+                if (ld.y == 15u && ld.x <= 15u) {
+                    float e = smoothstep(0.30, 0.75, l);
+                    emN += 1.0;
+                    exE += cs[k] * (p.bloom.y * e * cap);
+                }
+            }
+            if (l > 1.0) extra += cs[k] * (p.bloom.z * smoothstep(1.0, 2.0, l) * cap);
         }
-        emN += e > 0.0 ? 1.0 : 0.0;
-        float cap = min(1.0, 4.0 / max(l, 1e-4));
-        exE += c * (p.bloom.y * e * cap);
-        extra += c * (p.bloom.z * smoothstep(1.0, 2.0, l) * cap);
+        col += (extra + exE * (0.15 + 0.85 * emN * 0.25)) * 0.25;
     }
-    // The boost comes after the Karis average, so a lone emissive pixel (a torch, one lava block edge) would get the full gain: weight it by the footprint's share of
-    // emissive pixels (a flat emissive area, all four, keeps the full gain).
-    float3 o = col + (extra + exE * (0.15 + 0.85 * emN * 0.25)) * 0.25;
-    return float4(at_fin3(o) ? o : float3(0.0), 1.0);
+    return float4(at_fin3(col) ? col : float3(0.0), 1.0);
 }
 // Downsample: 13 taps of the previous level (st.xy its texel size, st.zw this level's).
-fragment float4 pm_at_bloom_down_fs(AtV in [[stage_in]], texture2d<float> src [[texture(0)]], constant float4 &st [[buffer(1)]]) {
+fragment float4 pm_at_bloom_down_fs(AtSV in [[stage_in]], texture2d<float> src [[texture(0)]], constant float4 &st [[buffer(1)]]) {
     float2 uv = in.pos.xy * st.zw;
-    At13 s = at_13(src, uv, st.xy);
-    float3 o = s.e * 0.125 + (s.a + s.c + s.g + s.i) * 0.03125 + (s.b + s.d + s.f + s.h) * 0.0625 + (s.j + s.k + s.l + s.m) * 0.125;
+    float2 t = st.xy, t2 = t * 2.0;
+    float3 sa = at_tap_f(src, uv + float2(-t2.x, -t2.y)); float3 sb = at_tap_f(src, uv + float2(0.0, -t2.y)); float3 sc = at_tap_f(src, uv + float2(t2.x, -t2.y));
+    float3 sd = at_tap_f(src, uv + float2(-t2.x, 0.0));   float3 se = at_tap_f(src, uv);                      float3 sf = at_tap_f(src, uv + float2(t2.x, 0.0));
+    float3 sg = at_tap_f(src, uv + float2(-t2.x, t2.y));  float3 sh = at_tap_f(src, uv + float2(0.0, t2.y));  float3 si = at_tap_f(src, uv + float2(t2.x, t2.y));
+    float3 sj = at_tap_f(src, uv + float2(-t.x, -t.y));   float3 sk = at_tap_f(src, uv + float2(t.x, -t.y));
+    float3 sl = at_tap_f(src, uv + float2(-t.x, t.y));    float3 sm = at_tap_f(src, uv + float2(t.x, t.y));
+    float3 o = se * 0.125 + (sa + sc + sg + si) * 0.03125 + (sb + sd + sf + sh) * 0.0625 + (sj + sk + sl + sm) * 0.125;
     return float4(at_sane(o), 1.0);
 }
 // Upsample: this level (cur, read at its own texel) mixed with a 3x3 tent of the next coarser result (st.xy its texel size): (1 - r) cur + r tent.
-fragment float4 pm_at_bloom_up_fs(AtV in [[stage_in]], texture2d<float> low [[texture(0)]], texture2d<float> cur [[texture(1)]], constant AtP &p [[buffer(0)]],
+fragment float4 pm_at_bloom_up_fs(AtSV in [[stage_in]], texture2d<float> low [[texture(0)]], texture2d<float> cur [[texture(1)]], constant AtP &p [[buffer(0)]],
                                   constant float4 &st [[buffer(1)]]) {
     float2 uv = in.pos.xy * st.zw;
     float2 t = st.xy;
-    float3 u = at_tap(low, uv) * 4.0
-             + (at_tap(low, uv + float2(t.x, 0.0)) + at_tap(low, uv - float2(t.x, 0.0)) + at_tap(low, uv + float2(0.0, t.y)) + at_tap(low, uv - float2(0.0, t.y))) * 2.0
-             + at_tap(low, uv + t) + at_tap(low, uv - t) + at_tap(low, uv + float2(t.x, -t.y)) + at_tap(low, uv + float2(-t.x, t.y));
+    float3 u = at_tap_f(low, uv) * 4.0
+             + (at_tap_f(low, uv + float2(t.x, 0.0)) + at_tap_f(low, uv - float2(t.x, 0.0)) + at_tap_f(low, uv + float2(0.0, t.y)) + at_tap_f(low, uv - float2(0.0, t.y))) * 2.0
+             + at_tap_f(low, uv + t) + at_tap_f(low, uv - t) + at_tap_f(low, uv + float2(t.x, -t.y)) + at_tap_f(low, uv + float2(-t.x, t.y));
     float3 c = cur.read(uint2(in.pos.xy)).rgb;
     float3 o = mix(c, u * (1.0 / 16.0), p.bloom.w);
     return float4(at_sane(o), 1.0);
 }
 
 // ---- shafts ----
-// Mask (quarter resolution): the fraction of sky pixels (depth exactly 0; the opaque P1 depth when the snapshot exists) in the texel's 4x4 footprint, times
-// the cloud transmittance along the texel's ray (cfg.z: the phase 7 history of this frame is bound, mapped through the unjittered cloud camera like the cloud
-// composite).
-fragment float4 pm_at_mask_fs(AtV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<float> hc [[texture(1)]],
-                              constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]]) {
-    int2 base = int2(floor(in.pos.xy)) * 4;
-    int2 lim = int2(p.size.xy) - 1;
-    // A tent over 8 x 8 pixels (the texel's 4 x 4 block and 2 pixels around it, weights 1 3 5 7 7 5 3 1): the foliage's small gaps move across a plain 4 x 4 box
-    // as a crawl when the camera moves by less than a texel; the wider tent keeps the same mean and moves smoothly.
-    const float tw[8] = { 1.0, 3.0, 5.0, 7.0, 7.0, 5.0, 3.0, 1.0 };
-    float n = 0.0;
-    for (int j = 0; j < 8; j++) for (int i = 0; i < 8; i++) {
-        int2 q = clamp(base + int2(i - 2, j - 2), int2(0), lim);
-        n += (depth.read(uint2(q)).r > 0.0 ? 0.0 : 1.0) * tw[i] * tw[j];
+// Mask (quarter resolution): exact 8x8 separable tent over sky pixels (depth == 0) using 16 hardware gathers (4x fewer texture instructions than 64 reads),
+// times the phase 7 cloud transmittance.
+fragment half4 pm_at_mask_fs(AtV in [[stage_in]], texture2d<float> depth [[texture(0)]], texture2d<half> hc [[texture(1)]],
+                             constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]]) {
+    float2 base = floor(in.pos.xy) * 4.0;
+    float2 invSz = p.size.zw;
+    // Separable weights {1, 3, 5, 7, 7, 5, 3, 1} grouped into 4 pairs of 2x2 gathers.
+    // Metal gather at (bx + 1, by + 1) * invSz returns: w=(bx,by), z=(bx+1,by), x=(bx,by+1), y=(bx+1,by+1).
+    const half2 pw[4] = { half2(1.0h, 3.0h), half2(5.0h, 7.0h), half2(7.0h, 5.0h), half2(3.0h, 1.0h) };
+    half n = 0.0h;
+    for (int j = 0; j < 4; j++) {
+        half wy0 = pw[j].x, wy1 = pw[j].y;
+        float gy = (base.y + float(j * 2 - 1)) * invSz.y;
+        for (int i = 0; i < 4; i++) {
+            half wx0 = pw[i].x, wx1 = pw[i].y;
+            float gx = (base.x + float(i * 2 - 1)) * invSz.x;
+            float4 d4 = depth.gather(at_pt, float2(gx, gy));
+            half4 sky4 = select(half4(1.0h), half4(0.0h), d4 > 0.0);
+            n += dot(sky4, half4(wx0 * wy1, wx1 * wy1, wx1 * wy0, wx0 * wy0));
+        }
     }
-    float v = n * (1.0 / 1024.0);
-    if (v > 0.0 && cfg.z != 0u) {
+    half v = n * (1.0h / 1024.0h);
+    if (v > 0.0h && cfg.z != 0u) {
         float3 dir = at_ray(in.a, in.b);
         float4 clip = p.cloudVP * float4(dir, 0.0);
         if (clip.w > 1e-6) v *= saturate(hc.sample(at_lin, clip.xy / clip.w * 0.5 + 0.5).a);
     }
-    return float4(v);
+    return half4(v);
 }
-// Radial blur toward the sun (shaft.xy in this texture's uv): 8 taps at steps of st.x of the way, weighted exp2(-st.y t), normalized.
-fragment float4 pm_at_shaft_blur_fs(AtV in [[stage_in]], texture2d<float> src [[texture(0)]], constant AtP &p [[buffer(0)]], constant float4 &st [[buffer(1)]]) {
-    float2 uv = in.pos.xy * st.zw;
-    float2 dv = p.shaft.xy - uv;
-    float acc = 0.0, ws = 0.0;
-    int taps = max(int(p.dim2.z + 0.5), 8); // 8 (Medium, High), 12 (Ultra)
-    for (int j = 0; j < taps; j++) {
-        float t = float(j) * st.x;
-        float w = exp2(-st.y * t);
-        acc += w * src.sample(at_lin, uv + dv * t).r;
-        ws += w;
+// Radial blur toward the sun: uses CPU-precomputed normalized weights (eliminates 8-12 exp2s + divide per pixel) and unrolled tap counts.
+fragment half4 pm_at_shaft_blur_fs(AtSV in [[stage_in]], texture2d<half> src [[texture(0)]], constant AtP &p [[buffer(0)]], constant AtBlurP &bp [[buffer(1)]]) {
+    float2 uv = in.pos.xy * bp.st.zw;
+    float2 duv = (p.shaft.xy - uv) * bp.st.x;
+    half acc = 0.0h;
+    if (fc_at_taps == 8u) {
+        float2 q = uv;
+        acc += half(bp.w[0].x) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[0].y) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[0].z) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[0].w) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[1].x) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[1].y) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[1].z) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[1].w) * src.sample(at_lin, q).r;
+    } else if (fc_at_taps == 12u) {
+        float2 q = uv;
+        acc += half(bp.w[0].x) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[0].y) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[0].z) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[0].w) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[1].x) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[1].y) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[1].z) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[1].w) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[2].x) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[2].y) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[2].z) * src.sample(at_lin, q).r; q += duv;
+        acc += half(bp.w[2].w) * src.sample(at_lin, q).r;
+    } else {
+        int taps = max(int(p.dim2.z + 0.5), 8);
+        float accf = 0.0, ws = 0.0;
+        for (int j = 0; j < taps; j++) {
+            float t = float(j) * bp.st.x;
+            float w = exp2(-p.sunCol.w * t);
+            accf += w * float(src.sample(at_lin, uv + (p.shaft.xy - uv) * t).r);
+            ws += w;
+        }
+        acc = half(accf / ws);
     }
-    float o = acc / ws;
-    return float4((as_type<uint>(o) & 0x7f800000u) != 0x7f800000u ? o : 0.0);
+    return half4((as_type<ushort>(acc) & 0x7c00u) != 0x7c00u ? acc : 0.0h);
 }
 
 // ---- End sky ----
@@ -12017,72 +12496,105 @@ float3 at_end_sky(float3 dir, float pixA, constant AtP &p) {
     return c;
 }
 
-// ---- haze ----
-// Optical depth of exponential height fog (rho at height base, 1 / scale height ih) along a ray of length dist rising py from the camera at camY. The density
-// is capped about e^2 above the base value (deep valleys, caves are gated by the sky light).
-float at_od(float rho, float ih, float base, float camY, float py, float dist) {
-    if (!(rho > 0.0)) return 0.0;
+// Optical depth with CPU-precomputed rhoEff = rho * exp(-clamp((camY - base) * ih, -1, 40)).
+float at_od_pre(float rhoEff, float ih, float py, float dist) {
     float x = clamp(ih * py, -1.0, 40.0);
     float f = abs(x) < 1e-3 ? 1.0 - 0.5 * x : (1.0 - exp(-x)) / x;
-    return rho * exp(-clamp((camY - base) * ih, -1.0, 40.0)) * f * dist;
+    return rhoEff * f * dist;
 }
-// Vanilla's fog value at a camera relative position (shaders/include/fog.glsl: max of the spherical environmental and the cylindrical render distance fog, times
-// the fog color's alpha).
-float at_vfog(float3 P, float dist, constant AtP &p) {
+float at_vfog_pre(float3 P, float dist, constant AtP &p, float2 fogInv) {
     float cyl = max(length(P.xz), abs(P.y));
-    float e = saturate((dist - p.fog.x) / (p.fog.y - p.fog.x));
-    float r = saturate((cyl - p.fog.z) / (p.fog.w - p.fog.z));
+    float e = saturate((dist - p.fog.x) * fogInv.x);
+    float r = saturate((cyl - p.fog.z) * fogInv.y);
     return max(e, r) * p.hazeCol.w;
 }
 
-// Composite. cfg.x: the effects encoded this frame (bit 0 haze, 1 shafts, 2 bloom, 3 End sky); cfg.y: the light texture is valid. ex.xy: bloom uv scale (pixel
-// to the half resolution chain), ex.zw: shaft uv scale (pixel to the quarter resolution mask).
+// Composite. Specialized for Overworld production (fc_at_ow) to strip Nether/End/Underwater/Debug registers and branches;
+// uses vertex-interpolated invVP for 1-FMA position reconstruction and CPU-precomputed rhoEff / fogInv / shaftCol.
 fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
-                                   texture2d<float> bloomT [[texture(1)]], texture2d<float> shaftT [[texture(2)]], texture2d<uint, access::read> light [[texture(3)]],
-                                   constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], constant float4 &ex [[buffer(2)]]) {
+                                   texture2d<half> bloomT [[texture(1)]], texture2d<half> shaftT [[texture(2)]], texture2d<uint, access::read> light [[texture(3)]],
+                                   constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], constant AtCompEx &ex [[buffer(2)]]) {
     uint2 pix = uint2(in.pos.xy);
     float z = depth.read(pix).r;
     bool sky = !(z > 0.0);
-    uint mode = uint(p.mode.x + 0.5), fl = cfg.x, dbg = uint(p.mode.z + 0.5);
     float3 c = dst.rgb;
+    if (fc_at_ow) {
+        if (sky && !fc_at_shafts && !fc_at_bloom) return dst;
+        float3 c = dst.rgb;
+        if (sky && !fc_at_shafts) {
+            float3 B = float3(bloomT.sample(at_lin, in.pos.xy * ex.uvScale.xy).rgb);
+            c = mix(c, B, p.bloom.x);
+            if (!at_fin3(c)) c = dst.rgb;
+            return float4(c, dst.a);
+        }
+        float3 dir = at_ray(in.a, in.b);
+        float cosS = dot(dir, p.sun.xyz);
+        float dist = 1.0e5;
+        float vf = 1.0;
+        if (!sky) {
+            float4 hp = in.a + p.invVP[2] * (z - 1.0);
+            float3 P = hp.xyz / hp.w;
+            dist = max(length(P), 1e-3);
+            vf = at_vfog_pre(P, dist, p, ex.fogInv.xy);
+            if (vf < 1.0) {
+                float vis = p.cam.w;
+                if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) vis = smoothstep(3.0, 13.0, float(ld.x)); }
+                if (vis > 0.0) {
+                    float od = ex.fogInv.z > 0.0 ? at_od_pre(ex.fogInv.z, p.haze.y, P.y, dist) : 0.0;
+                    if (ex.fogInv.w > 0.0) od += at_od_pre(ex.fogInv.w, p.haze.w, P.y, dist);
+                    float a = (1.0 - exp(-od)) * (1.0 - vf) * vis;
+                    float3 H = p.hazeCol.rgb + p.glow.rgb * at_lobe(cosS, p.glow.w);
+                    c = mix(c, H, min(a, 0.97));
+                }
+            }
+        }
+        if (fc_at_shafts) {
+            float sh = float(shaftT.sample(at_lin, in.pos.xy * ex.uvScale.zw).r);
+            if (sh > 0.02) {
+                float air = sky ? 0.6 : mix(0.6 + 0.4 * (1.0 - exp(-dist * (1.0 / 40.0))), 0.6, vf);
+                float ph = 0.6 * at_lobe(cosS, 0.70) + 0.4 * at_lobe(cosS, 0.35);
+                sh = smoothstep(0.02, 0.5, sh);
+                c += ex.shaftCol.rgb * (sh * ph * air);
+            }
+        }
+        if (fc_at_bloom) {
+            float3 B = float3(bloomT.sample(at_lin, in.pos.xy * ex.uvScale.xy).rgb);
+            c = mix(c, B, p.bloom.x);
+        }
+        if (!at_fin3(c)) c = dst.rgb;
+        return float4(c, dst.a);
+    }
+    uint mode = uint(p.mode.x + 0.5), fl = cfg.x, dbg = uint(p.mode.z + 0.5);
     float3 dir = at_ray(in.a, in.b);
     float3 P = dir * 1.0e5;
     float dist = 1.0e5;
     if (!sky) {
-        float2 ndc = in.pos.xy * p.size.zw * 2.0 - 1.0;
-        float4 hp = p.invVP * float4(ndc, z, 1.0);
+        float4 hp = in.a + p.invVP[2] * (z - 1.0);
         P = hp.xyz / hp.w;
         dist = max(length(P), 1e-3);
     }
     if ((fl & 1u) != 0u && !sky) {
         if (mode == 3u) {
             float3 T = exp(-p.dim.rgb * dist);
-            c = c * T + p.hazeCol.rgb * (1.0 + p.dim.w) * (1.0 - T); // dim.w: in-scatter gain over the fog color
+            c = c * T + p.hazeCol.rgb * (1.0 + p.dim.w) * (1.0 - T);
         } else {
-            float od = at_od(p.haze.x, p.haze.y, p.cam.y, p.cam.x, P.y, dist);
-            if (mode <= 1u) od += at_od(p.haze.z, p.haze.w, p.dim2.x, p.cam.x, P.y, dist); // overworld: the morning ground mist; Nether: the low layer over the lava
+            float od = ex.fogInv.z > 0.0 ? at_od_pre(ex.fogInv.z, p.haze.y, P.y, dist) : 0.0;
+            if (mode <= 1u && ex.fogInv.w > 0.0) od += at_od_pre(ex.fogInv.w, p.haze.w, P.y, dist);
             float a = 1.0 - exp(-od);
-            float vf = at_vfog(P, dist, p);
+            float vf = at_vfog_pre(P, dist, p, ex.fogInv.xy);
             float3 H = p.hazeCol.rgb;
             if (mode == 0u) {
-                // Outdoor air only: the pixel's own sky light (no haze in caves), the camera's for pixels without light data (entities, water).
                 float vis = p.cam.w;
-                // Known limit: with a glass pane or water in front, the light data is the opaque surface's behind it (a depth match against the opaque
-                // snapshot cost 0.03 to 0.07 ms at 2940x1846, deferred).
                 if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) vis = smoothstep(3.0, 13.0, float(ld.x)); }
                 a *= (1.0 - vf) * vis;
                 H += p.glow.rgb * at_lobe(dot(dir, p.sun.xyz), p.glow.w);
             } else if (mode == 1u) {
-                // Tapered by vanilla's fog squared, not linearly: the render distance edge is still exactly vanilla's (vf 1 gives 0), but the middle distances,
-                // where vanilla's fog has barely started, get the full haze.
                 a *= 1.0 - vf * vf;
                 float y0 = p.cam.x, y1 = p.cam.x + P.y;
-                // The lava glow: strongest in the low air (y 31 is the lava sea), and on pixels whose own block light is high (the lava seas and their shores).
                 float lava = 1.0;
                 if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) lava = 0.35 + 0.65 * smoothstep(4.0, 15.0, float(ld.y)); }
                 H += p.dim.rgb * (p.dim.w * lava * 0.5 * (exp(-max(y0 - 31.0, 0.0) * (1.0 / 24.0)) + exp(-max(y1 - 31.0, 0.0) * (1.0 / 24.0))));
             } else {
-                // End: toward the End sky's horizon color, fully at vanilla's fog end (the sky behind is ours, not vanilla's fog color).
                 a = max(a, vf);
                 H = at_end_base(dir);
             }
@@ -12090,29 +12602,25 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
         }
     }
     if ((fl & 1u) != 0u && mode == 1u) {
-        // The Nether's glow on the fog: the lava lights the air toward the horizon. A function of the view direction alone, on the sky and on the share of a pixel
-        // that vanilla's fog took (1 at the render distance edge), so the edge stays seamless against the sky behind it.
-        float fs = sky ? 1.0 : at_vfog(P, dist, p);
+        float fs = sky ? 1.0 : at_vfog_pre(P, dist, p, ex.fogInv.xy);
         c += p.dim.rgb * (p.dim2.y * fs * exp(-max(dir.y + 0.2, 0.0) * 8.0));
     }
     if ((fl & 8u) != 0u && sky) {
         float3 e = at_end_sky(dir, p.cam.z, p);
-        // Vanilla's End sky texture shows through faintly; bright pixels (particles, the End flash) stay vanilla.
         float wv = smoothstep(0.22, 0.45, at_luma(dst.rgb));
         c = mix(e + max(dst.rgb, 0.0) * p.dim.z, dst.rgb, wv);
     }
     float sh = 0.0;
     if ((fl & 2u) != 0u) {
-        sh = shaftT.sample(at_lin, in.pos.xy * ex.zw).r;
-        // the sky is bright already: less veil on it, the rays show on the trees and the ground. Terrain converges to the sky's 0.6 as vanilla's fog takes over, so a fogged
-        // ridge and the sky behind it get the same share (no outline, no flicker at the silhouette).
-        float air = sky ? 0.6 : mix(0.6 + 0.4 * (1.0 - exp(-dist * (1.0 / 40.0))), 0.6, at_vfog(P, dist, p)); // starts at the sky's 0.6, so a near silhouette does not jump
-        float ph = 0.6 * at_lobe(dot(dir, p.sun.xyz), 0.70) + 0.4 * at_lobe(dot(dir, p.sun.xyz), 0.35);
-        sh = smoothstep(0.02, 0.5, sh); // lifted contrast: through foliage only a fraction of the path is open sky, so a plain smoothstep(0, 1) crushes the rays
-        c += p.sunCol.rgb * (p.sun.w * p.shaft.w * sh * ph * air);
+        sh = float(shaftT.sample(at_lin, in.pos.xy * ex.uvScale.zw).r);
+        float air = sky ? 0.6 : mix(0.6 + 0.4 * (1.0 - exp(-dist * (1.0 / 40.0))), 0.6, at_vfog_pre(P, dist, p, ex.fogInv.xy));
+        float cosS = dot(dir, p.sun.xyz);
+        float ph = 0.6 * at_lobe(cosS, 0.70) + 0.4 * at_lobe(cosS, 0.35);
+        sh = smoothstep(0.02, 0.5, sh);
+        c += ex.shaftCol.rgb * (sh * ph * air);
     }
     if ((fl & 4u) != 0u) {
-        float3 B = bloomT.sample(at_lin, in.pos.xy * ex.xy).rgb;
+        float3 B = float3(bloomT.sample(at_lin, in.pos.xy * ex.uvScale.xy).rgb);
         c = dbg == 1u ? B : mix(c, B, p.bloom.x);
     }
     if (dbg == 2u) c = float3(sh);
@@ -12128,7 +12636,23 @@ typedef struct {
 _Static_assert(sizeof(PMAtmosParams) == 192 + 13 * 16, "PMAtmosParams layout (AtmosModel.PARAM_BYTES)");
 
 #define PM_AT_LEVELS 6
-enum { PM_AT_PRE, PM_AT_DOWN, PM_AT_UP, PM_AT_MASK, PM_AT_BLUR, PM_AT_COMPOSITE, PM_AT_PIPES };
+enum {
+    PM_AT_PRE, PM_AT_DOWN, PM_AT_UP, PM_AT_MASK, PM_AT_BLUR, PM_AT_COMPOSITE,
+    PM_AT_PRE_NOLIGHT, PM_AT_BLUR_8, PM_AT_BLUR_12,
+    PM_AT_COMP_OW_H, PM_AT_COMP_OW_HB, PM_AT_COMP_OW_HS, PM_AT_COMP_OW_HSB,
+    PM_AT_PIPES
+};
+
+typedef struct {
+    float uvScale[4];
+    float fogInv[4];
+    float shaftCol[4];
+} PMAtCompEx;
+
+typedef struct {
+    float st[4];
+    float w[12];
+} PMAtBlurP;
 
 static id<MTLRenderPipelineState> ensure_atmos_pipeline(PMDevice *d, int which) {
     if (d->shAtPipe[which]) return PM_OBJ(id<MTLRenderPipelineState>, d->shAtPipe[which]);
@@ -12144,16 +12668,50 @@ static id<MTLRenderPipelineState> ensure_atmos_pipeline(PMDevice *d, int which) 
         d->shAtLibrary = pm_retain(lib);
     }
     id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shAtLibrary);
-    static NSString *const fs[PM_AT_PIPES] = { @"pm_at_bloom_pre_fs", @"pm_at_bloom_down_fs", @"pm_at_bloom_up_fs", @"pm_at_mask_fs", @"pm_at_shaft_blur_fs",
-                                               @"pm_at_composite_fs" };
-    static NSString *const labels[PM_AT_PIPES] = { @"Pure Metal bloom", @"Pure Metal bloom", @"Pure Metal bloom", @"Pure Metal shafts", @"Pure Metal shafts",
-                                                   @"Pure Metal haze" };
     MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
-    p.label = labels[which];
-    p.vertexFunction = [lib newFunctionWithName:@"pm_at_vs"];
-    p.fragmentFunction = [lib newFunctionWithName:fs[which]];
-    p.colorAttachments[0].pixelFormat = which <= PM_AT_UP ? MTLPixelFormatRG11B10Float : which <= PM_AT_BLUR ? MTLPixelFormatR16Float : MTLPixelFormatRGBA16Float;
-    if (which == PM_AT_COMPOSITE) p.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    bool fcLight = (which == PM_AT_PRE);
+    uint32_t fcTaps = (which == PM_AT_BLUR_8) ? 8u : (which == PM_AT_BLUR_12) ? 12u : 0u;
+    bool fcOw = (which >= PM_AT_COMP_OW_H);
+    bool fcShafts = (which == PM_AT_COMP_OW_HS || which == PM_AT_COMP_OW_HSB);
+    bool fcBloom = (which == PM_AT_COMP_OW_HB || which == PM_AT_COMP_OW_HSB);
+    [cv setConstantValue:&fcLight type:MTLDataTypeBool atIndex:40];
+    [cv setConstantValue:&fcTaps type:MTLDataTypeUInt atIndex:41];
+    [cv setConstantValue:&fcOw type:MTLDataTypeBool atIndex:42];
+    [cv setConstantValue:&fcShafts type:MTLDataTypeBool atIndex:43];
+    [cv setConstantValue:&fcBloom type:MTLDataTypeBool atIndex:44];
+    NSString *fsName = nil;
+    bool needRayVS = false;
+    if (which == PM_AT_PRE || which == PM_AT_PRE_NOLIGHT) {
+        p.label = @"Pure Metal bloom";
+        fsName = @"pm_at_bloom_pre_fs";
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRG11B10Float;
+    } else if (which == PM_AT_DOWN) {
+        p.label = @"Pure Metal bloom";
+        fsName = @"pm_at_bloom_down_fs";
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRG11B10Float;
+    } else if (which == PM_AT_UP) {
+        p.label = @"Pure Metal bloom";
+        fsName = @"pm_at_bloom_up_fs";
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRG11B10Float;
+    } else if (which == PM_AT_MASK) {
+        p.label = @"Pure Metal shafts";
+        fsName = @"pm_at_mask_fs";
+        needRayVS = true;
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatR16Float;
+    } else if (which == PM_AT_BLUR || which == PM_AT_BLUR_8 || which == PM_AT_BLUR_12) {
+        p.label = @"Pure Metal shafts";
+        fsName = @"pm_at_shaft_blur_fs";
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatR16Float;
+    } else {
+        p.label = @"Pure Metal haze";
+        fsName = @"pm_at_composite_fs";
+        needRayVS = true;
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        p.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+    }
+    p.vertexFunction = [lib newFunctionWithName:needRayVS ? @"pm_at_vs" : @"pm_at_simple_vs"];
+    p.fragmentFunction = [lib newFunctionWithName:fsName constantValues:cv error:&error];
     id<MTLRenderPipelineState> state = p.fragmentFunction ? [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error] : nil;
     if (!state) {
         d->shAtPipeFailed[which] = 1;
@@ -12176,7 +12734,7 @@ static void atmos_release_targets(PMDevice *d) {
 
 static void atmos_release_all(PMDevice *d) {
     atmos_release_targets(d);
-    for (int i = 0; i < 8; i++) { pm_release(d->shAtPipe[i]); d->shAtPipe[i] = NULL; }
+    for (int i = 0; i < 14; i++) { pm_release(d->shAtPipe[i]); d->shAtPipe[i] = NULL; }
     pm_release(d->shAtLibrary);
     pm_release(d->shAtDummyF); pm_release(d->shAtDummyU);
     d->shAtLibrary = d->shAtDummyF = d->shAtDummyU = NULL;
@@ -12243,7 +12801,10 @@ static id<MTLRenderCommandEncoder> atmos_open(PMDevice *d, id<MTLCommandBuffer> 
     id<MTLRenderPipelineState> pipe = ensure_atmos_pipeline(d, which);
     if (!pipe) return nil;
     id<MTLRenderCommandEncoder> e = sun_open_pass4(d, cb, target, nil, nil, nil, load, label, pipe);
-    if (e) bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, p, sizeof(*p), 0);
+    if (e) {
+        bool needRayVS = (which == PM_AT_MASK || which == PM_AT_COMPOSITE || which >= PM_AT_COMP_OW_H);
+        bind_bytes(d, e, needRayVS ? (PM_STAGE_VERTEX | PM_STAGE_FRAGMENT) : PM_STAGE_FRAGMENT, p, sizeof(*p), 0);
+    }
     return e;
 }
 
@@ -12314,10 +12875,21 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
         bool bloom = (flags & 4) != 0, shafts = (flags & 2) != 0;
         if (!ensure_atmos_targets(d, w, h, bloom, shafts)) return 0;
         if (bloom && d->shAtLevels < 2) { flags &= ~4; bloom = false; }
-        for (int i = 0; i < PM_AT_PIPES; i++) if (!ensure_atmos_pipeline(d, i)) return 0;
+        bool lightOk = lightFresh && d->shLight && d->shLightW == w && d->shLightH == h;
+        int dbg = (int)(p.mode[2] + 0.5f);
+        int prePipe = lightOk ? PM_AT_PRE : PM_AT_PRE_NOLIGHT;
+        int ntInt = (int)fmaxf(floorf(p.dim2[2] + 0.5f), 8.0f);
+        int blurPipe = ntInt == 8 ? PM_AT_BLUR_8 : ntInt == 12 ? PM_AT_BLUR_12 : PM_AT_BLUR;
+        int compPipe = PM_AT_COMPOSITE;
+        if (mode == 0 && dbg == 0 && (flags & 1) != 0) {
+            compPipe = (flags & 2) ? ((flags & 4) ? PM_AT_COMP_OW_HSB : PM_AT_COMP_OW_HS)
+                                   : ((flags & 4) ? PM_AT_COMP_OW_HB : PM_AT_COMP_OW_H);
+        }
+        if ((bloom && (!ensure_atmos_pipeline(d, prePipe) || !ensure_atmos_pipeline(d, PM_AT_DOWN) || !ensure_atmos_pipeline(d, PM_AT_UP)))
+                || (shafts && (!ensure_atmos_pipeline(d, PM_AT_MASK) || !ensure_atmos_pipeline(d, blurPipe)))
+                || !ensure_atmos_pipeline(d, compPipe)) return 0;
         bool cloudOk = shafts && cloudFresh && d->shCloudHistValid && d->shCloudHistC[d->shCloudCur];
         if (cloudOk) memcpy(p.cloudViewProj, d->shCloud.viewProj, sizeof(p.cloudViewProj));
-        bool lightOk = lightFresh && d->shLight && d->shLightW == w && d->shLightH == h;
         // The opaque depth of P1 (the phase 8 water snapshot, taken before any translucent draw on the classic and OIT paths): the shaft mask then sees the sky
         // behind glass and water (the OIT composite writes the nearest translucent depth for any coverage).
         bool snapOk = snapFresh && d->shWaterSnapD && d->shWaterW == w && d->shWaterH == h;
@@ -12333,7 +12905,7 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
             int L = d->shAtLevels;
             id<MTLTexture> D[PM_AT_LEVELS], U[PM_AT_LEVELS];
             for (int i = 0; i < L; i++) { D[i] = PM_OBJ(id<MTLTexture>, d->shAtBloomD[i]); U[i] = PM_OBJ(id<MTLTexture>, d->shAtBloomU[i]); }
-            id<MTLRenderCommandEncoder> e = atmos_open(d, cb, D[0], false, "Pure Metal bloom prefilter", PM_AT_PRE, &p);
+            id<MTLRenderCommandEncoder> e = atmos_open(d, cb, D[0], false, "Pure Metal bloom prefilter", prePipe, &p);
             if (!e) return 0;
             bind_texture(d, e, PM_STAGE_FRAGMENT, color, 0);
             bind_texture(d, e, PM_STAGE_FRAGMENT, lightT, 1);
@@ -12370,32 +12942,58 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
             bind_bytes(d, e, PM_STAGE_FRAGMENT, cfg, sizeof(cfg), 1);
             sun_close_pass(d, e);
             float reach = fminf(fmaxf(p.shaft[2], 0.0f), 1.0f);
-            float nt = fmaxf(floorf(p.dim2[2] + 0.5f), 8.0f); // the taps per pass: each pass steps nt times farther than the one before (a gapless nt^3 tap average)
+            float nt = (float)ntInt; // the taps per pass: each pass steps nt times farther than the one before (a gapless nt^3 tap average)
             float steps[3] = { reach / (nt * nt * nt), reach / (nt * nt), reach / nt };
             int src = 0;
             for (int k = 0; k < 3; k++) {
                 int dstI = src == 1 ? 2 : 1;
-                float st[4] = { steps[k], p.sunCol[3], 1.0f / (float)S[dstI].width, 1.0f / (float)S[dstI].height };
-                e = atmos_open(d, cb, S[dstI], false, "Pure Metal shafts blur", PM_AT_BLUR, &p);
+                PMAtBlurP bp;
+                memset(&bp, 0, sizeof(bp));
+                bp.st[0] = steps[k];
+                bp.st[1] = p.sunCol[3];
+                bp.st[2] = 1.0f / (float)S[dstI].width;
+                bp.st[3] = 1.0f / (float)S[dstI].height;
+                if (ntInt <= 12) {
+                    float ws = 0.0f;
+                    for (int j = 0; j < ntInt; j++) { bp.w[j] = exp2f(-p.sunCol[3] * ((float)j * steps[k])); ws += bp.w[j]; }
+                    float invWs = ws > 0.0f ? 1.0f / ws : 0.0f;
+                    for (int j = 0; j < ntInt; j++) bp.w[j] *= invWs;
+                }
+                e = atmos_open(d, cb, S[dstI], false, "Pure Metal shafts blur", blurPipe, &p);
                 if (!e) return 0;
                 bind_texture(d, e, PM_STAGE_FRAGMENT, S[src], 0);
-                bind_bytes(d, e, PM_STAGE_FRAGMENT, st, sizeof(st), 1);
+                bind_bytes(d, e, PM_STAGE_FRAGMENT, &bp, sizeof(bp), 1);
                 sun_close_pass(d, e);
                 src = dstI;
             }
             shaftOut = S[src];
         }
-        float ex[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        if (bloom) { ex[0] = 1.0f / (2.0f * (float)bloomOut.width); ex[1] = 1.0f / (2.0f * (float)bloomOut.height); }
-        if (shafts) { ex[2] = 1.0f / (4.0f * (float)shaftOut.width); ex[3] = 1.0f / (4.0f * (float)shaftOut.height); }
-        id<MTLRenderCommandEncoder> e = atmos_open(d, cb, color, true, "Pure Metal haze", PM_AT_COMPOSITE, &p);
+        PMAtCompEx ex;
+        memset(&ex, 0, sizeof(ex));
+        if (bloom) { ex.uvScale[0] = 1.0f / (2.0f * (float)bloomOut.width); ex.uvScale[1] = 1.0f / (2.0f * (float)bloomOut.height); }
+        if (shafts) { ex.uvScale[2] = 1.0f / (4.0f * (float)shaftOut.width); ex.uvScale[3] = 1.0f / (4.0f * (float)shaftOut.height); }
+        ex.fogInv[0] = 1.0f / (p.fog[1] - p.fog[0]);
+        ex.fogInv[1] = 1.0f / (p.fog[3] - p.fog[2]);
+        if (p.haze[0] > 0.0f) {
+            float c0 = fminf(fmaxf((p.cam[0] - p.cam[1]) * p.haze[1], -1.0f), 40.0f);
+            ex.fogInv[2] = p.haze[0] * expf(-c0);
+        }
+        if (p.haze[2] > 0.0f) {
+            float c1 = fminf(fmaxf((p.cam[0] - p.dim2[0]) * p.haze[3], -1.0f), 40.0f);
+            ex.fogInv[3] = p.haze[2] * expf(-c1);
+        }
+        float shGain = p.sun[3] * p.shaft[3];
+        ex.shaftCol[0] = p.sunCol[0] * shGain;
+        ex.shaftCol[1] = p.sunCol[1] * shGain;
+        ex.shaftCol[2] = p.sunCol[2] * shGain;
+        id<MTLRenderCommandEncoder> e = atmos_open(d, cb, color, true, "Pure Metal haze", compPipe, &p);
         if (!e) return 0;
         bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
         bind_texture(d, e, PM_STAGE_FRAGMENT, bloomOut, 1);
         bind_texture(d, e, PM_STAGE_FRAGMENT, shaftOut, 2);
         bind_texture(d, e, PM_STAGE_FRAGMENT, lightT, 3);
         bind_bytes(d, e, PM_STAGE_FRAGMENT, cfg, sizeof(cfg), 1);
-        bind_bytes(d, e, PM_STAGE_FRAGMENT, ex, sizeof(ex), 2);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, &ex, sizeof(ex), 2);
         sun_close_pass(d, e);
         d->shAtDrawn = flags | 16;
         return d->shAtDrawn;
