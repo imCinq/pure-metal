@@ -1183,6 +1183,45 @@ static void test_looks(PMDevice *d, uint64_t *seq, Ctx *x, const char *outDir) {
     pm_release(color); pm_release(depth); pm_release(out8); pm_release(maskBuf);
 }
 
+// The full suite exercises reuse of a depth texture's resource ID after the benchmark. Also check the cache directly so the
+// regression can fail even on a driver that does not happen to recycle that ID.
+API_AVAILABLE(macos(26.0))
+static void test_texture_table_retirement(PMDevice *d) {
+    void *retired = pm_retain(make_tex(d, MTLPixelFormatDepth32Float, 64, 36));
+    void *live = pm_retain(make_tex(d, MTLPixelFormatDepth32Float, 64, 36));
+    CHECK(retired && live, "allocate texture table regression targets");
+    m4_table_texture(d, 0, PM_OBJ(id<MTLTexture>, retired));
+    m4_table_texture(d, 1, PM_OBJ(id<MTLTexture>, live));
+    m4_table_texture(d, 4, PM_OBJ(id<MTLTexture>, retired));
+    const uint32_t retiredSlots = (1u << 0) | (1u << 4);
+    const uint32_t liveSlot = 1u << 1;
+    pm_release(retired);
+    m4_sync(d, true); // the caller drained the queue
+    CHECK(!(d->m4Cache.textureSet & retiredSlots), "retired depth texture must invalidate both cached slots");
+    CHECK(d->m4Cache.textureSet & liveSlot, "live depth texture must keep its cached slot");
+    pm_release(live);
+    // Samplers and buffers recycle their IDs and addresses the same way: a slot written for a retired one is dropped, a live one is kept.
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.supportArgumentBuffers = YES;
+    void *sRetired = pm_retain([DEV_MTL(d) newSamplerStateWithDescriptor:sd]);
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; // a different state: identical descriptors share one sampler
+    void *sLive = pm_retain([DEV_MTL(d) newSamplerStateWithDescriptor:sd]);
+    void *bRetired = pm_retain([DEV_MTL(d) newBufferWithLength:4096 options:MTLResourceStorageModePrivate]);
+    void *bLive = pm_retain([DEV_MTL(d) newBufferWithLength:4096 options:MTLResourceStorageModePrivate]);
+    CHECK(sRetired && sLive && bRetired && bLive, "allocate sampler and buffer regression targets");
+    m4_table_sampler(d, 0, PM_OBJ(id<MTLSamplerState>, sRetired));
+    m4_table_sampler(d, 1, PM_OBJ(id<MTLSamplerState>, sLive));
+    m4_table_address(d, 0, [PM_OBJ(id<MTLBuffer>, bRetired) gpuAddress] + 256); // address + offset, like a draw's binding
+    m4_table_address(d, 1, [PM_OBJ(id<MTLBuffer>, bLive) gpuAddress]);
+    pm_release(sRetired);
+    pm_release(bRetired);
+    m4_sync(d, true);
+    CHECK(!(d->m4Cache.samplerSet & 1u) && (d->m4Cache.samplerSet & 2u), "retired sampler must invalidate its cached slot, a live one keeps it");
+    CHECK(!(d->m4Cache.bufferSet & 1u) && (d->m4Cache.bufferSet & 2u), "retired buffer must invalidate its cached slot, a live one keeps it");
+    pm_release(sLive);
+    pm_release(bLive);
+}
+
 int main(void) {
     @autoreleasepool {
         const char *dir = getenv("PM_CLOUD_DIR");
@@ -1225,7 +1264,10 @@ int main(void) {
             if ((!only || strstr(only, "bench")) && !(getenv("PM_CLOUD_BENCH") && !strcmp(getenv("PM_CLOUD_BENCH"), "0"))) bench(d, &seq, &x);
             if (!only || strstr(only, "band")) test_banding(d, &seq, &x, m4 ? NULL : getenv("PM_CLOUD_OUT"));
             if (!only || strstr(only, "look")) test_looks(d, &seq, &x, m4 ? NULL : getenv("PM_CLOUD_OUT"));
-            pm_wait_idle(d);
+            CHECK(pm_wait_idle(d), "drain the cloud test queue");
+            PM_IF_M4(d) {
+                if (!only || strstr(only, "retire")) test_texture_table_retirement(d);
+            }
             pm_release(x.ds);
             pm_device_destroy(d);
             printf("PASS shaders clouds (%s)\n", m4 ? "Metal 4" : "Metal 3");

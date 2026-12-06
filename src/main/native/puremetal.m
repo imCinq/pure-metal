@@ -347,9 +347,8 @@ typedef struct PMBindingState {
     uint32_t textureSet, samplerSet;
 } PMBindingState;
 
-// What the Metal 4 render table physically holds, per slot: the buffer address, texture and sampler resource IDs last written. The
-// table outlives encoders and logical passes (a draw snapshots it when encoded), so this survives them too; every write to the table
-// goes through the m4_table_* setters, which skip a write that would not change the slot.
+// The buffer addresses and texture and sampler resource IDs last written to the Metal 4 render table. The table outlives encoders
+// and logical passes (a draw snapshots it when encoded). The m4_table_* setters skip writes to valid slots with the same value.
 typedef struct PMTableCache {
     uint64_t buffer[PM_BUFFER_BINDINGS], texture[PM_TEXTURE_BINDINGS], sampler[PM_SAMPLER_BINDINGS];
     uint32_t bufferSet, textureSet, samplerSet;
@@ -1173,6 +1172,36 @@ static bool m4_released(void *object) {
     return true;
 }
 
+// Metal recycles a freed texture's or sampler's resource ID, and a freed buffer's address (checked: create, free, create returns the same
+// value nearly every time). A slot written for the retired object must be written again even when the new value matches, so every cached slot
+// that points at the retired object is dropped. A buffer slot holds address + offset, so a slot inside the buffer's range counts.
+API_AVAILABLE(macos(26.0))
+static void m4_forget_object(PMDevice *d, id object) {
+    PMTableCache *cache = &d->m4Cache;
+    if ([object conformsToProtocol:@protocol(MTLTexture)]) {
+        if (!cache->textureSet) return;
+        uint64_t rid = [(id<MTLTexture>)object gpuResourceID]._impl;
+        for (uint32_t slots = cache->textureSet; slots; slots &= slots - 1) {
+            int index = __builtin_ctz(slots);
+            if (cache->texture[index] == rid) cache->textureSet &= ~(1u << index);
+        }
+    } else if ([object conformsToProtocol:@protocol(MTLSamplerState)]) {
+        if (!cache->samplerSet) return;
+        uint64_t rid = [(id<MTLSamplerState>)object gpuResourceID]._impl;
+        for (uint32_t slots = cache->samplerSet; slots; slots &= slots - 1) {
+            int index = __builtin_ctz(slots);
+            if (cache->sampler[index] == rid) cache->samplerSet &= ~(1u << index);
+        }
+    } else if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
+        if (!cache->bufferSet) return;
+        uint64_t base = [(id<MTLBuffer>)object gpuAddress], end = base + [(id<MTLBuffer>)object length];
+        for (uint32_t slots = cache->bufferSet; slots; slots &= slots - 1) {
+            int index = __builtin_ctz(slots);
+            if (cache->buffer[index] >= base && cache->buffer[index] < end) cache->bufferSet &= ~(1u << index);
+        }
+    }
+}
+
 // Frees what pm_release parked once the GPU has finished its frame (all of it when `all`), and commits residency changes so the
 // command buffer about to be committed sees every allocation created since. Render thread, before each commit.
 API_AVAILABLE(macos(26.0))
@@ -1201,6 +1230,7 @@ static void m4_sync(PMDevice *d, bool all) {
                 d->m4Dirty = 1;
             }
         }
+        m4_forget_object(d, (__bridge id)obj);
         CFRelease(obj);
     }
     d->m4GraveCount = keep;
