@@ -382,6 +382,7 @@ typedef struct PMPassSamples {
     int used;
     uint32_t epoch; // PMDevice.passEpoch when the set was opened; a set from before a reset is discarded
     uint16_t key[PM_PASS_MAX];
+    uint8_t compute[PM_PASS_MAX];
     bool shaderBench;
 } PMPassSamples;
 
@@ -595,6 +596,8 @@ typedef struct PMDevice {
     int shSunLibraryFailed, shSunFailed[64];
     void *shAoZ, *shAoF, *shAoA, *shAoB;
     NSUInteger shAoW, shAoH, shAoFailW, shAoFailH;
+    void *shAoFastLib, *shAoFastPipe[2], *shAoFastBlurPipe;
+    int shAoFastLibFailed, shAoFastFailed[3];
     NSUInteger shSunW, shSunH, shSunFailW, shSunFailH;
     uint64_t shSunPasses, shSunEncodeNs, shSunLoggedMs;
     int shSunSpecUsed; // last sun pass: bit 0 the filter, bit 1 the relight ran a specialized pipeline (tests assert it, PM_SUN_SPEC_REPORT)
@@ -1924,6 +1927,46 @@ static void m4_ts_render_close(PMDevice *d, id<MTL4RenderCommandEncoder> e) {
     [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:heap atIndex:(NSUInteger)first + 2];
 }
 
+// Per-dispatch pass timing inside a Metal 4 compute encoder (e.g. AO and AO blur sharing one compute encoder). Uses the same 3-slot
+// pass entry layout as render passes (t0 = t1 = start, t2 = end) so m4_ts_finish attributes exact GPU span with zero partial samples.
+API_AVAILABLE(macos(26.0))
+static int m4_ts_compute_open(PMDevice *d, id<MTL4ComputeCommandEncoder> e, int passKey) {
+    if (passKey < 0 || !e || !m4_ts_room(d, 3, 0)) {
+        if (passKey >= 0 && m4_ts_ready(d)) {
+            atomic_fetch_add(&d->passTimingDropped, 1);
+            shader_bench_missing(d, d->passKeys[passKey].name);
+        }
+        return -1;
+    }
+    int slot = (int)(d->m4Seq % PM_M4_FRAMES);
+    if (d->m4Ts[slot].passCount >= PM_M4_TS_PASSES) {
+        atomic_fetch_add(&d->passTimingDropped, 1);
+        shader_bench_missing(d, d->passKeys[passKey].name);
+        return -1;
+    }
+    int first = d->m4Ts[slot].used;
+    id<MTL4CounterHeap> heap = m4_ts_heap(d);
+    [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:heap atIndex:(NSUInteger)first];
+    [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:heap atIndex:(NSUInteger)first + 1];
+    d->m4Ts[slot].used = (uint16_t)(first + 3);
+    if (d->m4Ts[slot].passCount == 0) {
+        pthread_mutex_lock(&d->passLock);
+        d->m4Ts[slot].epoch = d->passEpoch;
+        d->m4Ts[slot].shaderBench = d->shaderBenchRecording;
+        if (d->shaderBenchRecording) d->shaderBenchPending++;
+        pthread_mutex_unlock(&d->passLock);
+    }
+    d->m4Ts[slot].pass[d->m4Ts[slot].passCount].base = (uint16_t)first;
+    d->m4Ts[slot].pass[d->m4Ts[slot].passCount++].key = (uint16_t)passKey;
+    return first;
+}
+
+API_AVAILABLE(macos(26.0))
+static void m4_ts_compute_close(PMDevice *d, id<MTL4CommandBuffer> cb, int first) {
+    if (first < 0 || !cb || !m4_ts_ready(d)) return;
+    [cb writeTimestampIntoHeap:m4_ts_heap(d) atIndex:(NSUInteger)first + 2];
+}
+
 // Resolves one finished frame's heap into the profile bins and per-pass totals (when pass timing is active) and frees its slot.
 API_AVAILABLE(macos(26.0))
 static void m4_ts_finish(PMDevice *d, uint64_t frame) {
@@ -2644,7 +2687,7 @@ static void pass_time_resolve(PMDevice *d, PMPassSamples *ps, bool completed) {
                     dropped++;
                     continue;
                 }
-                if (!vOk || !fOk) partial++;
+                if (!ps->compute[i] && (!vOk || !fOk)) partial++;
                 uint64_t vertex = vOk ? v1 - v0 : 0, fragment = fOk ? f1 - f0 : 0;
                 uint64_t lo = UINT64_MAX, hi = 0;
                 const uint64_t all[4] = { v0, v1, f0, f1 };
@@ -2765,6 +2808,7 @@ static bool pass_time_begin(PMDevice *d, id<MTLCommandBuffer> cb, MTLRenderPassD
     }
     int slot = ps->used++;
     ps->key[slot] = (uint16_t)pass_time_key(d, label, width, height, depth);
+    ps->compute[slot] = 0;
     MTLRenderPassSampleBufferAttachmentDescriptor *a = rp.sampleBufferAttachments[0];
     a.sampleBuffer = PM_OBJ(id<MTLCounterSampleBuffer>, ps->buffer);
     NSUInteger base = (NSUInteger)slot * 4;
@@ -2772,6 +2816,28 @@ static bool pass_time_begin(PMDevice *d, id<MTLCommandBuffer> cb, MTLRenderPassD
     a.endOfVertexSampleIndex = base + 1;
     a.startOfFragmentSampleIndex = base + 2;
     a.endOfFragmentSampleIndex = base + 3;
+    return true;
+}
+
+static bool pass_time_begin_compute(PMDevice *d, id<MTLCommandBuffer> cb, MTLComputePassDescriptor *cp, const char *label, int width, int height) {
+    PMPassSamples *ps = cb ? pass_samples_for(d, cb) : NULL;
+    if (!ps) {
+        if (label) shader_bench_missing(d, label);
+        return false;
+    }
+    if (ps->used >= PM_PASS_MAX) {
+        atomic_fetch_add(&d->passTimingDropped, 1);
+        if (label) shader_bench_missing(d, label);
+        return false;
+    }
+    int slot = ps->used++;
+    ps->key[slot] = (uint16_t)pass_time_key(d, label, width, height, false);
+    ps->compute[slot] = 1;
+    MTLComputePassSampleBufferAttachmentDescriptor *a = cp.sampleBufferAttachments[0];
+    a.sampleBuffer = PM_OBJ(id<MTLCounterSampleBuffer>, ps->buffer);
+    NSUInteger base = (NSUInteger)slot * 4;
+    a.startOfEncoderSampleIndex = base + 2;
+    a.endOfEncoderSampleIndex = base + 3;
     return true;
 }
 
@@ -4289,6 +4355,11 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         for (int f = 0; f < 64; f++) { pm_release(d->shSunPipe[f]); d->shSunPipe[f] = NULL; }
         pm_release(d->shSunLibrary);
         d->shSunLibrary = NULL;
+        for (int f = 0; f < 2; f++) { pm_release(d->shAoFastPipe[f]); d->shAoFastPipe[f] = NULL; }
+        pm_release(d->shAoFastBlurPipe);
+        d->shAoFastBlurPipe = NULL;
+        pm_release(d->shAoFastLib);
+        d->shAoFastLib = NULL;
         sun_release_textures(d);
         ao_release_textures(d);
         cloud_release_all(d);
@@ -9826,6 +9897,15 @@ static int ensure_sun_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH, N
     return 1;
 }
 
+static id<MTLTexture> ao_target_rw(PMDevice *d, NSUInteger w, NSUInteger h, NSString *label) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:w height:h mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> t = [DEV_MTL(d) newTextureWithDescriptor:td];
+    t.label = label;
+    return t;
+}
+
 // The AO targets on the sun texel grid: depth (R32Float, nearest of four), flags (R8Uint), value ping-pong (two R32Uint). False on failure (not retried at that size).
 static int ensure_ao_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH, NSUInteger div) {
     NSUInteger aw = (fullW + div - 1) / div, ah = (fullH + div - 1) / div;
@@ -9833,8 +9913,8 @@ static int ensure_ao_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH, NS
     if (d->shAoFailW == aw && d->shAoFailH == ah) return 0;
     id<MTLTexture> z = sun_target(d, MTLPixelFormatR32Float, aw, ah, @"Pure Metal ao depth");
     id<MTLTexture> f = sun_target(d, MTLPixelFormatR8Uint, aw, ah, @"Pure Metal ao flags");
-    id<MTLTexture> a = sun_target(d, MTLPixelFormatR32Uint, aw, ah, @"Pure Metal ao A");
-    id<MTLTexture> b = sun_target(d, MTLPixelFormatR32Uint, aw, ah, @"Pure Metal ao B");
+    id<MTLTexture> a = ao_target_rw(d, aw, ah, @"Pure Metal ao A");
+    id<MTLTexture> b = ao_target_rw(d, aw, ah, @"Pure Metal ao B");
     if (!z || !f || !a || !b) {
         d->shAoFailW = aw;
         d->shAoFailH = ah;
@@ -9846,6 +9926,425 @@ static int ensure_ao_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH, NS
     d->shAoW = aw; d->shAoH = ah;
     d->shAoFailW = d->shAoFailH = 0;
     return 1;
+}
+
+// Fast GTAO + 3x3 bilateral blur compute pass (separate shader library to stay isolated from SHADERS_SUN_SHADER):
+// 1. CPU precomputes position ray basis (orig, colX, colY), 6 slice directions d2 & tangent vectors T, and conservative depth reject wScale = ||row3(viewProj)|| * 1.002.
+// 2. 24x12 3x3-phase-swizzled compute threadgroup (288 threads = 9 SIMD groups of 8x4 stride-3): every SIMD group shares one (rx, ry) 3x3 pattern phase so all 32 lanes
+//    march along the same screen direction and hit coherent cache lines in az.
+// 3. 4-wide cross-slice MLP issues all 4 step fetches (+d0, -d0, +d1, -d1) together before evaluating exact FP32 dl, uses conservative |ws - w| >= rW * wScale early reject,
+//    replaces sin(n)/cos(n +/- pi/2) with exact sqrt(1 - cn^2), skips acos/cos completely on unoccluded pixels, and uses A&S 4.4.45 fast_acos + algebraic cos(2h - n).
+// 4. 16x16 threadgroup-tiled 3x3 bilateral blur loads each 18x18 patch once (skipping az on non-receivers), sharing a single compute encoder with GTAO on Metal 4.
+typedef struct {
+    float orig[4];
+    float colX[4];
+    float colY[4];
+    float c[4];
+    float k[4];
+    float q[4];
+    uint32_t dims[4];
+    float e[4];
+    float d2[6][4]; // xy = slice dir, z = wScale
+    float T[6][4];
+} PMFastAoParams;
+
+static void fill_fast_ao(const PMSunParams *sp, const PMAoParams *a, PMFastAoParams *f) {
+    memset(f, 0, sizeof(*f));
+    float D = a->e[3];
+    float r[3][3] = {
+        { a->r0[0], a->r0[1], a->r0[2] },
+        { a->r1[0], a->r1[1], a->r1[2] },
+        { a->r2[0], a->r2[1], a->r2[2] }
+    };
+    float ox = 0.5f * a->q[0] - 1.0f;
+    float oy = 0.5f * a->q[1] - 1.0f;
+    for (int i = 0; i < 3; i++) {
+        f->colX[i] = r[i][0] * (a->q[0] * D);
+        f->colY[i] = r[i][1] * (a->q[1] * D);
+        f->orig[i] = r[i][0] * ox + r[i][1] * oy + r[i][2];
+    }
+    memcpy(f->c, a->c, 16);
+    memcpy(f->k, a->k, 16);
+    memcpy(f->q, a->q, 16);
+    memcpy(f->dims, a->dims, 16);
+    memcpy(f->e, a->e, 16);
+    const float *m = sp->viewProj;
+    float wScale = sqrtf(m[3] * m[3] + m[7] * m[7] + m[11] * m[11]) * 1.002f;
+    for (int rx = 0; rx < 3; rx++) {
+        float rot = (float)rx * (1.0f / 3.0f);
+        for (int s = 0; s < 2; s++) {
+            float phi = (float)M_PI * ((float)s + rot) * 0.5f;
+            float dx = cosf(phi), dy = sinf(phi);
+            int idx = rx * 2 + s;
+            f->d2[idx][0] = dx;
+            f->d2[idx][1] = dy;
+            f->d2[idx][2] = wScale;
+            float dqx = dx * a->q[0], dqy = dy * a->q[1];
+            f->T[idx][0] = r[0][0] * dqx + r[0][1] * dqy;
+            f->T[idx][1] = r[1][0] * dqx + r[1][1] * dqy;
+            f->T[idx][2] = r[2][0] * dqx + r[2][1] * dqy;
+        }
+    }
+}
+
+static NSString *const SHADERS_AO_FAST_SHADER =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct FastAoP {\n"
+     "  float4 orig, colX, colY, c, k, q;\n"
+     "  uint4 dims;\n"
+     "  float4 e;\n"
+     "  float4 d2[6];\n"
+     "  float4 T[6];\n"
+     "};\n"
+     "inline float fao_w(float z) { return as_type<float>(as_type<uint>(z) & ~7u); }\n"
+     "inline float3 fao_n(uint f) {\n"
+     "  return f == 0u ? float3(1,0,0) : f == 1u ? float3(-1,0,0) : f == 2u ? float3(0,1,0) : f == 3u ? float3(0,-1,0) : f == 4u ? float3(0,0,1) : f == 5u ? float3(0,0,-1) : float3(0,1,0);\n"
+     "}\n"
+     "inline uint fao_pack(float v, uint f, float key) {\n"
+     "  return uint(saturate(v) * 1023.0 + 0.5) | ((f & 63u) << 10) | (uint(as_type<ushort>(half(clamp(key, -60000.0, 60000.0)))) << 16);\n"
+     "}\n"
+     "inline float fao_key(float3 P, float w, uint fl) {\n"
+     "  uint face = fl & 7u;\n"
+     "  if (face >= 6u || (fl & 8u) != 0u) return w;\n"
+     "  uint ax = face >> 1;\n"
+     "  return ax == 0u ? P.x : (ax == 1u ? P.y : P.z);\n"
+     "}\n"
+     "inline float fao_acos(float x) {\n"
+     "  float ax = abs(x);\n"
+     "  float r = (((-0.0187293f * ax + 0.0742610f) * ax - 0.2121144f) * ax + 1.5707288f) * sqrt(max(1.0f - ax, 0.0f));\n"
+     "  return x < 0.0f ? (M_PI_F - r) : r;\n"
+     "}\n"
+     "inline float fao_acos_pos(float ax) {\n"
+     "  return (((-0.0187293f * ax + 0.0742610f) * ax - 0.2121144f) * ax + 1.5707288f) * sqrt(max(1.0f - ax, 0.0f));\n"
+     "}\n"
+     "inline float fao_side0(float hc0, float cn, float sn, float n) {\n"
+     "  float c0 = clamp(hc0, -1.0f, 1.0f);\n"
+     "  float ac0 = fao_acos(c0);\n"
+     "  if (ac0 - n < M_PI_2_F) {\n"
+     "    float c2h = (2.0f * c0 * c0 - 1.0f) * cn + (2.0f * c0 * sqrt(max(1.0f - c0 * c0, 0.0f))) * sn;\n"
+     "    return cn + 2.0f * ac0 * sn - c2h;\n"
+     "  }\n"
+     "  return 2.0f * cn + (2.0f * n + M_PI_F) * sn;\n"
+     "}\n"
+     "inline float fao_side1(float hc1, float cn, float sn, float n) {\n"
+     "  float c1 = clamp(hc1, -1.0f, 1.0f);\n"
+     "  float ac1 = fao_acos(c1);\n"
+     "  if (-ac1 - n > -M_PI_2_F) {\n"
+     "    float c2h = (2.0f * c1 * c1 - 1.0f) * cn - (2.0f * c1 * sqrt(max(1.0f - c1 * c1, 0.0f))) * sn;\n"
+     "    return cn - 2.0f * ac1 * sn - c2h;\n"
+     "  }\n"
+     "  return 2.0f * cn + (2.0f * n - M_PI_F) * sn;\n"
+     "}\n"
+     "inline void fao_step(uint zb, int2 st, float w, float rW, float rW2, float rWLim, float invR25, float biasW, float lo, float decay,\n"
+     "                     float3 Pnc, float3 N, float3 V, constant FastAoP &a, thread float &hc, thread bool &hit) {\n"
+     "  if (zb == 0u || (zb & 4u) != 0u) return;\n"
+     "  float ws = as_type<float>(zb & ~7u);\n"
+     "  if (abs(ws - w) >= rWLim) return;\n"
+     "  float2 hps = float2(st) + float2(float(zb & 1u), float((zb >> 1) & 1u)) * 0.5;\n"
+     "  float3 dl = ws * fma(a.colX.xyz, hps.x, fma(a.colY.xyz, hps.y, a.orig.xyz)) - Pnc;\n"
+     "  float dist2 = dot(dl, dl);\n"
+     "  if (!(dist2 < rW2 && dist2 > 1.0e-10)) return;\n"
+     "  float invD = rsqrt(dist2);\n"
+     "  float dist = dist2 * invD;\n"
+     "  float shc = lo;\n"
+     "  if (dot(dl, N) > 0.03 * dist + biasW) { shc = mix(lo, dot(dl, V) * invD, saturate((rW - dist) * invR25)); hit = true; }\n"
+     "  hc = shc > hc ? shc : mix(hc, shc, decay);\n"
+     "}\n"
+     "template<int STEPS>\n"
+     "inline uint fao_eval(int2 h, uint rx, uint ry, texture2d<float, access::read> az, texture2d<uint, access::read> af, constant FastAoP &a) {\n"
+     "  uint fl = af.read(uint2(h)).x;\n"
+     "  if ((fl & 16u) == 0u) return fao_pack(1.0, fl, 0.0);\n"
+     "  uint zcb = as_type<uint>(az.read(uint2(h)).x);\n"
+     "  float w = as_type<float>(zcb & ~7u);\n"
+     "  float2 hpc = float2(h) + float2(float(zcb & 1u), float((zcb >> 1) & 1u)) * 0.5;\n"
+     "  float3 Pnc = w * fma(a.colX.xyz, hpc.x, fma(a.colY.xyz, hpc.y, a.orig.xyz));\n"
+     "  float3 P = Pnc - a.c.xyz;\n"
+     "  float key = fao_key(P, w, fl);\n"
+     "  float rUn = a.c.w * a.k.x / w;\n"
+     "  if (rUn <= 4.0) return fao_pack(1.0, fl, key);\n"
+     "  float3 N = fao_n(fl & 7u);\n"
+     "  float3 V = -P * rsqrt(max(dot(P, P), 1e-20));\n"
+     "  float fade = smoothstep(4.0, 8.0, rUn) * smoothstep(1.0, 2.0, rUn * abs(dot(N, V)));\n"
+     "  if (fade <= 0.0) return fao_pack(1.0, fl, key);\n"
+     "  float rPx = min(rUn, a.k.y);\n"
+     "  float rPxM1 = rPx - 1.0;\n"
+     "  float rW = a.c.w * (rPx / rUn);\n"
+     "  float rW2 = rW * rW;\n"
+     "  float rWLim = rW * a.d2[0].z;\n"
+     "  float invR25 = 4.0 / rW;\n"
+     "  float biasW = 0.0005 * w;\n"
+     "  float off = (float(ry) + 0.5) * (1.0 / 3.0);\n"
+     "  constexpr float invSteps = 1.0 / float(STEPS);\n"
+     "  float2 hCenter = float2(h) + 0.5;\n"
+     "  int2 lim = int2(a.dims.zw);\n"
+     "  uint i0 = rx * 2u, i1 = i0 + 1u;\n"
+     "  float2 d2a = a.d2[i0].xy, d2b = a.d2[i1].xy;\n"
+     "  float3 Ta = a.T[i0].xyz, Tb = a.T[i1].xyz;\n"
+     "  float3 oda = Ta - dot(Ta, V) * V, odb = Tb - dot(Tb, V) * V;\n"
+     "  float oda2 = dot(oda, oda), odb2 = dot(odb, odb);\n"
+     "  bool oka = oda2 > 1.0e-14, okb = odb2 > 1.0e-14;\n"
+     "  oda *= oka ? rsqrt(oda2) : 0.0; odb *= okb ? rsqrt(odb2) : 0.0;\n"
+     "  float3 axa = cross(oda, V), axb = cross(odb, V);\n"
+     "  float3 pna = N - axa * dot(N, axa), pnb = N - axb * dot(N, axb);\n"
+     "  float pla2 = dot(pna, pna), plb2 = dot(pnb, pnb);\n"
+     "  oka = oka && (pla2 > 1.0e-8); okb = okb && (plb2 > 1.0e-8);\n"
+     "  float ipla = oka ? rsqrt(pla2) : 0.0, iplb = okb ? rsqrt(plb2) : 0.0;\n"
+     "  float pla = pla2 * ipla, plb = plb2 * iplb;\n"
+     "  float cna = saturate(dot(pna, V) * ipla), cnb = saturate(dot(pnb, V) * iplb);\n"
+     "  float sgna = dot(oda, pna) >= 0.0 ? 1.0 : -1.0, sgnb = dot(odb, pnb) >= 0.0 ? 1.0 : -1.0;\n"
+     "  float sna = sgna * sqrt(max(1.0 - cna * cna, 0.0)), snb = sgnb * sqrt(max(1.0 - cnb * cnb, 0.0));\n"
+     "  float ha0 = -sna, ha1 = sna, hb0 = -snb, hb1 = snb;\n"
+     "  bool fa0 = false, fa1 = false, fb0 = false, fb1 = false;\n"
+     "  for (int j = 0; j < STEPS; j++) {\n"
+     "    float t = 1.0 + rPxM1 * ((float(j) + off) * invSteps);\n"
+     "    float2 dta = d2a * t, dtb = d2b * t;\n"
+     "    int2 sa0 = int2(floor(hCenter + dta)), sa1 = int2(floor(hCenter - dta));\n"
+     "    int2 sb0 = int2(floor(hCenter + dtb)), sb1 = int2(floor(hCenter - dtb));\n"
+     "    bool ma0 = oka && sa0.x >= 0 && sa0.y >= 0 && sa0.x < lim.x && sa0.y < lim.y;\n"
+     "    bool ma1 = oka && sa1.x >= 0 && sa1.y >= 0 && sa1.x < lim.x && sa1.y < lim.y;\n"
+     "    bool mb0 = okb && sb0.x >= 0 && sb0.y >= 0 && sb0.x < lim.x && sb0.y < lim.y;\n"
+     "    bool mb1 = okb && sb1.x >= 0 && sb1.y >= 0 && sb1.x < lim.x && sb1.y < lim.y;\n"
+     "    uint za0 = ma0 ? as_type<uint>(az.read(uint2(sa0)).x) : 0u;\n"
+     "    uint za1 = ma1 ? as_type<uint>(az.read(uint2(sa1)).x) : 0u;\n"
+     "    uint zb0 = mb0 ? as_type<uint>(az.read(uint2(sb0)).x) : 0u;\n"
+     "    uint zb1 = mb1 ? as_type<uint>(az.read(uint2(sb1)).x) : 0u;\n"
+     "    fao_step(za0, sa0, w, rW, rW2, rWLim, invR25, biasW, -sna, a.e.z, Pnc, N, V, a, ha0, fa0);\n"
+     "    fao_step(za1, sa1, w, rW, rW2, rWLim, invR25, biasW,  sna, a.e.z, Pnc, N, V, a, ha1, fa1);\n"
+     "    fao_step(zb0, sb0, w, rW, rW2, rWLim, invR25, biasW, -snb, a.e.z, Pnc, N, V, a, hb0, fb0);\n"
+     "    fao_step(zb1, sb1, w, rW, rW2, rWLim, invR25, biasW,  snb, a.e.z, Pnc, N, V, a, hb1, fb1);\n"
+     "  }\n"
+     "  if (!(fa0 || fa1 || fb0 || fb1)) return fao_pack(1.0, fl, key);\n"
+     "  float visSum = 0.0, refSum = 0.0;\n"
+     "  if (oka) {\n"
+     "    float n = sgna * fao_acos_pos(cna);\n"
+     "    float rS = pla * (cna + n * sna); refSum += rS;\n"
+     "    if (fa0 || fa1) {\n"
+     "      float t0 = fa1 ? fao_side1(ha1, cna, sna, n) : (2.0f * cna + (2.0f * n - M_PI_F) * sna);\n"
+     "      float t1 = fa0 ? fao_side0(ha0, cna, sna, n) : (2.0f * cna + (2.0f * n + M_PI_F) * sna);\n"
+     "      visSum += pla * 0.25f * (t0 + t1);\n"
+     "    } else { visSum += rS; }\n"
+     "  }\n"
+     "  if (okb) {\n"
+     "    float n = sgnb * fao_acos_pos(cnb);\n"
+     "    float rS = plb * (cnb + n * snb); refSum += rS;\n"
+     "    if (fb0 || fb1) {\n"
+     "      float t0 = fb1 ? fao_side1(hb1, cnb, snb, n) : (2.0f * cnb + (2.0f * n - M_PI_F) * snb);\n"
+     "      float t1 = fb0 ? fao_side0(hb0, cnb, snb, n) : (2.0f * cnb + (2.0f * n + M_PI_F) * snb);\n"
+     "      visSum += plb * 0.25f * (t0 + t1);\n"
+     "    } else { visSum += rS; }\n"
+     "  }\n"
+     "  float vis = refSum > 1.0e-4 ? visSum / refSum : 1.0;\n"
+     "  if ((as_type<uint>(vis) & 0x7fffffffu) >= 0x3f800001u) vis = 1.0;\n"
+     "  vis = max(vis, 0.0);\n"
+     "  return fao_pack(mix(1.0, vis, fade), fl, key);\n"
+     "}\n"
+     "kernel void pm_sh_ao_quad4_cs(texture2d<float, access::read> az [[texture(0)]], texture2d<uint, access::read> af [[texture(1)]],\n"
+     "                              texture2d<uint, access::write> dst [[texture(2)]], constant FastAoP &a [[buffer(0)]],\n"
+     "                              uint2 tgId [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
+     "  uint sg = tid >> 5, lane = tid & 31u; uint rx = sg % 3u, ry = sg / 3u;\n"
+     "  int2 h = int2(tgId * uint2(24u, 12u)) + int2(int(rx + (lane & 7u) * 3u), int(ry + (lane >> 3) * 3u));\n"
+     "  if (h.x >= int(a.dims.z) || h.y >= int(a.dims.w)) return;\n"
+     "  dst.write(uint4(fao_eval<4>(h, rx, ry, az, af, a), 0u, 0u, 0u), uint2(h));\n"
+     "}\n"
+     "kernel void pm_sh_ao_quad3_cs(texture2d<float, access::read> az [[texture(0)]], texture2d<uint, access::read> af [[texture(1)]],\n"
+     "                              texture2d<uint, access::write> dst [[texture(2)]], constant FastAoP &a [[buffer(0)]],\n"
+     "                              uint2 tgId [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
+     "  uint sg = tid >> 5, lane = tid & 31u; uint rx = sg % 3u, ry = sg / 3u;\n"
+     "  int2 h = int2(tgId * uint2(24u, 12u)) + int2(int(rx + (lane & 7u) * 3u), int(ry + (lane >> 3) * 3u));\n"
+     "  if (h.x >= int(a.dims.z) || h.y >= int(a.dims.w)) return;\n"
+     "  dst.write(uint4(fao_eval<3>(h, rx, ry, az, af, a), 0u, 0u, 0u), uint2(h));\n"
+     "}\n"
+     "kernel void pm_sh_ao_blur_tg_cs(texture2d<uint, access::read> src [[texture(0)]], texture2d<float, access::read> az [[texture(1)]],\n"
+     "                                texture2d<uint, access::write> dst [[texture(2)]], constant FastAoP &a [[buffer(0)]],\n"
+     "                                uint2 tgId [[threadgroup_position_in_grid]], uint2 lt [[thread_position_in_threadgroup]], uint tid [[thread_index_in_threadgroup]]) {\n"
+     "  threadgroup uint tgSrc[18 * 18];\n"
+     "  threadgroup float tgW[18 * 18];\n"
+     "  int2 lim = int2(a.dims.zw);\n"
+     "  int2 base = int2(tgId * 16u) - 1;\n"
+     "  for (uint idx = tid; idx < 324u; idx += 256u) {\n"
+     "    int ly = int(idx / 18u);\n"
+     "    int lx = int(idx - uint(ly) * 18u);\n"
+     "    int2 p = base + int2(lx, ly);\n"
+     "    bool ok = p.x >= 0 && p.y >= 0 && p.x < lim.x && p.y < lim.y;\n"
+     "    uint v = ok ? src.read(uint2(p)).x : 0u;\n"
+     "    tgSrc[idx] = v;\n"
+     "    tgW[idx] = (ok && ((v >> 10) & 16u) != 0u) ? fao_w(az.read(uint2(p)).x) : 0.0;\n"
+     "  }\n"
+     "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+     "  int2 h = int2(tgId * 16u + lt);\n"
+     "  if (h.x >= lim.x || h.y >= lim.y) return;\n"
+     "  uint cIdx = (lt.y + 1u) * 18u + (lt.x + 1u);\n"
+     "  uint c = tgSrc[cIdx];\n"
+     "  uint fl = (c >> 10) & 63u;\n"
+     "  if ((fl & 16u) == 0u) { dst.write(uint4(c, 0u, 0u, 0u), uint2(h)); return; }\n"
+     "  float key = float(as_type<half>(ushort(c >> 16)));\n"
+     "  float w = tgW[cIdx];\n"
+     "  float invTol = 1.0 / ((fl & 7u) >= 6u || (fl & 8u) != 0u ? 0.2 + 0.03 * w : 0.05 + 0.01 * w);\n"
+     "  float invTolW = 1.0 / (0.4 + 0.03 * w);\n"
+     "  uint fl31 = (fl & 31u) << 10;\n"
+     "  float sum = float(c & 1023u), sw = 1.0;\n"
+     "  for (int dy = -1; dy <= 1; dy++) {\n"
+     "    uint row = uint(int(lt.y) + 1 + dy) * 18u;\n"
+     "    for (int dx = -1; dx <= 1; dx++) {\n"
+     "      if (dx == 0 && dy == 0) continue;\n"
+     "      uint ni = row + uint(int(lt.x) + 1 + dx);\n"
+     "      uint u = tgSrc[ni];\n"
+     "      if ((u & (31u << 10)) != fl31) continue;\n"
+     "      float q = (float(as_type<half>(ushort(u >> 16))) - key) * invTol;\n"
+     "      float qw = (tgW[ni] - w) * invTolW;\n"
+     "      float wt = exp2(-(q * q + qw * qw) * 1.44269504f);\n"
+     "      sum += float(u & 1023u) * wt;\n"
+     "      sw += wt;\n"
+     "    }\n"
+     "  }\n"
+     "  uint outV = (c & 0xfffffc00u) | uint(saturate(sum / sw * (1.0 / 1023.0)) * 1023.0 + 0.5);\n"
+     "  dst.write(uint4(outV, 0u, 0u, 0u), uint2(h));\n"
+     "}\n";
+
+static id<MTLComputePipelineState> ensure_ao_fast_compute(PMDevice *d, int which) {
+    void **slot = which == 2 ? &d->shAoFastBlurPipe : &d->shAoFastPipe[which];
+    if (*slot) return PM_OBJ(id<MTLComputePipelineState>, *slot);
+    if (d->shAoFastFailed[which]) return nil;
+    NSError *error = nil;
+    if (!d->shAoFastLib) {
+        if (d->shAoFastLibFailed) return nil;
+        id<MTLLibrary> lib = pm_new_library(d, SHADERS_AO_FAST_SHADER, shaders_sun_options(), &error);
+        if (!lib) {
+            d->shAoFastLibFailed = 1;
+            return nil;
+        }
+        d->shAoFastLib = pm_retain(lib);
+    }
+    NSString *name = which == 0 ? @"pm_sh_ao_quad4_cs" : (which == 1 ? @"pm_sh_ao_quad3_cs" : @"pm_sh_ao_blur_tg_cs");
+    id<MTLComputePipelineState> state = pm_new_compute_pipeline(d, PM_OBJ(id<MTLLibrary>, d->shAoFastLib), name, &error);
+    if (!state) {
+        d->shAoFastFailed[which] = 1;
+        return nil;
+    }
+    *slot = pm_retain(state);
+    return state;
+}
+
+static bool encode_ao_fast(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> aoZ, id<MTLTexture> aoF, id<MTLTexture> aoA, id<MTLTexture> aoB,
+                           const PMSunParams *sp, const PMAoParams *ap, id<MTLComputePipelineState> aoCs, id<MTLComputePipelineState> blurCs) {
+    NSUInteger aw = aoA.width, ah = aoA.height;
+    PMFastAoParams fap;
+    fill_fast_ao(sp, ap, &fap);
+    MTLSize aoGrps = MTLSizeMake((aw + 23) / 24, (ah + 11) / 12, 1);
+    MTLSize aoTg = MTLSizeMake(288, 1, 1);
+    MTLSize blGrps = MTLSizeMake((aw + 15) / 16, (ah + 15) / 16, 1);
+    MTLSize blTg = MTLSizeMake(16, 16, 1);
+    PM_IF_M4(d) {
+        if (!d->passTiming) {
+            id<MTL4ComputeCommandEncoder> e = m4_compute_encoder(d, (id<MTL4CommandBuffer>)cb, true, true, "Pure Metal ao");
+            if (!e) return false;
+            if (!d->m4FullBarriers) {
+                m4_use(d, e, tex_key(aoZ), MTLStageDispatch, true, false, "ao Z");
+                m4_use(d, e, tex_key(aoF), MTLStageDispatch, true, false, "ao F");
+                m4_use(d, e, tex_key(aoA), MTLStageDispatch, false, true, "ao A");
+                m4_use(d, e, tex_key(aoB), MTLStageDispatch, false, true, "ao B");
+            }
+            [e setArgumentTable:PM_OBJ(id<MTL4ArgumentTable>, d->m4Table)];
+            m4_set_bytes(d, 0, &fap, sizeof(fap));
+            m4_table_texture(d, 0, aoZ);
+            m4_table_texture(d, 1, aoF);
+            m4_table_texture(d, 2, aoA);
+            [e setComputePipelineState:aoCs];
+            [e dispatchThreadgroups:aoGrps threadsPerThreadgroup:aoTg];
+            [e barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            m4_table_texture(d, 0, aoA);
+            m4_table_texture(d, 1, aoZ);
+            m4_table_texture(d, 2, aoB);
+            [e setComputePipelineState:blurCs];
+            [e dispatchThreadgroups:blGrps threadsPerThreadgroup:blTg];
+            [e endEncoding];
+            atomic_fetch_add(&d->encCounts[4], 1);
+            PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+            return true;
+        }
+        id<MTL4CommandBuffer> cb4 = (id<MTL4CommandBuffer>)cb;
+        id<MTL4ComputeCommandEncoder> e0 = m4_compute_encoder(d, cb4, true, true, "Pure Metal ao");
+        if (!e0) return false;
+        if (!d->m4FullBarriers) {
+            m4_use(d, e0, tex_key(aoZ), MTLStageDispatch, true, false, "ao Z");
+            m4_use(d, e0, tex_key(aoF), MTLStageDispatch, true, false, "ao F");
+            m4_use(d, e0, tex_key(aoA), MTLStageDispatch, false, true, "ao A");
+        }
+        int tsAo = m4_ts_compute_open(d, e0, pass_time_key(d, "Pure Metal ao", (int)aw, (int)ah, false));
+        [e0 setArgumentTable:PM_OBJ(id<MTL4ArgumentTable>, d->m4Table)];
+        m4_set_bytes(d, 0, &fap, sizeof(fap));
+        m4_table_texture(d, 0, aoZ);
+        m4_table_texture(d, 1, aoF);
+        m4_table_texture(d, 2, aoA);
+        [e0 setComputePipelineState:aoCs];
+        [e0 dispatchThreadgroups:aoGrps threadsPerThreadgroup:aoTg];
+        [e0 endEncoding];
+        m4_ts_compute_close(d, cb4, tsAo);
+        atomic_fetch_add(&d->encCounts[4], 1);
+        PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+        id<MTL4ComputeCommandEncoder> e1 = m4_compute_encoder(d, cb4, true, true, "Pure Metal ao blur");
+        if (!e1) return false;
+        if (!d->m4FullBarriers) {
+            m4_use(d, e1, tex_key(aoA), MTLStageDispatch, true, false, "ao A");
+            m4_use(d, e1, tex_key(aoZ), MTLStageDispatch, true, false, "ao Z");
+            m4_use(d, e1, tex_key(aoB), MTLStageDispatch, false, true, "ao B");
+        }
+        int tsBl = m4_ts_compute_open(d, e1, pass_time_key(d, "Pure Metal ao blur", (int)aw, (int)ah, false));
+        [e1 setArgumentTable:PM_OBJ(id<MTL4ArgumentTable>, d->m4Table)];
+        m4_set_bytes(d, 0, &fap, sizeof(fap));
+        m4_table_texture(d, 0, aoA);
+        m4_table_texture(d, 1, aoZ);
+        m4_table_texture(d, 2, aoB);
+        [e1 setComputePipelineState:blurCs];
+        [e1 dispatchThreadgroups:blGrps threadsPerThreadgroup:blTg];
+        [e1 endEncoding];
+        m4_ts_compute_close(d, cb4, tsBl);
+        atomic_fetch_add(&d->encCounts[4], 1);
+        PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+        return true;
+    }
+    if (!d->passTiming) {
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        if (!e) return false;
+        e.label = @"Pure Metal ao";
+        [e setComputePipelineState:aoCs];
+        [e setTexture:aoZ atIndex:0]; [e setTexture:aoF atIndex:1]; [e setTexture:aoA atIndex:2];
+        [e setBytes:&fap length:sizeof(fap) atIndex:0];
+        [e dispatchThreadgroups:aoGrps threadsPerThreadgroup:aoTg];
+        [e setComputePipelineState:blurCs];
+        [e setTexture:aoA atIndex:0]; [e setTexture:aoZ atIndex:1]; [e setTexture:aoB atIndex:2];
+        [e dispatchThreadgroups:blGrps threadsPerThreadgroup:blTg];
+        [e endEncoding];
+        atomic_fetch_add(&d->encCounts[4], 1);
+        PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+        return true;
+    }
+    MTLComputePassDescriptor *cp0 = [MTLComputePassDescriptor new];
+    bool t0 = pass_time_begin_compute(d, cb, cp0, "Pure Metal ao", (int)aw, (int)ah);
+    id<MTLComputeCommandEncoder> e0 = [cb computeCommandEncoderWithDescriptor:cp0];
+    if (!e0) { if (t0) pass_time_undo(d); return false; }
+    e0.label = @"Pure Metal ao";
+    [e0 setComputePipelineState:aoCs];
+    [e0 setTexture:aoZ atIndex:0]; [e0 setTexture:aoF atIndex:1]; [e0 setTexture:aoA atIndex:2];
+    [e0 setBytes:&fap length:sizeof(fap) atIndex:0];
+    [e0 dispatchThreadgroups:aoGrps threadsPerThreadgroup:aoTg];
+    [e0 endEncoding];
+    atomic_fetch_add(&d->encCounts[4], 1);
+    PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+    MTLComputePassDescriptor *cp1 = [MTLComputePassDescriptor new];
+    bool t1 = pass_time_begin_compute(d, cb, cp1, "Pure Metal ao blur", (int)aw, (int)ah);
+    id<MTLComputeCommandEncoder> e1 = [cb computeCommandEncoderWithDescriptor:cp1];
+    if (!e1) { if (t1) pass_time_undo(d); return false; }
+    e1.label = @"Pure Metal ao blur";
+    [e1 setComputePipelineState:blurCs];
+    [e1 setTexture:aoA atIndex:0]; [e1 setTexture:aoZ atIndex:1]; [e1 setTexture:aoB atIndex:2];
+    [e1 setBytes:&fap length:sizeof(fap) atIndex:0];
+    [e1 dispatchThreadgroups:blGrps threadsPerThreadgroup:blTg];
+    [e1 endEncoding];
+    atomic_fetch_add(&d->encCounts[4], 1);
+    PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+    return true;
 }
 
 // The sun pipelines: [0] trace, [1] filter, [2] relight RGBA8, [3] relight RGBA16F, [4] trace with the AO downsample, [5] AO, [6] AO blur. Built once from the voxel and sun shader sources; a failure is not retried.
@@ -10059,11 +10558,16 @@ PM_EXPORT int pm_shaders_sun_pass(PMDevice *d, void *colorView, void *depthView,
         memset(&ap, 0, sizeof(ap));
         bool aoOn = aoMode != 0 && ((int)sp->cfg[0] & 4) != 0;
         id<MTLRenderPipelineState> aoTrace = nil, aoPipe = nil, aoBlur = nil;
+        id<MTLComputePipelineState> aoCs = nil, aoBlurCs = nil;
         if (aoOn) {
             aoTrace = ensure_sun_pipeline(d, 4, traceSpec);
-            aoPipe = ensure_sun_pipeline(d, 5, 0);
-            aoBlur = ensure_sun_pipeline(d, 6, 0);
-            aoOn = aoTrace && aoPipe && aoBlur && ensure_ao_targets(d, depth.width, depth.height, div)
+            aoCs = ensure_ao_fast_compute(d, aoMode == 2 ? 1 : 0);
+            aoBlurCs = ensure_ao_fast_compute(d, 2);
+            if (!aoCs || !aoBlurCs) {
+                aoPipe = ensure_sun_pipeline(d, 5, 0);
+                aoBlur = ensure_sun_pipeline(d, 6, 0);
+            }
+            aoOn = aoTrace && ((aoCs && aoBlurCs) || (aoPipe && aoBlur)) && ensure_ao_targets(d, depth.width, depth.height, div)
                 && ao_params(sp, aoMode, (depth.width + div - 1) / div, (depth.height + div - 1) / div, &ap);
         } else if (aoMode == 0 && (d->shAoZ || d->shAoFailW)) {
             ao_release_textures(d); // AO turned off while the sun stays on
@@ -10101,25 +10605,29 @@ PM_EXPORT int pm_shaders_sun_pass(PMDevice *d, void *colorView, void *depthView,
             sun_close_pass(d, e);
             result = dstT;
         }
-        // 3. AO on the sun texel grid: GTAO, 3x3 blur. `aoResult` is what the relight reads.
+        // 3. AO on the sun texel grid: GTAO, 3x3 blur (compute). `aoResult` is what the relight reads.
         id<MTLTexture> aoResult = nil;
         if (aoOn) {
             id<MTLTexture> aoA = PM_OBJ(id<MTLTexture>, d->shAoA);
             id<MTLTexture> aoB = PM_OBJ(id<MTLTexture>, d->shAoB);
-            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, aoA, nil, false, "Pure Metal ao", aoPipe);
-            if (e) {
-                bind_texture(d, e, PM_STAGE_FRAGMENT, aoZ, 0);
-                bind_texture(d, e, PM_STAGE_FRAGMENT, aoF, 1);
-                bind_bytes(d, e, PM_STAGE_FRAGMENT, &ap, sizeof(ap), 2);
-                sun_close_pass(d, e);
-                aoResult = aoA;
-                e = sun_open_pass(d, cb, aoB, nil, false, "Pure Metal ao blur", aoBlur);
-                if (e) { // without it the unblurred AO is still valid
-                    bind_texture(d, e, PM_STAGE_FRAGMENT, aoA, 0);
-                    bind_texture(d, e, PM_STAGE_FRAGMENT, aoZ, 1);
+            if (aoCs && aoBlurCs && encode_ao_fast(d, cb, aoZ, aoF, aoA, aoB, sp, &ap, aoCs, aoBlurCs)) {
+                aoResult = aoB;
+            } else if (aoPipe && aoBlur) {
+                id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, aoA, nil, false, "Pure Metal ao", aoPipe);
+                if (e) {
+                    bind_texture(d, e, PM_STAGE_FRAGMENT, aoZ, 0);
+                    bind_texture(d, e, PM_STAGE_FRAGMENT, aoF, 1);
                     bind_bytes(d, e, PM_STAGE_FRAGMENT, &ap, sizeof(ap), 2);
                     sun_close_pass(d, e);
-                    aoResult = aoB;
+                    aoResult = aoA;
+                    e = sun_open_pass(d, cb, aoB, nil, false, "Pure Metal ao blur", aoBlur);
+                    if (e) { // without it the unblurred AO is still valid
+                        bind_texture(d, e, PM_STAGE_FRAGMENT, aoA, 0);
+                        bind_texture(d, e, PM_STAGE_FRAGMENT, aoZ, 1);
+                        bind_bytes(d, e, PM_STAGE_FRAGMENT, &ap, sizeof(ap), 2);
+                        sun_close_pass(d, e);
+                        aoResult = aoB;
+                    }
                 }
             }
             if (!aoResult) aoOn = false;
