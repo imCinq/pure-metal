@@ -104,7 +104,7 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
             return !SODIUM && !Boolean.getBoolean("puremetal.disableEarlyTerrainUpload");
         }
         if (mixinClassName.endsWith(".MinecraftBenchMixin")) {
-            return Integer.getInteger("puremetal.bench", 0) > 0 || Boolean.getBoolean("puremetal.profile")
+            return Integer.getInteger("puremetal.bench", 0) > 0 || Boolean.getBoolean("puremetal.bench.shaders") || Boolean.getBoolean("puremetal.profile")
                 || Boolean.getBoolean("puremetal.terrainDiagnostics") || Boolean.getBoolean("puremetal.terrainOcclusionProbe");
         }
         // Terrain LOD hooks the mesher that is actually in use: Sodium's when it is installed, vanilla's otherwise.
