@@ -432,6 +432,8 @@ static void wave_offsets(double seconds, float *offs) {
     }
 }
 
+static float g_flipYaw, g_flipPitch; // tests: added to the lake look's yaw and pitch
+static int g_flipTint; // tests: emulate vanilla's view dependent sunrise tint on the fog color
 static float g_flipShift; // tests: the clouds drift (or the camera moves) this many blocks along x: the weather map seen from the camera shifts
 static bool g_stepFloor; // the scene's seabed in whole block steps, like the game's
 static void setup(const Look *L, int w, int h, float dx, float dz, double seconds, Frame *f) {
@@ -463,6 +465,11 @@ static void setup(const Look *L, int w, int h, float dx, float dz, double second
     f->s.f[0] = L->uniform ? 1.0f : 0.0f;
     f->s.f[1] = (float)seconds;
     f->s.f[3] = g_stepFloor ? 1.0f : 0.0f;
+    if (g_flipTint) { // AtmosphericFogEnvironment.getBaseColor: the fog color leans toward the sunrise color by dot(forward, X) (here 0.5 of it at most after the sky mix)
+        static const float sr[3] = { 1.0f, 0.45f, 0.2f };
+        float g = fmaxf(fwd.x, 0.0f) * 0.5f;
+        for (int c = 0; c < 3; c++) f->k.fog[c] += g * (sr[c] - f->k.fog[c]);
+    }
     memcpy(f->k.invViewProj, &inv, 64);
     f->k.size[0] = w; f->k.size[1] = h;
     // clouds (the cloud test's setup)
@@ -1331,6 +1338,7 @@ static double lake_frame(PMDevice *d, uint64_t *seq, Ctx *x, Img *a, void *out8,
     else if (getenv("PM_WATER_FLIPSCENE")) L.scene = atoi(getenv("PM_WATER_FLIPSCENE"));
     if (getenv("PM_WATER_FLIPCLOUDS")) L.clouds = atoi(getenv("PM_WATER_FLIPCLOUDS"));
     L.height = height;
+    L.yaw += g_flipYaw; L.pitch += g_flipPitch;
     Frame f;
     int dbg = g_flipDbg >= 0 ? g_flipDbg : (getenv("PM_WATER_FLIPDBG") ? atoi(getenv("PM_WATER_FLIPDBG")) : 0);
     uint8_t *gm[2] = { malloc((size_t)W * H * 4), malloc((size_t)W * H * 4) };
@@ -1400,6 +1408,23 @@ static void test_body_height(PMDevice *d, uint64_t *seq, Ctx *x) {
         }
         printf("  %s water body with the clear sky light, golden: %.1f to %.1f\n", d->m4 ? "Metal 4" : "Metal 3", lo, hi);
         CHECK(lo > 20.0 && hi / lo < 1.06, "the clear sky body view depends on the camera height (%.1f to %.1f)", lo, hi);
+    }
+    // The camera turns over the lake (yaw and pitch) at golden hour, where vanilla's fog color leans toward the sunrise color by the view direction (emulated on the fog
+    // color, g_flipTint): the water's body light (view 8) must not follow the view; the whole water view (0, with the fog and the horizon reflection) does, which is
+    // the control that the tint reaches the shader. The light takes its sky from the hemisphere map's zenith and sun taps, far above the horizon band the fog tints.
+    for (int dbg = 8; dbg >= 0; dbg -= 8) {
+        double lo = 1e9, hi = 0;
+        g_flipTint = 1;
+        for (int yi = 0; yi < 7; yi++) for (int pi = 0; pi < 3; pi++) {
+            g_flipScene = GOLDEN; g_flipDbg = dbg; g_flipYaw = (yi - 3) * 0.35f; g_flipPitch = (pi - 1) * 0.12f;
+            double m = lake_frame(d, seq, x, &a, out8, W, H, 100.0f, g, lum);
+            g_flipScene = -1; g_flipDbg = -1; g_flipYaw = g_flipPitch = 0.0f;
+            lo = fmin(lo, m); hi = fmax(hi, m);
+        }
+        g_flipTint = 0;
+        printf("  %s water view %d over yaw -1.05..1.05 and pitch +-0.12 rad at golden hour with a view dependent fog tint: %.1f to %.1f (ratio %.3f)\n", d->m4 ? "Metal 4" : "Metal 3", dbg, lo, hi, hi / lo);
+        if (dbg == 8) CHECK(lo > 5.0 && hi / lo < 1.02, "water body light follows the camera direction (%.1f to %.1f)", lo, hi);
+        else CHECK(hi / lo > 1.2, "the yaw sweep does not see the fog tint (%.1f to %.1f): the test cannot fail", lo, hi);
     }
     g_stepFloor = false;
     free(g); free(lum);
