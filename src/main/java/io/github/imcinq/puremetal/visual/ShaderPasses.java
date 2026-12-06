@@ -252,6 +252,7 @@ public final class ShaderPasses {
             // P1.5 never ran (no translucent stage this frame): the native prep stays open and the next prep clears the marks. Water this frame's OIT stages
             // discarded went unshaded: not armed again until a frame shades.
             waterOpen = false;
+            diagAbandoned++;
             if (waterArmed) {
                 waterArmNext = false;
             }
@@ -772,6 +773,10 @@ public final class ShaderPasses {
     /** The last OIT frame drew every discarding candidate through its variant and shaded P1.5: the next one may arm (if waterOitReady holds then). */
     private static boolean waterArmNext;
     private static boolean waterDiscardMiss;
+    /** Water diagnostics (a window of frames): OIT frames with the window open, of those armed, vanilla fallbacks by reason, and the camera height range. */
+    private static int diagFrames, diagArmed, diagNotNext, diagNotReady, diagMiss, diagUnshaded, diagAbandoned;
+    private static double diagYMin = 1.0e9, diagYMax = -1.0e9;
+    private static long diagLastNanos;
     private static boolean loggedWater;
     private static boolean warnedWater;
     /** -Dpuremetal.shadersDebug=water: the mark view (green: marked water, tinted by its sky light). */
@@ -851,7 +856,16 @@ public final class ShaderPasses {
         waterDiscardMiss = false;
         // OIT: one discard decision for all stages of this frame, frozen here: the last OIT frame had no miss and shaded, every discarding variant drawn so
         // far is built now, and this frame's P1.5 pipelines and depth state exist (a discarded water is always shaded)
-        waterArmed = waterOpen && oit && waterArmNext && MetalShaders.waterOitReady();
+        boolean ready = waterOpen && oit && MetalShaders.waterOitReady();
+        waterArmed = waterOpen && oit && waterArmNext && ready;
+        if (waterOpen && oit) {
+            diagFrames++;
+            diagArmed += waterArmed ? 1 : 0;
+            diagNotNext += waterArmNext ? 0 : 1;
+            diagNotReady += ready ? 0 : 1;
+            diagYMin = Math.min(diagYMin, WATER.camY);
+            diagYMax = Math.max(diagYMax, WATER.camY);
+        }
         if (waterOpen && !loggedWater) {
             loggedWater = true;
             LOGGER.info("Pure Metal: shaders water active ({}{})", Shaders.waterSsr() ? "with SSR" : "without SSR", oit ? ", OIT" : "");
@@ -894,7 +908,33 @@ public final class ShaderPasses {
         if (oit) {
             waterArmNext = !waterDiscardMiss && shaded;
             waterArmed = false;
+            diagMiss += waterDiscardMiss ? 1 : 0;
+            diagUnshaded += shaded ? 0 : 1;
+            logWaterDiagnostics();
         }
+    }
+
+    /**
+     * One line per second, only when some OIT frame in the window drew vanilla water (not armed): which condition held it back (the previous frame had a miss or
+     * did not shade, the pipelines were not ready, P1.5 never ran) and the camera height range, to tie a visible colour flip to the arming state.
+     */
+    private static void logWaterDiagnostics() {
+        long now = System.nanoTime();
+        if (diagLastNanos == 0L) {
+            diagLastNanos = now;
+        }
+        if (now - diagLastNanos < 1_000_000_000L) {
+            return;
+        }
+        if (diagArmed < diagFrames) {
+            LOGGER.info("Pure Metal: water arming, last second: {} OIT frames, {} armed, vanilla water in {} (previous frame missed or unshaded {}, pipelines not ready {}); misses {}, unshaded {}, P1.5 skipped {}; camera y {} to {}",
+                diagFrames, diagArmed, diagFrames - diagArmed, diagNotNext, diagNotReady, diagMiss, diagUnshaded, diagAbandoned,
+                (int)diagYMin, (int)diagYMax);
+        }
+        diagFrames = diagArmed = diagNotNext = diagNotReady = diagMiss = diagUnshaded = diagAbandoned = 0;
+        diagYMin = 1.0e9;
+        diagYMax = -1.0e9;
+        diagLastNanos = now;
     }
 
     /** Water turned off (preset, property, F3+K) or Shaders off: frees the water targets. One static check when nothing is allocated. */

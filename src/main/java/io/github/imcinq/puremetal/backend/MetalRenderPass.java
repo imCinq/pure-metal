@@ -351,11 +351,12 @@ final class MetalRenderPass implements RenderPassBackend {
         // variant once it is built (the mark binding first: without it the variant must not draw). Off: one static boolean read.
         if (state == 0L && io.github.imcinq.puremetal.visual.ShaderPasses.waterWindowOpen() && metalPipeline.waterCandidate()) {
             long water = metalPipeline.waterState(this.depthFormat, this.colorHdr);
-            if (water != 0L && io.github.imcinq.puremetal.visual.ShaderPasses.waterUse(metalPipeline.waterDiscards())
-                && MetalNative.passBindWater(this.device) == 1) {
+            boolean use = water != 0L && io.github.imcinq.puremetal.visual.ShaderPasses.waterUse(metalPipeline.waterDiscards());
+            if (use && MetalNative.passBindWater(this.device) == 1) {
                 state = water;
             } else {
-                io.github.imcinq.puremetal.visual.ShaderPasses.noteWaterMiss(metalPipeline.waterDiscards(), water != 0L);
+                // a variant that was due but could not bind counts as a miss too (the stage would draw vanilla water beside discarded stages)
+                io.github.imcinq.puremetal.visual.ShaderPasses.noteWaterMiss(metalPipeline.waterDiscards(), water != 0L && !use);
             }
         }
         if (state == 0L) {
