@@ -25,7 +25,7 @@ MODS = RUN / "mods"
 OUT = RUN / "recordings"
 JAVA_HOME = Path.home() / ".gradle/jdks/eclipse_adoptium-25-aarch64-os_x.2/jdk-25.0.4.1+1/Contents/Home"
 SCREEN = os.environ.get("SHOWCASE_SCREEN", "4")
-TIME = int(os.environ.get("SHOWCASE_TIME", "11000"))  # late golden hour: god rays, sun glints, long shadows  # avfoundation "Capture screen 0"
+TIME = int(os.environ.get("SHOWCASE_TIME", "11500"))  # late golden hour: god rays, sun glints, long shadows  # avfoundation "Capture screen 0"
 
 # Same for both renderers: native resolution, no frame cap, no VSync, 16 chunks, no FOV or bob effects.
 OPTIONS = {
