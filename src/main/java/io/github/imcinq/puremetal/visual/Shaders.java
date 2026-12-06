@@ -2,6 +2,8 @@ package io.github.imcinq.puremetal.visual;
 
 import io.github.imcinq.puremetal.scale.ScaleConfig;
 import java.util.Arrays;
+import java.util.EnumMap;
+import java.util.Map;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.function.Consumer;
@@ -202,6 +204,17 @@ public final class Shaders {
             bits = toggleBits;
         }
         persist(value, bits);
+    }
+
+    /** The toggle values a preset sets, for the toggles it does not block (a blocked toggle keeps its value). Used by the Sodium page. */
+    public static Map<Toggle, Boolean> presetPlan(final Preset value) {
+        Map<Toggle, Boolean> plan = new EnumMap<>(Toggle.class);
+        for (Toggle toggle : Toggle.values()) {
+            if (blocked(toggle, value) == Blocked.NONE) {
+                plan.put(toggle, presetDefault(value, toggle));
+            }
+        }
+        return plan;
     }
 
     /** The shader quality tier: 0 for Off and Low, 1 Medium, 2 High, 3 Ultra. */

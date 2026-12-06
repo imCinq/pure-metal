@@ -1,11 +1,19 @@
 package io.github.imcinq.puremetal.visual;
 
+import io.github.imcinq.puremetal.scale.ShaderToggleShape;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.Properties;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.tree.ClassNode;
 
 /**
  * Offline test of the Shaders preset toggles (Shader Shadows, Volumetric Clouds, Water Reflections, Glow and Light Shafts). Never writes the real
@@ -22,6 +30,24 @@ public final class TestShaderToggles {
      * wraps instead of clipping; this char limit only catches runaway lines.
      */
     static final int MAX_LINE = 120;
+
+    /** Reads one class from the Sodium jar; {@code dropMethod} removes that method from Config (to test a refusal). */
+    static ClassNode readFromJar(final String jar, final String internal, final String dropMethod) {
+        try (JarFile file = new JarFile(jar)) {
+            JarEntry entry = file.getJarEntry(internal + ".class");
+            if (entry == null) {
+                return null;
+            }
+            ClassNode node = new ClassNode();
+            new ClassReader(file.getInputStream(entry).readAllBytes()).accept(node, 0);
+            if (dropMethod != null && ShaderToggleShape.CONFIG.equals(internal)) {
+                node.methods.removeIf(m -> dropMethod.equals(m.name));
+            }
+            return node;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
 
     static int passed;
     static int failed;
@@ -286,6 +312,40 @@ public final class TestShaderToggles {
             } else {
                 check("unforced " + t + " is enabled", b == Shaders.Blocked.NONE);
             }
+        }
+
+        // 7. Sodium page: picking a preset plans the toggle values; blocked toggles are left out (they keep their value).
+        Shaders.metalActive = () -> true;
+        Map<Shaders.Toggle, Boolean> mediumPlan = Shaders.presetPlan(Shaders.Preset.MEDIUM);
+        check("Medium plan: Glow off", Boolean.FALSE.equals(mediumPlan.get(Shaders.Toggle.GLOW)));
+        boolean waterPlanned = !flagFalse("puremetal.shadersWater");
+        check("Medium plan: Shadows and Clouds on", Boolean.TRUE.equals(mediumPlan.get(Shaders.Toggle.SHADOWS))
+            && Boolean.TRUE.equals(mediumPlan.get(Shaders.Toggle.CLOUDS)));
+        check("Medium plan: Water on unless a dev flag blocks it", waterPlanned
+            ? Boolean.TRUE.equals(mediumPlan.get(Shaders.Toggle.WATER)) : !mediumPlan.containsKey(Shaders.Toggle.WATER));
+        check("Medium plan covers every unblocked toggle", mediumPlan.size() == (waterPlanned ? 4 : 3));
+        check("High plan: Glow on", Boolean.TRUE.equals(Shaders.presetPlan(Shaders.Preset.HIGH).get(Shaders.Toggle.GLOW)));
+        check("Off plan is empty (preset blocks every toggle)", Shaders.presetPlan(Shaders.Preset.OFF).isEmpty());
+        check("Low plan is empty (preset blocks every toggle)", Shaders.presetPlan(Shaders.Preset.LOW).isEmpty());
+        Shaders.metalActive = () -> false;
+        check("Medium with Metal off: Water is blocked, not planned", !Shaders.presetPlan(Shaders.Preset.MEDIUM).containsKey(Shaders.Toggle.WATER));
+        Shaders.metalActive = () -> true;
+        // Apply with a preset pick and a later manual flip: the preset reset runs first, the flip wins.
+        Shaders.stagePreset(Shaders.Preset.MEDIUM);
+        Shaders.stageToggle(Shaders.Toggle.GLOW, true);
+        Shaders.commitStaged();
+        check("Apply: preset Medium, then the manual Glow on wins", Shaders.isOn(Shaders.Toggle.GLOW));
+
+        // 8. Sodium shape check for the optional page mixins, against the real Sodium jar (set -Dpuremetal.test.sodiumJar=PATH, with ASM on the classpath).
+        String sodiumJar = System.getProperty("puremetal.test.sodiumJar");
+        if (sodiumJar == null) {
+            System.out.println("skipped the Sodium shape check (no -Dpuremetal.test.sodiumJar)");
+        } else {
+            check("real Sodium jar passes the page shape check", ShaderToggleShape.refusal(n -> readFromJar(sodiumJar, n, null)) == null);
+            check("a Config without applyAllOptions is refused",
+                ShaderToggleShape.refusal(n -> readFromJar(sodiumJar, n, "applyAllOptions")) != null);
+            check("a missing Option class is refused",
+                ShaderToggleShape.refusal(n -> ShaderToggleShape.OPTION.equals(n) ? null : readFromJar(sodiumJar, n, null)) != null);
         }
 
         // 6. Tooltip lines fit the limit (from the English lang file the mod ships).

@@ -18,6 +18,7 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
     private static final boolean SODIUM = ModPlatform.get().isModLoaded("sodium");
     private static Boolean sodiumMemoryTrimSupported;
     private static Boolean sodiumOptionListSupported;
+    private static Boolean shaderToggleLiveSupported;
     private static Boolean sodiumLodSupported;
     @Override
     public void onLoad(final String mixinPackage) {
@@ -72,6 +73,9 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         }
         if (mixinClassName.contains(".memory.sodium.")) {
             return SODIUM && isSodiumMemoryTrimSupported(targetClassName);
+        }
+        if (mixinClassName.contains(".ui.sodium.ShaderToggle")) {
+            return SODIUM && isShaderToggleLiveSupported();
         }
         if (mixinClassName.contains(".ui.sodium.")) {
             return SODIUM && isSodiumOptionListSupported();
@@ -189,6 +193,17 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
             if (refusal != null) LOGGER.info("Pure Metal: Sodium options note and card skipped: {}", refusal);
         }
         return sodiumOptionListSupported;
+    }
+
+    /** The Sodium page's preset toggles are optional: a Sodium whose option classes changed keeps the reopen-only behaviour instead of crashing. */
+    private static synchronized boolean isShaderToggleLiveSupported() {
+        if (shaderToggleLiveSupported == null) {
+            String refusal = ModPlatform.get().isModLoaded("sodium")
+                ? io.github.imcinq.puremetal.scale.ShaderToggleShape.refusal(PureMetalMixinPlugin::readClassOrNull) : "Sodium is not loaded";
+            shaderToggleLiveSupported = refusal == null;
+            if (refusal != null) LOGGER.info("Pure Metal: Sodium page toggles skipped live updates: {}", refusal);
+        }
+        return shaderToggleLiveSupported;
     }
 
     /** Full class bytes (code and local variable tables) without loading the class; JDK classes from the system loader; null when absent. */
