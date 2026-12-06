@@ -11062,6 +11062,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     else if (dbg == 3u) rgb = refl + glint;
     else if (dbg == 4u) rgb = body; // tests only: the water body alone
     else if (dbg == 5u) rgb = glint; // tests only: the glint alone
+    else if (dbg == 13u) rgb = float3(0.5); // tests only: a constant (the water pixels of a frame)
+    else if (dbg == 14u) rgb = float3(0.0);
 
     if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
     float alpha = dst.a;
@@ -11469,7 +11471,12 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
                 bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudShape), 0);
                 bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudWeather), 1);
             }
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloud, sizeof(PMCloudParams), 0);
+            // The sky the water sees is the sky over the water, not over the camera: the hemisphere march starts at most 64 blocks under the cloud base, so a
+            // camera flying into (or above) the cloud layer no longer changes the light of the water body (its straight up and toward the sun samples) by the
+            // layer's own interior (rain look: the lake lost a quarter of its light within 20 blocks of climbing into the layer).
+            PMCloudParams hc = d->shCloud;
+            hc.cam[1] = fminf(hc.cam[1], hc.slab[0] - 64.0f);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &hc, sizeof(PMCloudParams), 0);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shWaterSky, sizeof(PMSkyParams), 1);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &wp, sizeof(wp), 2);
             sun_close_pass(d, e);

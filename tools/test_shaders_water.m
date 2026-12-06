@@ -1320,17 +1320,62 @@ static void test_looks(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
 
 // ---- water colour under vertical camera motion (sunset lake, seabed in whole block steps) -------------------------------------------------------------------
 static const Look LAKE = { "lake-down", SUNSET, 0.05f, -0.80f, 4.0f, { 0.25f, 0.46f, 0.89f }, 0, 0, 0, 0, 0, 1, 0, 0.15f, -25.0f, 6.0f };
+static int g_flipScene = -1;
+static int g_flipDbg = -1; // -1: the PM_WATER_FLIPDBG env or 0
+// The water pixels of the frame: the ones a constant debug view (13: grey, 14: black) changes. The mean luminance is over them only.
 static double lake_frame(PMDevice *d, uint64_t *seq, Ctx *x, Img *a, void *out8, int W, int H, float height, uint8_t *g8, float *lum) {
     Look L = LAKE;
+    if (g_flipScene >= 0) L.scene = g_flipScene;
+    else if (getenv("PM_WATER_FLIPSCENE")) L.scene = atoi(getenv("PM_WATER_FLIPSCENE"));
+    if (getenv("PM_WATER_FLIPCLOUDS")) L.clouds = atoi(getenv("PM_WATER_FLIPCLOUDS"));
     L.height = height;
     Frame f;
-    setup(&L, W, H, 0, 0, 1234.5, &f);
-    frame(d, seq, x, &L, &f, a->color, a->depth, W, H, MODE_CLASSIC, 8, 0, NULL, NULL, false, false);
-    readback16(d, seq, a->color, W, H, a->px);
-    graded8(d, seq, a->color, out8, W, H, L.scene, g8);
-    double m = 0;
-    for (size_t i = 0; i < (size_t)W * H; i++) { lum[i] = 0.2126f * g8[i * 4] + 0.7152f * g8[i * 4 + 1] + 0.0722f * g8[i * 4 + 2]; m += lum[i]; }
-    return m / ((double)W * H);
+    int dbg = g_flipDbg >= 0 ? g_flipDbg : (getenv("PM_WATER_FLIPDBG") ? atoi(getenv("PM_WATER_FLIPDBG")) : 0);
+    uint8_t *gm[2] = { malloc((size_t)W * H * 4), malloc((size_t)W * H * 4) };
+    for (int k = 0; k < 3; k++) {
+        setup(&L, W, H, 0, 0, 1234.5, &f);
+        frame(d, seq, x, &L, &f, a->color, a->depth, W, H, MODE_CLASSIC, 8, k == 0 ? dbg : 13 + (k - 1), NULL, NULL, false, false);
+        readback16(d, seq, a->color, W, H, a->px);
+        graded8(d, seq, a->color, out8, W, H, L.scene, k == 0 ? g8 : gm[k - 1]);
+    }
+    double m = 0, n = 0;
+    for (size_t i = 0; i < (size_t)W * H; i++) {
+        bool water = memcmp(gm[0] + i * 4, gm[1] + i * 4, 3) != 0;
+        lum[i] = water ? 0.2126f * g8[i * 4] + 0.7152f * g8[i * 4 + 1] + 0.0722f * g8[i * 4 + 2] : -1.0f;
+        if (water) { m += lum[i]; n++; }
+    }
+    free(gm[0]); free(gm[1]);
+    return n > 0 ? m / n : 0.0;
+}
+// The light of the water body must not depend on how high the camera is relative to the cloud layer: the lake seen from 60 to 230 blocks (the camera passes
+// the cloud base at 192) keeps its body luminance (view 4, water pixels only). Before the fix the hemisphere sky march started at the camera, so climbing
+// moved the rays toward the sun and straight up across different cloud cover: golden hour 158 / 131 / 132 / 153 over 80 / 100 / 120 / 140 blocks.
+static void test_body_height(PMDevice *d, uint64_t *seq, Ctx *x) {
+    const int W = 480, H = 270;
+    Img a;
+    img_init(d, &a, W, H);
+    void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+    uint8_t *g = malloc((size_t)W * H * 4);
+    float *lum = malloc((size_t)W * H * 4);
+    g_stepFloor = true;
+    static const float heights[] = { 60, 80, 100, 120, 140, 160, 180, 200, 230 };
+    static const int scenes[2] = { NOON, GOLDEN };
+    for (int si = 0; si < 2; si++) {
+        double lo = 1e9, hi = 0;
+        for (int i = 0; i < 9; i++) {
+            g_flipScene = scenes[si]; g_flipDbg = 4;
+            double m = lake_frame(d, seq, x, &a, out8, W, H, heights[i], g, lum);
+            g_flipScene = -1; g_flipDbg = -1;
+            CHECK(m > 20.0, "water body visible at %.0f blocks (mean %.1f)", heights[i], m);
+            lo = fmin(lo, m); hi = fmax(hi, m);
+        }
+        printf("  %s water body luminance over camera height 60..230, scene %d: %.1f to %.1f (ratio %.3f)\n", d->m4 ? "Metal 4" : "Metal 3", scenes[si], lo, hi, hi / lo);
+        CHECK(hi / lo < 1.12, "water body brightness depends on the camera height (scene %d: %.1f to %.1f)", scenes[si], lo, hi);
+    }
+    g_stepFloor = false;
+    free(g); free(lum);
+    pm_release(out8);
+    img_free(&a);
 }
 static void test_flip(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
     const int W = 960, H = 540;
@@ -1351,11 +1396,17 @@ static void test_flip(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
         int bad = 0, blocks = 0;
         for (int by = H / 2; by < H / 8 * 8; by += 8) for (int bx = 0; bx < W / 8 * 8; bx += 8) {
             double s0 = 0, s1 = 0;
-            for (int y = by; y < by + 8; y++) for (int xx = bx; xx < bx + 8; xx++) { s0 += lum[0][(size_t)y * W + xx]; s1 += lum[1][(size_t)y * W + xx]; }
+            bool all = true;
+            for (int y = by; y < by + 8; y++) for (int xx = bx; xx < bx + 8; xx++) {
+                float l0 = lum[0][(size_t)y * W + xx], l1 = lum[1][(size_t)y * W + xx];
+                all = all && l0 >= 0.0f && l1 >= 0.0f;
+                s0 += l0; s1 += l1;
+            }
+            if (!all) continue; // only blocks that are water in both frames
             blocks++;
             if (fabs(s1 - s0) > 0.25 * fmax(s0, 8.0 * 8.0 * 12.0)) bad++;
         }
-        double frac = (double)bad / blocks;
+        double frac = blocks ? (double)bad / blocks : 0.0;
         worstFrac = fmax(worstFrac, frac);
         printf("  %s water colour, camera %.0f -> %.1f blocks high: mean luminance %.1f / %.1f, %.2f %% of the water blocks change by more than 25 %%\n",
                d->m4 ? "Metal 4" : "Metal 3", heights[i], heights[i] * 1.04f, mean, mean2, 100.0 * frac);
@@ -1421,6 +1472,7 @@ int main(void) {
             if (!only || strstr(only, "under")) test_under(d, &seq, &x);
             if ((!only || strstr(only, "under")) && !(getenv("PM_WATER_BENCH") && !strcmp(getenv("PM_WATER_BENCH"), "0"))) bench_under(d, &seq, &x);
             if ((!only || strstr(only, "bench")) && !(getenv("PM_WATER_BENCH") && !strcmp(getenv("PM_WATER_BENCH"), "0"))) bench(d, &seq, &x);
+            if (!only || strstr(only, "flip")) test_body_height(d, &seq, &x);
             if (!only || strstr(only, "flip")) test_flip(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             if (!only || strstr(only, "look")) test_looks(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             pm_release(zeroShadow);
