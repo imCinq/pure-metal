@@ -125,6 +125,23 @@ public final class MetalShaders {
         }
     }
 
+    // ---- Waving Leaves -------------------------------------------------------------------------------------------------------------------------------
+
+    /** Replaces the sprite class grid of the wave variants (width x height bytes, direct buffer); a null grid clears it. True: a grid is held. */
+    public static boolean waveGrid(final java.nio.ByteBuffer grid, final int width, final int height) {
+        MetalDevice device = MetalDevice.current;
+        if (device == null) {
+            return false;
+        }
+        return MetalNative.waveGrid(device.handle(), grid != null && grid.isDirect() ? MemoryUtil.memAddress(grid) : 0L, width, height) == 1;
+    }
+
+    /** Stages this frame's wind block (twelve floats in a direct buffer). True: accepted. */
+    public static boolean waveParams(final java.nio.ByteBuffer block) {
+        MetalDevice device = MetalDevice.current;
+        return device != null && block.isDirect() && block.remaining() >= 48 && MetalNative.waveParams(device.handle(), MemoryUtil.memAddress(block)) == 1;
+    }
+
     // ---- Phase 8: water ----------------------------------------------------------------------------------------------------------------------------
 
     /** A water block was staged for this frame's P1 step (consumed by it). */

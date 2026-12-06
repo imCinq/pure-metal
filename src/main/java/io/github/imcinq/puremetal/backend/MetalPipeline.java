@@ -134,6 +134,20 @@ final class MetalPipeline implements BackendRenderPipeline {
     private long fragmentFunctionWater;
     private boolean waterFunctionsFailed;
     private volatile java.util.concurrent.atomic.@Nullable AtomicLongArray waterStates;
+    /**
+     * Waving Leaves: the stock vertex stage of a terrain pipeline with a plain no-blend color target (the shapes that draw leaves and plants), else null. The wave
+     * variant is the same state with the vertex function patched by WavePatch (and the light packing vertex function in the opaque window), built lazily on a
+     * worker the first time a draw asks for it ({@link #waveState}), never while Waving Leaves is off.
+     */
+    private volatile @Nullable StageSource waveVertex;
+    private final Object waveLock = new Object();
+    private long vertexFunctionWave;
+    private long vertexFunctionWavePack;
+    private boolean waveFailed;
+    private boolean wavePackFailed;
+    /** Wave states per (packed, state key slot): 0 = not built, {@link #STATE_FAILED} = failed. */
+    private volatile java.util.concurrent.atomic.@Nullable AtomicLongArray waveStates;
+    private boolean[] waveStateQueued;
     private boolean[] waterStateQueued;
     /** Strict worker jobs running on this pipeline; guarded by strictLock. The last one releases a pipeline closed meanwhile. */
     private int strictJobs;
@@ -267,6 +281,8 @@ final class MetalPipeline implements BackendRenderPipeline {
         List<StageSource> strictSources = relaxedBase ? new java.util.ArrayList<>() : null;
         List<StageSource> packList = new java.util.ArrayList<>(2);
         List<StageSource> waterList = new java.util.ArrayList<>(2);
+        StageSource waveVertex = null;
+        boolean waveCandidate = waveCandidate(info);
         boolean waterCandidate = waterCandidate(info);
         if (MathGroups.AB) {
             MathGroups.record(mathGroup, info.name(), shaderNames);
@@ -286,6 +302,9 @@ final class MetalPipeline implements BackendRenderPipeline {
                 }
                 if (waterCandidate) {
                     waterList.add(new StageSource(msl, label, constant, fragment));
+                }
+                if (waveCandidate && !fragment) {
+                    waveVertex = new StageSource(msl, label, constant, false);
                 }
                 if (msl.source().contains("function_constant(" + io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID + ")")) {
                     packList.add(new StageSource(msl, label, io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID, fragment));
@@ -325,6 +344,9 @@ final class MetalPipeline implements BackendRenderPipeline {
             if (packList.size() == 2 && packList.get(0).fragment() != packList.get(1).fragment() && packEligible(info)
                 && !ab && !mathAb && fragmentFunctionOff == 0L && fragmentFunctionFast == 0L && !io.github.imcinq.puremetal.bench.Bench.abRequested()) {
                 pipeline.packSources = packList;
+            }
+            if (waveVertex != null && !ab && !mathAb && fragmentFunctionOff == 0L && fragmentFunctionFast == 0L && !io.github.imcinq.puremetal.bench.Bench.abRequested()) {
+                pipeline.waveVertex = waveVertex;
             }
             if (waterCandidate && waterList.size() == 2 && waterList.get(0).fragment() != waterList.get(1).fragment()
                 && !ab && !mathAb && fragmentFunctionOff == 0L && fragmentFunctionFast == 0L && !io.github.imcinq.puremetal.bench.Bench.abRequested()) {
@@ -373,6 +395,127 @@ final class MetalPipeline implements BackendRenderPipeline {
         }
         ColorTargetState color = colors.get(0);
         return color.blendFunction().isEmpty() && color.writeMask() == ColorTargetState.WRITE_ALL && color.format() == com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM;
+    }
+
+    /** Waving Leaves: vanilla or Sodium terrain programs in the plain no-blend shape (solid, cutout): the pipelines that draw leaves and plants. */
+    private static boolean waveCandidate(final CreateInfo info) {
+        boolean terrain = false;
+        for (CreateInfo.Shader shader : info.shaders()) {
+            String name = String.valueOf(shader.name());
+            terrain |= name.contains("core/terrain") || name.contains("blocks/block_layer_opaque");
+        }
+        return terrain && packEligible(info);
+    }
+
+    /** Waving Leaves: this pipeline has a wave variant (its draws ask {@link #waveState} while Waving Leaves is on). */
+    boolean waveCandidate() {
+        return this.waveVertex != null;
+    }
+
+    /**
+     * The state of the wave variant (the same state with the wave vertex function) for a pass with this depth format, or 0 when it is not (yet) available: the
+     * caller then draws the state it has (the light packing state or the plain one), so no draw is skipped or stalled. {@code packed}: the draw is in the light
+     * packing window, so the variant is built from the light packing functions. The first call per format queues the build on a worker. Never for a pipeline
+     * whose family waits, drew strict, or that is closed. Render thread only.
+     */
+    long waveState(final int depthFormat, final boolean hdrColor, final boolean packed) {
+        if (this.waveVertex == null || this.closed || (this.waitFamily != null && !this.waitFamily.strict()) || (this.terrain && this.family.strict())
+            || (packed && this.packSources == null)) {
+            return 0L;
+        }
+        int key = hdrColor ? depthFormat + HDR_KEY : depthFormat;
+        int slots = 2 * (MetalConst.FORMAT_NAMES.size() + 1);
+        int slot = (packed ? slots : 0) + key + 1;
+        java.util.concurrent.atomic.AtomicLongArray states = this.waveStates;
+        if (states == null) {
+            this.waveStateQueued = new boolean[2 * slots];
+            this.waveStates = states = new java.util.concurrent.atomic.AtomicLongArray(2 * slots);
+        }
+        long state = states.get(slot);
+        if (state > 0L) {
+            return state;
+        }
+        if (state == 0L && !this.waveStateQueued[slot]) {
+            this.waveStateQueued[slot] = true;
+            STRICT_WORKERS.execute(() -> this.buildWaveState(key, packed, slot));
+        }
+        return 0L;
+    }
+
+    /** Worker thread: patches and compiles the wave vertex function once per kind, then builds the state for one state key and publishes it. */
+    private void buildWaveState(final int key, final boolean packed, final int slot) {
+        if (!this.beginStrictJob()) {
+            return;
+        }
+        java.util.concurrent.atomic.AtomicLongArray states = this.waveStates;
+        try {
+            long vertex = this.ensureWaveFunction(packed);
+            long fragment = vertex == 0L ? 0L : packed ? (this.ensurePackFunctions() ? this.fragmentFunctionPack : 0L) : this.fragmentFunction;
+            if (vertex == 0L || fragment == 0L) {
+                states.set(slot, STATE_FAILED);
+                return;
+            }
+            long state = this.createState(key, vertex, fragment);
+            states.set(slot, state == 0L ? STATE_FAILED : state);
+            if (state != 0L) {
+                LOGGER.info("Pure Metal: Waving Leaves variant ready for {} (state key {}{})", this.name, key, packed ? ", light packing" : "");
+            }
+        } catch (RuntimeException e) {
+            states.set(slot, STATE_FAILED);
+            LOGGER.error("Pure Metal couldn't build the Waving Leaves variant for {}; its terrain stays still: {}", this.name, Redact.home(e.getMessage()));
+        } finally {
+            this.endStrictJob();
+        }
+    }
+
+    /** The wave vertex function (0 when the patch does not fit or the compile fails); packed: built from the light packing vertex stage. */
+    private long ensureWaveFunction(final boolean packed) {
+        synchronized (this.waveLock) {
+            if (packed ? this.wavePackFailed : this.waveFailed) {
+                return 0L;
+            }
+            long existing = packed ? this.vertexFunctionWavePack : this.vertexFunctionWave;
+            if (existing != 0L) {
+                return existing;
+            }
+            StageSource stage = this.waveVertex;
+            if (packed) {
+                stage = null;
+                for (StageSource candidate : this.packSources) {
+                    if (!candidate.fragment()) {
+                        stage = candidate;
+                    }
+                }
+            }
+            try {
+                String text = stage == null ? null : io.github.imcinq.puremetal.visual.WavePatch.vertex(stage.msl().source());
+                if (text == null) {
+                    LOGGER.info("Pure Metal: the Waving Leaves patch does not fit {}; its terrain stays still", this.name);
+                } else {
+                    MetalShaderTranslator.Result patched = new MetalShaderTranslator.Result(text, stage.msl().entryPoint());
+                    String label = stage.label() + " wave";
+                    long function = stage.constant() >= 0
+                        ? this.device.compileFunction(patched, label, stage.constant(), 1, this.relaxedBase)
+                        : this.device.compileFunction(patched, label, -1, 0, this.relaxedBase);
+                    if (function != 0L) {
+                        if (packed) {
+                            this.vertexFunctionWavePack = function;
+                        } else {
+                            this.vertexFunctionWave = function;
+                        }
+                        return function;
+                    }
+                }
+            } catch (RuntimeException e) {
+                LOGGER.error("Pure Metal couldn't compile the Waving Leaves function for {}: {}", this.name, Redact.home(e.getMessage()));
+            }
+            if (packed) {
+                this.wavePackFailed = true;
+            } else {
+                this.waveFailed = true;
+            }
+            return 0L;
+        }
     }
 
     /** Phase 8: vanilla or Sodium terrain programs in any shape but the opaque one (translucent, the OIT stages): the pipelines that may draw water. */
@@ -934,6 +1077,17 @@ final class MetalPipeline implements BackendRenderPipeline {
         synchronized (this.packLock) {
             this.device.releaseFunction(this.vertexFunctionPack);
             this.device.releaseFunction(this.fragmentFunctionPack);
+        }
+        java.util.concurrent.atomic.AtomicLongArray wave = this.waveStates;
+        for (int i = 0; wave != null && i < wave.length(); i++) {
+            long state = wave.get(i);
+            if (state != 0L && state != STATE_FAILED) {
+                MetalNative.release(state);
+            }
+        }
+        synchronized (this.waveLock) {
+            this.device.releaseFunction(this.vertexFunctionWave);
+            this.device.releaseFunction(this.vertexFunctionWavePack);
         }
         java.util.concurrent.atomic.AtomicLongArray water = this.waterStates;
         for (int i = 0; water != null && i < water.length(); i++) {

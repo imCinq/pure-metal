@@ -624,6 +624,10 @@ typedef struct PMDevice {
     void *shWaterMark, *shWaterSnapC, *shWaterSnapD, *shWaterHiz, *shWaterHiz2, *shWaterHizView[14], *shWaterHemi, *shWaterTile;
     int shWaterHizLevels, shWaterTileFailed;
     NSUInteger shWaterW, shWaterH, shWaterFailW, shWaterFailH;
+    // Waving Leaves (WavePatch): the sprite class grid (one byte per block atlas texel, shared buffer) and the per frame block (three float4: phases, config, camera).
+    void *waveGrid;
+    int waveW, waveH, waveParamsOk;
+    float waveParams[12];
     int shWaterValid, shWaterPrepared, shWaterDirty, shWaterClouds, shWaterCloudSh, shWaterReadLogged, shWaterSkyDone, shWaterHizBuilt;
     PMWaterParams shWater;
     PMSkyParams shWaterSky;
@@ -4279,6 +4283,8 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         ao_release_textures(d);
         cloud_release_all(d);
         water_release_targets(d);
+        pm_release(d->waveGrid);
+        d->waveGrid = NULL;
         pm_release(d->shWaterTile);
         d->shWaterTile = NULL;
         for (int f = 0; f < 28; f++) { pm_release(d->shWaterPipe[f]); d->shWaterPipe[f] = NULL; }
@@ -11981,6 +11987,60 @@ PM_EXPORT int pm_pass_bind_water(PMDevice *d) {
         }
         [e setFragmentBuffer:mark offset:0 atIndex:28];
         [e setFragmentBytes:&info length:sizeof(info) atIndex:29];
+        return 1;
+    }
+}
+
+// Waving Leaves: replaces the sprite class grid (w x h bytes, WavePatch.GRID_INDEX; 0 still, 0x80 leaf, 0x40 plus a 6 bit height for a plant). A null grid or a
+// bad size clears it (the wave variants then never bind). 1 = a grid is held.
+PM_EXPORT int pm_wave_grid(PMDevice *d, const uint8_t *grid, int w, int h) {
+    @autoreleasepool {
+        if (!d) return 0;
+        id<MTLBuffer> b = nil;
+        if (grid && w >= 1 && h >= 1 && w <= 16384 && h <= 16384) {
+            b = [DEV_MTL(d) newBufferWithBytes:grid length:(NSUInteger)w * (NSUInteger)h options:MTLResourceStorageModeShared];
+        }
+        void *old = d->waveGrid;
+        d->waveGrid = b ? pm_retain(b) : NULL;
+        d->waveW = b ? w : 0;
+        d->waveH = b ? h : 0;
+        pm_release(old);
+        return b ? 1 : 0;
+    }
+}
+
+// Waving Leaves, per frame: the 12 floats of PmWave (phase[4], cfg[4], cam[4]); the atlas size in cfg is the grid's. Refused (0) for a non finite value.
+PM_EXPORT int pm_wave_params(PMDevice *d, const float *params) {
+    if (!d) return 0;
+    d->waveParamsOk = 0;
+    if (!params) return 0;
+    const uint32_t *w = (const uint32_t *)params;
+    for (int i = 0; i < 12; i++) if ((w[i] & 0x7f800000u) == 0x7f800000u) return 0;
+    memcpy(d->waveParams, params, sizeof(d->waveParams));
+    d->waveParamsOk = 1;
+    return 1;
+}
+
+// The vertex bindings of a wave variant draw: the grid at vertex buffer 30 and the frame block at 27, in the open render pass. 0 when there is no grid or no
+// block this frame (the caller then draws the stock state).
+PM_EXPORT int pm_pass_bind_wave(PMDevice *d) {
+    PM_ENC_SCOPE(PM_ENC_BIND);
+    @autoreleasepool {
+        if (!d || !d->render || !d->waveGrid || !d->waveParamsOk) return 0;
+        id<MTLRenderCommandEncoder> e = REN(d);
+        id<MTLBuffer> grid = PM_OBJ(id<MTLBuffer>, d->waveGrid);
+        float block[12];
+        memcpy(block, d->waveParams, sizeof(block));
+        block[6] = (float)d->waveW;
+        block[7] = (float)d->waveH;
+        PM_IF_M4(d) {
+            m4_use(d, (id<MTL4CommandEncoder>)e, (__bridge void *)grid, MTLStageVertex, true, false, "wave grid");
+            m4_set_buffer(d, 30, grid, 0);
+            m4_set_bytes(d, 27, block, sizeof(block));
+            return 1;
+        }
+        [e setVertexBuffer:grid offset:0 atIndex:30];
+        [e setVertexBytes:block length:sizeof(block) atIndex:27];
         return 1;
     }
 }

@@ -381,6 +381,14 @@ final class MetalRenderPass implements RenderPassBackend {
                 io.github.imcinq.puremetal.visual.ShaderPasses.noteWaterMiss(metalPipeline.waterDiscards(), water != 0L && !use);
             }
         }
+        // Waving Leaves: while it is on (Low and up, wind block staged this frame), no-blend terrain pipelines draw through their wave variant once it is built
+        // (built from the light packing functions in the packing window); until then, and always with it off, the state chosen above. Off: one volatile read.
+        if (io.github.imcinq.puremetal.visual.WaveSprites.ready() && metalPipeline.waveCandidate()) {
+            long wave = metalPipeline.waveState(this.depthFormat, this.colorHdr, state != 0L);
+            if (wave != 0L && MetalNative.passBindWave(this.device) == 1) {
+                state = wave;
+            }
+        }
         if (state == 0L) {
             state = metalPipeline.state(this.depthFormat, this.colorHdr);
         }

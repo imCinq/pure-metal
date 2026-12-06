@@ -57,7 +57,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterPrep, H_passBindWater, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease;
 
     private MetalNative() {
     }
@@ -243,6 +243,9 @@ public final class MetalNative {
         H_shadersWaterParams = fn("pm_shaders_water_params", false, I, L, L, I, L, I);
         H_shadersWaterPrep = fn("pm_shaders_water_prep", false, I, L, L, L);
         H_passBindWater = fn("pm_pass_bind_water", false, I, L);
+        H_passBindWave = fn("pm_pass_bind_wave", false, I, L);
+        H_waveGrid = fn("pm_wave_grid", false, I, L, L, I, I);
+        H_waveParams = fn("pm_wave_params", false, I, L, L);
         H_shadersWaterSky = fn("pm_shaders_water_sky", false, I, L);
         H_shadersWaterInpass = fn("pm_shaders_water_inpass", false, I, L, I);
         H_shadersWaterRelease = fn("pm_shaders_water_release", false, null, L);
@@ -1086,6 +1089,33 @@ public final class MetalNative {
     static int passBindWater(final long device) {
         try {
             return (int) H_passBindWater.invokeExact(device);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Waving Leaves: binds the sprite class grid and the frame block at vertex buffers 30 and 31 in the open pass. 1 = bound. */
+    static int passBindWave(final long device) {
+        try {
+            return (int) H_passBindWave.invokeExact(device);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Waving Leaves: replaces the sprite class grid (null clears it). 1 = a grid is held. */
+    static int waveGrid(final long device, final long grid, final int width, final int height) {
+        try {
+            return (int) H_waveGrid.invokeExact(device, grid, width, height);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Waving Leaves: the twelve floats of this frame's wind block. 1 = accepted. */
+    static int waveParams(final long device, final long params) {
+        try {
+            return (int) H_waveParams.invokeExact(device, params);
         } catch (Throwable t) {
             throw rethrow(t);
         }
