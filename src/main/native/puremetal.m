@@ -640,6 +640,10 @@ typedef struct PMDevice {
     void *shResolveLibrary, *shResolvePipeline, *shResolveDepthPipeline;
     MTLPixelFormat shResolveDepthFormat;
     MTLPixelFormat shResolveFormat, shResolveFailedFormat;
+    // Grading optimization pass: FP16 fast-math specialized graded resolve pipelines [withDepth: 0/1][spec: contrast|shade|wbCap|zeroAlpha] + 64x64 R16F TPDF dither LUT.
+    void *shGradeFastLib, *shGradeFastPipe[2][16], *shGradeDitherTex;
+    MTLPixelFormat shGradeFastFormat;
+    int shGradeFastLibFailed, shGradeDitherFailed, shGradeFastFailed[2][16];
     int shDeferredResolveFailed;
     int shResolveSkipLogged;
     PMShFrame shFrame;
@@ -4304,6 +4308,10 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->shResolveDepthPipeline);
         pm_release(d->shResolveLibrary);
         d->shResolvePipeline = d->shResolveDepthPipeline = d->shResolveLibrary = NULL;
+        for (int wd = 0; wd < 2; wd++) for (int sp = 0; sp < 16; sp++) { pm_release(d->shGradeFastPipe[wd][sp]); d->shGradeFastPipe[wd][sp] = NULL; }
+        pm_release(d->shGradeDitherTex);
+        pm_release(d->shGradeFastLib);
+        d->shGradeDitherTex = d->shGradeFastLib = NULL;
         pm_release(d->profileCounterSet);
         if (d->passSamples) {
             pm_release(d->passSamples->buffer);
@@ -6341,10 +6349,15 @@ static int ensure_upscale_depth_pipeline(PMDevice *d, MTLPixelFormat format) {
     return 1;
 }
 
+// Forward declaration for fast FP16 graded resolve used in draw_stretch (defined next to pm_shaders_resolve_graded).
+static bool draw_grade_fast(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> src, int width, int height, bool withDepth, bool zeroAlpha,
+                            uint32_t resolveFrame, float resolveAmp);
+
 // Bilinear stretch of `src` over the whole of a `width`x`height` target; the pipeline must already exist.
 static void draw_stretch(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> src, int width, int height, bool withDepth, float sharpness, bool zeroAlpha,
                          bool resolve, uint32_t resolveFrame, float resolveAmp) {
     if (resolve) {
+        if (d->shGradeOn && draw_grade_fast(d, e, src, width, height, withDepth, zeroAlpha, resolveFrame, resolveAmp)) return;
         // The Shaders P2b resolve of the RGBA16F world, folded into the pass that loads its 8-bit target (see pm_shaders_resolve).
         [e setRenderPipelineState:PM_OBJ(id<MTLRenderPipelineState>, withDepth ? d->shResolveDepthPipeline : d->shResolvePipeline)];
         [e setViewport:(MTLViewport){ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 }];
@@ -13020,11 +13033,189 @@ static int ensure_shaders_resolve_depth_pipeline(PMDevice *d, MTLPixelFormat for
     return 1;
 }
 
+// Fast FP16 graded resolve (only when d->shGradeOn != 0; ungraded resolve stays on SHADERS_RESOLVE_SHADER for byte-identical Off/ungraded output).
+// Uses texture2d<half>, bit-exact FP16 NaN/Inf sanitization, fast-math half ALU with hoisted per-frame constants, function-constant specialization, and a
+// 64x64 R16Float TPDF dither LUT (L1-cached, frame-offset per frame).
+typedef struct {
+    float wb[4];        // rgb = wb.rgb, w = wb.w - 1.0 (vibrance delta)
+    float coolDelta[4]; // rgb = cool.w * (cool.rgb - 1.0), w = max(wb.r - 1.12, 0.0)
+    float tone[4];      // x = tone.x - 1.0, y = (tone.x - 1.0) * log2(2.5), z = ditherAmp, w = 0
+    uint32_t dither[4]; // xy = frame shift & 63, zw = 0
+} PMFastGradeU;
+
+static NSString *const SHADERS_GRADE_FAST_SHADER =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     PM_HDR_WORLD_WEIGHT_FN
+     "struct PMFastGradeU { float4 wb; float4 coolDelta; float4 tone; uint4 dither; };\n"
+     "constant bool pm_fg_contrast [[function_constant(0)]];\n"
+     "constant bool pm_fg_shade [[function_constant(1)]];\n"
+     "constant bool pm_fg_wbCap [[function_constant(2)]];\n"
+     "constant bool pm_fg_zeroAlpha [[function_constant(3)]];\n"
+     "struct V { float4 pos [[position]]; };\n"
+     "vertex V pm_fg_vs(uint vid [[vertex_id]]) {\n"
+     "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
+     "  V o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;\n"
+     "}\n"
+     "inline float pm_fg_ramp(float x, float e0, float inv) { float t = saturate((x - e0) * inv); return t * t * (3.0 - 2.0 * t); }\n"
+     "inline half4 pm_fg_sanitize(half4 s) {\n"
+     "  ushort4 bits = as_type<ushort4>(s);\n"
+     "  ushort4 mag = bits & 0x7fffu;\n"
+     "  bool4 isNan = mag > 0x7c00u;\n"
+     "  bool4 isInf = mag == 0x7c00u;\n"
+     "  bool4 neg = (bits & 0x8000u) != 0u;\n"
+     "  half4 v = select(s, half4(0.0h, 0.0h, 0.0h, 1.0h), isNan);\n"
+     "  return select(v, select(half4(2.0h), half4(0.0h), neg), isInf);\n"
+     "}\n"
+     "fragment half4 pm_fg_fs(V in [[stage_in]], texture2d<half, access::read> src [[texture(0)]],\n"
+     "                        texture2d<half, access::read> dtex [[texture(1)]], constant PMFastGradeU &g [[buffer(0)]]) {\n"
+     "  uint2 c = uint2(in.pos.xy);\n"
+     "  half4 sh = pm_fg_sanitize(src.read(c));\n"
+     "  float3 x = max(float3(sh.rgb), 0.0);\n"
+     "  float mx = max(x.r, max(x.g, x.b));\n"
+     "  float mn = min(x.r, min(x.g, x.b));\n"
+     "  float chroma = (mx - mn) / max(mx, 1e-4);\n"
+     "  float3 wb = g.wb.rgb;\n"
+     "  if (pm_fg_wbCap) wb.r -= g.coolDelta.w * pm_fg_ramp(chroma, 0.5, 5.0);\n"
+     "  x *= wb;\n"
+     "  float l = dot(x, float3(0.2126, 0.7152, 0.0722));\n"
+     "  if (pm_fg_contrast) {\n"
+     "    float lc = max(l, 1e-6);\n"
+     "    float f = exp2(g.tone.x * log2(lc) + g.tone.y);\n"
+     "    x *= f; l *= f;\n"
+     "  }\n"
+     "  x = max(l + (x - l) * (1.0 + g.wb.w * (1.0 - chroma)), 0.0);\n"
+     "  if (pm_fg_shade) {\n"
+     "    float warm = (x.r - x.b) / max(l, 1e-3);\n"
+     "    float shade = (1.0 - pm_fg_ramp(l, 0.10, 2.0)) * pm_fg_ramp(l, 0.005, 1.0 / 0.035) * (1.0 - pm_fg_ramp(warm, 0.05, 1.0 / 0.30));\n"
+     "    x *= 1.0 + shade * g.coolDelta.rgb;\n"
+     "  }\n"
+     "  float3 t = saturate((x - 0.70) * (0.5 / 0.30));\n"
+     "  float3 omt = 1.0 - t;\n"
+     "  float3 rgb = saturate(select(x, 0.70 + 0.30 * (1.0 - omt * omt), x > 0.70));\n"
+     "  float a = saturate(float(sh.a));\n"
+     "  float3 pre = rgb;\n"
+     "  float n = float(dtex.read((c + g.dither.xy) & 63u).x) * g.tone.z;\n"
+     "  float3 inner = select(float3(0.0), float3(1.0), rgb > 0.0 && rgb < 1.0);\n"
+     "  rgb = saturate(rgb + n * inner);\n"
+     "  if (pm_fg_zeroAlpha) {\n"
+     "    float3 q = round(pre * 255.0) * (1.0 / 255.0);\n"
+     "    a = 1.0 - pm_hdr_world_weight_graded(q);\n"
+     "  }\n"
+     "  return half4(half3(rgb), half(a));\n"
+     "}\n";
+
+static uint32_t grade_pcg(uint32_t v) {
+    uint32_t s = v * 747796405u + 2891336289u;
+    uint32_t w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+static id<MTLTexture> ensure_grade_dither_tex(PMDevice *d) {
+    if (d->shGradeDitherTex) return PM_OBJ(id<MTLTexture>, d->shGradeDitherTex);
+    if (d->shGradeDitherFailed) return nil;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float width:64 height:64 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [DEV_MTL(d) newTextureWithDescriptor:td];
+    if (!tex) { d->shGradeDitherFailed = 1; return nil; }
+    tex.label = @"Pure Metal grade dither";
+    uint16_t data[64 * 64];
+    for (uint32_t i = 0; i < 64 * 64; i++) {
+        uint32_t h = grade_pcg(i * 2u + 1u);
+        uint32_t h2 = grade_pcg(h ^ 0x9e3779b9u);
+        float u1 = (float)(h >> 8) * (1.0f / 16777216.0f);
+        float u2 = (float)(h2 >> 8) * (1.0f / 16777216.0f);
+        _Float16 val = (_Float16)(u1 + u2 - 1.0f);
+        memcpy(&data[i], &val, 2);
+    }
+    [tex replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:data bytesPerRow:64 * 2];
+    d->shGradeDitherTex = pm_retain(tex);
+    return tex;
+}
+
+static id<MTLRenderPipelineState> ensure_grade_fast_pipeline(PMDevice *d, MTLPixelFormat format, bool withDepth, int spec) {
+    if (d->shGradeFastFormat != format) {
+        for (int wd = 0; wd < 2; wd++) {
+            for (int sp = 0; sp < 16; sp++) {
+                pm_release(d->shGradeFastPipe[wd][sp]);
+                d->shGradeFastPipe[wd][sp] = NULL;
+                d->shGradeFastFailed[wd][sp] = 0;
+            }
+        }
+        d->shGradeFastFormat = format;
+    }
+    int wd = withDepth ? 1 : 0;
+    if (d->shGradeFastPipe[wd][spec]) return PM_OBJ(id<MTLRenderPipelineState>, d->shGradeFastPipe[wd][spec]);
+    if (d->shGradeFastFailed[wd][spec]) return nil;
+    NSError *error = nil;
+    if (!d->shGradeFastLib) {
+        if (d->shGradeFastLibFailed) return nil;
+        id<MTLLibrary> lib = pm_new_library(d, SHADERS_GRADE_FAST_SHADER, shaders_sun_options(), &error);
+        if (!lib) { d->shGradeFastLibFailed = 1; return nil; }
+        d->shGradeFastLib = pm_retain(lib);
+    }
+    id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shGradeFastLib);
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    bool c = (spec & 1) != 0, sh = (spec & 2) != 0, wb = (spec & 4) != 0, za = (spec & 8) != 0;
+    [cv setConstantValue:&c type:MTLDataTypeBool atIndex:0];
+    [cv setConstantValue:&sh type:MTLDataTypeBool atIndex:1];
+    [cv setConstantValue:&wb type:MTLDataTypeBool atIndex:2];
+    [cv setConstantValue:&za type:MTLDataTypeBool atIndex:3];
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.label = withDepth ? @"Pure Metal grading (fast, depth pass)" : @"Pure Metal grading (fast)";
+    p.vertexFunction = [lib newFunctionWithName:@"pm_fg_vs"];
+    p.fragmentFunction = [lib newFunctionWithName:@"pm_fg_fs" constantValues:cv error:&error];
+    p.colorAttachments[0].pixelFormat = format;
+    if (withDepth) p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    id<MTLRenderPipelineState> st = p.fragmentFunction ? [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error] : nil;
+    if (!st) { d->shGradeFastFailed[wd][spec] = 1; return nil; }
+    d->shGradeFastPipe[wd][spec] = pm_retain(st);
+    return st;
+}
+
+static bool draw_grade_fast(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> src, int width, int height, bool withDepth, bool zeroAlpha,
+                            uint32_t resolveFrame, float resolveAmp) {
+    id<MTLTexture> dtex = ensure_grade_dither_tex(d);
+    if (!dtex) return false;
+    const float *g = d->shGrade;
+    float cExp = g[8] - 1.0f;
+    int spec = (fabsf(cExp) > 1e-6f ? 1 : 0) | (g[7] > 1e-6f ? 2 : 0) | (g[0] > 1.12f ? 4 : 0) | (zeroAlpha ? 8 : 0);
+    id<MTLRenderPipelineState> pipe = ensure_grade_fast_pipeline(d, d->shResolveFormat, withDepth, spec);
+    if (!pipe) return false;
+    PMFastGradeU fu;
+    fu.wb[0] = g[0]; fu.wb[1] = g[1]; fu.wb[2] = g[2]; fu.wb[3] = g[3] - 1.0f;
+    fu.coolDelta[0] = g[7] * (g[4] - 1.0f);
+    fu.coolDelta[1] = g[7] * (g[5] - 1.0f);
+    fu.coolDelta[2] = g[7] * (g[6] - 1.0f);
+    fu.coolDelta[3] = g[0] > 1.12f ? g[0] - 1.12f : 0.0f;
+    fu.tone[0] = cExp;
+    fu.tone[1] = cExp * 1.3219280948873624f;
+    fu.tone[2] = resolveAmp;
+    fu.tone[3] = 0.0f;
+    uint32_t h = grade_pcg(resolveFrame);
+    fu.dither[0] = h & 63u;
+    fu.dither[1] = (h >> 8) & 63u;
+    fu.dither[2] = fu.dither[3] = 0u;
+    [e setRenderPipelineState:pipe];
+    [e setViewport:(MTLViewport){ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 }];
+    [e setScissorRect:(MTLScissorRect){ 0, 0, (NSUInteger)width, (NSUInteger)height }];
+    [e setCullMode:MTLCullModeNone];
+    bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
+    bind_texture(d, e, PM_STAGE_FRAGMENT, dtex, 1);
+    bind_bytes(d, e, PM_STAGE_FRAGMENT, &fu, sizeof(fu), 0);
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    return true;
+}
+
 // Builds the resolve pipeline for the 8-bit main target format (RGBA8Unorm) ahead of the first HDR frame, so a failure turns the HDR
 // target off before anything is drawn into it. Returns 1 when ready.
 PM_EXPORT int pm_shaders_resolve_prepare(PMDevice *d) {
     @autoreleasepool {
-        if (d) d->shResolveFailedFormat = MTLPixelFormatInvalid; // a re-enable retries a failed build
+        if (d) {
+            d->shResolveFailedFormat = MTLPixelFormatInvalid; // a re-enable retries a failed build
+            ensure_grade_dither_tex(d);
+        }
         return d && ensure_shaders_resolve_pipeline(d, MTLPixelFormatRGBA8Unorm) ? 1 : 0;
     }
 }
@@ -13080,6 +13271,7 @@ PM_EXPORT int pm_shaders_resolve_graded(PMDevice *d, void *srcView, void *dstVie
             return 0;
         }
         if (!ensure_shaders_resolve_pipeline(d, dst.pixelFormat)) return 0;
+        if (d->shGradeOn) ensure_grade_dither_tex(d); // ensure Metal 4 residency before current_cb opens
         if (frame) {
             memcpy(&d->shFrame, frame, sizeof(PMShFrame));
         }
