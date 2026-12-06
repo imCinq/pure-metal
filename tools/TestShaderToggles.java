@@ -17,8 +17,11 @@ import java.util.regex.Pattern;
  * -Dpuremetal.shaders: the preset is then forced and the preset checks cannot run.
  */
 public final class TestShaderToggles {
-    /** Conservative tooltip line limit (characters). Sodium's box width was not measured; this keeps each line well inside it. */
-    static final int MAX_LINE = 50;
+    /**
+     * Sanity limit (characters). Sodium wraps option tooltips by pixel width (Font.split, width min(200, available)), so a long line
+     * wraps instead of clipping; this char limit only catches runaway lines.
+     */
+    static final int MAX_LINE = 120;
 
     static int passed;
     static int failed;

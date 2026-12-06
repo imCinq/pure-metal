@@ -10,7 +10,7 @@
   "puremetal.options.shaders.medium": "Medium",
   "puremetal.options.shaders.high": "High",
   "puremetal.options.shaders.ultra": "Ultra",
-  "puremetal.options.shaders.tooltip": "Experimental. The toggles below fine-tune it.\nLow: sky and color, soft corner shading. ~0.3 ms\nMedium: adds shadows, clouds, water, glow. ~1.5 ms\nHigh: sharper shadows, water reflections. ~4 ms\nUltra: max quality everywhere, ~6 to 10 ms",
+  "puremetal.options.shaders.tooltip": "Experimental. Presets set the 4 toggles below.\nOff: Vanilla look. Best FPS.\nLow: Realistic sky and colors. Tiny FPS cost.\nMedium: Shadows, 3D clouds, water, glow, haze. Moderate FPS cost.\nHigh: Sharper shadows, land reflects in water. Bigger FPS cost.\nUltra: Max quality everywhere. Highest FPS cost.",
   "puremetal.options.shaders.shadows": "Shader Shadows",
   "puremetal.options.shaders.shadows.tooltip": "Sun and cloud shadows, contact shadows and AO.",
   "puremetal.options.shaders.clouds": "Volumetric Clouds",
