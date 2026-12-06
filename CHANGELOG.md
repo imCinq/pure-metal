@@ -1,6 +1,18 @@
 # Changelog
 
-## 0.6.2
+## 1.0.0
+
+**New: Shaders** (built in, optional: Off, Low, Medium, High, Ultra)
+- Real sun shadows with warm sunlight and cool shade, contact shadows and ambient occlusion.
+- A real sky with sunrise and sunset glow, and color grading.
+- Volumetric clouds that cast moving shadows on the ground.
+- Water with waves, depth tint, sun glints and reflections of the sky, clouds and (High and Ultra) the land around it.
+- Glow (bloom), distance haze and light shafts.
+- Works in the Nether, the End and underwater, with and without Improved Transparency, on Metal 3 and Metal 4, with and without Sodium.
+- Each preset sets the effects; Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts can also be changed on their own.
+- Off costs nothing and looks exactly like before.
+
+**New: Waving Leaves** (needs Shaders): leaves, or leaves and plants, sway gently in the wind.
 
 **New**
 - MetalFX Temporal anti-aliasing at 100% Render Scale: with MetalFX Temporal selected, the world is drawn at full resolution and MetalFX smooths jagged edges and leaf and fence shimmer without lowering resolution. Active on non-Retina displays (or when the Temporal output is full size). Choose Bilinear to turn it off. Falls back to normal rendering if the Mac does not support it.
@@ -11,6 +23,11 @@
 - Works with future Sodium versions: Fast Terrain, the distant-terrain texture repeat, the RGSS speedup and the settings note now check only the parts of Sodium they use, instead of needing an exact known build. They turn off only if Sodium changes those parts.
 - Works with future Distant Horizons versions: any official DH build that keeps what Pure Metal relies on runs on Metal (F3 shows "untested version" for builds other than 3.3.4), instead of only builds matching 3.3.4.
 - Smooth Frame Pacing now works with FPS caps below the display's refresh rate, pacing frames evenly at the cap instead of only at full refresh.
+- Distant Horizons now runs on Metal on NeoForge too.
+- When another mod made Metal turn off at launch, the settings screens name that mod.
+
+**Fixes**
+- Fixed a rare Metal 4 GPU page fault caused by recycled texture resource IDs.
 
 ## 0.6.1
 

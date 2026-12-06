@@ -1,18 +1,48 @@
 # Pure Metal
 
-A native Metal renderer for Minecraft on Apple Silicon Macs. Same visuals as vanilla, running on Apple's Metal API instead of OpenGL.
+A native Metal renderer for Minecraft on Apple Silicon Macs, now with built-in shaders. Vanilla visuals and much higher FPS on Apple's Metal API instead of OpenGL, or turn on **Shaders** for real shadows, volumetric clouds and reflective water.
 
-[Install](#install) · [Performance](#performance) · [Requirements](#requirements)
+[Shaders](#shaders) · [Install](#install) · [Performance](#performance) · [Requirements](#requirements)
 
+<!-- Hero screenshot (shaders) goes here -->
+
+- **[Shaders](#shaders):** Built in and optional, from Low to Ultra: real sun shadows, a real sky with sunsets, volumetric clouds with cloud shadows, reflective water, glow and light shafts. Plus **Waving Leaves**. Off costs nothing.
 - **Faster terrain:** [Fast Terrain](#fast-terrain) (macOS 15+) and [Terrain LOD](#more-options) at render distance 16+, on by default. Fast Terrain cuts terrain GPU work roughly in half with the same visuals, and Terrain LOD simplifies distant blocks and foliage.
 - **[Smoother chunk loading](#smoother-chunk-loading):** Cuts stutter while exploring and flying, plus optional **Faster World Generation** for singleplayer. Paces background chunk builds and finishes terrain uploads between frames.
-- **MetalFX upscaling:** Optional [Render Scale](#render-scale) with MetalFX Temporal upscaling and an Auto mode that keeps menus and the HUD sharp and visible.
+- **MetalFX:** Optional [Render Scale](#render-scale) with MetalFX Temporal upscaling, an Auto mode, and MetalFX anti-aliasing at 100%.
 - **HDR Highlights:** Makes the sun, bright sky, lava, and glowing blocks brighter on HDR Mac displays without boosting menus or the HUD (optional).
 - **Frame pacing & battery:** Tear-free uncapped FPS by default (macOS shows only completed frames on each refresh), optional **Smooth Frame Pacing** with VSync, and **Battery Saver** to keep your Mac cooler.
-- **Mod support:** Works on **Fabric** and **NeoForge** with **Sodium**, plus out-of-the-box [Distant Horizons](#distant-horizons) support on Fabric.
+- **Mod support:** Works on **Fabric** and **NeoForge** with **Sodium**, plus [Distant Horizons](#distant-horizons) on both.
 - **Metal 4 & F3 info:** Experimental **Metal 4** mode (macOS 26+) and native GPU % timing on the F3 screen.
 
 ![Pure Metal vs OpenGL with Sodium: 315 vs 117 FPS](docs/gallery/1-sodium.webp)
+
+## Shaders
+
+Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris needed. Changes apply live.
+
+| Preset | What you get | FPS cost |
+| --- | --- | --- |
+| **Off** | The vanilla look | None |
+| **Low** | A real sky with sunrise and sunset glow, and color grading | Tiny |
+| **Medium** | + sun shadows and AO, volumetric clouds with cloud shadows, shaded water | Moderate |
+| **High** | + sharper shadows, glow, haze and light shafts, the land reflects in water | Bigger |
+| **Ultra** | Max quality everywhere | Highest |
+
+- **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
+- **Waving Leaves:** leaves, or leaves and plants, sway gently in the wind (any preset from Low).
+- Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
+
+<!-- Shader screenshots go here (2 x 2 grid) -->
+
+**Pure Metal vs Metal Shaders (M5 Air, 2940x1846)**
+
+*Ultra in both, native resolution (no dynamic resolution), VSync off, Improved Transparency on, render distance 16. Same world, same 20 second spectator flight and time of day, one run each. Metal Shaders runs without Sodium, since the two are incompatible; Pure Metal ran without Sodium too.*
+
+| Renderer | Avg FPS | 1% low |
+| --- | --- | --- |
+| Pure Metal 1.0.0 | <strong>48.0</strong> | <strong>42.5</strong> |
+| Metal Shaders 2.0.1-alpha | 41.6 | 35.3 |
 
 ## Performance
 
@@ -114,15 +144,16 @@ Experimental:
 
 ## Distant Horizons
 
-**Distant Horizons** support is on by default on **Fabric**. DH **3.3.4** has been visually tested and 3.3.3 was checked in Loom. Other 3.3.x versions whose key classes match 3.3.4 also run, with an "untested version" note in F3 and a log warning. Keep DH's rendering engine on **AUTO**. Distant terrain may take time to generate.
+**Distant Horizons** runs on Metal on **Fabric** and **NeoForge**, on by default. DH **3.3.4** has been visually tested. Other DH versions run too as long as they keep the parts Pure Metal relies on; F3 then shows an "untested version" note. Keep DH's rendering engine on **AUTO**. Distant terrain may take time to generate.
 
-On NeoForge, or with an unsupported DH version (including 3.3.x versions whose checked classes differ, or 3.2, 3.4, 4.x and so on), Pure Metal falls back to the normal backend and doesn't use Metal while DH is installed. To turn the support off, see [JVM options](#jvm-options).
+If a DH version changes those parts, Pure Metal falls back to the normal backend and doesn't use Metal while DH is installed. To turn the support off, see [JVM options](#jvm-options).
 
 ![Distant Horizons](docs/gallery/3-distant-horizons.webp)
 
 ## Known limitations
 
-- Iris and other shader mods are not supported, including together with Distant Horizons.
+- Iris and other shader mods are not supported, including together with Distant Horizons. Use the built-in [Shaders](#shaders) instead.
+- Shaders need the Metal renderer; they are unavailable while another mod has turned Metal off.
 - Metal 4 is optional and off by default. Metal 3 is the recommended mode and is currently the faster one.
 - Pure Metal is an independent project and is not affiliated with Mojang, Microsoft or Apple.
 
@@ -165,31 +196,9 @@ Bug reports go to the [issue tracker](https://github.com/imCinq/Pure-Metal/issue
 
 Apache License 2.0, see [LICENSE](LICENSE).
 
-## Coming in 1.0.0 (estimated before December 14, 2026)
+## Coming later
 
-**Shaders** (optional, built in, Off / Low / Medium / High)
-- Real sun shadows with warm sunlight and cool shade
-- A real sky with sunrise and sunset glow, and color grading
-- Volumetric clouds with cloud shadows
-- Water reflections
-- Ambient occlusion, glow (bloom), atmospheric haze and light shafts
-- Works with Improved Transparency
-
-**Visuals**
-- Waving Leaves (leaves, or leaves and plants) with adjustable Wind Strength
-
-**MetalFX**
-- Temporal anti-aliasing at 100% Render Scale: smoother edges without lowering resolution
-- Less ghosting behind rain, snow, particles and clouds
-- Auto Render Scale changes scale without hitches
-
-**Compatibility**
-- Future Sodium and Distant Horizons versions keep working, unless they change what Pure Metal relies on
-- Distant Horizons on NeoForge
 - Sodium Extra support
-- A note in settings that names the mod, when another mod made Metal turn off
+- Wind Strength for Waving Leaves
 
-**Also**
-- Smooth Frame Pacing works with FPS caps below your display's refresh rate
-
-Plans can change before release.
+Plans can change.
