@@ -1,0 +1,20 @@
+name: Feature request or feedback
+description: An idea for Pure Metal, or what you think of it
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea or feedback
+      description: What would you like Pure Metal to do, or what do you think of it so far?
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it matters to you
+      description: What you were doing when you wanted this, or what it would make better.
+  - type: input
+    id: setup
+    attributes:
+      label: Mac model, Pure Metal version and other mods (optional)
