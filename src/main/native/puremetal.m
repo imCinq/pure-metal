@@ -11033,8 +11033,22 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     // plus one sample toward the sun low over the horizon, so the near water warms up under a sunset sky
     float2 sh = w.sun.xz;
     sh = dot(sh, sh) > 1e-6 ? normalize(sh) : float2(1.0, 0.0);
-    float3 skyUp = max(hemi.sample(wa_lin, float2(0.5)).rgb, 0.0);
-    float3 skySun = max(hemi.sample(wa_lin, wa_hemi_uv(normalize(float3(sh.x * 0.96, 0.27, sh.y * 0.96)))).rgb, 0.0);
+    // Not single points: one cloud puff drifting through the zenith or the sun direction would brighten or darken the whole lake at once. The up light is a
+    // cosine weighted mean over the hemisphere (zenith, 4 taps at 62 degrees, 4 at 28), the sun side light the mean of 4 taps around the sun's azimuth.
+    float3 skyUp = hemi.sample(wa_lin, float2(0.5)).rgb * 0.2;
+    float3 skySun = float3(0.0);
+    for (int i = 0; i < 4; i++) {
+        float az = 0.7853982 + 1.5707963 * float(i);
+        float ca = cos(az), sa = sin(az);
+        skyUp += hemi.sample(wa_lin, wa_hemi_uv(float3(0.4695 * ca, 0.8829, 0.4695 * sa))).rgb * 0.12;
+        skyUp += hemi.sample(wa_lin, wa_hemi_uv(float3(0.8829 * sa, 0.4695, 0.8829 * ca))).rgb * 0.08;
+        float d = (float(i) - 1.5) * 0.3;
+        float cd = cos(d), sd = sin(d);
+        float2 sd2 = float2(sh.x * cd - sh.y * sd, sh.x * sd + sh.y * cd);
+        skySun += hemi.sample(wa_lin, wa_hemi_uv(normalize(float3(sd2.x * 0.96, i < 2 ? 0.27 : 0.5, sd2.y * 0.96)))).rgb * 0.25;
+    }
+    skyUp = max(skyUp, 0.0);
+    skySun = max(skySun, 0.0);
     if (dbg == 9u) {
         // A/B (F3 + K "water body: clear sky light"): the body's sky light from the analytic clear sky, no hemisphere map and no clouds in it
         skyUp = max(pm_sky_color(float3(0.0, 1.0, 0.0), k), 0.0);

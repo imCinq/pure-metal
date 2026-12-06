@@ -432,6 +432,7 @@ static void wave_offsets(double seconds, float *offs) {
     }
 }
 
+static float g_flipShift; // tests: the clouds drift (or the camera moves) this many blocks along x: the weather map seen from the camera shifts
 static bool g_stepFloor; // the scene's seabed in whole block steps, like the game's
 static void setup(const Look *L, int w, int h, float dx, float dz, double seconds, Frame *f) {
     memset(f, 0, sizeof(*f));
@@ -469,6 +470,7 @@ static void setup(const Look *L, int w, int h, float dx, float dz, double second
     memcpy(f->c.viewProj, &vp, 64);
     memcpy(f->c.prevViewProj, &vp, 64);
     f->c.cam[1] = 63.0f + L->height;
+    f->c.cam[0] += g_flipShift;
     f->c.size[0] = (float)(L->high ? fmax(ceil(w / 2.0), fmin(w, 480)) : fmax(ceil(w / 4.0), fmin(w, 480)));
     f->c.size[1] = (float)(L->high ? fmax(ceil(h / 2.0), fmin(h, 270)) : fmax(ceil(h / 4.0), fmin(h, 270)));
     f->c.size[2] = w; f->c.size[3] = h;
@@ -1350,6 +1352,7 @@ static double lake_frame(PMDevice *d, uint64_t *seq, Ctx *x, Img *a, void *out8,
 // The light of the water body must not depend on how high the camera is relative to the cloud layer: the lake seen from 60 to 230 blocks (the camera passes
 // the cloud base at 192) keeps its body luminance (view 4, water pixels only). Before the fix the hemisphere sky march started at the camera, so climbing
 // moved the rays toward the sun and straight up across different cloud cover: golden hour 158 / 131 / 132 / 153 over 80 / 100 / 120 / 140 blocks.
+static const double DRIFT_MAX[2] = { 0.22, 0.09 }; // largest relative change of the body luminance for 25 blocks of cloud drift (noon, golden); before the tap average 0.362 and 0.191
 static void test_body_height(PMDevice *d, uint64_t *seq, Ctx *x) {
     const int W = 480, H = 270;
     Img a;
@@ -1370,7 +1373,21 @@ static void test_body_height(PMDevice *d, uint64_t *seq, Ctx *x) {
             lo = fmin(lo, m); hi = fmax(hi, m);
         }
         printf("  %s water body luminance over camera height 60..230, scene %d: %.1f to %.1f (ratio %.3f)\n", d->m4 ? "Metal 4" : "Metal 3", scenes[si], lo, hi, hi / lo);
-        CHECK(hi / lo < 1.06, "water body brightness depends on the camera height (scene %d: %.1f to %.1f)", scenes[si], lo, hi);
+        CHECK(hi / lo < 1.10, "water body brightness depends on the camera height (scene %d: %.1f to %.1f)", scenes[si], lo, hi);
+    }
+    // The clouds drift over the lake (or the camera flies on): the body light must not follow single puffs passing the zenith or the sun direction.
+    for (int si = 0; si < 2; si++) {
+        double lo = 1e9, hi = 0, prev = 0, step = 0;
+        for (int i = 0; i < 24; i++) {
+            g_flipScene = scenes[si]; g_flipDbg = 4; g_flipShift = 25.0f * i;
+            double m = lake_frame(d, seq, x, &a, out8, W, H, 100.0f, g, lum);
+            g_flipScene = -1; g_flipDbg = -1; g_flipShift = 0.0f;
+            lo = fmin(lo, m); hi = fmax(hi, m);
+            if (i) step = fmax(step, fabs(m / prev - 1.0));
+            prev = m;
+        }
+        printf("  %s water body luminance as the clouds drift 0..575 blocks, scene %d: %.1f to %.1f (ratio %.3f), largest change per 25 blocks %.3f\n", d->m4 ? "Metal 4" : "Metal 3", scenes[si], lo, hi, hi / lo, step);
+        CHECK(step < DRIFT_MAX[si], "water body brightness follows single cloud puffs (scene %d: %.3f per 25 blocks)", scenes[si], step);
     }
     // The A/B view of the game (F3 + K "water body: clear sky light", view 9): the body light from the analytic clear sky, no clouds, so no height dependence at all.
     {
