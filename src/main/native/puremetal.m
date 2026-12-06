@@ -572,6 +572,8 @@ typedef struct PMDevice {
     void *shSkyFastLibrary, *shSkyLightDepthPipe[2][2], *shSkyFastPipe[2][5][16];
     void *shSkyLut[8], *shSkyDsLess, *shSkyDsGe;
     int shSkyFastLibFailed, shSkyLutIdx, shSkyLutFailed;
+    uint64_t shSkyLutSub[8]; // per ring slot: the submit index that last read it (the slot is writable once pm_completed reaches it)
+    uint64_t recSubmit;      // index of the last pm_submit; the submit being recorded is recSubmit + 1
     int shSkyLightDepthFailed[2][2], shSkyFastFailed[2][5][16];
     // Phase 6: the sky parameter block of this frame (pm_shaders_sky_params; consumed by the next light pass with the sky flag) and the P2b grading
     // parameters of the last resolve (pm_shaders_resolve_graded: wb rgb + saturation, cool tint rgb + strength). hdrGraded: the HDR Highlights weight of
@@ -3971,6 +3973,7 @@ static void commit_uploads(PMDevice *d) {
 
 PM_EXPORT void pm_submit(PMDevice *d, uint64_t index) {
     PM_ENC_SCOPE(PM_ENC_SUBMIT);
+    d->recSubmit = index;
     @autoreleasepool {
         end_blit(d);
         // -Dpuremetal.m4TrackedUploads: the uploads go into the frame's own commit, ahead of its command buffer, instead of a commit of
@@ -4280,7 +4283,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->shLightLibrary);
         for (int f = 0; f < 2; f++) for (int df = 0; df < 2; df++) { pm_release(d->shSkyLightDepthPipe[f][df]); d->shSkyLightDepthPipe[f][df] = NULL; }
         for (int f = 0; f < 2; f++) for (int l = 0; l < 5; l++) for (int s = 0; s < 16; s++) { pm_release(d->shSkyFastPipe[f][l][s]); d->shSkyFastPipe[f][l][s] = NULL; }
-        for (int i = 0; i < 8; i++) { pm_release(d->shSkyLut[i]); d->shSkyLut[i] = NULL; }
+        for (int i = 0; i < 8; i++) { pm_release(d->shSkyLut[i]); d->shSkyLut[i] = NULL; d->shSkyLutSub[i] = 0; }
         pm_release(d->shSkyDsLess); pm_release(d->shSkyDsGe); pm_release(d->shSkyFastLibrary);
         d->shLight = d->shLightLibrary = d->shSkyDsLess = d->shSkyDsGe = d->shSkyFastLibrary = NULL;
         for (int f = 0; f < 2; f++) { pm_release(d->shVoxPipeline[f]); d->shVoxPipeline[f] = NULL; }
@@ -7685,23 +7688,42 @@ static int ensure_sky_depth_states(PMDevice *d) {
     return 1;
 }
 
+// The sky LUT is written by the CPU, so a slot must never be written while a submit that reads it can still be running on the GPU. Each slot remembers the
+// submit that last read it and is written again only once pm_completed has reached that index (the Java side keeps at most 4 submits in flight, but several
+// sky draws may share one submit, so the ring is guarded by completion, not by that cap). When no slot is free a one-off texture is used instead; it is
+// released at once, which the command buffer (Metal 3) or the graveyard (Metal 4) defers past its last use.
 static id<MTLTexture> ensure_sky_lut_upload(PMDevice *d, const PMSkyParams *k) {
     if (d->shSkyLutFailed) return nil;
-    int idx = d->shSkyLutIdx & 7;
+    uint64_t done = atomic_load(&d->completed);
+    uint64_t cur = d->recSubmit + 1;
+    int idx = -1;
+    for (int n = 0; n < 8; n++) {
+        int i = (d->shSkyLutIdx + n) & 7;
+        if (d->shSkyLutSub[i] <= done) { idx = i; break; }
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:256 height:3 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    uint16_t lutData[256 * 3 * 4];
+    sky_fill_lut_cpu(k, lutData);
+    if (idx < 0) {
+        id<MTLTexture> t = [DEV_MTL(d) newTextureWithDescriptor:td];
+        if (!t) { d->shSkyLutFailed = 1; return nil; }
+        t.label = @"Pure Metal sky lut (overflow)";
+        [t replaceRegion:MTLRegionMake2D(0, 0, 256, 3) mipmapLevel:0 withBytes:lutData bytesPerRow:256 * 8];
+        pm_release(pm_retain(t));
+        return t;
+    }
     d->shSkyLutIdx = (idx + 1) & 7;
     if (!d->shSkyLut[idx]) {
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:256 height:3 mipmapped:NO];
-        td.storageMode = MTLStorageModeShared;
-        td.usage = MTLTextureUsageShaderRead;
         id<MTLTexture> t = [DEV_MTL(d) newTextureWithDescriptor:td];
         if (!t) { d->shSkyLutFailed = 1; return nil; }
         t.label = @"Pure Metal sky lut";
         d->shSkyLut[idx] = pm_retain(t);
     }
     id<MTLTexture> t = PM_OBJ(id<MTLTexture>, d->shSkyLut[idx]);
-    uint16_t lutData[256 * 3 * 4];
-    sky_fill_lut_cpu(k, lutData);
     [t replaceRegion:MTLRegionMake2D(0, 0, 256, 3) mipmapLevel:0 withBytes:lutData bytesPerRow:256 * 8];
+    d->shSkyLutSub[idx] = cur;
     return t;
 }
 
@@ -7822,7 +7844,7 @@ PM_EXPORT void pm_shaders_light_release(PMDevice *d) {
     d->shLight = NULL;
     d->shLightW = d->shLightH = 0;
     d->shFailW = d->shFailH = 0;
-    for (int i = 0; i < 8; i++) { pm_release(d->shSkyLut[i]); d->shSkyLut[i] = NULL; }
+    for (int i = 0; i < 8; i++) { pm_release(d->shSkyLut[i]); d->shSkyLut[i] = NULL; d->shSkyLutSub[i] = 0; }
     d->shSkyLutFailed = 0;
     sun_release_textures(d);
     ao_release_textures(d);
@@ -11477,7 +11499,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         // The underside (face 1, the surface seen from below): Snell's window, inside the critical angle (asin(1 / 1.333), 48.6 degrees) the sky refracted
         // through the surface, its Fresnel transmittance falling to 0 at the window's edge, outside it total internal reflection, the water below seen in the
         // mirror (vanilla's water fog color, lifted like the phase 9 in-scatter, x 1.8). The two swell layers of the top at half their slope, faded by the same footprint rule.
-        // Fast path: early return for non-underside classic faces, provably exact conservative TIR early-out (max wave tile |g| = 2.6845 < 2.70) skipping gx/gy and both
+        // Fast path: early return for non-underside classic faces, provably exact conservative TIR early-out (wave tile |g| <= 2.6845 at any texel, bound 2.75, see "Optimization pass: sky, grading, underside" in docs/SHADERS.md) skipping gx/gy and both
         // anisotropic swell taps outside Snell's window, linear ray derivatives for gx/gy (eliminating 4 per-pixel 4x4 matrix multiplies), and compile-time swell constants.
         uint face = (info >> 27) & 7u;
         if (face != 1u && w.blk.w <= 1.5) return o; // classic: vanilla's water is already in the pixel
@@ -11502,7 +11524,9 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             float f2 = saturate((lmin2 * invFpu - 3.0) * (1.0 / 3.0));
             float f3 = saturate((lmin3 * invFpu - 3.0) * (1.0 / 3.0));
             float ampU = 1.4 * (flow ? w.wave.y : w.wave.x) * (1.0 + w.wave.w * w.moonCol.w);
-            float sMax = (0.10 * f2 + 0.07 * f3) * ampU * 2.70;
+            // 2.75 bounds |g| of every tile sample: bilinear, mip and anisotropic filtering are convex combinations of mip 0 texels, whose max |g| is 2.6845
+            // (deterministic bake; the bake logs and fails the tile if it ever exceeds 2.75); the swell slope is the sum of two rotated samples, 0.10 and 0.07 times amp.
+            float sMax = (0.10 * f2 + 0.07 * f3) * ampU * 2.75;
             // Critical angle: kk <= 0 iff ci <= sqrt(1 - 1/1.333^2) = 0.661225. Max possible ci for |sl| <= sMax is (V.y + sMax*sqrt(1-V.y^2))/sqrt(1+sMax^2).
             bool tirCertain = (dbg != 2u) && (V.y <= 0.6612)
                 && (V.y + sMax * sqrt(max(1.0 - V.y * V.y, 0.0)) <= 0.6612 * sqrt(1.0 + sMax * sMax));
@@ -11934,6 +11958,20 @@ static int water_tile_upload(PMDevice *d) {
     }
     for (size_t i = 0; i < (size_t)N * N * 2; i++) sum2 += (double)sx[i] * sx[i];
     float norm = (float)(1.0 / sqrt(sum2 / ((double)N * N) + 1e-30));
+    {
+        // the underside TIR early-out in the water shader assumes |g| <= 2.75 for every tile sample (convex combinations of mip 0 texels, plus half rounding)
+        double mx2 = 0.0;
+        for (size_t i = 0; i < (size_t)N * N; i++) {
+            double a = (double)sx[i * 2] * norm, b = (double)sx[i * 2 + 1] * norm;
+            mx2 = fmax(mx2, a * a + b * b);
+        }
+        if (mx2 * (1.0 + 1.0 / 512.0) > 2.75 * 2.75) {
+            free(sx);
+            d->shWaterTileFailed = 1;
+            NSLog(@"Pure Metal: the water wave tile exceeds the slope bound of the underside early-out; the shaders water is off");
+            return 0;
+        }
+    }
     size_t total = 0;
     for (int l = 0; l < levels; l++) { int s = N >> l; total += (size_t)s * s * 4; }
     id<MTLBuffer> staging = [DEV_MTL(d) newBufferWithLength:total options:MTLResourceStorageModeShared];

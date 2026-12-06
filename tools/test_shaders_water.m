@@ -1203,6 +1203,75 @@ static void test_under(PMDevice *d, uint64_t *seq, Ctx *x) {
     img_free(&a);
 }
 
+// ---- 10c: under water, looking up, a moving sequence at full resolution, graded 8 bit ---------------------------------------------------------------
+// Three sequences of 8 frames at 2940 x 1846 (still water by day, rain, flowing water): the camera turns, rises into the window edge and slides, the waves advance.
+// The graded 8 bit frames are appended to PM_WATER_UNDER_SEQ_OUT.<seq>.m3 / .m4; with PM_WATER_UNDER_SEQ_REF (the same prefix of another build, e.g. the
+// commit before an optimization) every frame is compared and no pixel may differ by 2 or more codes.
+static void test_under_seq(PMDevice *d, uint64_t *seq, Ctx *x) {
+    enum { W = 2940, H = 1846, FRAMES = 8 };
+    const char *outp = getenv("PM_WATER_UNDER_SEQ_OUT"), *refp = getenv("PM_WATER_UNDER_SEQ_REF");
+    struct { const char *name; int scene, flowing; } seqs[3] = { { "noon", NOON, 0 }, { "rain", RAIN, 0 }, { "flow", NOON, 1 } };
+    Img a;
+    img_init(d, &a, W, H);
+    void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+    size_t fb = (size_t)W * H * 4;
+    uint8_t *row = malloc(fb), *refRow = malloc(fb);
+    for (int si = 0; si < 3; si++) {
+        char path[1024], rpath[1024];
+        FILE *fo = NULL, *fr = NULL;
+        if (outp) {
+            snprintf(path, sizeof(path), "%s.%s.%s", outp, seqs[si].name, d->m4 ? "m4" : "m3");
+            fo = fopen(path, "wb");
+            CHECK(fo, "open %s", path);
+        }
+        if (refp) {
+            snprintf(rpath, sizeof(rpath), "%s.%s.%s", refp, seqs[si].name, d->m4 ? "m4" : "m3");
+            fr = fopen(rpath, "rb");
+            CHECK(fr, "open %s", rpath);
+        }
+        long n1 = 0, n2 = 0;
+        int maxDiff = 0;
+        for (int fi = 0; fi < FRAMES; fi++) {
+            Look L = UNDER;
+            L.scene = seqs[si].scene;
+            L.flowing = seqs[si].flowing;
+            L.yaw = 0.30f + 0.11f * fi;
+            L.pitch = 0.45f + 0.12f * fi;
+            Frame f;
+            setup(&L, W, H, 0, 0, 1234.5, &f);
+            float pxw = f.w.cam[3];
+            setup(&L, W, H, 0.37f * fi * 3.0f * pxw, 0, 1234.5 + fi / 30.0, &f);
+            f.w.blk[3] = wbUnder.blk[3];
+            memcpy(&f.w.offs[12], &wbUnder.offs[12], 16);
+            for (int i = 0; i < 3; i++) f.w.fogCol[i] = UNDER_FOG[i];
+            int r = frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
+            CHECK(r == 1, "under water sequence frame ran");
+            graded8(d, seq, a.color, out8, W, H, L.scene, row);
+            if (fo) fwrite(row, 1, fb, fo);
+            if (fr) {
+                CHECK(fread(refRow, 1, fb, fr) == fb, "reference sequence too short");
+                for (size_t i = 0; i < fb; i++) {
+                    if ((i & 3) == 3) continue;
+                    int dv = abs((int)row[i] - (int)refRow[i]);
+                    if (dv >= 1) n1++;
+                    if (dv >= 2) n2++;
+                    if (dv > maxDiff) maxDiff = dv;
+                }
+            }
+        }
+        if (fo) fclose(fo);
+        if (fr) fclose(fr);
+        if (refp) {
+            printf("  %s under water sequence %s (%d frames, %dx%d, graded 8 bit vs reference): %ld channel values differ by 1 code, %ld by 2 or more, max %d\n",
+                   d->m4 ? "Metal 4" : "Metal 3", seqs[si].name, FRAMES, W, H, n1 - n2, n2, maxDiff);
+            CHECK(n2 == 0, "under water sequence %s differs by 2 or more codes in %ld values", seqs[si].name, n2);
+        }
+    }
+    free(row); free(refRow);
+    pm_release(out8);
+    img_free(&a);
+}
+
 static void bench_under(PMDevice *d, uint64_t *seq, Ctx *x) {
     if (!pm_pass_timing_enable(d)) return;
     enum { BW = 2940, BH = 1846, ROUNDS = 7, FR = 6 };
@@ -1245,7 +1314,7 @@ static void bench_under(PMDevice *d, uint64_t *seq, Ctx *x) {
 static void graded8(PMDevice *d, uint64_t *seq, void *tex, void *out8, int w, int h, int scene, uint8_t *out) {
     void *rb = pm_buffer_create(d, (size_t)w * h * 4);
     float fr[40] = { 0 };
-    assert(pm_shaders_resolve_graded(d, tex, out8, fr, 3, 1.0f / 255.0f, 0, sb[scene].grade) == 1);
+    assert(pm_shaders_resolve_graded(d, tex, out8, fr, 3, getenv("PM_WATER_NODITHER") ? 0.0f : 1.0f / 255.0f, 0, sb[scene].grade) == 1);
     pm_copy_texture_to_buffer(d, out8, 0, 0, 0, 0, w, h, rb, 0, w * 4);
     submit_and_wait(d, seq);
     memcpy(out, pm_buffer_contents(rb), (size_t)w * h * 4);
@@ -1524,6 +1593,7 @@ int main(void) {
             if (!only || strstr(only, "absorb")) test_absorption(d, &seq, &x);
             if (!only || strstr(only, "finite")) test_finite(d, &seq, &x);
             if (!only || strstr(only, "under")) test_under(d, &seq, &x);
+            if (!only || strstr(only, "under")) test_under_seq(d, &seq, &x);
             if ((!only || strstr(only, "under")) && !(getenv("PM_WATER_BENCH") && !strcmp(getenv("PM_WATER_BENCH"), "0"))) bench_under(d, &seq, &x);
             if ((!only || strstr(only, "bench")) && !(getenv("PM_WATER_BENCH") && !strcmp(getenv("PM_WATER_BENCH"), "0"))) bench(d, &seq, &x);
             if (!only || strstr(only, "flip")) test_body_height(d, &seq, &x);

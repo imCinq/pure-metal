@@ -885,3 +885,20 @@ tooltip box; the phase 0 text is cut off there and still says colors stay vanill
 Phase 1 also adds a one-time Java log line when the segment first runs (the phase 0 stats line needs device labels and NSLog,
 so the 2026-12-03 launch could not prove the probe ran; the image was unchanged).
 Each phase: implement, offline test, in-game owner check, review, local commit.
+
+## Optimization pass: sky, grading, underside (review fixes)
+
+- The MLP compute GTAO and tiled AO blur (18eed36) were reverted: a different AO algorithm and 32 to 41 % slower on Metal 3.
+- Underside TIR early-out. The wave tile is baked from a fixed seed; its largest per-texel slope magnitude is 2.6845 (water test: the bake is deterministic). A tile
+  sample, whatever the filtering (bilinear, mip, anisotropic), is a convex combination of mip 0 texels (mips are box filtered), so |g| <= 2.6845 plus the half
+  float rounding (2^-11 relative). The swell slope is the sum of two rotated tile samples times 0.10 amp f2 and 0.07 amp f3, so |slope| <= (0.10 f2 + 0.07 f3) amp
+  2.6845 holds exactly; the shader uses the factor 2.75 (2.4 % margin) and the bake refuses the tile (water off, logged) if a texel ever exceeds it. The rotation back to
+  world axes keeps the magnitude. The loose sum of all mode amplitudes (18.55) is not used.
+- Sky LUT ring. The CPU writes a slot with replaceRegion, so the slot must be idle. Several sky draws can share one submit, and Java only caps the submits in flight,
+  so the number of frames in flight is not a proof. Each slot now remembers the submit that last read it and is written only once pm_completed reached that index; with
+  no idle slot a one-off texture is used (released at once, deferred past its last use by the command buffer on Metal 3 and the graveyard on Metal 4).
+- tools/test_shaders_water.m adds the under water moving sequence (3 sequences of 8 frames at 2940 x 1846, graded 8 bit): PM_WATER_UNDER_SEQ_OUT writes it,
+  PM_WATER_UNDER_SEQ_REF compares with another build and fails at any 2 code difference. PM_WATER_NODITHER=1 grades without dither. The L1 dither LUT (204e746) uses a
+  different noise pattern than the old dither, so with dither on, two builds differ by up to 2 codes at some pixels (the dither is +-1); without dither the sequence is
+  within 1 code of 974cde6 everywhere.
+- tools/test_shaders_sun.m: the GPU span timing checks are warnings, so the image compare always runs.
