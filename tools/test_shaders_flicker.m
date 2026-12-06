@@ -57,7 +57,7 @@ static void build_plants(void) {
         for (int y = 50; y <= h; y++) put(wx, y, wz, 1);
     }
     rng_state = 777u;
-    for (int wz = -122; wz <= -36; wz++) for (int wx = -100; wx <= 100; wx++) {
+    for (int wz = -122; wz <= (getenv("PM_PLANT_NEAR") ? -6 : -36); wz++) for (int wx = -100; wx <= 100; wx++) {
         int h = (int)hill_h(wx, wz);
         if (get(wx, h + 1, wz)) continue;
         uint32_t k = rnd() % 100u;
@@ -77,10 +77,11 @@ static double lum(const float *p) { return 0.2126 * p[0] + 0.7152 * p[1] + 0.072
 
 // Far foliage: a leaf voxel right behind the hit, 40 to 120 blocks away.
 static int g_farId = 2; // the voxel id the measured pixels belong to: 2 leaves, 26 upright plants
+static double g_r0 = 40.0, g_r1 = 120.0; // the distance range of the measured pixels
 static int far_leaf(const Frame *f, int i) {
     if (f->depth[i] <= 0.0f) return 0;
     double w = f->view[i];
-    if (w < 40.0 || w > 120.0) return 0;
+    if (w < g_r0 || w > g_r1) return 0;
     const double *h = f->hit + i * 3, *n = f->nrm + i * 3;
     int vx = (int)floor(h[0] - n[0] * 0.01) + g_win[0], vy = (int)floor(h[1] - n[1] * 0.01) + g_win[1], vz = (int)floor(h[2] - n[2] * 0.01) + g_win[2];
     int id = get(vx, vy, vz);
@@ -259,7 +260,8 @@ static void plants_unknown(void) {
 static int g_unknownTag = 0;
 static void test_plants(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, int preset) {
     const char *pn = preset == 2 ? (g_unknownTag ? "High (beyond the window)" : "High") : (g_unknownTag ? "Medium (beyond the window)" : "Medium");
-    g_farId = 126;
+    g_farId = getenv("PM_FLK_ID") ? atoi(getenv("PM_FLK_ID")) : 126;
+    if (getenv("PM_FLK_R0")) { g_r0 = atof(getenv("PM_FLK_R0")); g_r1 = atof(getenv("PM_FLK_R1")); }
     Inst lit = measure_rgb(d, seq, scene, fr, g_rgbP, preset, preset, 7, 0, 0, NULL);
     Inst flo = measure_rgb(d, seq, scene, fr, g_rgbP, preset, preset, 6, 0, 0, NULL);
     Inst vis = measure_rgb(d, seq, scene, fr, g_rgbP, preset, preset, 7, 1, 1, NULL);
@@ -278,6 +280,51 @@ static void test_plants(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, int
     CHECK(lit.blk <= maxLit, "%s: far plants flicker (8x8 block change %.4f)", pn, lit.blk);
     CHECK(lit.blkBig <= maxBig, "%s: far plant blocks change by more than 0.02 (%.1f %%)", pn, lit.blkBig);
     CHECK(vis.blk <= maxVis, "%s: far plant visibility flickers (8x8 block change %.4f)", pn, vis.blk);
+}
+
+// MetalFX Temporal: the camera is still and the projection moves by the Halton (2, 3) sequence in +-0.5 pixel, 8 frames. A pixel that sees the same block in all 8 frames
+// must keep its light: the per pixel standard deviation of the relight against vanilla's own (the baked color does not change with the jitter for the same face).
+static float *g_rgbJ[NSTEP];
+static double halton(int i, int b) { double f = 1.0, r = 0.0; while (i > 0) { f /= b; r += f * (i % b); i /= b; } return r; }
+static double g_jitStd[2];
+static void test_halton(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fj, int preset, int id, const char *what) {
+    const char *pn = preset == 2 ? "High" : "Medium";
+    g_farId = id; g_r0 = 3.0; g_r1 = 200.0;
+    static double S[2][FW * FH], Q[2][FW * FH];
+    memset(S, 0, sizeof S); memset(Q, 0, sizeof Q);
+    static unsigned char ok[FW * FH];
+    memset(ok, 1, sizeof ok);
+    for (int pass = 0; pass < 2; pass++) { // 0: relight with shadows and AO, 1: vanilla (flags 0)
+        for (int k = 0; k < NSTEP; k++) {
+            g_aoMode = preset;
+            SunCfg c = default_cfg();
+            set_light_elevation(&c, g_sunEl, g_sunAz);
+            c.div = preset == 2 ? 2 : 4; c.taps = preset == 2 ? 16 : 12; c.passes = preset == 2 ? 2 : 1;
+            c.flags = pass == 0 ? 7 : 0; c.debug = 0; c.top = 110;
+            int res = 0;
+            Out o = run_sun(d, seq, scene, &fj[k], &c, g_rgbJ[k], &res, NULL);
+            g_aoMode = 0;
+            CHECK(res == 1, "sun pass result %d", res);
+            for (int i = 0; i < FW * FH; i++) {
+                double v = lum(o.rgba + i * 4);
+                S[pass][i] += v; Q[pass][i] += v * v;
+                if (pass == 0 && !far_leaf(&fj[k], i)) ok[i] = 0;
+            }
+            free_out(&o);
+        }
+    }
+    double st[2] = { 0, 0 }; long n = 0;
+    for (int i = 0; i < FW * FH; i++) {
+        if (!ok[i]) continue;
+        for (int p = 0; p < 2; p++) { double m = S[p][i] / NSTEP; st[p] += sqrt(fmax(Q[p][i] / NSTEP - m * m, 0.0)); }
+        n++;
+    }
+    g_jitStd[0] = st[0] / fmax(n, 1); g_jitStd[1] = st[1] / fmax(n, 1);
+    printf("  %s %s Halton jitter 8 frames, %s (%ld px): per pixel luminance std relight %.4f, vanilla %.4f\n", mode_name(d), pn, what, n, g_jitStd[0], g_jitStd[1]);
+    // Measured (Medium / High): ground 0.0030 / 0.0026, plants 0.0017 / 0.0009 (vanilla's own ground 0.0011: its face shade follows the depth normal under jitter).
+    CHECK(n > 20000, "%s: too few %s pixels in all 8 jittered frames (%ld)", pn, what, n);
+    CHECK(g_jitStd[0] < (id == 1 ? 0.006 : 0.004), "%s: the %s light moves with the Temporal jitter (per pixel std %.4f)", pn, what, g_jitStd[0]);
+    g_farId = 2; g_r0 = 40.0; g_r1 = 120.0;
 }
 
 // Review cases at a distance (pixel size of 2940 x 1846 at fovy 70), Medium and High:
@@ -601,7 +648,7 @@ int main(void) {
         static Frame frP[NSTEP];
         build_plants();
         for (int k = 0; k < NSTEP; k++) {
-            Cam c = { { 0.5, 67.6, 6.5 }, 0.25 * pixDeg * k, 4.0, fovy };
+            Cam c = { { 0.5, 67.6, 6.5 }, 0.25 * pixDeg * k, getenv("PM_PLANT_PITCH") ? atof(getenv("PM_PLANT_PITCH")) : 4.0, fovy };
             make_frame(&frP[k], FW, FH, &c, 0.0, 0.25 * (k & 1));
             g_rgbP[k] = malloc((size_t)FW * FH * 3 * sizeof(float));
             for (int i = 0; i < FW * FH; i++) {
@@ -610,6 +657,18 @@ int main(void) {
                 for (int j = 0; j < 3; j++) g_rgbP[k][i * 3 + j] = 0.5f * sh;
             }
         }
+        static Frame frJ[NSTEP], frJF[NSTEP];
+        for (int k = 0; k < NSTEP; k++) {
+            Cam c = { { 0.5, 67.6, 6.5 }, 0.0, getenv("PM_PLANT_PITCH") ? atof(getenv("PM_PLANT_PITCH")) : -8.0, fovy };
+            make_frame(&frJ[k], FW, FH, &c, halton(k + 1, 2) - 0.5, halton(k + 1, 3) - 0.5);
+            g_rgbJ[k] = malloc((size_t)FW * FH * 3 * sizeof(float));
+            for (int i = 0; i < FW * FH; i++) {
+                const double *n = frJ[k].nrm + i * 3;
+                float sh = fabs(n[0]) > 0.5 ? 0.6f : (n[1] > 0.5 ? 1.0f : (n[1] < -0.5 ? 0.5f : 0.8f));
+                for (int j = 0; j < 3; j++) g_rgbJ[k][i * 3 + j] = 0.5f * sh;
+            }
+        }
+        (void)frJF;
         build_forest();
         int ran = 0;
         Frame rf;
@@ -626,6 +685,7 @@ int main(void) {
             build_plants();
             scene = upload_scene(d, &seq);
             for (int preset = 1; preset <= 2; preset++) test_plants(d, &seq, &scene, frP, preset);
+            for (int preset = 1; preset <= 2; preset++) { test_halton(d, &seq, &scene, frJ, preset, 1, "ground"); test_halton(d, &seq, &scene, frJ, preset, 26, "plants"); }
             free_scene(&scene);
             plants_unknown();
             scene = upload_scene(d, &seq);
