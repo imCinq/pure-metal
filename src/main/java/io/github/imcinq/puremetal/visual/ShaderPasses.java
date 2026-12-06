@@ -198,6 +198,9 @@ public final class ShaderPasses {
             }
             return;
         }
+        if (color == null || depth == null) {
+            return; // main target views gone (resize or teardown): no light pass this frame
+        }
         lightAllocated = true;
         boolean skyStaged = prepareSky(depth.getWidth(0), depth.getHeight(0));
         boolean voxelDebug = voxelDebugWanted() && prepareVoxelDebug(depth.getWidth(0), depth.getHeight(0));
