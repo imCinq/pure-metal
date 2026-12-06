@@ -180,9 +180,13 @@ final class MetalRenderPass implements RenderPassBackend {
      * <li>{@code bindingsDirty}: every uniform buffer, texture, sampler and texel view is rebound at the next draw.
      * </ul>
      */
+    private boolean canSegment(@Nullable final SegmentTargets targets) {
+        return targets != null && !this.closed && !this.inSegment && !targets.color().isClosed() && !targets.depth().isClosed();
+    }
+
     boolean segment(final SegmentWork work) {
         SegmentTargets targets = this.segmentTargets;
-        if (targets == null || this.closed || this.inSegment || targets.color().isClosed() || targets.depth().isClosed()) {
+        if (!this.canSegment(targets)) {
             return false;
         }
         this.inSegment = true;
@@ -221,7 +225,33 @@ final class MetalRenderPass implements RenderPassBackend {
         }
     }
 
+    /** Isolates an in-pass draw between two load/store boundaries for GPU timestamps. */
+    boolean timedSegment(final String label, final java.util.function.LongPredicate work) {
+        SegmentTargets targets = this.segmentTargets;
+        if (!this.canSegment(targets)) return this.inPass(work);
+        return this.segment((device, color, depth) -> {
+            this.openSegment(targets, label);
+            try {
+                return work.test(device);
+            } finally {
+                MetalNative.passEnd(device);
+            }
+        });
+    }
+
     private void reopen(final SegmentTargets targets) {
+        this.openSegment(targets, targets.label());
+        if (this.groupLabels != null) {
+            for (String text : this.groupLabels) {
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    MetalNative.pushDebugGroup(this.device, MemoryUtil.memAddress(stack.UTF8Safe(text)));
+                }
+            }
+        }
+        this.replayState();
+    }
+
+    private void openSegment(final SegmentTargets targets, final String name) {
         // Same as the first open of a non-clearing pass: a presented target may have to rotate to a spare texture first.
         targets.color().metalTexture().beforeWrite(false);
         long colorHandle = targets.color().handle();
@@ -230,7 +260,7 @@ final class MetalRenderPass implements RenderPassBackend {
             LongBuffer textures = stack.longs(colorHandle);
             IntBuffer loads = stack.ints(0);
             FloatBuffer clears = stack.callocFloat(4);
-            long label = targets.label() == null ? 0L : MemoryUtil.memAddress(stack.UTF8Safe(targets.label()));
+            long label = name == null ? 0L : MemoryUtil.memAddress(stack.UTF8Safe(name));
             int ok = MetalNative.passBegin(
                 this.device, 1, MemoryUtil.memAddress(textures), MemoryUtil.memAddress(loads), MemoryUtil.memAddress(clears),
                 depthHandle, 0, 0.0, this.width, this.height,
@@ -240,14 +270,6 @@ final class MetalRenderPass implements RenderPassBackend {
                 throw new IllegalStateException("Metal could not reopen the render pass after the shaders segment");
             }
         }
-        if (this.groupLabels != null) {
-            for (String text : this.groupLabels) {
-                try (MemoryStack stack = MemoryStack.stackPush()) {
-                    MetalNative.pushDebugGroup(this.device, MemoryUtil.memAddress(stack.UTF8Safe(text)));
-                }
-            }
-        }
-        this.replayState();
     }
 
     /**

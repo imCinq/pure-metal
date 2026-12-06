@@ -206,6 +206,15 @@ public final class Shaders {
         persist(value, bits);
     }
 
+    /** Replaces the preset and toggle bits for the isolated cost benchmark without saving any value. */
+    public static synchronized void setBenchPreset(final Preset value, final boolean allMediumToggles, final Toggle disabled) {
+        int bits = allMediumToggles ? (1 << Toggle.values().length) - 1 : defaultBits(value);
+        if (disabled != null) bits &= ~bit(disabled);
+        preset = value;
+        toggleBits = bits;
+        generation++;
+    }
+
     /** The toggle values a preset sets, for the toggles it does not block (a blocked toggle keeps its value). Used by the Sodium page. */
     public static Map<Toggle, Boolean> presetPlan(final Preset value) {
         Map<Toggle, Boolean> plan = new EnumMap<>(Toggle.class);

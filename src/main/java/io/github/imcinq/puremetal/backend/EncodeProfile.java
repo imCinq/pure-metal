@@ -19,6 +19,30 @@ public final class EncodeProfile {
         MetalDevice.resetPassTiming();
     }
 
+    public static String shaderBenchGpu() {
+        MetalDevice device = MetalDevice.current;
+        return device == null ? null : device.gpuName();
+    }
+
+    public static boolean shaderBenchCapture(final boolean enabled) {
+        MetalDevice device = MetalDevice.current;
+        return device != null && MetalNative.shaderBenchCapture(device.handle(), enabled);
+    }
+
+    public static String drainShaderBench() {
+        MetalDevice device = MetalDevice.current;
+        if (device == null) throw new IllegalStateException("Metal device unavailable");
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            java.nio.ByteBuffer buffer = stack.malloc(32768);
+            int length = MetalNative.takeShaderBench(device.handle(), MemoryUtil.memAddress(buffer), buffer.capacity());
+            if (length == -2) throw new IllegalStateException("A shader pass lost its GPU timestamps");
+            if (length < 0) throw new IllegalStateException("Native shader timing buffer overflowed");
+            byte[] data = new byte[length];
+            buffer.get(0, data);
+            return new String(data, java.nio.charset.StandardCharsets.UTF_8);
+        }
+    }
+
     /** Whether the device in use runs the Metal 4 command model (the bench labels its pass-timing line by it). */
     public static boolean metal4Active() {
         return MetalDevice.metal4Active();

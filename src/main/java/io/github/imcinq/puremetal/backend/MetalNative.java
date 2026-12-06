@@ -40,6 +40,7 @@ public final class MetalNative {
     private static MethodHandle H_traceEnable, H_traceMark, H_traceRead, H_encEnable, H_encTake;
     private static MethodHandle H_takeGpuNs, H_takeGpuFrames, H_takeStat, H_takeUploadGpuNs, H_takeUploadGpuCommands;
     private static MethodHandle H_profileEnable, H_takeProfileStat;
+    private static MethodHandle H_shaderBenchCapture, H_takeShaderBench;
     private static MethodHandle H_passTimingEnable, H_passTimingReset, H_takePassTiming, H_takePassTimingDropped;
     private static MethodHandle H_probeEnable, H_takeProbeStats, H_passProbeQueries, H_takePassTrace, H_setOption, H_metal4Enable, H_metal4Encoding;
     private static MethodHandle H_submit, H_completed, H_waitSubmit, H_waitIdle;
@@ -138,6 +139,8 @@ public final class MetalNative {
         H_takeUploadGpuCommands = fn("pm_take_upload_gpu_commands", true, L, L);
         H_profileEnable = fn("pm_profile_enable", false, I, L);
         H_takeProfileStat = fn("pm_take_profile_stat", true, L, L, I);
+        H_shaderBenchCapture = fn("pm_shader_bench_capture", false, I, L, I);
+        H_takeShaderBench = fn("pm_take_shader_bench", false, I, L, L, I);
         H_passTimingEnable = fn("pm_pass_timing_enable", false, I, L);
         H_takePassTiming = fn("pm_take_pass_timing", false, I, L, L, I);
         H_passTimingReset = fn("pm_pass_timing_reset", false, null, L);
@@ -1257,6 +1260,16 @@ public final class MetalNative {
         try { return (int) H_profileEnable.invokeExact(device); }
         catch (Throwable t) { throw rethrow(t); }
     }
+    static boolean shaderBenchCapture(final long device, final boolean enabled) {
+        try { return (int) H_shaderBenchCapture.invokeExact(device, enabled ? 1 : 0) != 0; }
+        catch (Throwable t) { throw rethrow(t); }
+    }
+
+    static int takeShaderBench(final long device, final long out, final int capacity) {
+        try { return (int) H_takeShaderBench.invokeExact(device, out, capacity); }
+        catch (Throwable t) { throw rethrow(t); }
+    }
+
     static int passTimingEnable(final long device) {
         try { return (int) H_passTimingEnable.invokeExact(device); }
         catch (Throwable t) { throw rethrow(t); }

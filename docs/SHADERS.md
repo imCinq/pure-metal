@@ -13,6 +13,36 @@ No shimmer, crawling noise, halos, banding, ghosting, light leaks, acne or peter
 weather and time of day; stable at every Render Scale and with MetalFX Temporal; Off is byte-identical to today with zero
 cost. The old "textures and colors stay vanilla" tooltip is dropped; the final tooltip is written from what ships.
 
+## Cost bench
+
+On the target M5, keep Minecraft focused and windowed on a 2x Retina display. Loom requests a 1470 x 923 point window and the benchmark checks for a
+2940 x 1846 framebuffer at 100% render scale. Use a fresh run identifier each time. Each launch has its own game directory and world under
+`build/shader-bench/`, so the usual saves and settings are untouched.
+
+```sh
+./gradlew runClient -Psodium -PpassTiming -Pdebug -Pmetal4=true -PshaderBenchRun=A1 \
+  -PjvmExtra="-Dpuremetal.bench.shaders=true -Dpuremetal.generationFpsCap=false -Dpuremetal.hdrHighlights=false -Dpuremetal.batterySaver=false"
+```
+
+The client opens a lake scene at XYZ 67.7 / 73 / 16.9, yaw 0, pitch 8, on seed `-4585436526842142596` with 12 chunks of render distance. It holds
+clear weather, golden hour (11902) or noon (6000), and a fixed animation phase for clouds and water. VSync and the AFK cap are disabled. After a
+30-second prewarm, each condition settles for at least 3 seconds and 45 frames, then records for 8 seconds. The five default presets and five Medium
+toggle conditions run twice at each time of day, in counterbalanced order. The toggle comparison starts with all four effects enabled, since default
+Medium has Glow and Light Shafts off. Expect about 8 minutes after world load. The client writes `shader-cost.json` and `shader-cost.md` before exiting.
+
+Each row reports median, p95 and max in GPU milliseconds per rendered submission. Repeated executions of the same label, such as the SSR pyramid,
+are summed within each submission. `Shaders total` is the sum of attributed shader render passes. `Frame GPU` measures the whole render submission,
+including work outside those passes. Pass timing splits encoders and can change GPU overlap and load/store cost. Use the same timing mode for both
+builds and read the measured delta together with repeat noise. The lake view measures surface water. The separately labelled underwater resolve runs
+when the camera is submerged.
+
+```sh
+python3 -I tools/bench.py shader-compare build/shader-bench/A1/shader-cost.json build/shader-bench/B1/shader-cost.json
+```
+
+For a revision comparison, launch the same command with run IDs in order A1, B1, A2, B2, switching builds between runs, and pass the four JSON
+files to `shader-compare` in that order. Negative deltas mean lower GPU time on B. `~` means the delta falls inside the observed repeat spread.
+
 ## Presets
 
 Shaders.quality(): 1 Medium, 2 High, 3 Ultra. Each toggle stays On/Off; the preset picks its quality. GPU cost at 2940 x 1846 (offline tests, ms).

@@ -48,7 +48,7 @@ public final class PassTiming {
 
     /** True when the live (gameplay) log is due: passTiming on, no benchmark running, and at least a second since the last one. Called once per submit. */
     public static boolean liveDue() {
-        if (!ENABLED || Bench.SECONDS > 0) return false;
+        if (!ENABLED || Bench.SECONDS > 0 || ShaderCostBench.ENABLED) return false;
         long now = System.nanoTime();
         if (liveLastNs == 0L) {
             liveLastNs = now;
@@ -60,10 +60,8 @@ public final class PassTiming {
     }
 
     /**
-     * Logs the native pass timing lines taken since the last live log (the whole drain, so the counters restart): one line per second with the Shaders sun passes
-     * (trace, filter, relight), the AO passes (ao, ao blur; the AO downsample is part of the trace) and the phase 6 passes ("sky": the P1 light pass with the sky
-     * folded in; "grading": the graded P2b resolve, not folded while pass timing is on), each as GPU ms per execution and executions in the window,
-     * plus the sum. Other passes are not printed.
+     * Logs one second of shader render passes as GPU ms per execution and executions in the window, plus their attributed total.
+     * The sky includes the light pass, and the sun trace includes the AO downsample when enabled.
      */
     public static void logLive(final Logger log, final String text) {
         StringBuilder sb = new StringBuilder();
@@ -71,13 +69,16 @@ public final class PassTiming {
         long frames = 0;
         for (String line : text.split("\n")) {
             String[] f = line.split("\t");
-            if (f.length != 5 || !f[0].startsWith("Pure Metal sun") && !f[0].startsWith("Pure Metal ao") && !f[0].equals("Pure Metal sky")
-                && !f[0].equals("Pure Metal grading") && !f[0].startsWith("Pure Metal cloud")) continue;
+            if (f.length != 5 || !shaderLabel(f[0])) continue;
             try {
                 long count = Long.parseLong(f[1]);
                 double ms = Long.parseLong(f[4]) / 1e6 / Math.max(1L, count);
                 sum += ms * count;
-                frames = Math.max(frames, count);
+                // Pyramid and blur labels can run several times in one frame.
+                if (!f[0].equals("Pure Metal water ssr") && !f[0].equals("Pure Metal bloom downsample")
+                    && !f[0].equals("Pure Metal bloom upsample") && !f[0].equals("Pure Metal shafts blur")) {
+                    frames = Math.max(frames, count);
+                }
                 sb.append(" [").append(f[0].substring("Pure Metal ".length())).append(": ").append(fmt(ms)).append(" ms x").append(count).append("]");
             } catch (NumberFormatException ignored) {
                 // a damaged line is skipped
@@ -86,6 +87,13 @@ public final class PassTiming {
         if (sb.length() > 0) {
             log.info("PASS-TIMING sun GPU, attributed time per pass (overlap with the previous pass counts in the previous one) (last second, {} frames):{} total per frame {} ms", frames, sb, fmt(sum / Math.max(1L, frames)));
         }
+    }
+
+    private static boolean shaderLabel(final String label) {
+        return label.startsWith("Pure Metal sun") || label.startsWith("Pure Metal ao") || label.startsWith("Pure Metal cloud")
+            || label.startsWith("Pure Metal water") || label.startsWith("Pure Metal shaders ") || label.startsWith("Pure Metal bloom")
+            || label.startsWith("Pure Metal shafts") || label.equals("Pure Metal sky") || label.equals("Pure Metal grading")
+            || label.equals("Pure Metal haze") || label.equals("Pure Metal voxel debug");
     }
 
     /** Prints the summary and one BENCH-PASS line per pass (top 25 by span, the rest as "other"). */

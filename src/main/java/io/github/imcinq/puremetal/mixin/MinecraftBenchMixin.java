@@ -2,6 +2,7 @@ package io.github.imcinq.puremetal.mixin;
 
 import io.github.imcinq.puremetal.bench.Bench;
 import io.github.imcinq.puremetal.bench.FrameProfile;
+import io.github.imcinq.puremetal.bench.ShaderCostBench;
 import io.github.imcinq.puremetal.bench.SubmissionProfile;
 import io.github.imcinq.puremetal.bench.TerrainDrawProfile;
 import io.github.imcinq.puremetal.bench.TerrainFrameProfile;
@@ -23,7 +24,9 @@ public class MinecraftBenchMixin {
         if (TerrainDrawProfile.ENABLED) {
             TerrainFrameProfile.flush();
         }
-        if (Bench.SECONDS > 0) {
+        if (ShaderCostBench.ENABLED) {
+            ShaderCostBench.frame((Minecraft)(Object)this);
+        } else if (Bench.SECONDS > 0) {
             Bench.frame((Minecraft)(Object)this);
         }
     }

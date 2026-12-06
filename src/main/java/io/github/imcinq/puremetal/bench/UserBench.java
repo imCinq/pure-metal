@@ -171,6 +171,10 @@ public final class UserBench {
         return setupFailure;
     }
 
+    static boolean setupPending() {
+        return !SETUP.isEmpty();
+    }
+
     /** The run did not measure the reference route: the result file says so and carries no numbers. */
     static void writeInvalid(final Minecraft minecraft, final String reason) {
         writeInvalidText(minecraft, "INVALID: setup commands failed (" + reason + "). Nothing was measured. Use a singleplayer world and run it again.\n", reason);

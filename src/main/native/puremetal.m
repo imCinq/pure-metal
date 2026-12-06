@@ -368,6 +368,9 @@ typedef struct PMDiagPiece {
 
 // Per-pass GPU timing (-Dpuremetal.passTiming, Metal 3): one entry per distinct "label WxH[+d]", filled from completion handlers.
 #define PM_PASS_KEYS 96
+#define PM_SHADER_BENCH_ROWS 4096
+enum { PM_TIMING_OVERFLOW = PM_PASS_KEYS - 1, PM_BENCH_FRAME = -1, PM_BENCH_SHADERS = -2 };
+typedef struct { int key; uint64_t ns; } PMShaderBenchRow;
 #define PM_PASS_MAX 256 // timed render encoders per command buffer; each takes 4 samples
 typedef struct PMPassKey {
     char name[72];
@@ -379,6 +382,7 @@ typedef struct PMPassSamples {
     int used;
     uint32_t epoch; // PMDevice.passEpoch when the set was opened; a set from before a reset is discarded
     uint16_t key[PM_PASS_MAX];
+    bool shaderBench;
 } PMPassSamples;
 
 typedef struct PMProbeQuery { int32_t x0, y0, x1, y1; float nearest; uint32_t uncertain; } PMProbeQuery;
@@ -760,6 +764,7 @@ typedef struct PMDevice {
     struct {
         uint16_t used, count, passCount;
         uint32_t epoch;
+        bool shaderBench;
         struct { uint16_t first, second; uint8_t bin; } pair[PM_M4_TS_PAIRS];
         struct { uint16_t base, key; } pass[PM_M4_TS_PASSES];
     } m4Ts[PM_M4_FRAMES];
@@ -805,6 +810,10 @@ typedef struct PMDevice {
     PMPassSamples *passSamples; // the open command buffer's samples; only valid while passSamplesCb is the current buffer
     pthread_mutex_t passLock; // one lock for the key totals: completion handlers, the drain and the reset
     uint32_t passEpoch;       // guarded by passLock; bumped by pm_pass_timing_reset
+    // Bench-only, guarded by passLock except shaderBenchRecording (render thread only).
+    PMShaderBenchRow *shaderBenchRows;
+    unsigned shaderBenchCount, shaderBenchPending;
+    bool shaderBenchRecording, shaderBenchOverflow, shaderBenchMissing;
     _Atomic uint64_t passTimingDropped, passTimingPartial; // passes with no / only one valid stage pair
     void *probeRead, *probeReduce, *probeQuery;
     PMProbeSlot probeSlots[PM_PROBE_SLOTS]; // pooled per in-flight submission, reused only after its commit has finished
@@ -1808,6 +1817,45 @@ static uint64_t m4_ticks_ns(PMDevice *d, uint64_t ticks) {
     return pm_ticks_ns(ticks);
 }
 
+// Shader render encoders have dimension-independent timing keys. Repeated stages with the same label
+// (e.g. Hi-Z levels) are summed within their submission before a frame sample is emitted.
+static bool shader_pass_label(const char *label) {
+    return strncmp(label, "Pure Metal sun", 14) == 0 || strncmp(label, "Pure Metal ao", 13) == 0
+        || strncmp(label, "Pure Metal cloud", 16) == 0 || strncmp(label, "Pure Metal water", 16) == 0
+        || strncmp(label, "Pure Metal shaders ", 19) == 0 || strcmp(label, "Pure Metal sky") == 0
+        || strcmp(label, "Pure Metal grading") == 0 || strcmp(label, "Pure Metal voxel debug") == 0
+        || strncmp(label, "Pure Metal bloom", 16) == 0 || strncmp(label, "Pure Metal shafts", 17) == 0
+        || strcmp(label, "Pure Metal haze") == 0;
+}
+
+// Called on the render thread if a shader encoder could not reserve timestamp slots.
+static void shader_bench_missing(PMDevice *d, const char *label) {
+    if (!d->shaderBenchRecording || !shader_pass_label(label)) return;
+    pthread_mutex_lock(&d->passLock);
+    d->shaderBenchMissing = true;
+    pthread_mutex_unlock(&d->passLock);
+}
+
+// Caller holds passLock.
+static void shader_bench_row(PMDevice *d, int key, uint64_t ns) {
+    if (d->shaderBenchCount == PM_SHADER_BENCH_ROWS) {
+        d->shaderBenchOverflow = true;
+        return;
+    }
+    d->shaderBenchRows[d->shaderBenchCount++] = (PMShaderBenchRow){ key, ns };
+}
+
+static void shader_bench_passes(PMDevice *d, const uint64_t *totals, const bool *seen) {
+    uint64_t shaderTotal = 0;
+    for (int i = 0; i < PM_PASS_KEYS; i++) {
+        if (!seen[i]) continue;
+        shader_bench_row(d, i, totals[i]);
+        if (shader_pass_label(d->passKeys[i].name)) shaderTotal += totals[i];
+    }
+    shader_bench_row(d, PM_BENCH_SHADERS, shaderTotal);
+    d->shaderBenchPending--;
+}
+
 // One render pass encoder, whatever number of logical passes were merged into it: the span starts with the encoder and closes when
 // it ends, so merged passes can never lose their coverage. The samples are attributed to the encoder, i.e. the first pass's label
 // (the pass the trace reports, whose merged counter says how many logical passes it carries) and the encoder's bin. A pair
@@ -1816,7 +1864,10 @@ API_AVAILABLE(macos(26.0))
 static void m4_ts_render_open(PMDevice *d, id<MTL4RenderCommandEncoder> e, int passKey) {
     d->m4TsPass = -1;
     if (!m4_ts_room(d, 3, 2)) {
-        if (passKey >= 0) atomic_fetch_add(&d->passTimingDropped, 1);
+        if (passKey >= 0) {
+            atomic_fetch_add(&d->passTimingDropped, 1);
+            shader_bench_missing(d, d->passKeys[passKey].name);
+        }
         return;
     }
     int slot = (int)(d->m4Seq % PM_M4_FRAMES);
@@ -1837,12 +1888,15 @@ static void m4_ts_render_open(PMDevice *d, id<MTL4RenderCommandEncoder> e, int p
             if (d->m4Ts[slot].passCount == 0) {
                 pthread_mutex_lock(&d->passLock);
                 d->m4Ts[slot].epoch = d->passEpoch;
+                d->m4Ts[slot].shaderBench = d->shaderBenchRecording;
+                if (d->shaderBenchRecording) d->shaderBenchPending++;
                 pthread_mutex_unlock(&d->passLock);
             }
             d->m4Ts[slot].pass[d->m4Ts[slot].passCount].base = (uint16_t)first;
             d->m4Ts[slot].pass[d->m4Ts[slot].passCount++].key = (uint16_t)passKey;
         } else {
             atomic_fetch_add(&d->passTimingDropped, 1);
+            shader_bench_missing(d, d->passKeys[passKey].name);
         }
     }
     d->m4TsPass = first;
@@ -1890,9 +1944,21 @@ static void m4_ts_finish(PMDevice *d, uint64_t frame) {
             uint64_t dropped = 0, partial = 0;
             uint64_t prevEnd = 0;
             pthread_mutex_lock(&d->passLock);
+            bool capture = d->m4Ts[slot].shaderBench;
+            uint64_t totals[PM_PASS_KEYS];
+            bool seen[PM_PASS_KEYS];
+            if (capture) {
+                memset(totals, 0, sizeof(totals));
+                memset(seen, 0, sizeof(seen));
+            }
             if (d->m4Ts[slot].epoch == d->passEpoch) {
                 for (int i = 0; i < pcount; i++) {
-                    if (!entries) { dropped++; continue; }
+                    int keyIndex = d->m4Ts[slot].pass[i].key;
+                    if (!entries) {
+                        if (capture && shader_pass_label(d->passKeys[keyIndex].name)) d->shaderBenchMissing = true;
+                        dropped++;
+                        continue;
+                    }
                     uint16_t base = d->m4Ts[slot].pass[i].base;
                     uint64_t t0 = entries[base].timestamp;
                     uint64_t t1 = entries[base + 1].timestamp;
@@ -1907,18 +1973,29 @@ static void m4_ts_finish(PMDevice *d, uint64_t frame) {
                     bool spanOk = hi > lo;
                     bool vOk = t0 && t1 && t1 >= t0;
                     bool fOk = t1 && t2 && t2 >= t1;
-                    if (!spanOk && !vOk && !fOk) { dropped++; continue; }
+                    if (!spanOk && !vOk && !fOk) {
+                        if (capture && shader_pass_label(d->passKeys[keyIndex].name)) d->shaderBenchMissing = true;
+                        dropped++;
+                        continue;
+                    }
                     if (!vOk || !fOk) partial++;
-                    PMPassKey *key = &d->passKeys[d->m4Ts[slot].pass[i].key];
+                    PMPassKey *key = &d->passKeys[keyIndex];
                     key->count++;
                     key->vertexNs += vOk ? m4_ticks_ns(d, t1 - t0) : 0;
                     key->fragmentNs += fOk ? m4_ticks_ns(d, t2 - t1) : 0;
+                    uint64_t span = 0;
                     if (spanOk) { // attributed time, see the Metal 3 path above; a missing start falls back to the vertex end like Metal 3 does
                         uint64_t from = lo > prevEnd ? lo : prevEnd;
-                        key->spanNs += hi > from ? m4_ticks_ns(d, hi - from) : 0;
+                        span = hi > from ? m4_ticks_ns(d, hi - from) : 0;
+                        key->spanNs += span;
                         if (hi > prevEnd) prevEnd = hi;
                     }
+                    if (capture) {
+                        totals[keyIndex] += span;
+                        seen[keyIndex] = true;
+                    }
                 }
+                if (capture) shader_bench_passes(d, totals, seen);
                 if (dropped) atomic_fetch_add(&d->passTimingDropped, dropped);
                 if (partial) atomic_fetch_add(&d->passTimingPartial, partial);
             }
@@ -2535,13 +2612,28 @@ static void pass_time_resolve(PMDevice *d, PMPassSamples *ps, bool completed) {
         uint64_t dropped = 0, partial = 0;
         uint64_t prevEnd = 0; // end of the previous pass of this command buffer: a pass's own time starts no earlier (see spanNs below)
         pthread_mutex_lock(&d->passLock);
+        uint64_t totals[PM_PASS_KEYS];
+        bool seen[PM_PASS_KEYS];
+        if (ps->shaderBench) {
+            memset(totals, 0, sizeof(totals));
+            memset(seen, 0, sizeof(seen));
+        }
         if (ps->epoch == d->passEpoch) { // sets recorded before a reset (the warm-up) are not counted
             for (int i = 0; i < ps->used; i++) {
-                if (!ok) { dropped++; continue; }
+                int keyIndex = ps->key[i];
+                if (!ok) {
+                    if (ps->shaderBench && shader_pass_label(d->passKeys[keyIndex].name)) d->shaderBenchMissing = true;
+                    dropped++;
+                    continue;
+                }
                 uint64_t v0 = t[i * 4].timestamp, v1 = t[i * 4 + 1].timestamp, f0 = t[i * 4 + 2].timestamp, f1 = t[i * 4 + 3].timestamp;
                 bool vOk = pass_ts_valid(v0) && pass_ts_valid(v1) && v1 >= v0;
                 bool fOk = pass_ts_valid(f0) && pass_ts_valid(f1) && f1 >= f0;
-                if (!vOk && !fOk) { dropped++; continue; }
+                if (!vOk && !fOk) {
+                    if (ps->shaderBench && shader_pass_label(d->passKeys[keyIndex].name)) d->shaderBenchMissing = true;
+                    dropped++;
+                    continue;
+                }
                 if (!vOk || !fOk) partial++;
                 uint64_t vertex = vOk ? v1 - v0 : 0, fragment = fOk ? f1 - f0 : 0;
                 uint64_t lo = UINT64_MAX, hi = 0;
@@ -2551,17 +2643,23 @@ static void pass_time_resolve(PMDevice *d, PMPassSamples *ps, bool completed) {
                     if (all[k] < lo) lo = all[k];
                     if (all[k] > hi) hi = all[k];
                 }
-                PMPassKey *key = &d->passKeys[ps->key[i]];
+                PMPassKey *key = &d->passKeys[keyIndex];
                 key->count++;
                 key->vertexNs += vertex;
                 key->fragmentNs += fragment;
                 // The vertex stage of a pass starts as soon as the GPU can schedule it, often while the previous pass is still running, so end - start would count that
                 // wait as the pass's time (and read as cumulative over a chain of dependent passes). The span is the ATTRIBUTED time: end minus the later of the pass's
                 // start and the previous pass's end in the same command buffer. Overlap goes to the earlier pass, so a pass that overlaps its predecessor reads low.
+                uint64_t span = 0;
                 if (hi > lo) {
                     uint64_t from = lo > prevEnd ? lo : prevEnd;
-                    key->spanNs += hi > from ? hi - from : 0;
+                    span = hi > from ? hi - from : 0;
+                    key->spanNs += span;
                     if (hi > prevEnd) prevEnd = hi;
+                }
+                if (ps->shaderBench) {
+                    totals[keyIndex] += span;
+                    seen[keyIndex] = true;
                 }
                 if (vOk) { atomic_fetch_add(&d->profileStats[0], vertex); atomic_fetch_add(&d->profileStats[3], 1); }
                 if (fOk) { atomic_fetch_add(&d->profileStats[1], fragment); atomic_fetch_add(&d->profileStats[4], 1); }
@@ -2569,6 +2667,11 @@ static void pass_time_resolve(PMDevice *d, PMPassSamples *ps, bool completed) {
             if (dropped) atomic_fetch_add(&d->passTimingDropped, dropped);
             if (partial) atomic_fetch_add(&d->passTimingPartial, partial);
         }
+        if (ps->shaderBench) shader_bench_passes(d, totals, seen);
+        pthread_mutex_unlock(&d->passLock);
+    } else if (ps->shaderBench) {
+        pthread_mutex_lock(&d->passLock);
+        d->shaderBenchPending--;
         pthread_mutex_unlock(&d->passLock);
     }
     pm_release(ps->buffer);
@@ -2594,6 +2697,8 @@ static PMPassSamples *pass_samples_for(PMDevice *d, id<MTLCommandBuffer> cb) {
     ps->buffer = pm_retain(buffer);
     pthread_mutex_lock(&d->passLock);
     ps->epoch = d->passEpoch;
+    ps->shaderBench = d->shaderBenchRecording;
+    if (ps->shaderBench) d->shaderBenchPending++;
     pthread_mutex_unlock(&d->passLock);
     pm_release(d->passSamplesCb);
     d->passSamplesCb = pm_retain(cb);
@@ -2619,28 +2724,19 @@ static int pass_time_key(PMDevice *d, const char *label, int width, int height, 
         clean[n] = c < 32 || c == 127 || c == '|' ? '_' : (char)c;
     }
     clean[n] = 0;
-    // The Shaders sun and AO passes get size-less names and a reserved tail of the table, so window resizes (new sizes make new keys) can never push them into
-    // "(more passes)". Nineteen keys today (sun trace, filter, filter 2, relight; ao, ao blur; phase 6 sky, grading; phase 7 cloud shadow, clouds, clouds temporal,
-    // cloud upsample; phase 8 water mark, water sky, water ssr, water; phase 9 haze, shafts, bloom), twenty reserved.
-    bool sun = strncmp(clean, "Pure Metal sun", 14) == 0 || strncmp(clean, "Pure Metal ao", 13) == 0 || strcmp(clean, "Pure Metal sky") == 0
-        || strcmp(clean, "Pure Metal grading") == 0 || strncmp(clean, "Pure Metal cloud", 16) == 0 || strncmp(clean, "Pure Metal water", 16) == 0
-        || strcmp(clean, "Pure Metal haze") == 0 || strcmp(clean, "Pure Metal shafts") == 0 || strcmp(clean, "Pure Metal bloom") == 0;
-    if (sun) snprintf(name, sizeof(name), "%s", clean);
+    // Stable shader keys and a reserve for them when ordinary render pass sizes fill the table.
+    bool shader = shader_pass_label(clean);
+    if (shader) snprintf(name, sizeof(name), "%s", clean);
     else snprintf(name, sizeof(name), "%s %dx%d%s", clean, width, height, depth ? "+d" : "");
     int count = atomic_load(&d->passKeyCount);
     for (int i = 0; i < count; i++) if (strcmp(d->passKeys[i].name, name) == 0) return i;
-    int limit = sun ? PM_PASS_KEYS - 1 : PM_PASS_KEYS - 21;
+    int limit = shader ? PM_TIMING_OVERFLOW : PM_PASS_KEYS - 33;
     if (count < limit) {
         snprintf(d->passKeys[count].name, sizeof(d->passKeys[count].name), "%s", name);
         atomic_store(&d->passKeyCount, count + 1);
         return count;
     }
-    if (sun) return PM_PASS_KEYS - 1;
-    if (count == limit) {
-        snprintf(d->passKeys[count].name, sizeof(d->passKeys[count].name), "(more passes)");
-        atomic_store(&d->passKeyCount, count + 1);
-    }
-    return limit;
+    return PM_TIMING_OVERFLOW;
 }
 
 // Attaches this encoder's four stage-boundary samples to `rp`. Returns whether a sample slot was taken; if the encoder then fails
@@ -2648,9 +2744,13 @@ static int pass_time_key(PMDevice *d, const char *label, int width, int height, 
 static bool pass_time_begin(PMDevice *d, id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *rp, const char *label, int width, int height,
                             bool depth) {
     PMPassSamples *ps = cb ? pass_samples_for(d, cb) : NULL;
-    if (!ps) return false;
+    if (!ps) {
+        if (label) shader_bench_missing(d, label);
+        return false;
+    }
     if (ps->used >= PM_PASS_MAX) {
         atomic_fetch_add(&d->passTimingDropped, 1);
+        if (label) shader_bench_missing(d, label);
         return false;
     }
     int slot = ps->used++;
@@ -2674,8 +2774,8 @@ static void pass_time_undo(PMDevice *d) {
 PM_EXPORT int pm_take_pass_timing(PMDevice *d, char *out, int cap) {
     int n = 0, count = atomic_load(&d->passKeyCount);
     pthread_mutex_lock(&d->passLock);
-    for (int i = 0; i < count; i++) {
-        PMPassKey *k = &d->passKeys[i];
+    for (int i = 0; i <= count; i++) {
+        PMPassKey *k = &d->passKeys[i < count ? i : PM_TIMING_OVERFLOW];
         if (!k->count) continue;
         int w = snprintf(out + n, (size_t)(cap - n), "%s\t%llu\t%llu\t%llu\t%llu\n", k->name, (unsigned long long)k->count,
                          (unsigned long long)k->vertexNs, (unsigned long long)k->fragmentNs, (unsigned long long)k->spanNs);
@@ -2693,7 +2793,10 @@ PM_EXPORT void pm_pass_timing_reset(PMDevice *d) {
     pthread_mutex_lock(&d->passLock);
     d->passEpoch++;
     int count = atomic_load(&d->passKeyCount);
-    for (int i = 0; i < count; i++) d->passKeys[i].count = d->passKeys[i].vertexNs = d->passKeys[i].fragmentNs = d->passKeys[i].spanNs = 0;
+    for (int i = 0; i <= count; i++) {
+        PMPassKey *k = &d->passKeys[i < count ? i : PM_TIMING_OVERFLOW];
+        k->count = k->vertexNs = k->fragmentNs = k->spanNs = 0;
+    }
     pthread_mutex_unlock(&d->passLock);
     atomic_store(&d->passTimingDropped, 0);
     atomic_store(&d->passTimingPartial, 0);
@@ -2703,6 +2806,54 @@ PM_EXPORT void pm_pass_timing_reset(PMDevice *d) {
 // which: 0 passes with no usable timestamps (or no sample buffer), 1 passes with only one of the vertex/fragment pairs usable.
 PM_EXPORT uint64_t pm_take_pass_timing_dropped(PMDevice *d, int which) {
     return which == 1 ? atomic_exchange(&d->passTimingPartial, 0) : atomic_exchange(&d->passTimingDropped, 0);
+}
+
+// Arm/disarm at frame boundaries. Disarming leaves in-flight samples eligible; the drain reports when
+// both the pass samples and the submit feedback are finished. A new window cannot overwrite pending data.
+PM_EXPORT int pm_shader_bench_capture(PMDevice *d, int enabled) {
+    if (!d || !d->passTiming) return 0;
+    if (!enabled) {
+        d->shaderBenchRecording = false;
+        return 1;
+    }
+    pthread_mutex_lock(&d->passLock);
+    if (!d->shaderBenchRows) d->shaderBenchRows = calloc(PM_SHADER_BENCH_ROWS, sizeof(PMShaderBenchRow));
+    bool ok = d->shaderBenchRows && !d->shaderBenchPending && !d->shaderBenchCount;
+    if (ok) {
+        d->shaderBenchRecording = true;
+        d->shaderBenchOverflow = false;
+        d->shaderBenchMissing = false;
+    }
+    pthread_mutex_unlock(&d->passLock);
+    return ok;
+}
+
+// A one-byte header is '0' when there are no pending callbacks or unread rows, otherwise '1'.
+PM_EXPORT int pm_take_shader_bench(PMDevice *d, char *out, int cap) {
+    pthread_mutex_lock(&d->passLock);
+    if (d->shaderBenchOverflow || d->shaderBenchMissing) {
+        int failure = d->shaderBenchOverflow ? -1 : -2;
+        pthread_mutex_unlock(&d->passLock);
+        return failure;
+    }
+    int length = 2;
+    unsigned i = 0;
+    for (; i < d->shaderBenchCount; i++) {
+        PMShaderBenchRow row = d->shaderBenchRows[i];
+        const char *label = row.key == PM_BENCH_FRAME ? "Frame GPU"
+            : row.key == PM_BENCH_SHADERS ? "Shaders total" : d->passKeys[row.key].name;
+        int n = snprintf(out + length, (size_t)(cap - length), "%s\t%llu\n", label, (unsigned long long)row.ns);
+        if (n < 0 || n >= cap - length) break;
+        length += n;
+    }
+    d->shaderBenchCount -= i;
+    if (d->shaderBenchCount) {
+        memmove(d->shaderBenchRows, d->shaderBenchRows + i, d->shaderBenchCount * sizeof(PMShaderBenchRow));
+    }
+    out[0] = d->shaderBenchPending || d->shaderBenchCount ? '1' : '0';
+    out[1] = '\n';
+    pthread_mutex_unlock(&d->passLock);
+    return length;
 }
 
 PM_EXPORT int pm_probe_enable(PMDevice *d, const char *source) {
@@ -2991,6 +3142,7 @@ PM_EXPORT PMDevice *pm_device_create(int debugLabels, int metal4) {
         d->debugLabels = debugLabels;
         pthread_mutex_init(&d->lock, NULL);
         pthread_mutex_init(&d->passLock, NULL);
+        strcpy(d->passKeys[PM_TIMING_OVERFLOW].name, "(more passes)");
         pthread_mutex_init(&d->compilerLock, NULL);
         pthread_cond_init(&d->cond, NULL);
         atomic_store(&d->completed, 0);
@@ -3824,6 +3976,12 @@ PM_EXPORT void pm_submit(PMDevice *d, uint64_t index) {
         id<MTLCommandBuffer> cb = current_cb(d);
         uint64_t frame = d->m4Seq;
         PMQueryBatch *queries = query_batch_take(d, frame, cb != nil);
+        bool capture = cb && d->shaderBenchRecording && d->frameRendered;
+        if (capture) {
+            pthread_mutex_lock(&d->passLock);
+            d->shaderBenchPending++;
+            pthread_mutex_unlock(&d->passLock);
+        }
         d->frameRendered = false;
         if (!cb) {
             // No frame command buffer to carry this submit's index, so its completion comes from whatever did run. Uploads committed
@@ -3873,6 +4031,12 @@ PM_EXPORT void pm_submit(PMDevice *d, uint64_t index) {
             if (gpu > 0) {
                 atomic_fetch_add(&d->gpuNs, (uint64_t)(gpu * 1e9));
                 atomic_fetch_add(&d->gpuFrames, 1);
+            }
+            if (capture) {
+                pthread_mutex_lock(&d->passLock);
+                if (gpu > 0 && !failure) shader_bench_row(d, PM_BENCH_FRAME, (uint64_t)(gpu * 1e9));
+                d->shaderBenchPending--;
+                pthread_mutex_unlock(&d->passLock);
             }
             probe_finish(d, probe, failure == nil);
             if (failure) gpu_failed(d, failure);
@@ -4152,6 +4316,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->queue);
         pm_release(d->device);
         pthread_mutex_destroy(&d->lock);
+        free(d->shaderBenchRows);
         pthread_mutex_destroy(&d->passLock);
         pthread_mutex_destroy(&d->compilerLock);
         pthread_cond_destroy(&d->cond);
@@ -12168,7 +12333,7 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
             int L = d->shAtLevels;
             id<MTLTexture> D[PM_AT_LEVELS], U[PM_AT_LEVELS];
             for (int i = 0; i < L; i++) { D[i] = PM_OBJ(id<MTLTexture>, d->shAtBloomD[i]); U[i] = PM_OBJ(id<MTLTexture>, d->shAtBloomU[i]); }
-            id<MTLRenderCommandEncoder> e = atmos_open(d, cb, D[0], false, "Pure Metal bloom", PM_AT_PRE, &p);
+            id<MTLRenderCommandEncoder> e = atmos_open(d, cb, D[0], false, "Pure Metal bloom prefilter", PM_AT_PRE, &p);
             if (!e) return 0;
             bind_texture(d, e, PM_STAGE_FRAGMENT, color, 0);
             bind_texture(d, e, PM_STAGE_FRAGMENT, lightT, 1);
@@ -12176,7 +12341,7 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
             sun_close_pass(d, e);
             for (int i = 1; i < L; i++) {
                 float st[4] = { 1.0f / (float)D[i - 1].width, 1.0f / (float)D[i - 1].height, 1.0f / (float)D[i].width, 1.0f / (float)D[i].height };
-                e = atmos_open(d, cb, D[i], false, "Pure Metal bloom", PM_AT_DOWN, &p);
+                e = atmos_open(d, cb, D[i], false, "Pure Metal bloom downsample", PM_AT_DOWN, &p);
                 if (!e) return 0;
                 bind_texture(d, e, PM_STAGE_FRAGMENT, D[i - 1], 0);
                 bind_bytes(d, e, PM_STAGE_FRAGMENT, st, sizeof(st), 1);
@@ -12186,7 +12351,7 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
             for (int i = L - 2; i >= 0; i--) {
                 id<MTLTexture> low = i == L - 2 ? D[L - 1] : U[i + 1];
                 float st[4] = { 1.0f / (float)low.width, 1.0f / (float)low.height, 1.0f / (float)U[i].width, 1.0f / (float)U[i].height };
-                e = atmos_open(d, cb, U[i], false, "Pure Metal bloom", PM_AT_UP, &p);
+                e = atmos_open(d, cb, U[i], false, "Pure Metal bloom upsample", PM_AT_UP, &p);
                 if (!e) return 0;
                 bind_texture(d, e, PM_STAGE_FRAGMENT, low, 0);
                 bind_texture(d, e, PM_STAGE_FRAGMENT, D[i], 1);
@@ -12198,7 +12363,7 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
         id<MTLTexture> shaftOut = dummyF;
         if (shafts) {
             id<MTLTexture> S[3] = { PM_OBJ(id<MTLTexture>, d->shAtShaft[0]), PM_OBJ(id<MTLTexture>, d->shAtShaft[1]), PM_OBJ(id<MTLTexture>, d->shAtShaft[2]) };
-            id<MTLRenderCommandEncoder> e = atmos_open(d, cb, S[0], false, "Pure Metal shafts", PM_AT_MASK, &p);
+            id<MTLRenderCommandEncoder> e = atmos_open(d, cb, S[0], false, "Pure Metal shafts mask", PM_AT_MASK, &p);
             if (!e) return 0;
             bind_texture(d, e, PM_STAGE_FRAGMENT, opaque, 0);
             bind_texture(d, e, PM_STAGE_FRAGMENT, cloudOk ? PM_OBJ(id<MTLTexture>, d->shCloudHistC[d->shCloudCur]) : dummyF, 1);
@@ -12211,7 +12376,7 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
             for (int k = 0; k < 3; k++) {
                 int dstI = src == 1 ? 2 : 1;
                 float st[4] = { steps[k], p.sunCol[3], 1.0f / (float)S[dstI].width, 1.0f / (float)S[dstI].height };
-                e = atmos_open(d, cb, S[dstI], false, "Pure Metal shafts", PM_AT_BLUR, &p);
+                e = atmos_open(d, cb, S[dstI], false, "Pure Metal shafts blur", PM_AT_BLUR, &p);
                 if (!e) return 0;
                 bind_texture(d, e, PM_STAGE_FRAGMENT, S[src], 0);
                 bind_bytes(d, e, PM_STAGE_FRAGMENT, st, sizeof(st), 1);
@@ -12470,7 +12635,7 @@ PM_EXPORT int pm_shaders_resolve_graded(PMDevice *d, void *srcView, void *dstVie
         }
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
-        if (d->foldUpscale && !(d->passTiming && d->shGradeOn) && !d->bgDst && dst.textureType == MTLTextureType2D && dst.mipmapLevelCount == 1
+        if (d->foldUpscale && !d->passTiming && !d->bgDst && dst.textureType == MTLTextureType2D && dst.mipmapLevelCount == 1
                 && (!dst.parentTexture || (dst.parentTexture.width == dst.width && dst.parentTexture.height == dst.height
                     && dst.parentTexture.pixelFormat == dst.pixelFormat && dst.parentTexture.mipmapLevelCount == 1))
                 && ensure_shaders_resolve_depth_pipeline(d, dst.pixelFormat)) {

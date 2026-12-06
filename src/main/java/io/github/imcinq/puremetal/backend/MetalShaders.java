@@ -171,7 +171,15 @@ public final class MetalShaders {
     public static boolean waterInPass(final RenderPassBackend backend, final boolean reactive, final boolean oit) {
         waterReady = false;
         int flags = (reactive ? 1 : 0) | (oit ? 4 : 0);
-        return backend instanceof MetalRenderPass pass && pass.inPass(device -> MetalNative.shadersWaterInpass(device, flags) == 1);
+        if (!(backend instanceof MetalRenderPass pass)) {
+            return false;
+        }
+        if (io.github.imcinq.puremetal.bench.PassTiming.ENABLED) {
+            String label = io.github.imcinq.puremetal.visual.ShaderPasses.waterUnderwater()
+                ? "Pure Metal water underside" : "Pure Metal water resolve";
+            return pass.timedSegment(label, device -> MetalNative.shadersWaterInpass(device, flags) == 1);
+        }
+        return pass.inPass(device -> MetalNative.shadersWaterInpass(device, flags) == 1);
     }
 
     /**

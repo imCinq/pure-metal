@@ -3,7 +3,10 @@ Usage: python3 -I tools/bench.py <tag> <api> [<api> ...]   (api: default | vulka
 Env: BENCH_WALK=1 (autopilot: fly forward), BENCH_COMMAND (run once on join, e.g. "gamemode creative"), BENCH_SECONDS / BENCH_WARMUP (default 25 / 10), BENCH_COOLDOWN (idle seconds before each run), NO_SODIUM=1 runs without Sodium; BENCH_ARGS adds extra gradle args (e.g. "-Pvalidate").
 BENCH_REPEAT=N runs the API list N times (default 1) and prints a per-API summary (median avgFps, p98Ms, p99.5Ms).
 BENCH_PREWARM=1 does one unmeasured run with the first API before the measured runs, so autopilot chunks are generated and saved.
-The game window must stay focused and in-world: frames only count with no screen open."""
+The game window must stay focused and in-world: frames only count with no screen open.
+Shader cost comparison: python3 -I tools/bench.py shader-compare A.json B.json [A2.json B2.json]
+"""
+import json
 import os
 import re, signal, statistics, subprocess, sys, time
 
@@ -49,56 +52,130 @@ def metrics(lines):
     return None
 
 
-tag, apis = sys.argv[1], sys.argv[2:]
-extra = os.environ.get("BENCH_ARGS", "").split()
-if os.environ.get("BENCH_WALK"):
-    extra.append("-PbenchWalk")
-if os.environ.get("BENCH_COMMAND"):
-    extra.append("-PbenchCommand=" + os.environ["BENCH_COMMAND"])
-repeat = int(os.environ.get("BENCH_REPEAT", "1"))
-with open(OPTIONS) as f:
-    text = f.read()
-vsync = re.search(r'^enableVsync:(.*)$', text, flags=re.M).group(1)
-fullscreen = re.search(r'^fullscreen:(.*)$', text, flags=re.M).group(1)
-pause = re.search(r'^pauseOnLostFocus:(.*)$', text, flags=re.M).group(1)
-backend = re.search(r'^preferredGraphicsBackend:(.*)$', text, flags=re.M).group(1)
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # run the finally block when stopped
-set_option("enableVsync", "false")  # measure uncapped; the user's own settings are restored below
-set_option("fullscreen", "true")  # every run at the full display size
-set_option("pauseOnLostFocus", "false")  # a focus change must not open the pause menu mid-run
-try:
-    if os.environ.get("BENCH_PREWARM") == "1":
-        run_client(apis[0], os.path.join(PROJECT, "build", f"bench-{tag}-prewarm.log"), extra)  # result ignored
-        print("prewarm done", flush=True)
-    # An api may be listed more than once to set a balanced order (e.g. "default vulkan opengl opengl vulkan default").
-    # BENCH_COOLDOWN seconds of idle before every run keep heat build-up (fanless Macs) from favouring early runs.
-    cooldown = float(os.environ.get("BENCH_COOLDOWN", "0"))
-    results = {api: [] for api in apis}
-    multi = repeat > 1 or len(set(apis)) < len(apis)
-    run = 0
-    for i in range(repeat):
-        for api in apis:
-            run += 1
-            if cooldown > 0:
-                time.sleep(cooldown)
-            name = f"bench-{tag}-{api}-{run}.log" if multi else f"bench-{tag}-{api}.log"
-            log = os.path.join(PROJECT, "build", name)
-            lines = run_client(api, log, extra)
-            print(api, "->", " || ".join(lines) if lines else "NO RESULT (see " + log + ")", flush=True)
-            m = metrics(lines)
-            if m:
-                results[api].append(m)
-    if multi:
-        print("SUMMARY", flush=True)
-        for api, runs in results.items():
-            if not runs:
-                print(api, "-> NO RESULT", flush=True)
-                continue
-            med = [statistics.median(r[k] for r in runs) for k in range(3)]
-            print(f"{api} median avgFps={med[0]:.2f} p98Ms={med[1]:.2f} p99.5Ms={med[2]:.2f} runs={len(runs)} "
-                  f"avgFps per run={', '.join(f'{r[0]:.2f}' for r in runs)}", flush=True)
-finally:
-    set_option("preferredGraphicsBackend", backend)
-    set_option("enableVsync", vsync)
-    set_option("fullscreen", fullscreen)
-    set_option("pauseOnLostFocus", pause)
+def shader_trials(path):
+    with open(path, encoding="utf-8") as file:
+        result = json.load(file)
+    if result["schema"] != 1:
+        raise ValueError(f"{path}: unsupported shader benchmark schema")
+    trials = {}
+    seen = set()
+    for trial in result["trials"]:
+        case = trial["scene"], trial["config"]
+        repeat = trial["repeat"]
+        passes = trial["passes"]
+        if (case, repeat) in seen or repeat not in (1, 2):
+            raise ValueError(f"{path}: invalid repeat for {case}")
+        seen.add((case, repeat))
+        trials.setdefault(case, {})[repeat] = passes
+        if not {"Frame GPU", "Shaders total"} <= passes.keys():
+            raise ValueError(f"{path}: missing GPU timings for {case}")
+    if not trials or any(set(repeats) != {1, 2} for repeats in trials.values()):
+        raise ValueError(f"{path}: every case must have two repeats")
+    return result["setup"], {case: [repeats[1], repeats[2]] for case, repeats in trials.items()}
+
+
+def shader_delta(baseline, candidate):
+    """Use matched repeats for the delta and the observed repeat spread as the noise floor."""
+    paired = [b - a for a, b in zip(baseline, candidate, strict=True)]
+    delta = statistics.median(paired)
+    noise = max(max(baseline) - min(baseline), max(candidate) - min(candidate),
+                (max(paired) - min(paired)) / 2)
+    return delta, noise, abs(delta) <= noise + 1e-12
+
+
+def compare_shaders(paths):
+    if len(paths) not in (2, 4):
+        raise ValueError("use A.json B.json or A1.json B1.json A2.json B2.json")
+    runs = [shader_trials(path) for path in paths]
+    setup, first = runs[0]
+    if any(other_setup != setup or trials.keys() != first.keys() for other_setup, trials in runs[1:]):
+        raise ValueError("measurement settings or case lists differ")
+    print("B - A, GPU ms. Each cell gives the paired median delta and observed noise. ~ = inside noise.")
+    print("A missing pass contributes 0 ms; * marks a label missing in at least one repeat.")
+    names = ("medianMs", "p95Ms", "maxMs")
+    for case in first:
+        a = [passes for _, trials in runs[::2] for passes in trials[case]]
+        b = [passes for _, trials in runs[1::2] for passes in trials[case]]
+        labels = sorted({label for passes in a + b for label in passes},
+                        key=lambda label: (label not in ("Frame GPU", "Shaders total"), label))
+        print(f"\n{case[0]} / {case[1]} ({len(a)} repeats per side)")
+        print(f"{'Pass':<50} {'Median':>20} {'p95':>20} {'Max':>20}")
+        for label in labels:
+            cells = []
+            for name in names:
+                baseline = [passes.get(label, {}).get(name, 0.0) for passes in a]
+                candidate = [passes.get(label, {}).get(name, 0.0) for passes in b]
+                delta, noise, uncertain = shader_delta(baseline, candidate)
+                cells.append(f"{delta:+.4f} / {noise:.4f}{' ~' if uncertain else ''}")
+            mark = "*" if any(label not in passes for passes in a + b) else ""
+            print(f"{label + mark:<50}" + "".join(f" {cell:>20}" for cell in cells))
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "shader-compare":
+        try:
+            compare_shaders(sys.argv[2:])
+        except (OSError, ValueError, KeyError) as error:
+            sys.exit(f"Shader comparison failed: {error}")
+        return
+    run_legacy()
+
+
+def run_legacy():
+    tag, apis = sys.argv[1], sys.argv[2:]
+    extra = os.environ.get("BENCH_ARGS", "").split()
+    if os.environ.get("BENCH_WALK"):
+        extra.append("-PbenchWalk")
+    if os.environ.get("BENCH_COMMAND"):
+        extra.append("-PbenchCommand=" + os.environ["BENCH_COMMAND"])
+    repeat = int(os.environ.get("BENCH_REPEAT", "1"))
+    with open(OPTIONS) as f:
+        text = f.read()
+    vsync = re.search(r'^enableVsync:(.*)$', text, flags=re.M).group(1)
+    fullscreen = re.search(r'^fullscreen:(.*)$', text, flags=re.M).group(1)
+    pause = re.search(r'^pauseOnLostFocus:(.*)$', text, flags=re.M).group(1)
+    backend = re.search(r'^preferredGraphicsBackend:(.*)$', text, flags=re.M).group(1)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # run the finally block when stopped
+    set_option("enableVsync", "false")  # measure uncapped; the user's own settings are restored below
+    set_option("fullscreen", "true")  # every run at the full display size
+    set_option("pauseOnLostFocus", "false")  # a focus change must not open the pause menu mid-run
+    try:
+        if os.environ.get("BENCH_PREWARM") == "1":
+            run_client(apis[0], os.path.join(PROJECT, "build", f"bench-{tag}-prewarm.log"), extra)  # result ignored
+            print("prewarm done", flush=True)
+        # An api may be listed more than once to set a balanced order (e.g. "default vulkan opengl opengl vulkan default").
+        # BENCH_COOLDOWN seconds of idle before every run keep heat build-up (fanless Macs) from favouring early runs.
+        cooldown = float(os.environ.get("BENCH_COOLDOWN", "0"))
+        results = {api: [] for api in apis}
+        multi = repeat > 1 or len(set(apis)) < len(apis)
+        run = 0
+        for i in range(repeat):
+            for api in apis:
+                run += 1
+                if cooldown > 0:
+                    time.sleep(cooldown)
+                name = f"bench-{tag}-{api}-{run}.log" if multi else f"bench-{tag}-{api}.log"
+                log = os.path.join(PROJECT, "build", name)
+                lines = run_client(api, log, extra)
+                print(api, "->", " || ".join(lines) if lines else "NO RESULT (see " + log + ")", flush=True)
+                m = metrics(lines)
+                if m:
+                    results[api].append(m)
+        if multi:
+            print("SUMMARY", flush=True)
+            for api, runs in results.items():
+                if not runs:
+                    print(api, "-> NO RESULT", flush=True)
+                    continue
+                med = [statistics.median(r[k] for r in runs) for k in range(3)]
+                print(f"{api} median avgFps={med[0]:.2f} p98Ms={med[1]:.2f} p99.5Ms={med[2]:.2f} runs={len(runs)} "
+                      f"avgFps per run={', '.join(f'{r[0]:.2f}' for r in runs)}", flush=True)
+    finally:
+        set_option("preferredGraphicsBackend", backend)
+        set_option("enableVsync", vsync)
+        set_option("fullscreen", fullscreen)
+        set_option("pauseOnLostFocus", pause)
+
+
+if __name__ == "__main__":
+    main()

@@ -5,6 +5,7 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import io.github.imcinq.puremetal.backend.MetalShaders;
 import io.github.imcinq.puremetal.mixin.FrontendRenderPassAccessor;
 import io.github.imcinq.puremetal.backend.MetalVoxels;
+import io.github.imcinq.puremetal.bench.ShaderCostBench;
 import io.github.imcinq.puremetal.visual.voxel.VoxelDebug;
 import io.github.imcinq.puremetal.visual.voxel.VoxelFeed;
 import io.github.imcinq.puremetal.visual.voxel.VoxelShapes;
@@ -112,6 +113,10 @@ public final class ShaderPasses {
     private static int frameIndex;
 
     private ShaderPasses() {
+    }
+
+    private static double animatedSeconds() {
+        return ShaderCostBench.ENABLED ? ShaderCostBench.ANIMATION_SECONDS : System.nanoTime() * 1.0e-9;
     }
 
     /** True when the Shaders plumbing must run. Cheap: a static boolean and a volatile read. */
@@ -550,7 +555,7 @@ public final class ShaderPasses {
         m.fullWidth = width;
         m.fullHeight = height;
         m.generation = Shaders.generation();
-        m.seconds = System.nanoTime() * 1.0e-9;
+        m.seconds = animatedSeconds();
         m.shadows = Shaders.cloudShadows() && sunFrameReady && SUN_LIGHT.active;
         System.arraycopy(SUN_LIGHT.dir, 0, m.shadowDir, 0, 3);
         m.shadowElevation = gradeSunElevation;
@@ -720,7 +725,7 @@ public final class ShaderPasses {
         m.width = color.getWidth(0);
         m.height = color.getHeight(0);
         m.projectionY = LEVEL_PROJECTION[5];
-        m.seconds = System.nanoTime() * 1.0e-9;
+        m.seconds = animatedSeconds();
         java.nio.ByteBuffer block = atmosBlock;
         if (block == null) {
             block = java.nio.ByteBuffer.allocateDirect(AtmosModel.PARAM_BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN);
@@ -810,7 +815,7 @@ public final class ShaderPasses {
         m.moonPhase = SKY.moonPhase;
         m.rain = gradeRain;
         m.thunder = gradeThunder;
-        m.seconds = System.nanoTime() * 1.0e-9;
+        m.seconds = animatedSeconds();
         m.high = Shaders.waterSsr() && !waterUnder;
         m.ssrHalf = Shaders.quality() < 3;
         m.under = waterUnder;
@@ -887,6 +892,10 @@ public final class ShaderPasses {
     /** One static boolean read: false whenever the water is off (the window only opens after a successful P1 prep). */
     public static boolean waterWindowOpen() {
         return waterOpen;
+    }
+
+    public static boolean waterUnderwater() {
+        return waterUnder;
     }
 
     /** A pipeline's water variant is ready: may it draw? Marking only variants always; discarding (OIT) ones once armed. */
@@ -1227,7 +1236,8 @@ public final class ShaderPasses {
 
     private static void fillFrame(final int width, final int height, final @Nullable Vec3 camera) {
         float[] f = FRAME;
-        f[0] = (float)(((System.nanoTime() - START_NANOS) * 1.0e-9) % 4096.0);
+        f[0] = ShaderCostBench.ENABLED
+            ? (float)ShaderCostBench.ANIMATION_SECONDS : (float)(((System.nanoTime() - START_NANOS) * 1.0e-9) % 4096.0);
         f[1] = 0.0F;
         f[2] = width;
         f[3] = height;

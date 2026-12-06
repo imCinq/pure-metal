@@ -151,6 +151,15 @@ loom {
 			if (project.hasProperty("debug")) vmArgs "-Dpuremetal.debug=true"
 			if (project.hasProperty("dumpShaders")) vmArgs "-Dpuremetal.dumpShaders=true"
 			if (project.hasProperty("world")) programArgs "--quickPlaySingleplayer", project.property("world")
+			if (project.hasProperty("shaderBenchRun")) {
+				def run = project.property("shaderBenchRun").toString()
+				if (!(run ==~ /[A-Za-z0-9][A-Za-z0-9_-]{0,47}/)) {
+					throw new GradleException("-PshaderBenchRun must be a short run identifier")
+				}
+				runDir("build/shader-bench/" + run)
+				vmArgs "-Dpuremetal.bench.shaders.run=" + run
+				programArgs "--width", "1470", "--height", "923"
+			}
 			if (project.hasProperty("bench")) vmArgs "-Dpuremetal.bench=" + project.property("bench")
 			if (project.hasProperty("benchWarmup")) vmArgs "-Dpuremetal.benchWarmup=" + project.property("benchWarmup")
 			if (project.hasProperty("benchCommand")) vmArgs "-Dpuremetal.benchCommand=" + project.property("benchCommand")
