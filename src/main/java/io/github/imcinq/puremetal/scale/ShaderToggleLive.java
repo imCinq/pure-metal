@@ -21,6 +21,9 @@ public final class ShaderToggleLive {
         return Identifier.fromNamespaceAndPath("puremetal", "shaders_" + toggle.name().toLowerCase(Locale.ROOT));
     }
 
+    /** Id path of the Waving Leaves option (SodiumScaleOptions registers puremetal:shaders_waving). */
+    public static final String WAVE_PATH = "shaders_waving";
+
     @SuppressWarnings("unchecked")
     public static void presetPicked(final Config config, final Shaders.Preset preset) {
         for (Map.Entry<Shaders.Toggle, Boolean> entry : Shaders.presetPlan(preset).entrySet()) {
@@ -28,6 +31,10 @@ public final class ShaderToggleLive {
             if (option instanceof StatefulOption<?> stateful) {
                 ((StatefulOption<Boolean>) stateful).modifyValue(entry.getValue());
             }
+        }
+        // Waving Leaves follows the preset default too, unless the preset greys it out (Off keeps the player's value).
+        if (Shaders.waveBlocked(preset) == Shaders.Blocked.NONE && config.getOption(Identifier.fromNamespaceAndPath("puremetal", WAVE_PATH)) instanceof StatefulOption<?> wave) {
+            ((StatefulOption<Shaders.Wave>) wave).modifyValue(Shaders.waveDefault(preset));
         }
     }
 }

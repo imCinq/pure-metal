@@ -61,6 +61,45 @@ public final class ShadersOptions {
         ), toggleName(toggle));
     }
 
+    public static Component waveName() {
+        return Lang.text("puremetal.options.shaders.waving");
+    }
+
+    /** The one-line tooltip only (Sodium's tooltip cannot see its pending preset, so it never shows a reason). */
+    public static Component waveTooltip() {
+        return Lang.text("puremetal.options.shaders.waving.tooltip");
+    }
+
+    public static Component waveLabel(final Shaders.Wave value) {
+        return Lang.text("puremetal.options.shaders.waving." + value.name().toLowerCase(Locale.ROOT));
+    }
+
+    /** The one-line tooltip, plus the reason when Waving Leaves is greyed out, for the live preset (vanilla screen). */
+    public static Component waveTooltipWithReason() {
+        Component base = waveTooltip();
+        Shaders.Blocked reason = Shaders.waveBlocked();
+        if (reason == Shaders.Blocked.NONE) {
+            return base;
+        }
+        String key = reason == Shaders.Blocked.PRESET ? "wave" : reason.name().toLowerCase(Locale.ROOT);
+        return Component.empty().append(base).append("\n").append(Lang.text("puremetal.options.shaders.blocked." + key));
+    }
+
+    /** Built on each call so the initial value is read from the live setting. */
+    public static OptionInstance<Shaders.Wave> waveVanilla() {
+        return Lang.withCaption(new OptionInstance<>(
+            "puremetal.options.shaders.waving",
+            value -> Tooltip.create(waveTooltipWithReason()),
+            (caption, value) -> waveLabel(value),
+            new OptionInstance.Enum<>(
+                List.of(Shaders.Wave.OFF, Shaders.Wave.LEAVES, Shaders.Wave.PLANTS),
+                Codec.STRING.xmap(name -> Shaders.Wave.valueOf(name), Shaders.Wave::name)
+            ),
+            Shaders.wave(),
+            Shaders::setWave
+        ), waveName());
+    }
+
     /** Built on each call so the initial value is read from the live setting. {@code afterChange} runs after a preset change (the toggles refresh). */
     public static OptionInstance<Shaders.Preset> vanilla(final Runnable afterChange) {
         return Lang.withCaption(new OptionInstance<>(

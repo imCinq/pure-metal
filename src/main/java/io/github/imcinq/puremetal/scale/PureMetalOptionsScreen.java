@@ -32,7 +32,6 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         this.list.addHeader(Lang.text("puremetal.options.section.terrain"));
         this.list.addSmall(LodOptions.vanilla());
         this.list.addHeader(Lang.text("puremetal.options.section.visuals"));
-        // Waving Leaves and Wind Strength go here later.
         var shaders = io.github.imcinq.puremetal.visual.ShadersOptions.vanilla(this::rebuildWidgets);
         this.list.addSmall(shaders);
         if (io.github.imcinq.puremetal.visual.Shaders.forced()) {
@@ -47,6 +46,14 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         }
         this.list.addSmall(toggles.get(0), toggles.get(1));
         this.list.addSmall(toggles.get(2), toggles.get(3));
+        var waving = io.github.imcinq.puremetal.visual.ShadersOptions.waveVanilla();
+        this.list.addSmall(waving);
+        if (io.github.imcinq.puremetal.visual.Shaders.waveBlocked() != io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE) {
+            var wavingWidget = this.list.findOption(waving);
+            if (wavingWidget != null) {
+                wavingWidget.active = false;
+            }
+        }
         for (var toggle : io.github.imcinq.puremetal.visual.Shaders.Toggle.values()) {
             if (io.github.imcinq.puremetal.visual.Shaders.blocked(toggle) != io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE) {
                 var toggleWidget = this.list.findOption(toggles.get(toggle.ordinal()));
