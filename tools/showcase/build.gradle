@@ -1,0 +1,27 @@
+// A dev-only camera path and frame time recorder for side by side renderer comparisons. Not shipped.
+// Run: ../../gradlew -p tools/showcase runClient (mods in run/mods decide which renderer is compared).
+plugins {
+	id 'net.fabricmc.fabric-loom' version "${loom_version}"
+}
+
+base { archivesName = "showcase-camera" }
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+}
+
+java {
+	toolchain { languageVersion = JavaLanguageVersion.of(25) }
+}
+
+loom {
+	runs {
+		client {
+			vmArgs "--enable-native-access=ALL-UNNAMED", "-XX:+UseZGC"
+			if (project.hasProperty("label")) vmArgs "-Dshowcase.label=" + project.property("label")
+			if (project.hasProperty("jvmExtra")) vmArgs(project.property("jvmExtra").toString().split(" "))
+			if (project.hasProperty("world")) programArgs "--quickPlaySingleplayer", project.property("world")
+		}
+	}
+}

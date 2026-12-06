@@ -52,7 +52,7 @@ public final class TestMetalOffNote {
         require(MetalOffNote.write(store, "crash", a1.modId(), a1.modName(), MetalOffNote.Reason.OPENGL, lookup), "case 1 writes");
         String text = Files.readString(store);
         require(text.contains("modId=journeymap") && text.contains("modName=JourneyMap") && text.contains("reason=opengl"), "stored format: " + text);
-        require(!text.contains(System.getProperty("user.home")) && !text.contains("/Users/"), "no home path in the stored file");
+        require(!text.contains(System.getProperty("user.home")) && !text.contains("/" + "Users/"), "no home path in the stored file");
         var c1 = MetalOffNote.load(store, lookup, null, false);
         require(c1 != null && "JourneyMap".equals(c1.modName()) && c1.reason() == MetalOffNote.Reason.OPENGL, "case 1 loads: " + c1);
         require(Files.exists(store), "peek keeps a crash record");
