@@ -11754,11 +11754,12 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     // and the level 0 steps are skipped; positive: full resolution (Ultra).
     float L = abs(w.misc.w);
     int minLevel = w.misc.w < 0.0 ? 1 : 0;
-    // misc.z: a cost probe for the bench (0 normal, 1 64 blocks, 2 48 steps, 3 3 bisection steps, 4 no march, 5 64 steps)
+    // misc.z: a cost probe for the bench (0 normal, 1 64 blocks, 3 3 bisection steps, 4 no march, 5 64 steps, 6 the old 96 steps)
     int probe = int(w.misc.z);
     if (probe == 4) return float4(0.0);
     if (probe == 1) L = min(L, 64.0);
-    int maxIt = probe == 2 ? 48 : probe == 5 ? 64 : 96;
+    // 48 Hi-Z steps (was 96: the owner look check found a very small difference for about 3 to 4 ms less on Ultra at 2940x1846)
+    int maxIt = probe == 5 ? 64 : probe == 6 ? 96 : 48;
     float4 c0 = w.vp * float4(P, 1.0);
     float4 c1 = w.vp * float4(P + R * L, 1.0);
     if (c1.w < 0.05) {

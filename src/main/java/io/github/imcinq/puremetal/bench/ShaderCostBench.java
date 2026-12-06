@@ -75,13 +75,12 @@ public final class ShaderCostBench {
 
     private static List<Slice> slices() {
         if (Boolean.getBoolean("puremetal.bench.ssrProbe")) {
-            // short run: Ultra at the golden lake, the water SSR cost probes, forward then reversed
+            // short run: High and Ultra at the golden lake, the water SSR step count, forward then reversed
             List<Config> probes = List.of(
-                new Config("Ultra (SSR normal)", Preset.ULTRA, false, null, 0),
-                new Config("Ultra (SSR 64 blocks)", Preset.ULTRA, false, null, 1),
-                new Config("Ultra (SSR 48 steps)", Preset.ULTRA, false, null, 2),
-                new Config("Ultra (SSR 3 bisection)", Preset.ULTRA, false, null, 3),
-                new Config("Ultra (SSR no march)", Preset.ULTRA, false, null, 4));
+                new Config("Ultra (SSR 48 steps)", Preset.ULTRA, false, null, 0),
+                new Config("Ultra (SSR old 96 steps)", Preset.ULTRA, false, null, 6),
+                new Config("High (SSR 48 steps)", Preset.HIGH, false, null, 0),
+                new Config("High (SSR old 96 steps)", Preset.HIGH, false, null, 6));
             List<Slice> out = new ArrayList<>();
             for (Config c : probes) out.add(new Slice(1, GOLDEN, c));
             for (int i = probes.size() - 1; i >= 0; i--) out.add(new Slice(2, GOLDEN, probes.get(i)));

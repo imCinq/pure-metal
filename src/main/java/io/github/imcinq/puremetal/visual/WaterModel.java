@@ -75,7 +75,7 @@ public final class WaterModel {
     public boolean high;
     /** With {@link #high}: the screen space reflections march in 2 x 2 pixel cells (High); false is the full resolution march (Ultra). */
     public boolean ssrHalf;
-    /** Bench only: the SSR cost probe (0 normal, 1 64 blocks, 2 48 steps, 3 3 bisection steps, 4 no march). */
+    /** Bench only: the SSR cost probe (0 normal 48 steps, 1 64 blocks, 3 3 bisection steps, 4 no march, 5 64 steps, 6 the old 96 steps). */
     public static volatile int ssrProbe = Integer.getInteger("puremetal.waterSsrProbe", 0);
     /** 0 off, 1 the mark view (-Dpuremetal.shadersDebug=water), 2 normals, 3 reflection (F3+K). */
     public int debugView;

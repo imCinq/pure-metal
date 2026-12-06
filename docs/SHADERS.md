@@ -53,6 +53,8 @@ Shaders.quality(): 1 Medium, 2 High, 3 Ultra. Each toggle stays On/Off; the pres
 | AO | standard | high | high |
 | Clouds | quarter res trace, 48 steps, 4 light steps, reach 300 | half res trace, 48 steps, 4 light steps, reach 300 | half res trace, 64 steps, 6 light steps, reach 400 |
 | Water reflections | sky and clouds | + screen space, march from 2x2 cells | + screen space, full resolution march |
+
+The screen space march takes up to 48 Hi-Z steps (was 96; in game at the golden lake on Ultra this saved about 3 to 4 ms for a very small difference the owner accepted, 2026-12-06). Ray length (96 to 64 blocks) and bisection (5 to 3) measured no gain. `-Dpuremetal.shadersDebug=ssr` makes the isolate key cycle 48, 64 and the old 96 steps.
 | Light shafts | 8 taps | 8 taps | 12 taps |
 | Cost: sun passes | 2.8 | 4.6 | 5.2 |
 | Cost: clouds | 1.55 | 2.25 | 2.5 to 2.6 |

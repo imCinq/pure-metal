@@ -31,12 +31,12 @@ public final class ShadersIsolate {
     private static final int MODE_VIEW_BLOOM = 19;
     private static final int MODE_WATER_BODY = 20;
     private static volatile int mode;
-    /** -Dpuremetal.shadersDebug=ssr: the key only cycles the water SSR step count (96, 64, 48) for a look check. */
+    /** -Dpuremetal.shadersDebug=ssr: the key only cycles the water SSR step count (48, 64, the old 96) for a look check. */
     private static final boolean SSR_STEPS = "ssr".equals(System.getProperty("puremetal.shadersDebug"));
 
     private static String ssrStepsName() {
         int p = WaterModel.ssrProbe;
-        return p == 5 ? "64 steps" : p == 2 ? "48 steps" : "96 steps (normal)";
+        return p == 5 ? "64 steps" : p == 6 ? "96 steps (old)" : "48 steps (normal)";
     }
 
     private ShadersIsolate() {
@@ -45,7 +45,7 @@ public final class ShadersIsolate {
     /** Advances to the next mode (render thread or input thread: one int) and logs it. Returns the text for the chat feedback. */
     public static String cycle() {
         if (SSR_STEPS) {
-            int probe = WaterModel.ssrProbe == 0 ? 5 : WaterModel.ssrProbe == 5 ? 2 : 0;
+            int probe = WaterModel.ssrProbe == 0 ? 5 : WaterModel.ssrProbe == 5 ? 6 : 0;
             WaterModel.ssrProbe = probe;
             String text = "SHADERS-ISOLATE water SSR " + ssrStepsName();
             LOGGER.info(text);
