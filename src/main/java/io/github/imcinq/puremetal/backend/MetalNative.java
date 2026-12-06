@@ -57,7 +57,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersSkyInpass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease;
 
     private MetalNative() {
     }
@@ -223,6 +223,7 @@ public final class MetalNative {
         H_temporalUpscale = fn("pm_temporal_upscale", false, I, L, L, L, L, F, F, I);
         H_temporalInfo = fn("pm_temporal_info", false, I, L, L, I);
         H_shadersLightPass = fn("pm_shaders_light_pass", false, I, L, L, L, I);
+        H_shadersSkyInpass = fn("pm_shaders_sky_inpass", false, I, L, I);
         H_shadersLightRelease = fn("pm_shaders_light_release", false, null, L);
         H_shadersSunRelease = fn("pm_shaders_sun_release", false, null, L);
         H_temporalPrepareSpec = fn("pm_temporal_prepare_spec", false, I, L, L, L, L, L, L, I);
@@ -987,6 +988,15 @@ public final class MetalNative {
     static int shadersLightPass(final long device, final long colorView, final long depthView, final int flags) {
         try {
             return (int) H_shadersLightPass.invokeExact(device, colorView, depthView, flags);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Low / light-free classic path: draws the analytic sky directly inside the open world pass with hardware Early-Z; 1 = encoded, 0 = fallback. */
+    static int shadersSkyInpass(final long device, final int flags) {
+        try {
+            return (int) H_shadersSkyInpass.invokeExact(device, flags);
         } catch (Throwable t) {
             throw rethrow(t);
         }

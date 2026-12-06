@@ -567,6 +567,14 @@ typedef struct PMDevice {
     // 0..15 with 15 = emissive, 255 in both = no data), allocated on first use, reallocated with the target and released with it.
     // Pipelines: [color format: 0 RGBA8Unorm, 1 RGBA16Float][mode: 0 plain, 1 debug view, 2 with the phase 6 sky, 3 sky view].
     void *shLightLibrary, *shLightPipeline[2][4], *shLight;
+    // Sky optimization pass: fast 1D elevation LUT ring (256x3 RGBA16F shared, 6 KB each), specialized fast-math sky pipelines and Early-Z depth states.
+    // shSkyFastPipe[colorFmt: 0 RGBA8, 1 RGBA16F][layout: 0 1draw, 1 2draw+D32, 2 2draw+D32S8, 3 skyOnly+D32, 4 skyOnly+D32S8][spec: sun|moon|sunset|weather].
+    void *shSkyFastLibrary, *shSkyLightDepthPipe[2][2], *shSkyFastPipe[2][5][16];
+    void *shSkyLut[8], *shSkyDsLess, *shSkyDsGe;
+    int shSkyFastLibFailed, shSkyLutIdx, shSkyLutFailed;
+    uint64_t shSkyLutSub[8]; // per ring slot: the submit index that last read it (the slot is writable once pm_completed reaches it)
+    uint64_t recSubmit;      // index of the last pm_submit; the submit being recorded is recSubmit + 1
+    int shSkyLightDepthFailed[2][2], shSkyFastFailed[2][5][16];
     // Phase 6: the sky parameter block of this frame (pm_shaders_sky_params; consumed by the next light pass with the sky flag) and the P2b grading
     // parameters of the last resolve (pm_shaders_resolve_graded: wb rgb + saturation, cool tint rgb + strength). hdrGraded: the HDR Highlights weight of
     // this frame is taken from the graded image (pm_clear_alpha_graded), so the passes that compute it undo the tone curve first.
@@ -638,6 +646,10 @@ typedef struct PMDevice {
     void *shResolveLibrary, *shResolvePipeline, *shResolveDepthPipeline;
     MTLPixelFormat shResolveDepthFormat;
     MTLPixelFormat shResolveFormat, shResolveFailedFormat;
+    // Grading optimization pass: FP16 fast-math specialized graded resolve pipelines [withDepth: 0/1][spec: contrast|shade|wbCap|zeroAlpha] + 64x64 R16F TPDF dither LUT.
+    void *shGradeFastLib, *shGradeFastPipe[2][16], *shGradeDitherTex;
+    MTLPixelFormat shGradeFastFormat;
+    int shGradeFastLibFailed, shGradeDitherFailed, shGradeFastFailed[2][16];
     int shDeferredResolveFailed;
     int shResolveSkipLogged;
     PMShFrame shFrame;
@@ -3965,6 +3977,7 @@ static void commit_uploads(PMDevice *d) {
 
 PM_EXPORT void pm_submit(PMDevice *d, uint64_t index) {
     PM_ENC_SCOPE(PM_ENC_SUBMIT);
+    d->recSubmit = index;
     @autoreleasepool {
         end_blit(d);
         // -Dpuremetal.m4TrackedUploads: the uploads go into the frame's own commit, ahead of its command buffer, instead of a commit of
@@ -4272,7 +4285,11 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->shLight);
         for (int f = 0; f < 2; f++) for (int g = 0; g < 4; g++) { pm_release(d->shLightPipeline[f][g]); d->shLightPipeline[f][g] = NULL; }
         pm_release(d->shLightLibrary);
-        d->shLight = d->shLightLibrary = NULL;
+        for (int f = 0; f < 2; f++) for (int df = 0; df < 2; df++) { pm_release(d->shSkyLightDepthPipe[f][df]); d->shSkyLightDepthPipe[f][df] = NULL; }
+        for (int f = 0; f < 2; f++) for (int l = 0; l < 5; l++) for (int s = 0; s < 16; s++) { pm_release(d->shSkyFastPipe[f][l][s]); d->shSkyFastPipe[f][l][s] = NULL; }
+        for (int i = 0; i < 8; i++) { pm_release(d->shSkyLut[i]); d->shSkyLut[i] = NULL; d->shSkyLutSub[i] = 0; }
+        pm_release(d->shSkyDsLess); pm_release(d->shSkyDsGe); pm_release(d->shSkyFastLibrary);
+        d->shLight = d->shLightLibrary = d->shSkyDsLess = d->shSkyDsGe = d->shSkyFastLibrary = NULL;
         for (int f = 0; f < 2; f++) { pm_release(d->shVoxPipeline[f]); d->shVoxPipeline[f] = NULL; }
         pm_release(d->shVoxLibrary);
         d->shVoxLibrary = NULL;
@@ -4300,6 +4317,10 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->shResolveDepthPipeline);
         pm_release(d->shResolveLibrary);
         d->shResolvePipeline = d->shResolveDepthPipeline = d->shResolveLibrary = NULL;
+        for (int wd = 0; wd < 2; wd++) for (int sp = 0; sp < 16; sp++) { pm_release(d->shGradeFastPipe[wd][sp]); d->shGradeFastPipe[wd][sp] = NULL; }
+        pm_release(d->shGradeDitherTex);
+        pm_release(d->shGradeFastLib);
+        d->shGradeDitherTex = d->shGradeFastLib = NULL;
         pm_release(d->profileCounterSet);
         if (d->passSamples) {
             pm_release(d->passSamples->buffer);
@@ -6337,10 +6358,15 @@ static int ensure_upscale_depth_pipeline(PMDevice *d, MTLPixelFormat format) {
     return 1;
 }
 
+// Forward declaration for fast FP16 graded resolve used in draw_stretch (defined next to pm_shaders_resolve_graded).
+static bool draw_grade_fast(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> src, int width, int height, bool withDepth, bool zeroAlpha,
+                            uint32_t resolveFrame, float resolveAmp);
+
 // Bilinear stretch of `src` over the whole of a `width`x`height` target; the pipeline must already exist.
 static void draw_stretch(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> src, int width, int height, bool withDepth, float sharpness, bool zeroAlpha,
                          bool resolve, uint32_t resolveFrame, float resolveAmp) {
     if (resolve) {
+        if (d->shGradeOn && draw_grade_fast(d, e, src, width, height, withDepth, zeroAlpha, resolveFrame, resolveAmp)) return;
         // The Shaders P2b resolve of the RGBA16F world, folded into the pass that loads its 8-bit target (see pm_shaders_resolve).
         [e setRenderPipelineState:PM_OBJ(id<MTLRenderPipelineState>, withDepth ? d->shResolveDepthPipeline : d->shResolvePipeline)];
         [e setViewport:(MTLViewport){ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 }];
@@ -7433,6 +7459,339 @@ static BOOL temporal_depth_ok(MTLPixelFormat f);
 static MTLCompileOptions *shaders_safe_options(void);
 static MTLCompileOptions *shaders_sun_options(void);
 
+// Fast sky shader (compiled with fast math; bit-level NaN/Inf guard kept):
+// 1. 1D elevation LUT (256x3 RGBA16F, updated per frame on CPU into a shared 8-slot ring) removes per-pixel dynamic indexing of the 2 KB constant LUT,
+//    pow/rsqrt/sqrt/exp2 elevation math, and horizon fog weight.
+// 2. Linear ray identity in the vertex stage: b.xyz * a.w - a.xyz * b.w = 0.5 * (a.xyz * c2.w - c2.xyz * a.w), exactly linear in NDC -> 1 float3 interpolator.
+// 3. Function constants specialize out inactive sun/moon/sunset/weather branches.
+// 4. Hardware Early-Z depth test (z = 0.0): Draw 1 (Less, depth > 0) decodes light on terrain pixels only (Alpha write mask, no sky registers, no depth read);
+//    Draw 2 (GreaterEqual, depth <= 0) draws sky on sky pixels only (RGB write mask, light attachment pre-cleared to 255 in tile memory).
+// 5. Sky-only mode (flags bit 3, Low / no light consumers) drops colorAttachments[1] and Draw 1 completely, or draws in-pass (pm_shaders_sky_inpass).
+typedef struct {
+    float invVP[16];
+    float sun[4];      // xyz = sun dir, w = sun.w
+    float moon[4];     // xyz = moon dir, w = moon.w
+    float fog[4];      // rgb = fog, w = fog.w (sunset alpha)
+    float pink[4];     // rgb = pink, w = moonCol.w (desat)
+    float belt[4];     // rgb = belt, w = sunCol.w (brightness)
+    float gold[4];     // rgb = gold, w = 0
+    float moonCol[4];  // rgb = moonCol, w = 0
+    float lobes[4];    // pre-scaled by (1 - g)^3
+    float az[4];       // xy = unit sun azimuth, zw = 0
+} PMFastSkyU;
+
+static NSString *const SHADERS_SKY_FAST_SHADER =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct PMFastSkyU {\n"
+     "  float4x4 invVP; float4 sun; float4 moon; float4 fog; float4 pink; float4 belt; float4 gold; float4 moonCol; float4 lobes; float4 az;\n"
+     "};\n"
+     "constant bool pm_fs_sun [[function_constant(0)]];\n"
+     "constant bool pm_fs_moon [[function_constant(1)]];\n"
+     "constant bool pm_fs_sunset [[function_constant(2)]];\n"
+     "constant bool pm_fs_weather [[function_constant(3)]];\n"
+     "struct V { float4 pos [[position]]; };\n"
+     "struct VS { float4 pos [[position]]; float3 ray [[center_no_perspective]]; };\n"
+     "struct O { float4 color [[color(0)]]; uint4 light [[color(1)]]; };\n"
+     "vertex V pm_fs_light_vs(uint vid [[vertex_id]]) {\n"
+     "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
+     "  V o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;\n"
+     "}\n"
+     "vertex VS pm_fs_sky_vs(uint vid [[vertex_id]], constant PMFastSkyU &u [[buffer(0)]]) {\n"
+     "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
+     "  VS o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+     "  float2 ndc = float2(o.pos.x, -o.pos.y);\n"
+     "  float4 a = u.invVP * float4(ndc, 1.0, 1.0);\n"
+     "  float4 c2 = u.invVP[2];\n"
+     "  float4 ac = u.invVP * float4(0.0, 0.0, 1.0, 1.0);\n"
+     "  float4 bc = ac - 0.5 * c2;\n"
+     "  float sgn = (ac.w * bc.w) < 0.0 ? -1.0 : 1.0;\n"
+     "  o.ray = (a.xyz * c2.w - c2.xyz * a.w) * sgn;\n"
+     "  return o;\n"
+     "}\n"
+     "inline bool pm_fs_fin3(float3 v) { return all((as_type<uint3>(v) & 0x7f800000u) != 0x7f800000u); }\n"
+     "inline float pm_fs_lobe(float c, float g2p1, float g2) {\n"
+     "  float r = rsqrt(max(g2p1 - g2 * c, 1e-6));\n"
+     "  return r * r * r;\n"
+     "}\n"
+     "inline float3 pm_fs_eval(float3 dir, constant PMFastSkyU &u, texture2d<half> lut) {\n"
+     "  constexpr sampler s1(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+     "  float s = clamp(dir.y, -1.0, 1.0);\n"
+     "  float uu = (sqrt(max(s + 0.005, 0.0) * (1.0 / 1.005)) * 255.0 + 0.5) * (1.0 / 256.0);\n"
+     "  half4 r0 = lut.sample(s1, float2(uu, 0.5 / 3.0));\n"
+     "  float3 c = float3(r0.rgb);\n"
+     "  if (pm_fs_sun || pm_fs_moon) {\n"
+     "    half4 r1 = lut.sample(s1, float2(uu, 1.5 / 3.0));\n"
+     "    if (pm_fs_sun) {\n"
+     "      float cs = dot(dir, u.sun.xyz);\n"
+     "      float lob = u.lobes.x * pm_fs_lobe(cs, 1.81, 1.80) + u.lobes.y * pm_fs_lobe(cs, 1.5776, 1.52) + u.lobes.z * pm_fs_lobe(cs, 1.3025, 1.10);\n"
+     "      c += float3(r1.rgb) * lob;\n"
+     "    }\n"
+     "    if (pm_fs_moon) {\n"
+     "      float cm = dot(dir, u.moon.xyz);\n"
+     "      float ml = (0.6 * 0.000512) * pm_fs_lobe(cm, 1.8464, 1.84) + (0.4 * 0.027) * pm_fs_lobe(cm, 1.49, 1.40);\n"
+     "      c += u.moonCol.rgb * (ml * float(r1.a));\n"
+     "    }\n"
+     "  }\n"
+     "  if (pm_fs_sunset || pm_fs_weather) {\n"
+     "    half4 r2 = lut.sample(s1, float2(uu, 2.5 / 3.0));\n"
+     "    if (pm_fs_sunset) {\n"
+     "      float2 hz = dir.xz * rsqrt(max(dot(dir.xz, dir.xz), 1e-12));\n"
+     "      float ca = dot(hz, u.az.xy) - 1.0;\n"
+     "      float azP = exp2(1.8755203 * ca);\n"
+     "      c = mix(c, u.pink.rgb, saturate(float(r2.r) * azP));\n"
+     "      c = mix(c, u.belt.rgb, saturate(float(r2.g) * (1.0 - azP)));\n"
+     "      c = mix(c, u.gold.rgb, saturate(float(r2.b) * (azP * azP)));\n"
+     "    }\n"
+     "    if (pm_fs_weather) {\n"
+     "      float sw = float(r0.a);\n"
+     "      if (u.pink.w > 0.0) c = mix(c, dot(c, float3(0.2126, 0.7152, 0.0722)) * float3(0.93, 0.98, 1.08), u.pink.w * sw);\n"
+     "      c *= float(r2.a);\n"
+     "    }\n"
+     "  }\n"
+     "  return max(c, 0.0);\n"
+     "}\n"
+     "fragment O pm_fs_light_sky_1draw(VS in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],\n"
+     "                                 texture2d<half> lut [[texture(1)]], constant PMFastSkyU &u [[buffer(0)]]) {\n"
+     "  float z = depth.read(uint2(in.pos.xy)).r;\n"
+     "  float a = dst.a;\n"
+     "  bool packed = z > 0.0 && a >= 0.0 && a < 0.5;\n"
+     "  uint code = packed ? uint(a * 255.0 + 0.5) : 0u;\n"
+     "  uint sky = code >> 3u;\n"
+     "  uint b3 = code & 7u;\n"
+     "  uint blk = b3 == 7u ? 15u : (b3 * 13u + 3u) / 6u;\n"
+     "  O o;\n"
+     "  o.color = float4(dst.rgb, packed ? 1.0 : a);\n"
+     "  o.light = packed ? uint4(sky, blk, 0u, 0u) : uint4(255u, 255u, 0u, 0u);\n"
+     "  if (!(z > 0.0)) {\n"
+     "    float3 dir = in.ray * rsqrt(max(dot(in.ray, in.ray), 1e-30));\n"
+     "    float3 sc = pm_fs_eval(dir, u, lut);\n"
+     "    float3 rgb = max(sc + (dst.rgb - u.fog.rgb), 0.0);\n"
+     "    o.color.rgb = pm_fs_fin3(rgb) ? rgb : dst.rgb;\n"
+     "  }\n"
+     "  return o;\n"
+     "}\n"
+     "fragment O pm_fs_light_depth(V in [[stage_in]], float4 dst [[color(0)]]) {\n"
+     "  float a = dst.a;\n"
+     "  bool packed = a >= 0.0 && a < 0.5;\n"
+     "  uint code = packed ? uint(a * 255.0 + 0.5) : 0u;\n"
+     "  uint sky = code >> 3u;\n"
+     "  uint b3 = code & 7u;\n"
+     "  uint blk = b3 == 7u ? 15u : (b3 * 13u + 3u) / 6u;\n"
+     "  O o;\n"
+     "  o.color = float4(dst.rgb, packed ? 1.0 : a);\n"
+     "  o.light = packed ? uint4(sky, blk, 0u, 0u) : uint4(255u, 255u, 0u, 0u);\n"
+     "  return o;\n"
+     "}\n"
+     "fragment float4 pm_fs_sky_only(VS in [[stage_in]], float4 dst [[color(0)]], texture2d<half> lut [[texture(1)]], constant PMFastSkyU &u [[buffer(0)]]) {\n"
+     "  float3 dir = in.ray * rsqrt(max(dot(in.ray, in.ray), 1e-30));\n"
+     "  float3 sc = pm_fs_eval(dir, u, lut);\n"
+     "  float3 rgb = max(sc + (dst.rgb - u.fog.rgb), 0.0);\n"
+     "  return float4(pm_fs_fin3(rgb) ? rgb : dst.rgb, dst.a);\n"
+     "}\n";
+
+static inline float sky_rampf(float x, float e0, float inv) {
+    float t = (x - e0) * inv;
+    if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline uint16_t sky_f2h(float f) { _Float16 h = (_Float16)f; uint16_t b; memcpy(&b, &h, 2); return b; }
+
+static void sky_fill_lut_cpu(const PMSkyParams *k, uint16_t *dst) {
+    for (int i = 0; i < 256; i++) {
+        float t = (float)i / 255.0f;
+        float s = -0.005f + 1.005f * t * t;
+        if (s > 1.0f) s = 1.0f;
+        float fi = (0.5f + 0.5f * (s >= 0.0f ? 1.0f : -1.0f) * sqrtf(fabsf(s))) * 63.0f;
+        if (fi < 0.0f) fi = 0.0f; else if (fi > 63.0f) fi = 63.0f;
+        int i0 = (int)fi; if (i0 > 62) i0 = 62;
+        float f = fi - (float)i0;
+        float prof[3], mie[3];
+        for (int c = 0; c < 3; c++) {
+            float p0 = k->lut[2 * i0][c], p1 = k->lut[2 * i0 + 2][c];
+            float m0 = k->lut[2 * i0 + 1][c], m1 = k->lut[2 * i0 + 3][c];
+            prof[c] = p0 + (p1 - p0) * f;
+            mie[c] = m0 + (m1 - m0) * f;
+        }
+        float s2 = s * s, k2 = k->zenith[3] * k->zenith[3];
+        float fogW = s > 0.0f ? fminf(k->zenith[3] / sqrtf(sqrtf(s2 * s2 + k2 * k2)), 1.0f) : 1.0f;
+        float above = sky_rampf(s, -0.005f, 1.0f / 0.11f);
+        float sw = 1.0f - fogW;
+        uint16_t *r0 = dst + (0 * 256 + i) * 4;
+        for (int c = 0; c < 3; c++) {
+            float base = k->zenith[c] * prof[c];
+            r0[c] = sky_f2h(base + (k->fog[c] - base) * fogW);
+        }
+        r0[3] = sky_f2h(sw);
+        uint16_t *r1 = dst + (1 * 256 + i) * 4;
+        float sunMul = k->sun[3] * above * (1.0f - k->lobes[3] * fogW);
+        for (int c = 0; c < 3; c++) r1[c] = sky_f2h(k->sunCol[c] * mie[c] * sunMul);
+        r1[3] = sky_f2h(k->moon[3] * above);
+        uint16_t *r2 = dst + (2 * 256 + i) * 4;
+        float sp = s > 0.0f ? s : 0.0f;
+        float e5 = exp2f(-5.0f * sp), e10 = e5 * e5, e15 = e10 * e5;
+        float band = (e10 - e15 * e10) * 3.07f;
+        r2[0] = sky_f2h(k->fog[3] * k->pink[3] * band);
+        r2[1] = sky_f2h(k->fog[3] * k->belt[3] * band);
+        r2[2] = sky_f2h(k->fog[3] * k->gold[3] * e15 * above);
+        r2[3] = sky_f2h(1.0f + (k->sunCol[3] - 1.0f) * sw);
+    }
+}
+
+static int sky_fill_fast_u(const PMSkyParams *k, PMFastSkyU *u) {
+    memcpy(u->invVP, k->invViewProj, 64);
+    memcpy(u->sun, k->sun, 16);
+    memcpy(u->moon, k->moon, 16);
+    memcpy(u->fog, k->fog, 16);
+    u->pink[0] = k->pink[0]; u->pink[1] = k->pink[1]; u->pink[2] = k->pink[2]; u->pink[3] = k->moonCol[3];
+    u->belt[0] = k->belt[0]; u->belt[1] = k->belt[1]; u->belt[2] = k->belt[2]; u->belt[3] = k->sunCol[3];
+    u->gold[0] = k->gold[0]; u->gold[1] = k->gold[1]; u->gold[2] = k->gold[2]; u->gold[3] = 0.0f;
+    memcpy(u->moonCol, k->moonCol, 16);
+    u->lobes[0] = k->lobes[0] * (0.10f * 0.10f * 0.10f);
+    u->lobes[1] = k->lobes[1] * (0.24f * 0.24f * 0.24f);
+    u->lobes[2] = k->lobes[2] * (0.45f * 0.45f * 0.45f);
+    u->lobes[3] = 0.0f;
+    u->az[0] = k->misc[0]; u->az[1] = k->misc[1]; u->az[2] = 0.0f; u->az[3] = 0.0f;
+    int spec = 0;
+    if (k->sun[3] > 0.0f) spec |= 1;
+    if (k->moon[3] > 0.0f) spec |= 2;
+    if (k->fog[3] > 0.0f) spec |= 4;
+    if (k->moonCol[3] > 0.0f || k->sunCol[3] != 1.0f) spec |= 8;
+    return spec;
+}
+
+static id<MTLLibrary> ensure_sky_fast_library(PMDevice *d) {
+    if (d->shSkyFastLibrary) return PM_OBJ(id<MTLLibrary>, d->shSkyFastLibrary);
+    if (d->shSkyFastLibFailed) return nil;
+    NSError *error = nil;
+    id<MTLLibrary> lib = pm_new_library(d, SHADERS_SKY_FAST_SHADER, shaders_sun_options(), &error);
+    if (!lib) {
+        d->shSkyFastLibFailed = 1;
+        return nil;
+    }
+    d->shSkyFastLibrary = pm_retain(lib);
+    return lib;
+}
+
+static int ensure_sky_depth_states(PMDevice *d) {
+    if (!d->shSkyDsLess) {
+        MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+        dd.depthCompareFunction = MTLCompareFunctionLess;
+        dd.depthWriteEnabled = NO;
+        id<MTLDepthStencilState> s = [DEV_MTL(d) newDepthStencilStateWithDescriptor:dd];
+        if (!s) return 0;
+        d->shSkyDsLess = pm_retain(s);
+    }
+    if (!d->shSkyDsGe) {
+        MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+        dd.depthCompareFunction = MTLCompareFunctionGreaterEqual;
+        dd.depthWriteEnabled = NO;
+        id<MTLDepthStencilState> s = [DEV_MTL(d) newDepthStencilStateWithDescriptor:dd];
+        if (!s) return 0;
+        d->shSkyDsGe = pm_retain(s);
+    }
+    return 1;
+}
+
+// The sky LUT is written by the CPU, so a slot must never be written while a submit that reads it can still be running on the GPU. Each slot remembers the
+// submit that last read it and is written again only once pm_completed has reached that index (the Java side keeps at most 4 submits in flight, but several
+// sky draws may share one submit, so the ring is guarded by completion, not by that cap). When no slot is free a one-off texture is used instead; it is
+// released at once, which the command buffer (Metal 3) or the graveyard (Metal 4) defers past its last use.
+static id<MTLTexture> ensure_sky_lut_upload(PMDevice *d, const PMSkyParams *k) {
+    if (d->shSkyLutFailed) return nil;
+    uint64_t done = atomic_load(&d->completed);
+    uint64_t cur = d->recSubmit + 1;
+    int idx = -1;
+    for (int n = 0; n < 8; n++) {
+        int i = (d->shSkyLutIdx + n) & 7;
+        if (d->shSkyLutSub[i] <= done) { idx = i; break; }
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:256 height:3 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    uint16_t lutData[256 * 3 * 4];
+    sky_fill_lut_cpu(k, lutData);
+    if (idx < 0) {
+        id<MTLTexture> t = [DEV_MTL(d) newTextureWithDescriptor:td];
+        if (!t) { d->shSkyLutFailed = 1; return nil; }
+        t.label = @"Pure Metal sky lut (overflow)";
+        [t replaceRegion:MTLRegionMake2D(0, 0, 256, 3) mipmapLevel:0 withBytes:lutData bytesPerRow:256 * 8];
+        pm_release(pm_retain(t));
+        return t;
+    }
+    d->shSkyLutIdx = (idx + 1) & 7;
+    if (!d->shSkyLut[idx]) {
+        id<MTLTexture> t = [DEV_MTL(d) newTextureWithDescriptor:td];
+        if (!t) { d->shSkyLutFailed = 1; return nil; }
+        t.label = @"Pure Metal sky lut";
+        d->shSkyLut[idx] = pm_retain(t);
+    }
+    id<MTLTexture> t = PM_OBJ(id<MTLTexture>, d->shSkyLut[idx]);
+    [t replaceRegion:MTLRegionMake2D(0, 0, 256, 3) mipmapLevel:0 withBytes:lutData bytesPerRow:256 * 8];
+    d->shSkyLutSub[idx] = cur;
+    return t;
+}
+
+static id<MTLRenderPipelineState> ensure_sky_light_depth_pipeline(PMDevice *d, MTLPixelFormat colorFmt, MTLPixelFormat depthFmt) {
+    int f = colorFmt == MTLPixelFormatRGBA16Float ? 1 : 0;
+    int df = depthFmt == MTLPixelFormatDepth32Float_Stencil8 ? 1 : 0;
+    if (d->shSkyLightDepthPipe[f][df]) return PM_OBJ(id<MTLRenderPipelineState>, d->shSkyLightDepthPipe[f][df]);
+    if (d->shSkyLightDepthFailed[f][df]) return nil;
+    id<MTLLibrary> lib = ensure_sky_fast_library(d);
+    if (!lib) { d->shSkyLightDepthFailed[f][df] = 1; return nil; }
+    NSError *error = nil;
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.label = @"Pure Metal shaders light (early-z)";
+    p.vertexFunction = [lib newFunctionWithName:@"pm_fs_light_vs"];
+    p.fragmentFunction = [lib newFunctionWithName:@"pm_fs_light_depth"];
+    p.colorAttachments[0].pixelFormat = colorFmt;
+    p.colorAttachments[0].writeMask = MTLColorWriteMaskAlpha;
+    p.colorAttachments[1].pixelFormat = MTLPixelFormatRG8Uint;
+    p.depthAttachmentPixelFormat = depthFmt;
+    if (df) p.stencilAttachmentPixelFormat = depthFmt;
+    id<MTLRenderPipelineState> st = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error];
+    if (!st) { d->shSkyLightDepthFailed[f][df] = 1; return nil; }
+    d->shSkyLightDepthPipe[f][df] = pm_retain(st);
+    return st;
+}
+
+// layout: 0 = 1draw (color+light, depth tex), 1 = 2draw+D32, 2 = 2draw+D32S8, 3 = skyOnly+D32, 4 = skyOnly+D32S8.
+static id<MTLRenderPipelineState> ensure_sky_fast_pipeline(PMDevice *d, MTLPixelFormat colorFmt, int layout, int spec) {
+    int f = colorFmt == MTLPixelFormatRGBA16Float ? 1 : 0;
+    if (d->shSkyFastPipe[f][layout][spec]) return PM_OBJ(id<MTLRenderPipelineState>, d->shSkyFastPipe[f][layout][spec]);
+    if (d->shSkyFastFailed[f][layout][spec]) return nil;
+    id<MTLLibrary> lib = ensure_sky_fast_library(d);
+    if (!lib) { d->shSkyFastFailed[f][layout][spec] = 1; return nil; }
+    NSError *error = nil;
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    bool hasSun = (spec & 1) != 0, hasMoon = (spec & 2) != 0, hasSunset = (spec & 4) != 0, hasWeather = (spec & 8) != 0;
+    [cv setConstantValue:&hasSun type:MTLDataTypeBool atIndex:0];
+    [cv setConstantValue:&hasMoon type:MTLDataTypeBool atIndex:1];
+    [cv setConstantValue:&hasSunset type:MTLDataTypeBool atIndex:2];
+    [cv setConstantValue:&hasWeather type:MTLDataTypeBool atIndex:3];
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.label = @"Pure Metal sky (fast)";
+    p.vertexFunction = [lib newFunctionWithName:@"pm_fs_sky_vs"];
+    p.fragmentFunction = [lib newFunctionWithName:layout == 0 ? @"pm_fs_light_sky_1draw" : @"pm_fs_sky_only" constantValues:cv error:&error];
+    p.colorAttachments[0].pixelFormat = colorFmt;
+    p.colorAttachments[0].writeMask = layout == 0 ? MTLColorWriteMaskAll : (MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue);
+    if (layout <= 2) {
+        p.colorAttachments[1].pixelFormat = MTLPixelFormatRG8Uint;
+        if (layout >= 1) p.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+    }
+    if (layout == 1 || layout == 3) {
+        p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    } else if (layout == 2 || layout == 4) {
+        p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    }
+    id<MTLRenderPipelineState> st = p.fragmentFunction ? [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error] : nil;
+    if (!st) { d->shSkyFastFailed[f][layout][spec] = 1; return nil; }
+    d->shSkyFastPipe[f][layout][spec] = pm_retain(st);
+    return st;
+}
+
 static void shaders_skip(PMDevice *d, const char *why) {
     if (d->shSkipLogged) return;
     d->shSkipLogged = 1;
@@ -7491,6 +7850,8 @@ PM_EXPORT void pm_shaders_light_release(PMDevice *d) {
     d->shLight = NULL;
     d->shLightW = d->shLightH = 0;
     d->shFailW = d->shFailH = 0;
+    for (int i = 0; i < 8; i++) { pm_release(d->shSkyLut[i]); d->shSkyLut[i] = NULL; d->shSkyLutSub[i] = 0; }
+    d->shSkyLutFailed = 0;
     sun_release_textures(d);
     ao_release_textures(d);
     cloud_release_targets(d);
@@ -7501,8 +7862,8 @@ PM_EXPORT void pm_shaders_light_release(PMDevice *d) {
     atmos_release_targets(d);
 }
 
-// Stages the phase 6 sky parameter block (PMSkyParams) for the next pm_shaders_light_pass with flags bit 1. Refused (0, nothing staged) for a wrong size or a
-// non-finite value. The block is used by one light pass only.
+// Stages the phase 6 sky parameter block (PMSkyParams) for the next pm_shaders_light_pass with flags bit 1 (or pm_shaders_sky_inpass). Refused (0, nothing staged)
+// for a wrong size or a non-finite value. The block is used by one sky pass only.
 PM_EXPORT int pm_shaders_sky_params(PMDevice *d, const void *params, int bytes) {
     if (!d) return 0;
     d->shSkyValid = 0;
@@ -7516,10 +7877,65 @@ PM_EXPORT int pm_shaders_sky_params(PMDevice *d, const void *params, int bytes) 
     return 1;
 }
 
+// Low / light-free classic path: draws the analytic sky directly inside the already-open world render pass using hardware Early-Z (GreaterEqual at z = 0.0,
+// depthWriteEnabled = NO, RGB write mask), avoiding the render pass split and all color/depth load/store traffic. Returns 1 when encoded, 0 when not applicable
+// (leaves d->shSkyValid intact so the caller can fall back to pm_shaders_light_pass).
+PM_EXPORT int pm_shaders_sky_inpass(PMDevice *d, int flags) {
+    PM_ENC_SCOPE(PM_ENC_UPSCALE);
+    @autoreleasepool {
+        if (!d || !d->render || !d->passColors[0] || !d->passDepth || !d->shSkyValid) return 0;
+        if (flags & (1 | 4)) return 0; // debug or sky view uses the full pass
+        for (int i = 1; i < PM_MAX_COLOR; i++) if (d->passColors[i]) return 0;
+        id<MTLTexture> color = PM_OBJ(id<MTLTexture>, d->passColors[0]);
+        id<MTLTexture> depth = PM_OBJ(id<MTLTexture>, d->passDepth);
+        if (color.sampleCount != 1 || depth.sampleCount != 1 || color.width != depth.width || color.height != depth.height
+                || d->passWidth != (int)color.width || d->passHeight != (int)color.height
+                || (color.pixelFormat != MTLPixelFormatRGBA8Unorm && color.pixelFormat != MTLPixelFormatRGBA16Float)
+                || !temporal_depth_ok(depth.pixelFormat)
+                || d->shSky.size[0] != (float)color.width || d->shSky.size[1] != (float)color.height) return 0;
+        int ax = d->passArea[0], ay = d->passArea[1], aw = d->passArea[2], ah = d->passArea[3];
+        if (ax < 0 || ay < 0 || aw <= 0 || ah <= 0 || ax >= d->passWidth || ay >= d->passHeight) return 0;
+        if (aw > d->passWidth - ax) aw = d->passWidth - ax;
+        if (ah > d->passHeight - ay) ah = d->passHeight - ay;
+        PMFastSkyU fu;
+        int spec = sky_fill_fast_u(&d->shSky, &fu);
+        int df = depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? 1 : 0;
+        id<MTLRenderPipelineState> pipe = ensure_sky_fast_pipeline(d, color.pixelFormat, 3 + df, spec);
+        if (!pipe || !ensure_sky_depth_states(d)) return 0;
+        id<MTLTexture> lut = ensure_sky_lut_upload(d, &d->shSky);
+        if (!lut) return 0;
+        d->shSkyValid = 0;
+        d->shCloudFresh = 0;
+        d->shLightFresh = 0;
+        d->shSkyDrawn = 1;
+        id<MTLRenderCommandEncoder> e = REN(d);
+        [e setRenderPipelineState:pipe];
+        [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shSkyDsGe)];
+        [e setViewport:(MTLViewport){ 0.0, 0.0, (double)d->passWidth, (double)d->passHeight, 0.0, 1.0 }];
+        [e setScissorRect:(MTLScissorRect){ (NSUInteger)ax, (NSUInteger)ay, (NSUInteger)aw, (NSUInteger)ah }];
+        [e setCullMode:MTLCullModeNone];
+        [e setTriangleFillMode:MTLTriangleFillModeFill];
+        bind_texture(d, e, PM_STAGE_FRAGMENT, lut, 1);
+        bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &fu, sizeof(fu), 0);
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        memset(&d->bindings, 0, sizeof(d->bindings));
+        d->stateSet = 0;
+        d->inlineValid = 0;
+        [e setViewport:(MTLViewport){ (double)d->passViewport[0], (double)d->passViewport[1], (double)d->passViewport[2], (double)d->passViewport[3], 0.0, 1.0 }];
+        int sx = d->passScissor[0] < 0 ? 0 : (d->passScissor[0] > d->passWidth ? d->passWidth : d->passScissor[0]);
+        int sy = d->passScissor[1] < 0 ? 0 : (d->passScissor[1] > d->passHeight ? d->passHeight : d->passScissor[1]);
+        int sw = d->passScissor[2] < 0 ? 0 : (d->passScissor[2] > d->passWidth - sx ? d->passWidth - sx : d->passScissor[2]);
+        int sh = d->passScissor[3] < 0 ? 0 : (d->passScissor[3] > d->passHeight - sy ? d->passHeight - sy : d->passScissor[3]);
+        [e setScissorRect:(MTLScissorRect){ (NSUInteger)sx, (NSUInteger)sy, (NSUInteger)sw, (NSUInteger)sh }];
+        return 1;
+    }
+}
+
 // Runs the P1 light pass over the world: `colorView` (RGBA8Unorm or RGBA16Float render target, its alpha holds the packed light) is loaded and
 // stored with only its alpha written (all channels for flags bit 0, the debug view), `depthView` (Depth32Float or Depth32Float_Stencil8, same size)
-// is read as a texture. Called between pm_pass_end and the pass's reopening (Load on every attachment), or standalone. Returns 1 when the pass was
-// encoded, 0 when it was skipped (nothing was encoded or ended in that case, so the reopened pass merges back into the open encoder as usual).
+// is read as a texture (or used as a read-only depth attachment for Early-Z when render-target usage is present). flags bit 3 (8): sky-only mode (no light
+// consumers, skips shLight allocation/write and terrain decode). Called between pm_pass_end and the pass's reopening (Load on every attachment), or standalone.
+// Returns 1 when the pass was encoded, 0 when it was skipped.
 PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthView, int flags) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
@@ -7540,40 +7956,73 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
             return 0;
         }
         int debug = (flags & 1) ? 1 : 0;
+        int skyView = (flags & 4) ? 1 : 0;
         // Phase 6: flags bit 1 folds the analytic sky into this pass (bit 2: the sky view), with the block staged by pm_shaders_sky_params. Without a valid
         // block, or if the sky pipeline fails, the plain light pass runs (the caller then sees the sky as not drawn: pm_shaders_light_pass returns 1 only).
         int sky = !debug && (flags & 2) && d->shSkyValid && d->shSky.size[0] == (float)color.width && d->shSky.size[1] == (float)color.height;
         d->shSkyValid = 0;
-        id<MTLRenderPipelineState> pipe = sky ? ensure_shaders_light_pipeline(d, color.pixelFormat, (flags & 4) ? 3 : 2) : nil;
-        if (!pipe) sky = 0;
-        d->shSkyDrawn = 0;
-        if (!pipe) pipe = ensure_shaders_light_pipeline(d, color.pixelFormat, debug);
-        if (!pipe) return 0;
-        // The light texture: allocated on first use, reallocated when the size changes. pm_release defers the old one past any frame still
-        // using it (Metal 4) and Metal 3 command buffers retain what their encoders were given.
-        if (d->shLight && d->shLightW == depth.width && d->shLightH == depth.height) {
-            // Back at a size that works: forget an earlier failure so that size is retried once if it comes back.
-            d->shFailW = d->shFailH = 0;
-        } else {
-            if (d->shFailW == depth.width && d->shFailH == depth.height) return 0;
-            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Uint
-                                                                                          width:depth.width height:depth.height mipmapped:NO];
-            td.storageMode = MTLStorageModePrivate;
-            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-            id<MTLTexture> fresh = [DEV_MTL(d) newTextureWithDescriptor:td];
-            if (!fresh) {
-                d->shFailW = depth.width;
-                d->shFailH = depth.height;
-                NSLog(@"Pure Metal: could not allocate the shaders light texture (%lux%lu); the light pass is skipped at this size",
-                      (unsigned long)depth.width, (unsigned long)depth.height);
-                return 0;
+        bool canDepthAttach = (depth.usage & MTLTextureUsageRenderTarget) != 0;
+        int df = depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? 1 : 0;
+        bool skyOnly = sky && !skyView && (flags & 8) != 0 && canDepthAttach;
+
+        // Try the fast 1D-LUT + Early-Z path for production sky (not debug, not skyView).
+        PMFastSkyU fu;
+        int fastMode = 0; // 0 = legacy, 1 = skyOnly EZ, 2 = light+sky 2-draw EZ, 3 = light+sky 1-draw fast, 4 = plain light EZ
+        id<MTLRenderPipelineState> fastSkyPipe = nil, fastLightPipe = nil;
+        id<MTLTexture> skyLut = nil;
+        if (sky && !skyView) {
+            int spec = sky_fill_fast_u(&d->shSky, &fu);
+            skyLut = ensure_sky_lut_upload(d, &d->shSky);
+            if (skyLut && skyOnly && ensure_sky_depth_states(d)) {
+                fastSkyPipe = ensure_sky_fast_pipeline(d, color.pixelFormat, 3 + df, spec);
+                if (fastSkyPipe) fastMode = 1;
             }
-            fresh.label = @"Pure Metal shaders light";
-            pm_release(d->shLight);
-            d->shLight = pm_retain(fresh);
-            d->shLightW = depth.width;
-            d->shLightH = depth.height;
-            d->shFailW = d->shFailH = 0;
+            if (!fastMode && skyLut && canDepthAttach && ensure_sky_depth_states(d)) {
+                fastLightPipe = ensure_sky_light_depth_pipeline(d, color.pixelFormat, depth.pixelFormat);
+                fastSkyPipe = ensure_sky_fast_pipeline(d, color.pixelFormat, 1 + df, spec);
+                if (fastLightPipe && fastSkyPipe) fastMode = 2;
+            }
+            if (!fastMode && skyLut) {
+                fastSkyPipe = ensure_sky_fast_pipeline(d, color.pixelFormat, 0, spec);
+                if (fastSkyPipe) fastMode = 3;
+            }
+        }
+
+        id<MTLRenderPipelineState> pipe = nil;
+        if (!fastMode) {
+            pipe = sky ? ensure_shaders_light_pipeline(d, color.pixelFormat, skyView ? 3 : 2) : nil;
+            if (!pipe) sky = 0;
+            if (!pipe) pipe = ensure_shaders_light_pipeline(d, color.pixelFormat, debug);
+            if (!pipe) return 0;
+        }
+        d->shSkyDrawn = 0;
+        bool needLightTex = (fastMode != 1);
+        if (needLightTex) {
+            // The light texture: allocated on first use, reallocated when the size changes. pm_release defers the old one past any frame still
+            // using it (Metal 4) and Metal 3 command buffers retain what their encoders were given.
+            if (d->shLight && d->shLightW == depth.width && d->shLightH == depth.height) {
+                d->shFailW = d->shFailH = 0;
+            } else {
+                if (d->shFailW == depth.width && d->shFailH == depth.height) return 0;
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Uint
+                                                                                              width:depth.width height:depth.height mipmapped:NO];
+                td.storageMode = MTLStorageModePrivate;
+                td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                id<MTLTexture> fresh = [DEV_MTL(d) newTextureWithDescriptor:td];
+                if (!fresh) {
+                    d->shFailW = depth.width;
+                    d->shFailH = depth.height;
+                    NSLog(@"Pure Metal: could not allocate the shaders light texture (%lux%lu); the light pass is skipped at this size",
+                          (unsigned long)depth.width, (unsigned long)depth.height);
+                    return 0;
+                }
+                fresh.label = @"Pure Metal shaders light";
+                pm_release(d->shLight);
+                d->shLight = pm_retain(fresh);
+                d->shLightW = depth.width;
+                d->shLightH = depth.height;
+                d->shFailW = d->shFailH = 0;
+            }
         }
         double begin = CACurrentMediaTime();
         // The same steps every fullscreen pass takes: the parked pass ends with its normal store actions (end_parked inside current_cb: store actions,
@@ -7581,14 +8030,31 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
         end_blit(d);
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
-        id<MTLTexture> light = PM_OBJ(id<MTLTexture>, d->shLight);
         MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
         rp.colorAttachments[0].texture = color;
         rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        rp.colorAttachments[1].texture = light;
-        rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
-        rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+        bool useDepthAttach = (fastMode == 1 || fastMode == 2 || fastMode == 4);
+        if (needLightTex) {
+            rp.colorAttachments[1].texture = PM_OBJ(id<MTLTexture>, d->shLight);
+            if (useDepthAttach) {
+                rp.colorAttachments[1].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[1].clearColor = MTLClearColorMake(255.0, 255.0, 0.0, 0.0);
+            } else {
+                rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+            }
+            rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+        }
+        if (useDepthAttach) {
+            rp.depthAttachment.texture = depth;
+            rp.depthAttachment.loadAction = MTLLoadActionLoad;
+            rp.depthAttachment.storeAction = MTLStoreActionStore;
+            if (df) {
+                rp.stencilAttachment.texture = depth;
+                rp.stencilAttachment.loadAction = MTLLoadActionLoad;
+                rp.stencilAttachment.storeAction = MTLStoreActionStore;
+            }
+        }
         const char *label = sky ? "Pure Metal sky" : "Pure Metal shaders light";
         bool timed = !d->m4 && d->passTiming && pass_time_begin(d, cb, rp, label, (int)color.width, (int)color.height, false);
         int m4Key = d->m4 && d->passTiming ? pass_time_key(d, label, (int)color.width, (int)color.height, false) : -1;
@@ -7602,17 +8068,44 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
         d->stats[0]++;
         PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
         d->stats[5] += color.allocatedSize;
-        [e setRenderPipelineState:pipe];
         [e setViewport:(MTLViewport){ 0.0, 0.0, (double)color.width, (double)color.height, 0.0, 1.0 }];
         [e setScissorRect:(MTLScissorRect){ 0, 0, color.width, color.height }];
         [e setCullMode:MTLCullModeNone];
-        bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
-        if (sky) bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &d->shSky, sizeof(PMSkyParams), 0);
-        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        if (fastMode == 1) {
+            [e setRenderPipelineState:fastSkyPipe];
+            [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shSkyDsGe)];
+            bind_texture(d, e, PM_STAGE_FRAGMENT, skyLut, 1);
+            bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &fu, sizeof(fu), 0);
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        } else if (fastMode == 2) {
+            [e setRenderPipelineState:fastLightPipe];
+            [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shSkyDsLess)];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [e setRenderPipelineState:fastSkyPipe];
+            [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shSkyDsGe)];
+            bind_texture(d, e, PM_STAGE_FRAGMENT, skyLut, 1);
+            bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &fu, sizeof(fu), 0);
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        } else if (fastMode == 3) {
+            [e setRenderPipelineState:fastSkyPipe];
+            bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, skyLut, 1);
+            bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &fu, sizeof(fu), 0);
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        } else if (fastMode == 4) {
+            [e setRenderPipelineState:fastLightPipe];
+            [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shSkyDsLess)];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        } else {
+            [e setRenderPipelineState:pipe];
+            bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+            if (sky) bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &d->shSky, sizeof(PMSkyParams), 0);
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
         PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
         [e endEncoding];
         d->shSkyDrawn = sky;
-        d->shLightFresh = 1; // phase 9: the bloom and haze read this frame's light data
+        d->shLightFresh = needLightTex ? 1 : 0; // phase 9: the bloom and haze read this frame's light data
         // Debug mode only (device labels on): one line per second, never per frame.
         if (d->debugLabels) {
             d->shProbes++;
@@ -11357,6 +11850,128 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float zW = as_type<float>(key);
     // (something nearer than the water, glass, a boat, an entity, terrain hiding this water, fails the pass's depth test against the water depth)
     if (!(zW > 0.0) || zW > 1.0) return o;
+    if (wa_under_c) {
+        // Phase 9, the camera under water (slim pass: no snapshot, no SSR, the hemisphere sky only; blk.w 2 on the OIT path, where the water was discarded).
+        // The underside (face 1, the surface seen from below): Snell's window, inside the critical angle (asin(1 / 1.333), 48.6 degrees) the sky refracted
+        // through the surface, its Fresnel transmittance falling to 0 at the window's edge, outside it total internal reflection, the water below seen in the
+        // mirror (vanilla's water fog color, lifted like the phase 9 in-scatter, x 1.8). The two swell layers of the top at half their slope, faded by the same footprint rule.
+        // Fast path: early return for non-underside classic faces, provably exact conservative TIR early-out (wave tile |g| <= 2.6845 at any texel, bound 2.75, see "Optimization pass: sky, grading, underside" in docs/SHADERS.md) skipping gx/gy and both
+        // anisotropic swell taps outside Snell's window, linear ray derivatives for gx/gy (eliminating 4 per-pixel 4x4 matrix multiplies), and compile-time swell constants.
+        uint face = (info >> 27) & 7u;
+        if (face != 1u && w.blk.w <= 1.5) return o; // classic: vanilla's water is already in the pixel
+        float2 ndc = (floor(fpos) + 0.5) * w.size.zw * 2.0 - 1.0;
+        float4 h = w.invVP * float4(ndc, zW, 1.0);
+        float3 P = h.xyz / h.w;
+        float4 c2 = w.invVP[2];
+        bool c2Ok = abs(c2.w) > 1e-12;
+        float3 C = c2Ok ? c2.xyz / c2.w : float3(0.0);
+        if (!cl_fin4(float4(C, 0.0)) || dot(C, C) > 64.0) { C = float3(0.0); c2Ok = false; }
+        float3 V = P - C;
+        float dist = length(V);
+        V = V / max(dist, 1e-6);
+        bool flow = (info & (1u << 30)) != 0u;
+        float3 rgb;
+        if (face == 1u) {
+            float fpu = dist * w.cam.w;
+            float invFpu = 1.0 / max(fpu, 1e-6);
+            // WA_K[2] = (-117, -44), |k| = 125 exact; WA_K[3] = (300, -125), |k| = 325 exact.
+            const float lmin2 = 1024.0 / 125.0 / 12.0;
+            const float lmin3 = 1024.0 / 325.0 / 12.0;
+            float f2 = saturate((lmin2 * invFpu - 3.0) * (1.0 / 3.0));
+            float f3 = saturate((lmin3 * invFpu - 3.0) * (1.0 / 3.0));
+            float ampU = 1.4 * (flow ? w.wave.y : w.wave.x) * (1.0 + w.wave.w * w.moonCol.w);
+            // 2.75 bounds |g| of every tile sample: bilinear, mip and anisotropic filtering are convex combinations of mip 0 texels, whose max |g| is 2.6845
+            // (deterministic bake; the bake logs and fails the tile if it ever exceeds 2.75); the swell slope is the sum of two rotated samples, 0.10 and 0.07 times amp.
+            float sMax = (0.10 * f2 + 0.07 * f3) * ampU * 2.75;
+            // Critical angle: kk <= 0 iff ci <= sqrt(1 - 1/1.333^2) = 0.661225. Max possible ci for |sl| <= sMax is (V.y + sMax*sqrt(1-V.y^2))/sqrt(1+sMax^2).
+            bool tirCertain = (dbg != 2u) && (V.y <= 0.6612)
+                && (V.y + sMax * sqrt(max(1.0 - V.y * V.y, 0.0)) <= 0.6612 * sqrt(1.0 + sMax * sMax));
+            if (tirCertain) {
+                rgb = dbg == 3u ? float3(0.0, 1.0, 0.0) : (max(w.fogCol.rgb, 0.0) * 1.8);
+            } else {
+                float2 sl = float2(0.0);
+                if (f2 > 0.0 || f3 > 0.0) {
+                    float hgt = P.y - C.y;
+                    float sg = hgt >= 0.0 ? 1.0 : -1.0;
+                    float2 gx = float2(fpu, 0.0);
+                    float2 gy = float2(0.0, fpu);
+                    if (c2Ok) {
+                        float sgn = (h.w * c2.w) >= 0.0 ? 1.0 : -1.0;
+                        float3 r0 = (h.xyz * c2.w - c2.xyz * h.w) * sgn;
+                        float4 c0 = w.invVP[0], c1 = w.invVP[1];
+                        float3 rxU = r0 + (c0.xyz * c2.w - c2.xyz * c0.w) * (2.0 * w.size.z * sgn);
+                        float3 ryU = r0 + (c1.xyz * c2.w - c2.xyz * c1.w) * (2.0 * w.size.w * sgn);
+                        if (rxU.y * sg > 0.0 && rxU.y * rxU.y > 1e-10 * dot(rxU, rxU)) gx = (C + rxU * (hgt / rxU.y)).xz - P.xz;
+                        if (ryU.y * sg > 0.0 && ryU.y * ryU.y > 1e-10 * dot(ryU, ryU)) gy = (C + ryU * (hgt / ryU.y)).xz - P.xz;
+                        float glen = max(length(gx), length(gy));
+                        if (glen > 64.0 * fpu) { float sc = 64.0 * fpu / glen; gx *= sc; gy *= sc; }
+                    }
+                    float2 wxz = P.xz + w.cam.xz;
+                    if (f2 > 0.0) {
+                        const float2 r2 = float2(-117.0 / 1024.0, -44.0 / 1024.0);
+                        const float2 rn2 = float2(-117.0 / 125.0, -44.0 / 125.0);
+                        float2 u = float2(r2.x * wxz.x - r2.y * wxz.y, r2.y * wxz.x + r2.x * wxz.y) + w.offs[1].xy;
+                        float2 ux = float2(r2.x * gx.x - r2.y * gx.y, r2.y * gx.x + r2.x * gx.y);
+                        float2 uy = float2(r2.x * gy.x - r2.y * gy.y, r2.y * gy.x + r2.x * gy.y);
+                        float2 g = tile.sample(wa_tile_s, u, gradient2d(ux, uy)).xy;
+                        sl += float2(rn2.x * g.x + rn2.y * g.y, -rn2.y * g.x + rn2.x * g.y) * (0.10 * ampU * f2);
+                    }
+                    if (f3 > 0.0) {
+                        const float2 r3 = float2(300.0 / 1024.0, -125.0 / 1024.0);
+                        const float2 rn3 = float2(300.0 / 325.0, -125.0 / 325.0);
+                        float2 u = float2(r3.x * wxz.x - r3.y * wxz.y, r3.y * wxz.x + r3.x * wxz.y) + w.offs[1].zw;
+                        float2 ux = float2(r3.x * gx.x - r3.y * gx.y, r3.y * gx.x + r3.x * gx.y);
+                        float2 uy = float2(r3.x * gy.x - r3.y * gy.y, r3.y * gy.x + r3.x * gy.y);
+                        float2 g = tile.sample(wa_tile_s, u, gradient2d(ux, uy)).xy;
+                        sl += float2(rn3.x * g.x + rn3.y * g.y, -rn3.y * g.x + rn3.x * g.y) * (0.07 * ampU * f3);
+                    }
+                }
+                float3 Nd = normalize(float3(sl.x, -1.0, sl.y));
+                float ci = -dot(Nd, V);
+                if (ci < 0.02) { Nd = normalize(Nd - V * (0.02 - ci)); ci = max(-dot(Nd, V), 0.02); }
+                ci = clamp(ci, 0.02, 1.0);
+                const float eta = 1.333;
+                float kk = 1.0 - eta * eta * (1.0 - ci * ci);
+                float F = 1.0;
+                float3 win = float3(0.0);
+                if (kk > 0.0) {
+                    float ct = sqrt(kk);
+                    float3 Tr = normalize(eta * V + (eta * ci - ct) * Nd);
+                    float omt = 1.0 - ct;
+                    float omt2 = omt * omt;
+                    F = mix(1.0, 0.02 + 0.98 * omt2 * omt2 * omt, smoothstep(0.0, 0.25, kk));
+                    float sky = float((info >> 19) & 15u) * (1.0 / 15.0);
+                    float skyVis = smoothstep(0.30, 1.0, sky);
+                    float sv2 = skyVis * skyVis;
+                    win = max(hemi.sample(wa_lin, wa_hemi_uv(Tr)).rgb, 0.0) * sv2;
+                    float tw = 1.5 * w.cam.w * (1.0 + 1.0 / max(ct, 0.15));
+                    float lk = 1.0 / (1.0 / 6500.0 + 0.5 * tw * tw);
+                    win += w.sunCol.rgb * (1.6 * w.sun.w * (lk * (1.0 / 6500.0)) * exp2(-(1.0 - dot(Tr, w.sun.xyz)) * lk * 1.44269504f) * sv2);
+                    win *= clamp(1.0 + 1.8 * dot(sl, w.sun.xz * rsqrt(max(dot(w.sun.xz, w.sun.xz), 1e-4))), 0.7, 1.35);
+                }
+                float3 tir = max(w.fogCol.rgb, 0.0) * 1.8;
+                rgb = win * (1.0 - F) + tir * F;
+                if (dbg == 2u) rgb = Nd * 0.5 + 0.5;
+                if (dbg == 3u) rgb = float3(kk > 0.0 ? 1.0 : 0.0, 1.0, 0.0);
+            }
+        } else {
+            // other faces on the OIT path (discarded there): vanilla's look, its texture over what is behind (the floor term of the top)
+            float3 tint = float3(float(info & 63u) * (1.0 / 63.0), float((info >> 6) & 127u) * (1.0 / 127.0), float((info >> 13) & 63u) * (1.0 / 63.0));
+            float sky = float((info >> 19) & 15u) * (1.0 / 15.0);
+            rgb = tint * w.offs[3].rgb * (sky * sky) + max(dst.rgb, 0.0) * w.offs[3].w;
+        }
+        float fogu = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
+        rgb = mix(rgb, w.fogCol.rgb, saturate(fogu));
+        if (dbg == 1u) {
+            float3 tint = float3(float(info & 63u) * (1.0 / 63.0), float((info >> 6) & 127u) * (1.0 / 127.0), float((info >> 13) & 63u) * (1.0 / 63.0));
+            rgb = tint * 0.5 + float3(flow ? 0.3 : 0.0, 0.0, face == 1u ? 0.3 : 0.0);
+        }
+        if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
+        o.color = float4(clamp(rgb, 0.0, 60000.0), dst.a);
+        o.depth = zW;
+        o.keep = true;
+        return o;
+    }
     float3 tint = float3(float(info & 63u) / 63.0, float((info >> 6) & 127u) / 127.0, float((info >> 13) & 63u) / 63.0);
     float sky = float((info >> 19) & 15u) / 15.0;
     float blk = float((info >> 23) & 15u) / 15.0;
@@ -11370,70 +11985,6 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float3 V = P - C;
     float dist = length(V);
     V = V / max(dist, 1e-6);
-    if (wa_under_c) {
-        // Phase 9, the camera under water (slim pass: no snapshot, no SSR, the hemisphere sky only; blk.w 2 on the OIT path, where the water was discarded).
-        // The underside (face 1, the surface seen from below): Snell's window, inside the critical angle (asin(1 / 1.333), 48.6 degrees) the sky refracted
-        // through the surface, its Fresnel transmittance falling to 0 at the window's edge, outside it total internal reflection, the water below seen in the
-        // mirror (vanilla's water fog color, lifted like the phase 9 in-scatter, x 1.8). The two swell layers of the top at half their slope, faded by the same footprint rule.
-        // The window's rim is softened (see below).
-        float3 rgb;
-        if (face == 1u) {
-            float fpu = dist * w.cam.w;
-            float hgt = P.y - C.y;
-            float sg = hgt >= 0.0 ? 1.0 : -1.0;
-            float3 rx = wa_ray(w, ndc + float2(2.0 * w.size.z, 0.0));
-            float3 ry = wa_ray(w, ndc + float2(0.0, 2.0 * w.size.w));
-            float2 gx = rx.y * sg > 1e-5 ? (C + rx * (hgt / rx.y)).xz - P.xz : float2(fpu, 0.0);
-            float2 gy = ry.y * sg > 1e-5 ? (C + ry * (hgt / ry.y)).xz - P.xz : float2(0.0, fpu);
-            float glen = max(length(gx), length(gy));
-            gx = glen > 64.0 * fpu ? gx * (64.0 * fpu / glen) : gx;
-            gy = glen > 64.0 * fpu ? gy * (64.0 * fpu / glen) : gy;
-            float ampU = 1.4 * (flow ? w.wave.y : w.wave.x) * (1.0 + w.wave.w * w.moonCol.w);
-            float2 sl = wa_swells(w, tile, P.xz + w.cam.xz, gx, gy, fpu, ampU);
-            float3 Nd = normalize(float3(sl.x, -1.0, sl.y)); // the top's normal (-sx, 1, -sy), turned down
-            float ci = -dot(Nd, V);
-            if (ci < 0.02) { Nd = normalize(Nd - V * (0.02 - ci)); ci = max(-dot(Nd, V), 0.02); }
-            ci = clamp(ci, 0.02, 1.0); // a rounded ci over 1 would give ct over 1 and a negative Fresnel base
-            const float eta = 1.333;
-            float kk = 1.0 - eta * eta * (1.0 - ci * ci);
-            float F = 1.0;
-            float3 win = float3(0.0);
-            if (kk > 0.0) {
-                float ct = sqrt(kk);
-                float3 Tr = normalize(eta * V + (eta * ci - ct) * Nd);
-                // Fresnel, then the window's rim softened (as a rough surface blurs it): at the critical angle the transmitted angle's derivative is
-                // infinite, so a wave normal would flip a pixel between sky and mirror (shimmer); the rim now fades over kk 0..0.25 (about 41 to 48.6 deg).
-                F = mix(1.0, 0.02 + 0.98 * pow(1.0 - ct, 5.0), smoothstep(0.0, 0.25, kk));
-                float skyVis = smoothstep(0.30, 1.0, sky);
-                win = max(hemi.sample(wa_lin, wa_hemi_uv(Tr)).rgb, 0.0) * (skyVis * skyVis);
-                // The sun's image through the facets: a narrow lobe (about 1 degree) of the refracted direction, so the ripples break the sun into a wobbling,
-                // glittering patch (the hemisphere's corona alone is too smooth to show them).
-                // The lobe is widened by the pixel's refracted footprint (about 1.5 wave-normal pixel steps) with its energy kept, so it cannot go sub-pixel and shimmer.
-                float tw = 1.5 * w.cam.w * (1.0 + 1.0 / max(ct, 0.15));
-                float lk = 1.0 / (1.0 / 6500.0 + 0.5 * tw * tw);
-                win += w.sunCol.rgb * (1.6 * w.sun.w * (lk * (1.0 / 6500.0)) * exp(-(1.0 - dot(Tr, w.sun.xyz)) * lk) * skyVis * skyVis);
-                // Facets tilted toward the sun pass more of the glow (a stand-in for the caustic network of the sky radiance): the window gets a soft, moving texture.
-                win *= clamp(1.0 + 1.8 * dot(sl, w.sun.xz * rsqrt(max(dot(w.sun.xz, w.sun.xz), 1e-4))), 0.7, 1.35);
-            }
-            float3 tir = max(w.fogCol.rgb, 0.0) * 1.8;
-            rgb = win * (1.0 - F) + tir * F;
-            if (dbg == 2u) rgb = Nd * 0.5 + 0.5;
-            if (dbg == 3u) rgb = float3(kk > 0.0 ? 1.0 : 0.0, 1.0, 0.0); // test view: Snell's discriminant sign (red inside the window), the underside
-        } else if (w.blk.w > 1.5) {
-            // other faces on the OIT path (discarded there): vanilla's look, its texture over what is behind (the floor term of the top)
-            rgb = tint * w.offs[3].rgb * (sky * sky) + max(dst.rgb, 0.0) * w.offs[3].w;
-        } else {
-            return o; // classic: vanilla's water is already in the pixel
-        }
-        float fogu = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
-        rgb = mix(rgb, w.fogCol.rgb, saturate(fogu));
-        if (dbg == 1u) rgb = tint * 0.5 + float3(flow ? 0.3 : 0.0, 0.0, face == 1u ? 0.3 : 0.0);
-        if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
-        o.color = float4(clamp(rgb, 0.0, 60000.0), dst.a);
-        o.depth = zW;
-        o.keep = true;
-        return o;
-    }
     float3 Ng = face == 1u ? float3(0.0, -1.0, 0.0) : face == 2u ? float3(1.0, 0.0, 0.0) : face == 3u ? float3(-1.0, 0.0, 0.0)
         : face == 4u ? float3(0.0, 0.0, 1.0) : face == 5u ? float3(0.0, 0.0, -1.0) : float3(0.0, 1.0, 0.0);
     bool flat = face == 0u || face == 6u;
@@ -11773,6 +12324,20 @@ static int water_tile_upload(PMDevice *d) {
     }
     for (size_t i = 0; i < (size_t)N * N * 2; i++) sum2 += (double)sx[i] * sx[i];
     float norm = (float)(1.0 / sqrt(sum2 / ((double)N * N) + 1e-30));
+    {
+        // the underside TIR early-out in the water shader assumes |g| <= 2.75 for every tile sample (convex combinations of mip 0 texels, plus half rounding)
+        double mx2 = 0.0;
+        for (size_t i = 0; i < (size_t)N * N; i++) {
+            double a = (double)sx[i * 2] * norm, b = (double)sx[i * 2 + 1] * norm;
+            mx2 = fmax(mx2, a * a + b * b);
+        }
+        if (mx2 * (1.0 + 1.0 / 512.0) > 2.75 * 2.75) {
+            free(sx);
+            d->shWaterTileFailed = 1;
+            NSLog(@"Pure Metal: the water wave tile exceeds the slope bound of the underside early-out; the shaders water is off");
+            return 0;
+        }
+    }
     size_t total = 0;
     for (int l = 0; l < levels; l++) { int s = N >> l; total += (size_t)s * s * 4; }
     id<MTLBuffer> staging = [DEV_MTL(d) newBufferWithLength:total options:MTLResourceStorageModeShared];
@@ -13213,11 +13778,189 @@ static int ensure_shaders_resolve_depth_pipeline(PMDevice *d, MTLPixelFormat for
     return 1;
 }
 
+// Fast FP16 graded resolve (only when d->shGradeOn != 0; ungraded resolve stays on SHADERS_RESOLVE_SHADER for byte-identical Off/ungraded output).
+// Uses texture2d<half>, bit-exact FP16 NaN/Inf sanitization, fast-math half ALU with hoisted per-frame constants, function-constant specialization, and a
+// 64x64 R16Float TPDF dither LUT (L1-cached, frame-offset per frame).
+typedef struct {
+    float wb[4];        // rgb = wb.rgb, w = wb.w - 1.0 (vibrance delta)
+    float coolDelta[4]; // rgb = cool.w * (cool.rgb - 1.0), w = max(wb.r - 1.12, 0.0)
+    float tone[4];      // x = tone.x - 1.0, y = (tone.x - 1.0) * log2(2.5), z = ditherAmp, w = 0
+    uint32_t dither[4]; // xy = frame shift & 63, zw = 0
+} PMFastGradeU;
+
+static NSString *const SHADERS_GRADE_FAST_SHADER =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     PM_HDR_WORLD_WEIGHT_FN
+     "struct PMFastGradeU { float4 wb; float4 coolDelta; float4 tone; uint4 dither; };\n"
+     "constant bool pm_fg_contrast [[function_constant(0)]];\n"
+     "constant bool pm_fg_shade [[function_constant(1)]];\n"
+     "constant bool pm_fg_wbCap [[function_constant(2)]];\n"
+     "constant bool pm_fg_zeroAlpha [[function_constant(3)]];\n"
+     "struct V { float4 pos [[position]]; };\n"
+     "vertex V pm_fg_vs(uint vid [[vertex_id]]) {\n"
+     "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
+     "  V o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;\n"
+     "}\n"
+     "inline float pm_fg_ramp(float x, float e0, float inv) { float t = saturate((x - e0) * inv); return t * t * (3.0 - 2.0 * t); }\n"
+     "inline half4 pm_fg_sanitize(half4 s) {\n"
+     "  ushort4 bits = as_type<ushort4>(s);\n"
+     "  ushort4 mag = bits & 0x7fffu;\n"
+     "  bool4 isNan = mag > 0x7c00u;\n"
+     "  bool4 isInf = mag == 0x7c00u;\n"
+     "  bool4 neg = (bits & 0x8000u) != 0u;\n"
+     "  half4 v = select(s, half4(0.0h, 0.0h, 0.0h, 1.0h), isNan);\n"
+     "  return select(v, select(half4(2.0h), half4(0.0h), neg), isInf);\n"
+     "}\n"
+     "fragment half4 pm_fg_fs(V in [[stage_in]], texture2d<half, access::read> src [[texture(0)]],\n"
+     "                        texture2d<half, access::read> dtex [[texture(1)]], constant PMFastGradeU &g [[buffer(0)]]) {\n"
+     "  uint2 c = uint2(in.pos.xy);\n"
+     "  half4 sh = pm_fg_sanitize(src.read(c));\n"
+     "  float3 x = max(float3(sh.rgb), 0.0);\n"
+     "  float mx = max(x.r, max(x.g, x.b));\n"
+     "  float mn = min(x.r, min(x.g, x.b));\n"
+     "  float chroma = (mx - mn) / max(mx, 1e-4);\n"
+     "  float3 wb = g.wb.rgb;\n"
+     "  if (pm_fg_wbCap) wb.r -= g.coolDelta.w * pm_fg_ramp(chroma, 0.5, 5.0);\n"
+     "  x *= wb;\n"
+     "  float l = dot(x, float3(0.2126, 0.7152, 0.0722));\n"
+     "  if (pm_fg_contrast) {\n"
+     "    float lc = max(l, 1e-6);\n"
+     "    float f = exp2(g.tone.x * log2(lc) + g.tone.y);\n"
+     "    x *= f; l *= f;\n"
+     "  }\n"
+     "  x = max(l + (x - l) * (1.0 + g.wb.w * (1.0 - chroma)), 0.0);\n"
+     "  if (pm_fg_shade) {\n"
+     "    float warm = (x.r - x.b) / max(l, 1e-3);\n"
+     "    float shade = (1.0 - pm_fg_ramp(l, 0.10, 2.0)) * pm_fg_ramp(l, 0.005, 1.0 / 0.035) * (1.0 - pm_fg_ramp(warm, 0.05, 1.0 / 0.30));\n"
+     "    x *= 1.0 + shade * g.coolDelta.rgb;\n"
+     "  }\n"
+     "  float3 t = saturate((x - 0.70) * (0.5 / 0.30));\n"
+     "  float3 omt = 1.0 - t;\n"
+     "  float3 rgb = saturate(select(x, 0.70 + 0.30 * (1.0 - omt * omt), x > 0.70));\n"
+     "  float a = saturate(float(sh.a));\n"
+     "  float3 pre = rgb;\n"
+     "  float n = float(dtex.read((c + g.dither.xy) & 63u).x) * g.tone.z;\n"
+     "  float3 inner = select(float3(0.0), float3(1.0), rgb > 0.0 && rgb < 1.0);\n"
+     "  rgb = saturate(rgb + n * inner);\n"
+     "  if (pm_fg_zeroAlpha) {\n"
+     "    float3 q = round(pre * 255.0) * (1.0 / 255.0);\n"
+     "    a = 1.0 - pm_hdr_world_weight_graded(q);\n"
+     "  }\n"
+     "  return half4(half3(rgb), half(a));\n"
+     "}\n";
+
+static uint32_t grade_pcg(uint32_t v) {
+    uint32_t s = v * 747796405u + 2891336289u;
+    uint32_t w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+static id<MTLTexture> ensure_grade_dither_tex(PMDevice *d) {
+    if (d->shGradeDitherTex) return PM_OBJ(id<MTLTexture>, d->shGradeDitherTex);
+    if (d->shGradeDitherFailed) return nil;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float width:64 height:64 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [DEV_MTL(d) newTextureWithDescriptor:td];
+    if (!tex) { d->shGradeDitherFailed = 1; return nil; }
+    tex.label = @"Pure Metal grade dither";
+    uint16_t data[64 * 64];
+    for (uint32_t i = 0; i < 64 * 64; i++) {
+        uint32_t h = grade_pcg(i * 2u + 1u);
+        uint32_t h2 = grade_pcg(h ^ 0x9e3779b9u);
+        float u1 = (float)(h >> 8) * (1.0f / 16777216.0f);
+        float u2 = (float)(h2 >> 8) * (1.0f / 16777216.0f);
+        _Float16 val = (_Float16)(u1 + u2 - 1.0f);
+        memcpy(&data[i], &val, 2);
+    }
+    [tex replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:data bytesPerRow:64 * 2];
+    d->shGradeDitherTex = pm_retain(tex);
+    return tex;
+}
+
+static id<MTLRenderPipelineState> ensure_grade_fast_pipeline(PMDevice *d, MTLPixelFormat format, bool withDepth, int spec) {
+    if (d->shGradeFastFormat != format) {
+        for (int wd = 0; wd < 2; wd++) {
+            for (int sp = 0; sp < 16; sp++) {
+                pm_release(d->shGradeFastPipe[wd][sp]);
+                d->shGradeFastPipe[wd][sp] = NULL;
+                d->shGradeFastFailed[wd][sp] = 0;
+            }
+        }
+        d->shGradeFastFormat = format;
+    }
+    int wd = withDepth ? 1 : 0;
+    if (d->shGradeFastPipe[wd][spec]) return PM_OBJ(id<MTLRenderPipelineState>, d->shGradeFastPipe[wd][spec]);
+    if (d->shGradeFastFailed[wd][spec]) return nil;
+    NSError *error = nil;
+    if (!d->shGradeFastLib) {
+        if (d->shGradeFastLibFailed) return nil;
+        id<MTLLibrary> lib = pm_new_library(d, SHADERS_GRADE_FAST_SHADER, shaders_sun_options(), &error);
+        if (!lib) { d->shGradeFastLibFailed = 1; return nil; }
+        d->shGradeFastLib = pm_retain(lib);
+    }
+    id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shGradeFastLib);
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    bool c = (spec & 1) != 0, sh = (spec & 2) != 0, wb = (spec & 4) != 0, za = (spec & 8) != 0;
+    [cv setConstantValue:&c type:MTLDataTypeBool atIndex:0];
+    [cv setConstantValue:&sh type:MTLDataTypeBool atIndex:1];
+    [cv setConstantValue:&wb type:MTLDataTypeBool atIndex:2];
+    [cv setConstantValue:&za type:MTLDataTypeBool atIndex:3];
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.label = withDepth ? @"Pure Metal grading (fast, depth pass)" : @"Pure Metal grading (fast)";
+    p.vertexFunction = [lib newFunctionWithName:@"pm_fg_vs"];
+    p.fragmentFunction = [lib newFunctionWithName:@"pm_fg_fs" constantValues:cv error:&error];
+    p.colorAttachments[0].pixelFormat = format;
+    if (withDepth) p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    id<MTLRenderPipelineState> st = p.fragmentFunction ? [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error] : nil;
+    if (!st) { d->shGradeFastFailed[wd][spec] = 1; return nil; }
+    d->shGradeFastPipe[wd][spec] = pm_retain(st);
+    return st;
+}
+
+static bool draw_grade_fast(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> src, int width, int height, bool withDepth, bool zeroAlpha,
+                            uint32_t resolveFrame, float resolveAmp) {
+    id<MTLTexture> dtex = ensure_grade_dither_tex(d);
+    if (!dtex) return false;
+    const float *g = d->shGrade;
+    float cExp = g[8] - 1.0f;
+    int spec = (fabsf(cExp) > 1e-6f ? 1 : 0) | (g[7] > 1e-6f ? 2 : 0) | (g[0] > 1.12f ? 4 : 0) | (zeroAlpha ? 8 : 0);
+    id<MTLRenderPipelineState> pipe = ensure_grade_fast_pipeline(d, d->shResolveFormat, withDepth, spec);
+    if (!pipe) return false;
+    PMFastGradeU fu;
+    fu.wb[0] = g[0]; fu.wb[1] = g[1]; fu.wb[2] = g[2]; fu.wb[3] = g[3] - 1.0f;
+    fu.coolDelta[0] = g[7] * (g[4] - 1.0f);
+    fu.coolDelta[1] = g[7] * (g[5] - 1.0f);
+    fu.coolDelta[2] = g[7] * (g[6] - 1.0f);
+    fu.coolDelta[3] = g[0] > 1.12f ? g[0] - 1.12f : 0.0f;
+    fu.tone[0] = cExp;
+    fu.tone[1] = cExp * 1.3219280948873624f;
+    fu.tone[2] = resolveAmp;
+    fu.tone[3] = 0.0f;
+    uint32_t h = grade_pcg(resolveFrame);
+    fu.dither[0] = h & 63u;
+    fu.dither[1] = (h >> 8) & 63u;
+    fu.dither[2] = fu.dither[3] = 0u;
+    [e setRenderPipelineState:pipe];
+    [e setViewport:(MTLViewport){ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 }];
+    [e setScissorRect:(MTLScissorRect){ 0, 0, (NSUInteger)width, (NSUInteger)height }];
+    [e setCullMode:MTLCullModeNone];
+    bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
+    bind_texture(d, e, PM_STAGE_FRAGMENT, dtex, 1);
+    bind_bytes(d, e, PM_STAGE_FRAGMENT, &fu, sizeof(fu), 0);
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    return true;
+}
+
 // Builds the resolve pipeline for the 8-bit main target format (RGBA8Unorm) ahead of the first HDR frame, so a failure turns the HDR
 // target off before anything is drawn into it. Returns 1 when ready.
 PM_EXPORT int pm_shaders_resolve_prepare(PMDevice *d) {
     @autoreleasepool {
-        if (d) d->shResolveFailedFormat = MTLPixelFormatInvalid; // a re-enable retries a failed build
+        if (d) {
+            d->shResolveFailedFormat = MTLPixelFormatInvalid; // a re-enable retries a failed build
+            ensure_grade_dither_tex(d);
+        }
         return d && ensure_shaders_resolve_pipeline(d, MTLPixelFormatRGBA8Unorm) ? 1 : 0;
     }
 }
@@ -13273,6 +14016,7 @@ PM_EXPORT int pm_shaders_resolve_graded(PMDevice *d, void *srcView, void *dstVie
             return 0;
         }
         if (!ensure_shaders_resolve_pipeline(d, dst.pixelFormat)) return 0;
+        if (d->shGradeOn) ensure_grade_dither_tex(d); // ensure Metal 4 residency before current_cb opens
         if (frame) {
             memcpy(&d->shFrame, frame, sizeof(PMShFrame));
         }
