@@ -777,6 +777,9 @@ public final class ShaderPasses {
     private static int diagFrames, diagArmed, diagNotNext, diagNotReady, diagMiss, diagUnshaded, diagAbandoned;
     private static double diagYMin = 1.0e9, diagYMax = -1.0e9;
     private static long diagLastNanos;
+    /** With -Dpuremetal.shadersDebug: frames with water on screen, of those without this frame's clouds (the hemisphere map then has none), cloud base and camera y seen. */
+    private static int diagWaterFrames, diagNoClouds;
+    private static double diagCloudBase;
     private static boolean loggedWater;
     private static boolean warnedWater;
     /** -Dpuremetal.shadersDebug=water: the mark view (green: marked water, tinted by its sky light). */
@@ -866,6 +869,11 @@ public final class ShaderPasses {
             diagYMin = Math.min(diagYMin, WATER.camY);
             diagYMax = Math.max(diagYMax, WATER.camY);
         }
+        if (waterOpen && ShadersIsolate.ENABLED) {
+            diagWaterFrames++;
+            diagNoClouds += MetalShaders.cloudsDrawn() ? 0 : 1;
+            diagCloudBase = cloudHeight;
+        }
         if (waterOpen && !loggedWater) {
             loggedWater = true;
             LOGGER.info("Pure Metal: shaders water active ({}{})", Shaders.waterSsr() ? "with SSR" : "without SSR", oit ? ", OIT" : "");
@@ -926,6 +934,11 @@ public final class ShaderPasses {
         if (now - diagLastNanos < 1_000_000_000L) {
             return;
         }
+        if (ShadersIsolate.ENABLED && diagWaterFrames > 0) {
+            LOGGER.info("Pure Metal: water body inputs, last second: {} frames with water, clouds missing from the hemisphere map in {}; camera y {} to {}, cloud base {}, hemisphere sky origin y at most {}",
+                diagWaterFrames, diagNoClouds, (int)diagYMin, (int)diagYMax, (int)diagCloudBase, (int)(diagCloudBase - 64.0));
+        }
+        diagWaterFrames = diagNoClouds = 0;
         if (diagArmed < diagFrames) {
             LOGGER.info("Pure Metal: water arming, last second: {} OIT frames, {} armed, vanilla water in {} (previous frame missed or unshaded {}, pipelines not ready {}); misses {}, unshaded {}, P1.5 skipped {}; camera y {} to {}",
                 diagFrames, diagArmed, diagFrames - diagArmed, diagNotNext, diagNotReady, diagMiss, diagUnshaded, diagAbandoned,

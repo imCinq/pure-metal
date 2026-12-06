@@ -14,7 +14,8 @@ public final class ShadersIsolate {
     private static final String[] NAMES = {
         "normal", "AO off", "sun shadows off", "AO and sun shadows off", "leaf face fixes off (exact face, far foliage)", "view sun visibility", "view AO",
         "view relight face normal", "grading off", "view sky (under relight, water, clouds)", "clouds off", "cloud shadows off",
-        "view cloud transmittance", "water off", "view water normals", "view water reflection", "haze off", "shafts off", "bloom off", "view bloom"
+        "view cloud transmittance", "water off", "view water normals", "view water reflection", "haze off", "shafts off", "bloom off", "view bloom",
+        "view water body only", "view water tint", "view water absorption", "view water light", "water body: clear sky light"
     };
     private static final int MODE_GRADING_OFF = 8;
     private static final int MODE_VIEW_SKY = 9;
@@ -28,6 +29,7 @@ public final class ShadersIsolate {
     private static final int MODE_SHAFTS_OFF = 17;
     private static final int MODE_BLOOM_OFF = 18;
     private static final int MODE_VIEW_BLOOM = 19;
+    private static final int MODE_WATER_BODY = 20;
     private static volatile int mode;
 
     private ShadersIsolate() {
@@ -87,7 +89,11 @@ public final class ShadersIsolate {
     /** Phase 8 water debug view of this mode: 0 none, 2 the wave normal (mode 14), 3 the reflection alone (mode 15); see WaterModel.DEBUG_*. */
     static int waterView() {
         int m = mode;
-        return !ENABLED ? 0 : m == MODE_WATER_NORMALS ? 2 : m == MODE_WATER_REFLECTION ? 3 : 0;
+        if (!ENABLED) {
+            return 0;
+        }
+        // 20 the body alone (view 4), 21 the biome tint (6), 22 the seabed share through the water (7), 23 the light on the body (8), 24 body with the clear sky (A/B, 9)
+        return m == MODE_WATER_NORMALS ? 2 : m == MODE_WATER_REFLECTION ? 3 : m >= MODE_WATER_BODY ? new int[] {4, 6, 7, 8, 9}[m - MODE_WATER_BODY] : 0;
     }
 
     /** Phase 9 A/B: the haze and dimension looks off (mode 16). */

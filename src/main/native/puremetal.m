@@ -11035,6 +11035,11 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     sh = dot(sh, sh) > 1e-6 ? normalize(sh) : float2(1.0, 0.0);
     float3 skyUp = max(hemi.sample(wa_lin, float2(0.5)).rgb, 0.0);
     float3 skySun = max(hemi.sample(wa_lin, wa_hemi_uv(normalize(float3(sh.x * 0.96, 0.27, sh.y * 0.96)))).rgb, 0.0);
+    if (dbg == 9u) {
+        // A/B (F3 + K "water body: clear sky light"): the body's sky light from the analytic clear sky, no hemisphere map and no clouds in it
+        skyUp = max(pm_sky_color(float3(0.0, 1.0, 0.0), k), 0.0);
+        skySun = max(pm_sky_color(normalize(float3(sh.x * 0.96, 0.27, sh.y * 0.96)), k), 0.0);
+    }
     // the zenith's color mostly neutralized (the tint already makes the body blue; a blue sky times a blue tint reads as ultramarine), the sun side's kept
     skyUp = mix(float3(dot(skyUp, float3(0.2126, 0.7152, 0.0722))), skyUp, 0.35);
     float3 skyAmb = 0.5 * (skyUp + skySun);
@@ -11061,7 +11066,10 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     else if (dbg == 2u) rgb = N * 0.5 + 0.5;
     else if (dbg == 3u) rgb = refl + glint;
     else if (dbg == 4u) rgb = body; // tests only: the water body alone
-    else if (dbg == 5u) rgb = glint; // tests only: the glint alone
+    else if (dbg == 5u) rgb = glint; // the glint alone
+    else if (dbg == 6u) rgb = tint; // the biome water color of the vertex (F3 + K "view water tint")
+    else if (dbg == 7u) rgb = Tv; // the seabed's share through the water (F3 + K "view water absorption": black deep, bright shallow)
+    else if (dbg == 8u) rgb = light; // the sky, sun and block light on the water body (F3 + K "view water light")
     else if (dbg == 13u) rgb = float3(0.5); // tests only: a constant (the water pixels of a frame)
     else if (dbg == 14u) rgb = float3(0.0);
 

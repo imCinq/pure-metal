@@ -1372,6 +1372,18 @@ static void test_body_height(PMDevice *d, uint64_t *seq, Ctx *x) {
         printf("  %s water body luminance over camera height 60..230, scene %d: %.1f to %.1f (ratio %.3f)\n", d->m4 ? "Metal 4" : "Metal 3", scenes[si], lo, hi, hi / lo);
         CHECK(hi / lo < 1.12, "water body brightness depends on the camera height (scene %d: %.1f to %.1f)", scenes[si], lo, hi);
     }
+    // The A/B view of the game (F3 + K "water body: clear sky light", view 9): the body light from the analytic clear sky, no clouds, so no height dependence at all.
+    {
+        double lo = 1e9, hi = 0;
+        for (int i = 0; i < 9; i++) {
+            g_flipScene = GOLDEN; g_flipDbg = 9;
+            double m = lake_frame(d, seq, x, &a, out8, W, H, heights[i], g, lum);
+            g_flipScene = -1; g_flipDbg = -1;
+            lo = fmin(lo, m); hi = fmax(hi, m);
+        }
+        printf("  %s water body with the clear sky light, golden: %.1f to %.1f\n", d->m4 ? "Metal 4" : "Metal 3", lo, hi);
+        CHECK(lo > 20.0 && hi / lo < 1.06, "the clear sky body view depends on the camera height (%.1f to %.1f)", lo, hi);
+    }
     g_stepFloor = false;
     free(g); free(lum);
     pm_release(out8);
