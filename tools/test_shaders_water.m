@@ -258,9 +258,14 @@ static NSString *scene_source(void) {
     return [[@"#include <metal_stdlib>\nusing namespace metal;\n" PM_SKY_FN stringByAppendingString:helper] stringByAppendingString:@
      "struct V { float4 pos [[position]]; };\n"
      "vertex V scene_vs(uint vid [[vertex_id]]) { float2 p = float2((vid << 1) & 2, vid & 2); V o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o; }\n"
-     "struct Scn { float4x4 vp; float4 a; float4 b; float4 c; float4 d; float4 e; float4 f; };\n"
+     "struct Scn { float4x4 vp; float4 a; float4 b; float4 c; float4 d; float4 e; float4 f; float4 g; };\n"
      "struct SO { float4 color [[color(0)]]; float depth [[depth(any)]]; };\n"
-     "float ground_y(constant Scn &s, float3 p) { float dep = clamp((p.x - s.a.z) * s.a.y, -4.0, s.a.w) - 0.4 * sin(p.z * 0.11) * step(0.5, s.a.y); if (s.f.w > 0.5) dep = floor(dep + 0.5); return s.a.x - dep; }\n"
+     "float hash2(float2 b);\n"
+     "float ground_y(constant Scn &s, float3 p) { float dep = clamp((p.x - s.a.z) * s.a.y, -4.0, s.a.w) - 0.4 * sin(p.z * 0.11) * step(0.5, s.a.y); if (s.f.w > 0.5) dep = floor(dep + 0.5);\n"
+     "  float up = 0.0;\n"
+     // the forest look (s.g.x > 0): rolling hills and tree columns on the land side of the shore, so the SSR rays meet game-like geometry
+     "  if (s.g.x > 0.0) { float ld = -(p.x - s.a.z) * s.a.y; if (ld > 0.0) { float ramp = smoothstep(0.0, 6.0, ld); float2 q = p.xz; up = s.g.x * ramp * (0.5 + 0.5 * sin(q.y * 0.017 + sin(q.x * 0.011) * 2.0)) * (0.4 + 0.6 * smoothstep(0.0, 120.0, ld * 6.0)); float2 c = floor(q / 5.0); float2 fq = fract(q / 5.0) - 0.5; if (hash2(c) > 0.55 && dot(fq, fq) < 0.03) up += 9.0 * ramp; } }\n"
+     "  return s.a.x - dep + up; }\n"
      "float2 box_hit(float3 dir, float3 lo, float3 hi) {\n"
      "  float3 inv = 1.0 / select(dir, float3(1e-9), abs(dir) < 1e-9);\n"
      "  float3 t0 = lo * inv, t1 = hi * inv; float3 a = min(t0, t1), b = max(t0, t1);\n"
@@ -367,7 +372,7 @@ static NSString *scene_source(void) {
      "}\n"];
 }
 
-typedef struct { simd_float4x4 vp; float a[4], b[4], c[4], d[4], e[4], f[4]; } Scn;
+typedef struct { simd_float4x4 vp; float a[4], b[4], c[4], d[4], e[4], f[4], g[4]; } Scn;
 
 #define PHASE_BLOCK_MAX 0.06
 #define FLIP_BLOCK_MAX 0.04
@@ -436,6 +441,7 @@ static float g_flipYaw, g_flipPitch; // tests: added to the lake look's yaw and 
 static int g_flipTint; // tests: emulate vanilla's view dependent sunrise tint on the fog color
 static float g_flipShift; // tests: the clouds drift (or the camera moves) this many blocks along x: the weather map seen from the camera shifts
 static bool g_stepFloor; // the scene's seabed in whole block steps, like the game's
+static float g_forest; // PM_WATER_FOREST: hill height in blocks (0: the plain shore)
 static void setup(const Look *L, int w, int h, float dx, float dz, double seconds, Frame *f) {
     memset(f, 0, sizeof(*f));
     f->k = sb[L->scene].sky;
@@ -465,6 +471,7 @@ static void setup(const Look *L, int w, int h, float dx, float dz, double second
     f->s.f[0] = L->uniform ? 1.0f : 0.0f;
     f->s.f[1] = (float)seconds;
     f->s.f[3] = g_stepFloor ? 1.0f : 0.0f;
+    f->s.g[0] = g_forest;
     if (g_flipTint) { // AtmosphericFogEnvironment.getBaseColor: the fog color leans toward the sunrise color by dot(forward, X) (here 0.5 of it at most after the sky mix)
         static const float sr[3] = { 1.0f, 0.45f, 0.2f };
         float g = fmaxf(fwd.x, 0.0f) * 0.5f;
@@ -975,6 +982,7 @@ static void bench(PMDevice *d, uint64_t *seq, Ctx *x) {
     for (int round = 0; round < ROUNDS; round++) for (int high = hiMin; high <= hiMax; high++) {
         Look L = BASE;
         L.high = high; L.clouds = 1; L.glass = 0; L.yaw = 0.5f; L.pitch = -0.18f; L.height = 6.0f;
+        if (getenv("PM_WATER_YAW")) L.yaw = (float)atof(getenv("PM_WATER_YAW"));
         Frame f;
         setup(&L, BW, BH, 0, 0, 1234.5, &f);
         frame(d, seq, x, &L, &f, m.color, m.depth, BW, BH, MODE_CLASSIC, 2, 0, NULL, NULL, false, false);
@@ -1282,6 +1290,7 @@ static void test_looks(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
     uint8_t *ov = calloc((size_t)OW * OH * N * 4, 1);
     for (int l = 0; l < N; l++) {
         Look LP = LOOKS[l];
+        if (getenv("PM_WATER_LOOKHIGH")) LP.high = atoi(getenv("PM_WATER_LOOKHIGH")); // tests: 0 Medium, 1 Ultra (full resolution SSR), 2 High (half resolution march)
         if (getenv("PM_WATER_PROBE") && l == 0) { LP.pitch = -0.52f; LP.maxDepth = 40.0f; LP.shore = -400.0f; }
         const Look *L = &LP;
         Frame f;
@@ -1485,6 +1494,7 @@ int main(void) {
         const char *dir = getenv("PM_WATER_DIR"), *msl = getenv("PM_WATER_MSL");
         CHECK(dir && msl, "set PM_WATER_DIR (TestCloudModel and TestWaterModel blocks) and PM_WATER_MSL (patched dumps)");
         load_blocks(dir);
+        if (getenv("PM_WATER_FOREST")) g_forest = (float)atof(getenv("PM_WATER_FOREST"));
         helper = extract_helper(read_text([[NSString stringWithUTF8String:msl] stringByAppendingPathComponent:@"v/vtrans-fragment-water.metal"]));
         const char *only = getenv("PM_WATER_ONLY");
         if (only && !*only) only = NULL;

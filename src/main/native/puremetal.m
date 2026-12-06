@@ -10906,6 +10906,9 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     float L = abs(w.misc.w);
     int minLevel = w.misc.w < 0.0 ? 1 : 0;
     int maxIt = 96;
+    // A ray heading back toward the camera has confidence exactly 0 (the last factor of conf below): no march, no result, exactly what it would return.
+    float dirConf = smoothstep(-0.25, 0.05, dot(R, normalize(P)));
+    if (dirConf <= 0.0) return float4(0.0);
     float4 c0 = w.vp * float4(P, 1.0);
     float4 c1 = w.vp * float4(P + R * L, 1.0);
     if (c1.w < 0.05) {
@@ -10922,7 +10925,9 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     if (n < 1.0) return float4(0.0);
     float3 st = d / n;
     float t = 1.5, tPrev = 0.0;
-    int level = minLevel;
+    // The walk starts four levels up: an empty cell is skipped whatever its level (the result does not depend on where the walk starts), and a ray that meets
+    // something on the way goes down level by level to the same cell as before; the old start at the finest level climbed one level per empty cell first.
+    int level = min(minLevel + 4, int(levels) - 1);
     bool hit = false;
     float hitT = 0.0;
     for (int it = 0; it < maxIt && t < n; it++) {
@@ -10974,7 +10979,7 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     float along = 1.0 - smoothstep(0.7, 1.0, hi / n);
     // rays heading back toward the camera leave the screen's information (what they would hit is behind what the camera sees): faded by the angle to the view
     // direction (P is camera relative). Not by R.y: near-horizontal rays are the reflections of the pillar bases and shores, the ones that must hit.
-    float conf = edge * along * smoothstep(-0.25, 0.05, dot(R, normalize(P)));
+    float conf = edge * along * dirConf;
     if (!cl_fin4(col)) return float4(0.0);
     return float4(max(col.rgb, 0.0), conf);
 }
@@ -10983,7 +10988,7 @@ struct WaShade { float4 color; float depth; bool keep; };
 WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst, device uint *mark,
                  texture2d<float> snapC, texture2d<float, access::read> snapD, texture2d<float> hemi, texture2d<float> tile,
                  texture2d<float> cloudSh, texture2d<float, access::read> hzOdd, texture2d<float, access::read> hzEven, uint hizLevels, constant CloudP &c, texture2d<float> hc,
-                 texture2d<float, access::read> hdep) {
+                 texture2d<float, access::read> hdep, float3 skyAmbIn, float2 cloudTIn) {
     WaShade o;
     o.color = dst;
     o.depth = 0.0;
@@ -11147,7 +11152,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         float3 H = normalize(L + vv);
         float ndl = dot(Ng, L), ndh = saturate(dot(Nw, H));
         if (ndl > 0.0) {
-            float cloudT = hemi.sample(wa_lin, wa_hemi_uv(L)).a;
+            float cloudT = cloudTIn.x;
             if (w.sunCol.w > 0.5) {
                 float tt = max((w.shadowD.w - P.y) / max(w.shadowD.y, 0.03), 0.0);
                 float2 suv = (P.xz + w.shadowD.xz * tt - w.shadowO.xy) * w.shadowO.z;
@@ -11166,7 +11171,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         float ndl = dot(Ng, L), ndh = saturate(dot(Nw, H));
         if (ndl > 0.0) {
             float a2m = min(a2w * 1.5 + 0.001, 0.5);
-            float cloudT = hemi.sample(wa_lin, wa_hemi_uv(L)).a;
+            float cloudT = cloudTIn.y;
             float spec = wa_ggx(ndh, a2m) * wa_vis(ndl, ndv, sqrt(a2m)) * ndl;
             float Fh = 0.02 + 0.98 * pow(1.0 - saturate(dot(H, vv)), 5.0);
             glint += w.moonCol.rgb * (min(spec, 400.0) * Fh * w.moon.w * cloudT * skyVis);
@@ -11196,34 +11201,9 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float3 Tv = exp(-sigma * thick);
     float3 Td = exp(-sigma * below * 0.5);
     float sunBody = max(w.sun.y, 0.0) * w.amb.w * smoothstep(-0.05, 0.1, w.sun.y);
-    // sky light on the water body: the hemisphere map straight up (sky, clouds, the time of day and the weather in one sample)
-    // plus one sample toward the sun low over the horizon, so the near water warms up under a sunset sky
-    float2 sh = w.sun.xz;
-    sh = dot(sh, sh) > 1e-6 ? normalize(sh) : float2(1.0, 0.0);
-    // Not single points: one cloud puff drifting through the zenith or the sun direction would brighten or darken the whole lake at once. The up light is a
-    // cosine weighted mean over the hemisphere (zenith, 4 taps at 62 degrees, 4 at 28), the sun side light the mean of 4 taps around the sun's azimuth.
-    float3 skyUp = hemi.sample(wa_lin, float2(0.5)).rgb * 0.2;
-    float3 skySun = float3(0.0);
-    for (int i = 0; i < 4; i++) {
-        float az = 0.7853982 + 1.5707963 * float(i);
-        float ca = cos(az), sa = sin(az);
-        skyUp += hemi.sample(wa_lin, wa_hemi_uv(float3(0.4695 * ca, 0.8829, 0.4695 * sa))).rgb * 0.12;
-        skyUp += hemi.sample(wa_lin, wa_hemi_uv(float3(0.8829 * sa, 0.4695, 0.8829 * ca))).rgb * 0.08;
-        float d = (float(i) - 1.5) * 0.3;
-        float cd = cos(d), sd = sin(d);
-        float2 sd2 = float2(sh.x * cd - sh.y * sd, sh.x * sd + sh.y * cd);
-        skySun += hemi.sample(wa_lin, wa_hemi_uv(normalize(float3(sd2.x * 0.96, i < 2 ? 0.27 : 0.5, sd2.y * 0.96)))).rgb * 0.25;
-    }
-    skyUp = max(skyUp, 0.0);
-    skySun = max(skySun, 0.0);
-    if (dbg == 9u) {
-        // A/B (F3 + K "water body: clear sky light"): the body's sky light from the analytic clear sky, no hemisphere map and no clouds in it
-        skyUp = max(pm_sky_color(float3(0.0, 1.0, 0.0), k), 0.0);
-        skySun = max(pm_sky_color(normalize(float3(sh.x * 0.96, 0.27, sh.y * 0.96)), k), 0.0);
-    }
-    // the zenith's color mostly neutralized (the tint already makes the body blue; a blue sky times a blue tint reads as ultramarine), the sun side's kept
-    skyUp = mix(float3(dot(skyUp, float3(0.2126, 0.7152, 0.0722))), skyUp, 0.35);
-    float3 skyAmb = 0.5 * (skyUp + skySun);
+    // sky light on the water body (the hemisphere map straight up and toward the sun, see wa_body_sky): the same for every pixel, evaluated once per frame in the
+    // vertex stage (pm_wa_vs) and handed over flat
+    float3 skyAmb = skyAmbIn;
     float3 light = skyAmb * w.amb.rgb * (sky * sky) + w.sunCol.rgb * sunBody * sky + w.blk.rgb * (blk * blk);
     // softened tint: the biome color through a thick body is less saturated than the texture's multiplier
     // a low sun lights the water body from the side with its own (orange) color, through a less tinted body: the near water warms up at sunset
@@ -11268,14 +11248,49 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
 // Drawn inside the world pass (pm_shaders_water_inpass): the world color through programmable blending, the water depth as the fragment depth (the pass's
 // depth test, greater or equal, keeps whatever is nearer); pixels without water are discarded after their mark words are cleared. The mark buffer is in raster
 // order group 0, as in the marking terrain variants: on the classic path they draw in this same encoder, and the group orders their writes before this read.
+struct WaV { float4 pos [[position]]; float3 skyAmb [[flat]]; float2 cloudT [[flat]]; };
+// The per frame constants of the shading, evaluated in the vertex stage (3 invocations) instead of once per water pixel: the body's sky light, the cosine weighted
+// mean of the hemisphere map (zenith, 4 taps at 62 degrees, 4 at 28; the sun side light the mean of 4 taps around the sun's azimuth; not single points: one cloud puff
+// drifting through the zenith or the sun direction would brighten or darken the whole lake at once), and the cloud transmittance toward the sun and the moon.
+vertex WaV pm_wa_vs(uint vid [[vertex_id]], texture2d<float> hemi [[texture(3)]], constant WaterP &w [[buffer(0)]], constant PMSky &k [[buffer(1)]]) {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    WaV o;
+    o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);
+    float2 sh = w.sun.xz;
+    sh = dot(sh, sh) > 1e-6 ? normalize(sh) : float2(1.0, 0.0);
+    float3 skyUp = hemi.sample(wa_lin, float2(0.5)).rgb * 0.2;
+    float3 skySun = float3(0.0);
+    for (int i = 0; i < 4; i++) {
+        float az = 0.7853982 + 1.5707963 * float(i);
+        float ca = cos(az), sa = sin(az);
+        skyUp += hemi.sample(wa_lin, wa_hemi_uv(float3(0.4695 * ca, 0.8829, 0.4695 * sa))).rgb * 0.12;
+        skyUp += hemi.sample(wa_lin, wa_hemi_uv(float3(0.8829 * sa, 0.4695, 0.8829 * ca))).rgb * 0.08;
+        float d = (float(i) - 1.5) * 0.3;
+        float cd = cos(d), sd = sin(d);
+        float2 sd2 = float2(sh.x * cd - sh.y * sd, sh.x * sd + sh.y * cd);
+        skySun += hemi.sample(wa_lin, wa_hemi_uv(normalize(float3(sd2.x * 0.96, i < 2 ? 0.27 : 0.5, sd2.y * 0.96)))).rgb * 0.25;
+    }
+    skyUp = max(skyUp, 0.0);
+    skySun = max(skySun, 0.0);
+    if (uint(w.misc.x + 0.5) == 9u) {
+        // A/B (F3 + K "water body: clear sky light"): the body's sky light from the analytic clear sky, no hemisphere map and no clouds in it
+        skyUp = max(pm_sky_color(float3(0.0, 1.0, 0.0), k), 0.0);
+        skySun = max(pm_sky_color(normalize(float3(sh.x * 0.96, 0.27, sh.y * 0.96)), k), 0.0);
+    }
+    // the zenith's color mostly neutralized (the tint already makes the body blue; a blue sky times a blue tint reads as ultramarine), the sun side's kept
+    skyUp = mix(float3(dot(skyUp, float3(0.2126, 0.7152, 0.0722))), skyUp, 0.35);
+    o.skyAmb = 0.5 * (skyUp + skySun);
+    o.cloudT = float2(hemi.sample(wa_lin, wa_hemi_uv(w.sun.xyz)).a, hemi.sample(wa_lin, wa_hemi_uv(w.moon.xyz)).a);
+    return o;
+}
 struct WaOut { float4 color [[color(0)]]; float depth [[depth(any)]]; };
-fragment WaOut pm_wa_shade_fs(ClV in [[stage_in]], float4 dst [[color(0)]], device uint *mark [[buffer(3), raster_order_group(0)]],
+fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], device uint *mark [[buffer(3), raster_order_group(0)]],
                               texture2d<float> snapC [[texture(1)]], texture2d<float, access::read> snapD [[texture(2)]],
                               texture2d<float> hemi [[texture(3)]], texture2d<float> tile [[texture(4)]], texture2d<float> cloudSh [[texture(5)]],
                               texture2d<float, access::read> hzOdd [[texture(6)]], texture2d<float, access::read> hzEven [[texture(9)]], texture2d<float> hc [[texture(7)]],
                               texture2d<float, access::read> hdep [[texture(8)]],
                               constant WaterP &w [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant CloudP &c [[buffer(2)]], constant uint4 &lv [[buffer(4)]]) {
-    WaShade s = wa_shade(w, k, in.pos.xy, dst, mark, snapC, snapD, hemi, tile, cloudSh, hzOdd, hzEven, lv.x, c, hc, hdep);
+    WaShade s = wa_shade(w, k, in.pos.xy, dst, mark, snapC, snapD, hemi, tile, cloudSh, hzOdd, hzEven, lv.x, c, hc, hdep, in.skyAmb, in.cloudT);
     if (!s.keep) discard_fragment();
     WaOut o;
     o.color = s.color;
@@ -11286,7 +11301,7 @@ fragment WaOut pm_wa_shade_fs(ClV in [[stage_in]], float4 dst [[color(0)]], devi
 
 #define PM_WATER_HEMI 256
 #define PM_WATER_TILE 256
-#define PM_WATER_HIZ_LEVELS 7
+#define PM_WATER_HIZ_LEVELS 10
 // Pipelines: [0] hemisphere, [1] hemisphere with clouds, [2] prep, [3] prep with the mark clear, [4] Hi-Z, [5..20] the shading, drawn inside the open world pass:
 // 5 + (depth Depth32Float_Stencil8 ? 8 : 0) + (RGBA16F ? 4 : 0) + (SSR ? 2 : 0) + (clouds ? 1 : 0); [21..24] the shading under water (phase 9, no SSR, no
 // clouds): 21 + (depth Depth32Float_Stencil8 ? 2 : 0) + (RGBA16F ? 1 : 0).
@@ -11346,7 +11361,7 @@ static id<MTLRenderPipelineState> ensure_water_pipeline(PMDevice *d, int which) 
     [cv setConstantValue:&clouds type:MTLDataTypeBool atIndex:21];
     [cv setConstantValue:&clear type:MTLDataTypeBool atIndex:22];
     [cv setConstantValue:&under type:MTLDataTypeBool atIndex:23];
-    p.vertexFunction = [lib newFunctionWithName:@"pm_cl_vs" constantValues:cv error:&error];
+    p.vertexFunction = [lib newFunctionWithName:which >= 5 ? @"pm_wa_vs" : @"pm_cl_vs" constantValues:cv error:&error];
     p.fragmentFunction = p.vertexFunction ? [lib newFunctionWithName:fn constantValues:cv error:&error] : nil;
     id<MTLRenderPipelineState> state = p.fragmentFunction ? [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error] : nil;
     if (!state) {
@@ -11764,7 +11779,7 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         [e setTriangleFillMode:MTLTriangleFillModeFill];
         bind_texture(d, e, PM_STAGE_FRAGMENT, snapC, 1);
         bind_texture(d, e, PM_STAGE_FRAGMENT, snapD, 2);
-        bind_texture(d, e, PM_STAGE_FRAGMENT, hemi, 3);
+        bind_texture(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, hemi, 3);
         bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shWaterTile), 4);
         bind_texture(d, e, PM_STAGE_FRAGMENT, cloudSh, 5);
         bind_texture(d, e, PM_STAGE_FRAGMENT, ssr ? PM_OBJ(id<MTLTexture>, d->shWaterHiz) : snapD, 6);
@@ -11780,8 +11795,8 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         }
         if (!m4Bound) [e setFragmentBuffer:mark offset:0 atIndex:3];
         uint32_t lv[4] = { (uint32_t)(ssr ? d->shWaterHizLevels : 1), 0, 0, 0 };
-        bind_bytes(d, e, PM_STAGE_FRAGMENT, &wp, sizeof(wp), 0);
-        bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shWaterSky, sizeof(PMSkyParams), 1);
+        bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &wp, sizeof(wp), 0);
+        bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &d->shWaterSky, sizeof(PMSkyParams), 1);
         bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloud, sizeof(PMCloudParams), 2);
         bind_bytes(d, e, PM_STAGE_FRAGMENT, lv, sizeof(lv), 4);
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
