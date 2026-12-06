@@ -896,3 +896,57 @@ Exact-output GPU optimization pass on the phase 7 cloud passes and phase 9 atmos
 - **Bloom (`pm_at_bloom_pre_fs`, `pm_at_bloom_down_fs`, `pm_at_bloom_up_fs`)**: switched to a zero-varying vertex shader (`pm_at_simple_vs`); in prefilter, reused the 4 exact reads for the center tap `e` (averaging before `at_sane` clamp to match hardware bilinear order), shared outer and inner bilinear taps across 2x2 pixel quads via `quad_shuffle_xor` / `quad_broadcast` (`at_13_quad`, reducing 13 bilinear taps to 5.25), specialized `fc_at_light`, and skipped `light.read` when pixel luma <= 0.30.
 - **Light shafts (`pm_at_mask_fs`, `pm_at_shaft_blur_fs`)**: replaced 64 per-pixel `depth.read` calls in the 8x8 tent mask with 16 hardware `depth.gather` calls (4x fewer texture instructions, exact); precomputed normalized radial blur weights on CPU (`PMAtBlurP`) and specialized unrolled 8-tap (Medium/High) and 12-tap (Ultra) pipelines (`fc_at_taps`) with `pm_at_simple_vs`.
 - **Haze composite (`pm_at_composite_fs`)**: specialized Overworld production pipelines (`fc_at_ow`, `fc_at_shafts`, `fc_at_bloom`) to strip Nether/End/Underwater/Debug code; interpolated `p.invVP * float4(ndc, 0.0, 1.0)` in `pm_at_vs` for exact 1-FMA reconstruction (`in.a + invVP[2] * z`); precomputed height-fog `rhoEff`, `fogInv`, and `shaftCol` on CPU (`PMAtCompEx`); reused `vf` across haze and shafts, skipped haze work when `vf >= 1.0` or `vis == 0.0`, and fast-pathed sky pixels when shafts are inactive.
+
+## Waving Leaves
+
+One option under Shaders: **Waving Leaves**, Off / Leaves / Leaves + Plants (`shadersWaving=off|leaves|plants`). Leaves: leaf blocks sway. Leaves + Plants: also
+grass, ferns, flowers, saplings, crops, berry bushes and tall plants (tops sway, the base stays anchored). No strength option: one tuned strength. Greyed out with
+Shaders Off ("Needs Shaders on"), available from Low up. A preset pick (Low, Medium, High, Ultra) sets it to Leaves + Plants, the player can change it, the
+choice persists, and picking a preset again resets it, like the four toggles (`Shaders.stageWave`/`commitStaged`, `ShaderToggleLive`, vanilla screen
+`ShadersOptions.waveVanilla`). `-Dpuremetal.shadersWaving=false` forces it off (A/B). Off, or Shaders Off, builds and binds nothing: no variant is ever asked for,
+the stock pipelines draw (test_shaders_off_identity: the dumps equal 1048d47 bit for bit).
+
+- **Patch** (`WavePatch`, text patch of the SPIRV-Cross MSL, like `WaterMarkPatch`, so the GLSL Fast Terrain and canonical-shader proofs still see stock shaders):
+  the vertex stage gets two buffers (the sprite class grid at 30, the per frame block at 27) and only the clip position changes,
+  `float4(pos, 1.0)` to `float4(pos + pm_wave_offset(...), 1.0)`. Fog distance, light, color and texture coordinate keep their stock values, so the stock fragment
+  stage (or the light packing one) is reused. Vanilla core/terrain and Sodium block_layer_opaque, the solid and cutout (plain no-blend) shapes; the translucent and
+  OIT shapes never wave (leaves and plants are cutout). The variant is a second vertex function and state per pipeline (`MetalPipeline.waveState`, built on a
+  worker like the light packing and water variants, never while Off; also built from the light packing functions in the packing window); until it is built the
+  draw uses the stock state, so nothing is skipped or stalled. Compiled from the real translated shaders (tools/DumpTerrainMsl.java, the game's device macros;
+  `TestWavePatch` patches all 17 vanilla and Sodium vertex stages, `test_shaders_wave` compiles them with Metal).
+- **Identification** (`WaveSprites`): at runtime, per block state, the particle sprite of its model in the block atlas (a retextured pack just moves the
+  rectangle). A leaf is a state in `#minecraft:leaves` (modded leaves that join the tag wave too); a plant is a `VegetationBlock` (not seagrass, kelp, fungi, roots,
+  lily pads, dripleaves, petals, corals). The rectangles are rasterized into one byte per atlas texel (`WavePatch.paintRect`): 0x80 leaf, 0x40 + 6 bit height for a
+  plant (63 at the top of the sprite, 0 at its base; a tall plant's lower half 0..31, upper half 32..63, so the pair bends as one stalk). The atlas keeps at least
+  one padding texel between sprites, and the far edge texel is painted, so a quad corner exactly on the sprite edge reads its own sprite. Rebuilt after a
+  resource reload. Blocks that are neither tagged nor vegetation (most modded blocks) stay still.
+- **Wind** (`WaveWind`, the shader helper in `WavePatch.helperSource`): three travelling waves of world position (wavelengths 44, 20 and 15 blocks, 0.27, 0.55 and
+  0.95 Hz) and a gust envelope (114 blocks, 0.10 Hz, 0.24 to 1.0), integer wave numbers per 256 blocks, so the field is periodic in 256 blocks and the shader only
+  needs the camera position mod 256 (double precision on the CPU, exact at any distance from the origin). Mostly downwind (25 degrees), a little crosswind
+  flutter. Peak sway at rest: leaves 0.045 blocks (plus 0.012 vertical), plant tips 0.09 plus a 0.25 lean (so up to 0.11), weight (height)^2 for plants. Rain
+  and thunder scale only the amplitude: x(1 + 0.45 rain + 0.35 thunder), 1.8 at most; never a frequency or a phase, so weather never retimes the sway.
+  The sway fades out between 40 and 72 blocks (sub-pixel there, and it hides the coarse LOD meshes: the mod's own LOD terrain and Distant Horizons terrain stay
+  static).
+- **Time**: the real time clock wrapped to 4096 s, every frequency a whole number of cycles per 4096 s, phases computed in double precision on the CPU, so the wrap
+  is seamless (0.0025 blocks of change in 0.02 s at the seam, the same as anywhere) and the game time (paused, frozen, /time set) never matters.
+- **Rigid blocks**: the offset is a continuous function of world position, so two vertices at the same point always move together: no gap opens between faces or
+  between blocks, by construction. It is not piecewise constant per block (that would need a block id per vertex, which neither vanilla nor Sodium vertices carry):
+  two vertices one block apart differ by at most 0.0076 blocks (17 % of the sway), a block shears by under a hundredth of its size.
+- **Motion vectors (MetalFX Temporal), a limit**: the renderer builds motion vectors from the depth buffer and the previous view-projection only (camera motion,
+  `pm_tx_motion`), there is no per vertex velocity attachment, so a swaying vertex has the motion of a still one. Using the previous frame's wind time would
+  need a velocity target written by the terrain draws (a second color attachment on every terrain pipeline) or a class mask the motion kernel can read; neither
+  exists and adding one touches every terrain pipeline, so it is not done. Mitigation: the sway is slow and small. Worst error per 60 Hz frame at 1080p, 70 degrees,
+  in a thunderstorm (strength 1.8): leaves 1.61, 0.77, 0.38, 0.20, 0.10 px at 2, 4, 8, 16, 32 blocks; plant tips 3.11, 1.49, 0.72, 0.38, 0.19 px (half of that in
+  calm weather). At render scale 100% there is no temporal scaler and none of this applies. Below 100% a plant tip within 3 blocks may show a faint soft edge.
+- **Shadows**: sun shadows come from the voxel trace, which stays static, so a leaf's shadow does not sway (the sway is at most 0.045 blocks, below the trace's
+  resolution). The relight and far foliage paths read the depth buffer of the displaced geometry; the sway is smooth in time (no hash noise), so a leaf face
+  sitting on a voxel boundary moves through the relight's normal bias slowly rather than flickering. Not testable offline (the sun and flicker tests draw static
+  geometry): check in game (see the owner steps in the report).
+- **Cost**: vertex only. `test_shaders_wave` bench, 3 million vertices of random position and sprite, a quarter of them waving, 1 pixel scissor: stock 12.33 ms,
+  with Waving Leaves 12.33 ms (+0.001 to +0.009 ms, within noise), Metal 3 and Metal 4, so near zero per frame (a heavy frame is 1 to 2 million terrain vertices).
+  The cost is one byte load from the class grid per vertex plus three sines for the waving ones.
+- **Tests**: `TestShaderToggles` (option, presets, persistence, greying, Apply staging), `TestWaveWind` (clock wrap, strength, camera wrap, grid rasterizer),
+  `TestWavePatch` (all real vertex stages patch, only the signature and the clip position change), `test_shaders_wave` (Metal 3 and 4 with the debug layer: compile,
+  displacement zero on every other sprite and bounded on leaves and plants, anchored bases, rigidity, continuity in time and across the wrap, the 256 block
+  period, motion error, an end to end draw of the real vanilla vertex stage through `pm_pass_bind_wave`, cost), and unchanged: `test_shaders_off_identity`,
+  `test_shaders_sun`, `test_shaders_flicker`, `test_shaders_light`, `test_terrain_probe`, `test_shaders_water`.
