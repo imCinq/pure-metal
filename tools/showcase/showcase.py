@@ -24,7 +24,8 @@ CACHE = RUN / "cache"
 MODS = RUN / "mods"
 OUT = RUN / "recordings"
 JAVA_HOME = Path.home() / ".gradle/jdks/eclipse_adoptium-25-aarch64-os_x.2/jdk-25.0.4.1+1/Contents/Home"
-SCREEN = os.environ.get("SHOWCASE_SCREEN", "4")  # avfoundation "Capture screen 0"
+SCREEN = os.environ.get("SHOWCASE_SCREEN", "4")
+TIME = int(os.environ.get("SHOWCASE_TIME", "11000"))  # late golden hour: god rays, sun glints, long shadows  # avfoundation "Capture screen 0"
 
 # Same for both renderers: native resolution, no frame cap, no VSync, 16 chunks, no FOV or bob effects.
 OPTIONS = {
@@ -103,7 +104,8 @@ def run(renderer: str, sodium: bool) -> None:
                             "-b:v", "80M", "-r", "60", str(video)], stdin=subprocess.PIPE)
     try:
         with open(log, "w") as out:
-            subprocess.run(["./gradlew", "-p", "tools/showcase", "runClient", f"-Plabel={label}"], cwd=REPO, env=env,
+            subprocess.run(["./gradlew", "-p", "tools/showcase", "runClient", f"-Plabel={label}",
+                            f"-PjvmExtra=-Dshowcase.time={TIME}"], cwd=REPO, env=env,
                            stdout=out, stderr=subprocess.STDOUT)
     finally:
         rec.stdin.write(b"q")
