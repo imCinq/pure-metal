@@ -37,11 +37,12 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 
 **Pure Metal vs [Metal Shaders](https://github.com/GaelQuinta/minecraft-metal-shaders) (M5 Air, 2940x1846)**
 
-*Ultra in both, native resolution (no dynamic resolution), VSync off, Improved Transparency on, render distance 16. Same world, same 20 second spectator flight and time of day, one run each. Metal Shaders runs without Sodium, since the two are incompatible; Pure Metal ran without Sodium too.*
+*Ultra in both, native resolution (no dynamic resolution), VSync off, Improved Transparency on, render distance 16. Same world, same 20 second spectator flight and time of day, one run each. Metal Shaders runs without Sodium, since the two are incompatible.*
 
 | Renderer | Avg FPS | 1% low |
 | --- | --- | --- |
-| Pure Metal 1.0.0 | <strong>48.0</strong> | <strong>42.5</strong> |
+| Pure Metal 1.0.0 + Sodium | <strong>54.9</strong> | <strong>50.1</strong> |
+| Pure Metal 1.0.0 | 48.0 | 42.5 |
 | Metal Shaders 2.0.1-alpha | 41.6 | 35.3 |
 
 ## Performance
