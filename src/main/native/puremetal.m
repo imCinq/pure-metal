@@ -10024,18 +10024,11 @@ vertex ClV pm_cl_vs(uint vid [[vertex_id]]) {
     float2 p = float2((vid << 1) & 2, vid & 2);
     ClV o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;
 }
-vertex ClRayV pm_cl_temp_vs(uint vid [[vertex_id]], constant CloudP &c [[buffer(0)]]) {
-    float2 q = float2((vid << 1) & 2, vid & 2);
-    ClRayV o; o.pos = float4(q * 2.0 - 1.0, 0.0, 1.0);
-    float2 ndc = float2(o.pos.x, -o.pos.y);
-    o.a = c.invVP * float4(ndc, 1.0, 1.0); o.b = c.invVP * float4(ndc, 0.5, 1.0);
-    return o;
-}
 vertex ClRayV pm_cl_up_vs(uint vid [[vertex_id]], constant PMSky &k [[buffer(1)]]) {
     float2 q = float2((vid << 1) & 2, vid & 2);
     ClRayV o; o.pos = float4(q * 2.0 - 1.0, 0.0, 1.0);
     float2 ndc = float2(o.pos.x, -o.pos.y);
-    o.a = k.invViewProj * float4(ndc, 1.0, 1.0); o.b = k.invViewProj * float4(ndc, 0.5, 1.0);
+    o.a = k.invViewProj * float4(ndc, 0.0, 1.0); o.b = k.invViewProj * float4(ndc, 0.5, 1.0);
     return o;
 }
 constexpr sampler cl_rep(coord::normalized, address::repeat, filter::linear);
@@ -10222,22 +10215,22 @@ float cl_light_tau(constant CloudP &c, texture3d<float> shape, float3 p, float2 
     return tau * c.cov.z;
 }
 // Precomputed light-march helper: uses CPU-tabulated step positions, lengths and ramps (eliminates per-sample pow/log2/div).
-half cl_light_tau_step(constant CloudP &c, constant ClFrame &fr, texture3d<float> shape, float3 p, float2 n, float cv, float4 st) {
+float cl_light_tau_step(constant CloudP &c, constant ClFrame &fr, texture3d<float> shape, float3 p, float2 n, float cv, float4 st) {
     float3 L = c.light.xyz;
     float tm = st.x, dl = st.y, ramp = st.z;
     float3 q = p + L * tm;
     float3 qq = float3(q.x, q.y + fr.sphere.x, q.z);
     float h = length(qq) - c.slab.z;
     float hn = (h - c.slab.x) * fr.ambBot.w;
-    if (hn <= 0.0 || hn >= 1.0) return 0.0h;
+    if (hn <= 0.0 || hn >= 1.0) return 0.0;
     float prof = cv * cl_profile(hn);
-    if (prof <= 0.0) return 0.0h;
+    if (prof <= 0.0) return 0.0;
     float2 nq = n + L.xz * tm;
     float e = shape.sample(cl_rep, float3(nq * c.scales.x, h * c.scales.y)).x - (1.0 - prof);
-    return half(saturate(0.5 + e * ramp) * (0.75 + 0.25 * hn) * saturate(prof * 12.0) * dl);
+    return saturate(0.5 + e * ramp) * (0.75 + 0.25 * hn) * saturate(prof * 12.0) * dl;
 }
-half cl_light_tau_pre(constant CloudP &c, constant ClFrame &fr, texture3d<float> shape, float3 p, float2 n, float cv, bool useHalf) {
-    half tau = 0.0h;
+float cl_light_tau_pre(constant CloudP &c, constant ClFrame &fr, texture3d<float> shape, float3 p, float2 n, float cv, bool useHalf) {
+    float tau = 0.0;
     if (fc_cl_nl == 4u) {
         if (useHalf) {
             tau += cl_light_tau_step(c, fr, shape, p, n, cv, fr.ltHalf[0]);
@@ -10255,7 +10248,7 @@ half cl_light_tau_pre(constant CloudP &c, constant ClFrame &fr, texture3d<float>
             tau += cl_light_tau_step(c, fr, shape, p, n, cv, st);
         }
     }
-    return tau * half(c.cov.z);
+    return tau * c.cov.z;
 }
 // The trace: one ray per trace pixel through the unjittered camera, clamped to the terrain of the pixel's full resolution sample, step at most march.x blocks with
 // a per pixel hash offset that moves by the golden ratio every frame. Output: radiance (rgb) and transmittance (a), both with the horizon haze applied, and the
@@ -10272,9 +10265,8 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
     float2 seg = cl_segment(c, dir);
     float t0 = seg.x;
     float t1 = min(min(seg.y, limit), min(c.slab.w, t0 + c.march.x * c.march.y));
-    half3 Lrad = half3(0.0h);
-    half T = 1.0h;
-    float wsum = 0.0, dsum = 0.0, enter = -1.0;
+    float3 Lrad = float3(0.0);
+    float T = 1.0, wsum = 0.0, dsum = 0.0, enter = -1.0;
     if (t1 > t0) {
         float len = t1 - t0;
         uint n = uint(clamp(ceil(len / (c.march.x * 0.6667)), 1.0, c.march.y));
@@ -10282,19 +10274,15 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
         float jit = fract(cl_hash(px, 0u) + c.march.w);
         float3 Ld = c.light.xyz;
         float cosT = dot(dir, Ld);
-        half ph0 = half(min(c.phase.y * cl_hg(cosT, c.phase.x) + c.phase.z * cl_hg(cosT, 0.90) + c.phase.w * cl_hg(cosT, c.misc.w), 8.0));
-        half ph1 = half(min(c.phase.y * cl_hg(cosT, c.phase.x * 0.5) + c.phase.z * cl_hg(cosT, 0.45) + c.phase.w * cl_hg(cosT, c.misc.w * 0.5), 8.0));
-        half ph2 = half(min(c.phase.y * cl_hg(cosT, c.phase.x * 0.25) + c.phase.z * cl_hg(cosT, 0.225) + c.phase.w * cl_hg(cosT, c.misc.w * 0.25), 8.0));
-        half ms = half(c.misc.z);
-        half3 ambTop = half3(fr.ambTop.xyz);
-        half3 ambBot = half3(fr.ambBot.xyz);
-        half3 lightColNorm = half3(c.lightCol.rgb * fr.ambTop.w);
-        half powderW = half(c.light.w * (0.5 - 0.5 * cosT));
+        float ph0 = min(c.phase.y * cl_hg(cosT, c.phase.x) + c.phase.z * cl_hg(cosT, 0.90) + c.phase.w * cl_hg(cosT, c.misc.w), 8.0);
+        float ph1 = min(c.phase.y * cl_hg(cosT, c.phase.x * 0.5) + c.phase.z * cl_hg(cosT, 0.45) + c.phase.w * cl_hg(cosT, c.misc.w * 0.5), 8.0);
+        float ph2 = min(c.phase.y * cl_hg(cosT, c.phase.x * 0.25) + c.phase.z * cl_hg(cosT, 0.225) + c.phase.w * cl_hg(cosT, c.misc.w * 0.25), 8.0);
+        float ms = c.misc.z;
+        float3 ambTop = fr.ambTop.xyz;
+        float3 ambBot = fr.ambBot.xyz;
+        float3 lightColNorm = c.lightCol.rgb * fr.ambTop.w;
+        float powderW = c.light.w * (0.5 - 0.5 * cosT);
         float dsf = clamp(ds * 0.25, min(ds, 4.0), 8.0);
-        float B = c.slab.x, invH = fr.ambBot.w;
-        float2 camWind = c.cam.xz - c.wind.xy;
-        float sx = c.scales.x, sy = c.scales.y, sz = c.scales.z, sw = c.scales.w;
-        float covX = c.cov.x, covY = c.cov.y, covZ = c.cov.z, covW = c.cov.w;
         float t = t0 + ds * jit;
         bool fine = false;
         uint empty = 0u;
@@ -10303,21 +10291,21 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
             float st = fine ? min(dsf, max(t * 0.02, 3.0)) : ds;
             float3 p = dir * t;
             float h = cl_alt(c, p);
-            float hn = (h - B) * invH;
+            float hn = (h - c.slab.x) * fr.ambBot.w;
             bool hit = false;
             if (hn > 0.0 && hn < 1.0) {
                 float pr = cl_profile(hn);
                 if (pr > 0.0) {
-                    float2 nx = p.xz + camWind;
-                    float w = weather.sample(cl_rep, nx * sw).x;
-                    float cv = saturate(covX + (w - 0.5) * covY) * (1.0 - 0.35 * smoothstep(3000.0, 8000.0, t));
+                    float2 nx = p.xz + c.cam.xz - c.wind.xy;
+                    float w = weather.sample(cl_rep, nx * c.scales.w).x;
+                    float cv = saturate(c.cov.x + (w - 0.5) * c.cov.y) * (1.0 - 0.35 * smoothstep(3000.0, 8000.0, t));
                     float prof = cv * pr;
                     if (prof > 0.0) {
-                        float e = shape.sample(cl_rep, float3(nx * sx, h * sy)).x - (1.0 - prof);
+                        float e = shape.sample(cl_rep, float3(nx * c.scales.x, h * c.scales.y)).x - (1.0 - prof);
                         if (e > 0.0) {
-                            float detW = covW * (1.0 - smoothstep(1500.0, 4000.0, t));
+                            float detW = c.cov.w * (1.0 - smoothstep(1500.0, 4000.0, t));
                             if (detW > 0.0 && hn > 0.3) {
-                                float dt = detail.sample(cl_rep, float3(nx * sz, h * sz) * 0.5).x;
+                                float dt = detail.sample(cl_rep, float3(nx * c.scales.z, h * c.scales.z) * 0.5).x;
                                 e -= 0.06 * detW * dt * smoothstep(0.3, 0.9, hn);
                             }
                             if (e > 0.0) {
@@ -10329,26 +10317,25 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
                                 }
                                 float base = saturate(e * 24.0);
                                 if (detW > 0.0) {
-                                    float dn = detail.sample(cl_rep, float3(nx * sz, h * sz)).x;
+                                    float dn = detail.sample(cl_rep, float3(nx * c.scales.z, h * c.scales.z)).x;
                                     base *= 1.0 - detW * (1.0 - base * 0.6) * dn;
                                 }
                                 float dens = base * (0.75 + 0.25 * hn);
                                 if (dens > 0.0) {
                                     hit = true;
-                                    half sig = half(dens * covZ);
-                                    half tau = cl_light_tau_pre(c, fr, shape, p, nx, cv, t > 1500.0);
-                                    half sun = ph0 * exp(-tau) + ms * (0.68h * ph1 * exp(-0.48h * tau) + 0.4624h * ph2 * exp(-0.2304h * tau));
-                                    half powder = mix(1.0h, 1.0h - exp(-sig * 40.0h), powderW);
-                                    half3 S = lightColNorm * (sun * powder) + mix(ambBot, ambTop, half(hn));
-                                    half Ts = exp(-sig * half(st));
-                                    half a = T * (1.0h - Ts);
+                                    float sig = dens * c.cov.z;
+                                    float tau = cl_light_tau_pre(c, fr, shape, p, nx, cv, t > 1500.0);
+                                    float sun = ph0 * exp(-tau) + ms * (0.68 * ph1 * exp(-0.48 * tau) + 0.4624 * ph2 * exp(-0.2304 * tau));
+                                    float powder = mix(1.0, 1.0 - exp(-sig * 40.0), powderW);
+                                    float3 S = lightColNorm * (sun * powder) + mix(ambBot, ambTop, hn);
+                                    float Ts = exp(-sig * st);
+                                    float a = T * (1.0 - Ts);
                                     Lrad += S * a;
-                                    float af = float(a);
-                                    dsum += t * af;
-                                    wsum += af;
+                                    dsum += t * a;
+                                    wsum += a;
                                     if (enter < 0.0) enter = t;
                                     T *= Ts;
-                                    if (T < 0.02h) break;
+                                    if (T < 0.02) break;
                                 }
                             }
                         }
@@ -10364,8 +10351,6 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
     }
     float wd = wsum > 1e-5 ? dsum / wsum : (t1 > t0 ? t0 : min(limit, 60000.0));
     if (enter < 0.0) enter = wd;
-    float3 LradF = float3(Lrad);
-    float TF = float(T);
     if (wsum > 0.0) {
         float s = abs(dir.y);
         float kb = k.zenith.w;
@@ -10373,10 +10358,10 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
         float far = smoothstep(c.haze.x * 0.8, c.haze.x + 1.0, wd);
         float dh = wd * c.haze.y;
         float haze = max(1.0 - exp(-dh * dh), fogW * far);
-        TF = mix(TF, 1.0, haze);
-        LradF *= 1.0 - haze;
+        T = mix(T, 1.0, haze);
+        Lrad *= 1.0 - haze;
     }
-    float4 col = float4(LradF, TF);
+    float4 col = float4(Lrad, T);
     if (!cl_fin4(col)) col = float4(0.0, 0.0, 0.0, 1.0);
     o.color = clamp(col, 0.0, 60000.0);
     o.depth = float4(min(wd, 60000.0), limit, min(enter, 60000.0), 0.0);
@@ -10405,7 +10390,7 @@ struct ClHistOut { float4 color [[color(0)]]; float4 depth [[color(1)]]; };
 // the wind and the camera movement, projected with the previous unjittered view-projection), read with Catmull-Rom and clamped to the 3x3 neighborhood of the new
 // trace. Rejected (the new trace alone) on a reset (resize, preset, camera cut, time or weather jump: delta.w), off screen, and where the march limit changed by more
 // than 10 % (disocclusion or a new occluder).
-fragment ClHistOut pm_cl_temporal_fs(ClRayV in [[stage_in]], texture2d<float, access::read> cur [[texture(0)]], texture2d<float, access::read> curD [[texture(1)]],
+fragment ClHistOut pm_cl_temporal_fs(ClV in [[stage_in]], texture2d<float, access::read> cur [[texture(0)]], texture2d<float, access::read> curD [[texture(1)]],
                                      texture2d<float> hist [[texture(2)]], texture2d<float> histD [[texture(3)]],
                                      texture2d<float, access::read> depth [[texture(4)]], constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]],
                                      constant ClFrame &fr [[buffer(2)]]) {
@@ -10435,16 +10420,9 @@ fragment ClHistOut pm_cl_temporal_fs(ClRayV in [[stage_in]], texture2d<float, ac
         d0.y = own;
     }
     o.depth = d0;
-    // Terrain provably below the cloud slab (both this pixel's limit and its winning trace block are below dSafeHist):
-    // neither this frame nor matching history can ever hit the slab, so result is identically (0, 0, 0, 1).
-    if (d0.y < fr.sphere.y && d0.x < fr.sphere.y) {
-        o.color = float4(0.0, 0.0, 0.0, 1.0);
-        o.depth = float4(d0.y, d0.y, d0.y, 0.0);
-        return o;
-    }
     if (c.delta.w > 0.5) { o.color = cur.read(bestQ); return o; }
-    float3 dRay = (in.b.xyz * in.a.w - in.a.xyz * in.b.w) * sign(in.a.w * in.b.w);
-    float3 dir = dRay * rsqrt(max(dot(dRay, dRay), 1e-30));
+    float2 ndc = (float2(px) + 0.5) / c.size.xy * 2.0 - 1.0;
+    float3 dir = cl_ray(c, c.invVP, ndc);
     float3 C = fr.camC.xyz;
     float3 P = C + dir * d0.x;
     float3 Pp = P + c.delta.xyz - float3(c.wind.z, 0.0, c.wind.w);
@@ -10545,13 +10523,13 @@ fragment float4 pm_cl_upsample_fs(ClRayV in [[stage_in]], texture2d<float, acces
     float D = 60000.0;
     float3 dir;
     if (z > 0.0 && z <= 1.0) {
-        float4 hp = in.a + k.invViewProj[2] * (z - 1.0);
+        float4 hp = in.a + k.invViewProj[2] * z;
         float3 p = hp.xyz / hp.w;
         D = min(length(p), 60000.0);
         dir = p;
         if (fc_cl_dbg0 && c.cam.y + max(p.y, 0.0) + D * D * fr.sphere.w < c.slab.x) discard_fragment();
     } else {
-        float3 d = (in.b.xyz * in.a.w - in.a.xyz * in.b.w) * sign(in.a.w * in.b.w);
+        float3 d = (in.a.xyz * in.b.w - in.b.xyz * in.a.w) * (in.a.w * in.b.w < 0.0 ? -1.0 : 1.0);
         dir = d * rsqrt(max(dot(d, d), 1e-30));
     }
     float4 clip = c.vp * float4(dir, D < 60000.0 ? 1.0 : 0.0);
@@ -10564,11 +10542,15 @@ fragment float4 pm_cl_upsample_fs(ClRayV in [[stage_in]], texture2d<float, acces
     float4 cl;
     if (D >= 60000.0) {
         float4 dg = hdep.gather(cl_clamp, guv, int2(0), component::y);
+        float2 frq = q - b;
+        int2 lim = int2(c.size.xy) - 1;
         if (min(min(dg.x, dg.y), min(dg.z, dg.w)) >= 59999.0) {
-            cl = hc.sample(cl_clamp, uv);
+            uint2 t00 = uint2(clamp(int2(b), int2(0), lim));
+            uint2 t10 = uint2(clamp(int2(b) + int2(1, 0), int2(0), lim));
+            uint2 t01 = uint2(clamp(int2(b) + int2(0, 1), int2(0), lim));
+            uint2 t11 = uint2(clamp(int2(b) + int2(1, 1), int2(0), lim));
+            cl = mix(mix(hc.read(t00), hc.read(t10), frq.x), mix(hc.read(t01), hc.read(t11), frq.x), frq.y);
         } else {
-            float2 frq = q - b;
-            int2 lim = int2(c.size.xy) - 1;
             float lD = log2(60000.0);
             float4 acc = float4(0.0);
             float wsum = 0.0, bestW = -1.0;
@@ -10819,7 +10801,7 @@ static id<MTLRenderPipelineState> ensure_cloud_pipeline(PMDevice *d, int which) 
         p.colorAttachments[0].pixelFormat = MTLPixelFormatR16Float;
     } else if (which == 1 || which == 2 || which == 7) {
         p.label = which == 2 ? @"Pure Metal clouds temporal" : @"Pure Metal clouds";
-        p.vertexFunction = [lib newFunctionWithName:which == 2 ? @"pm_cl_temp_vs" : @"pm_cl_vs"];
+        p.vertexFunction = [lib newFunctionWithName:@"pm_cl_vs"];
         if (which == 2) {
             p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_temporal_fs"];
         } else {
@@ -11015,7 +10997,7 @@ PM_EXPORT int pm_shaders_clouds(PMDevice *d, void *colorView, void *depthView) {
             bind_texture(d, e, PM_STAGE_FRAGMENT, hcPrev, 2);
             bind_texture(d, e, PM_STAGE_FRAGMENT, hdPrev, 3);
             bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 4);
-            bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &cp, sizeof(cp), 0);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &cp, sizeof(cp), 0);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloudSky, sizeof(PMSkyParams), 1);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &cf, sizeof(cf), 2);
             cloud_close(d, e);
@@ -12230,12 +12212,12 @@ vertex AtV pm_at_vs(uint vid [[vertex_id]], constant AtP &p [[buffer(0)]]) {
     AtV o; o.pos = float4(q * 2.0 - 1.0, 0.0, 1.0);
     // The game's ndc has pixel row 0 at y -1: clip y flipped (as the phase 6 sky).
     float2 ndc = float2(o.pos.x, -o.pos.y);
-    o.a = p.invVP * float4(ndc, 1.0, 1.0); o.b = p.invVP * float4(ndc, 0.5, 1.0);
+    o.a = p.invVP * float4(ndc, 0.0, 1.0); o.b = p.invVP * float4(ndc, 0.5, 1.0);
     return o;
 }
 // The view ray from two points of it (directions only: the view bob's translation cancels, w 0 rule).
 float3 at_ray(float4 a, float4 b) {
-    float3 d = (b.xyz * a.w - a.xyz * b.w) * sign(a.w * b.w);
+    float3 d = (a.xyz * b.w - b.xyz * a.w) * (a.w * b.w < 0.0 ? -1.0 : 1.0);
     return d * rsqrt(max(dot(d, d), 1e-30));
 }
 // Henyey-Greenstein shape with peak 1 toward the body.
@@ -12308,16 +12290,17 @@ fragment float4 pm_at_bloom_pre_fs(AtSV in [[stage_in]], texture2d<float> src [[
     uint2 q10 = uint2(min(base + int2(1, 0), lim));
     uint2 q01 = uint2(min(base + int2(0, 1), lim));
     uint2 q11 = uint2(min(base + int2(1, 1), lim));
-    float3 c00 = at_sane(src.read(q00).rgb);
-    float3 c10 = at_sane(src.read(q10).rgb);
-    float3 c01 = at_sane(src.read(q01).rgb);
-    float3 c11 = at_sane(src.read(q11).rgb);
-    float3 se = (c00 + c10 + c01 + c11) * 0.25;
+    float3 r00 = src.read(q00).rgb;
+    float3 r10 = src.read(q10).rgb;
+    float3 r01 = src.read(q01).rgb;
+    float3 r11 = src.read(q11).rgb;
+    float3 se = at_sane((r00 + r10 + r01 + r11) * 0.25);
     float2 uv = float2(base) * t + t;
     At13 s = at_13_quad(src, uv, t, uint2(px) & 1u, se, true);
     float4 g = at_kg_f(s.j, s.k, s.l, s.m, 0.5) + at_kg_f(s.a, s.b, s.d, s.e, 0.125) + at_kg_f(s.b, s.c, s.e, s.f, 0.125)
              + at_kg_f(s.d, s.e, s.g, s.h, 0.125) + at_kg_f(s.e, s.f, s.h, s.i, 0.125);
     float3 col = g.rgb * (1.0 / max(g.w, 1e-6));
+    float3 c00 = at_sane(r00), c10 = at_sane(r10), c01 = at_sane(r01), c11 = at_sane(r11);
     float l00 = at_luma(c00), l10 = at_luma(c10), l01 = at_luma(c01), l11 = at_luma(c11);
     float lmax = max(max(l00, l10), max(l01, l11));
     if (lmax > 0.30) {
@@ -12532,7 +12515,7 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
         float dist = 1.0e5;
         float vf = 1.0;
         if (!sky) {
-            float4 hp = in.a + p.invVP[2] * (z - 1.0);
+            float4 hp = in.a + p.invVP[2] * z;
             float3 P = hp.xyz / hp.w;
             dist = max(length(P), 1e-3);
             vf = at_vfog_pre(P, dist, p, ex.fogInv.xy);
@@ -12569,7 +12552,7 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
     float3 P = dir * 1.0e5;
     float dist = 1.0e5;
     if (!sky) {
-        float4 hp = in.a + p.invVP[2] * (z - 1.0);
+        float4 hp = in.a + p.invVP[2] * z;
         P = hp.xyz / hp.w;
         dist = max(length(P), 1e-3);
     }
