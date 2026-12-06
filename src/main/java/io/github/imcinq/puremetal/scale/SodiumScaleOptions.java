@@ -156,7 +156,7 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
             .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.toggleTooltip(toggle))
             .setImpact(OptionImpact.MEDIUM)
             .setDefaultProvider(state -> io.github.imcinq.puremetal.visual.Shaders.presetDefault(
-                state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)), presetId)
+                state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class), toggle), presetId)
             .setEnabledProvider(state -> io.github.imcinq.puremetal.visual.Shaders.blocked(toggle,
                 state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)) == io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE,
                 presetId, ConfigState.UPDATE_ON_REBUILD)

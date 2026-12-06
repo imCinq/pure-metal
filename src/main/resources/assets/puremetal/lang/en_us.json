@@ -10,7 +10,7 @@
   "puremetal.options.shaders.medium": "Medium",
   "puremetal.options.shaders.high": "High",
   "puremetal.options.shaders.ultra": "Ultra",
-  "puremetal.options.shaders.tooltip": "Off: Vanilla look. Best FPS.\nLow: Realistic sky and colors. Tiny FPS cost.\nMedium: Shadows, 3D clouds, water, glow, haze. Moderate FPS cost.\nHigh: Sharper shadows, land reflects in water. Bigger FPS cost.\nUltra: Max quality everywhere. Highest FPS cost.",
+  "puremetal.options.shaders.tooltip": "Off: Vanilla look. Best FPS.\nLow: Realistic sky and colors. Tiny FPS cost.\nMedium: Shadows, 3D clouds, water. Moderate FPS cost.\nHigh: Sharper shadows, glow, light shafts, land reflects in water. Bigger FPS cost.\nUltra: Max quality everywhere. Highest FPS cost.",
   "puremetal.options.shaders.shadows": "Shader Shadows",
   "puremetal.options.shaders.shadows.tooltip": "Sun and cloud shadows, contact shadows and AO.",
   "puremetal.options.shaders.clouds": "Volumetric Clouds",

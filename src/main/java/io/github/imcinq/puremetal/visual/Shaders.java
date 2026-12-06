@@ -53,9 +53,9 @@ public final class Shaders {
     private Shaders() {
     }
 
-    /** What a preset sets the toggles to: Medium and High on, Off and Low off. */
-    public static boolean presetDefault(final Preset value) {
-        return atLeastMedium(value);
+    /** What a preset sets one toggle to: Off and Low all off; Medium all on except Glow; High and Ultra all on. */
+    public static boolean presetDefault(final Preset value, final Toggle toggle) {
+        return atLeastMedium(value) && !(value == Preset.MEDIUM && toggle == Toggle.GLOW);
     }
 
     /** Medium, High and Ultra: the presets where the effects run. Off and Low: none of them. */
@@ -68,7 +68,13 @@ public final class Shaders {
     }
 
     private static int defaultBits(final Preset value) {
-        return presetDefault(value) ? (1 << Toggle.values().length) - 1 : 0;
+        int bits = 0;
+        for (Toggle toggle : Toggle.values()) {
+            if (presetDefault(value, toggle)) {
+                bits |= bit(toggle);
+            }
+        }
+        return bits;
     }
 
     /** The toggle bits saved in {@code p} for {@code value}; a missing or bad toggle key takes the preset default. */

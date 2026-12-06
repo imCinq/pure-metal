@@ -89,13 +89,18 @@ public final class TestShaderToggles {
         // 1. Each preset sets the toggles.
         for (Shaders.Preset p : new Shaders.Preset[] {Shaders.Preset.OFF, Shaders.Preset.LOW, Shaders.Preset.MEDIUM, Shaders.Preset.HIGH, Shaders.Preset.ULTRA}) {
             setPreset(p);
-            boolean want = Shaders.presetDefault(p);
             boolean ok = true;
             for (Shaders.Toggle t : Shaders.Toggle.values()) {
-                ok &= Shaders.isOn(t) == want;
+                ok &= Shaders.isOn(t) == Shaders.presetDefault(p, t);
             }
-            check("preset " + p + " sets all toggles to " + want, ok);
+            check("preset " + p + " sets the toggles to its defaults", ok);
         }
+        setPreset(Shaders.Preset.MEDIUM);
+        check("Medium: Glow defaults off", !Shaders.isOn(Shaders.Toggle.GLOW));
+        check("Medium: Shadows, Clouds, Water default on", Shaders.isOn(Shaders.Toggle.SHADOWS) && Shaders.isOn(Shaders.Toggle.CLOUDS)
+            && Shaders.isOn(Shaders.Toggle.WATER));
+        check("High: Glow defaults on", Shaders.presetDefault(Shaders.Preset.HIGH, Shaders.Toggle.GLOW));
+        check("Ultra: all default on", Shaders.presetDefault(Shaders.Preset.ULTRA, Shaders.Toggle.GLOW));
 
         setPreset(Shaders.Preset.HIGH);
         setPreset(Shaders.Preset.OFF);
@@ -259,7 +264,15 @@ public final class TestShaderToggles {
         // Changing the preset again resets the toggles.
         setPreset(Shaders.Preset.MEDIUM);
         check("preset change resets water to on", Shaders.isOn(Shaders.Toggle.WATER));
-        check("preset change resets glow to on", Shaders.isOn(Shaders.Toggle.GLOW));
+        check("Medium change resets glow to off", !Shaders.isOn(Shaders.Toggle.GLOW));
+        Properties medium = new Properties();
+        medium.setProperty("shaders", "medium");
+        check("missing glow key at Medium is off", !Shaders.onIn(Shaders.bitsFrom(medium, Shaders.Preset.MEDIUM), Shaders.Toggle.GLOW));
+        medium.setProperty("shadersGlow", "on");
+        check("explicit glow on at Medium is kept", Shaders.onIn(Shaders.bitsFrom(medium, Shaders.Preset.MEDIUM), Shaders.Toggle.GLOW));
+        medium.setProperty("shadersGlow", "off");
+        check("explicit glow off at Medium is kept", !Shaders.onIn(Shaders.bitsFrom(medium, Shaders.Preset.MEDIUM), Shaders.Toggle.GLOW));
+        check("Medium glow is clickable (not blocked)", Shaders.blocked(Shaders.Toggle.GLOW, Shaders.Preset.MEDIUM) == Shaders.Blocked.NONE);
         check("preset change saves the reset water", "on".equals(store.getProperty("shadersWater")));
 
         // 5. Dev flags: a forced flag disables its toggle; otherwise only the upscaler can.
