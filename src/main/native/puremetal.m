@@ -8005,8 +8005,8 @@ float sun_far_t(constant SunP &s, float w) {
 // whichever face that is: no normal), then back along the ray to the front block of that run of leaf blocks, so a pixel that sees an inner face through
 // a cutout hole takes the block of the canopy surface in front of it (at most 6 blocks back). False when no leaf voxel lies right behind the surface.
 // Beyond the voxel window (8 chunks around the camera chunk, about 128 to 140 blocks ahead) or in a column not fed yet the voxels are unknown: there the
-// heightmap decides (MOTION_BLOCKING_NO_LEAVES, so leaves never raise it): a surface more than one block above it is foliage (canopies; short grass, flowers and
-// snow stay below), its block the one right behind the surface. Before this the far path ended at the window edge and every far tree beyond it kept the per face light.
+// heightmap decides (MOTION_BLOCKING_NO_LEAVES, so leaves never raise it): a surface more than one block above it is foliage (canopies, and the plants, crops and
+// flowers standing on the ground), its block the one right behind the surface. Before this the far path ended at the window edge and every far tree beyond it kept the per face light.
 bool sun_far_leaf_block(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture2d<uint, access::read> hmap, float3 vb, float3 P, float w,
                         thread int3 &blk) {
     float3 d = P * rsqrt(max(dot(P, P), 1.0e-12));
@@ -8020,7 +8020,9 @@ bool sun_far_leaf_block(constant VoxP &p, constant SunP &s, texture3d<uint, acce
         int iz = bz - s.hMin.z;
         if (s.hMin.y == 0 || ix < 0 || ix >= 512 || iz < 0 || iz >= 512) return false;
         uint raw = hmap.read(uint2(as_type<uint>(bx) & 511u, as_type<uint>(bz) & 511u)).x;
-        if (raw == 0u || q.y < float(raw)) return false; // raw - 1 is the top face of the highest block
+        // raw - 1 is the top face of the highest block: foliage is everything above the ground surface (canopies, and the cross plants, crops and flowers that
+        // stand on it: a ground pixel's own point lies below the top face).
+        if (raw == 0u || q.y < float(raw) - 0.99) return false;
         blk = int3(floor(q));
         return true;
     }

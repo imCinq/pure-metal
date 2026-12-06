@@ -61,8 +61,10 @@ static void build_plants(void) {
         int h = (int)hill_h(wx, wz);
         if (get(wx, h + 1, wz)) continue;
         uint32_t k = rnd() % 100u;
-        if (k < 62u) put(wx, h + 1, wz, 26);
-        else if (k < 70u) put(wx, h + 1, wz, 27);
+        // three fields: grass (dense, 62 %, with some flat cover), sparse flowers (12 %) in the middle, crop rows (every other column fully planted) on the right
+        if (wx < -33) { if (k < 62u) put(wx, h + 1, wz, 26); else if (k < 70u) put(wx, h + 1, wz, 27); }
+        else if (wx < 33) { if (k < 12u) put(wx, h + 1, wz, 26); }
+        else if ((wx & 1) == 0 && (wz & 3) != 3) put(wx, h + 1, wz, 26);
     }
     for (int gz = -118; gz <= -40; gz += 9) for (int gx = -96; gx <= 96; gx += 9) {
         int tx = gx + (int)(rnd() % 3), tz = gz + (int)(rnd() % 3), base = (int)hill_h(tx, tz) + 1;
@@ -81,7 +83,11 @@ static int far_leaf(const Frame *f, int i) {
     if (w < 40.0 || w > 120.0) return 0;
     const double *h = f->hit + i * 3, *n = f->nrm + i * 3;
     int vx = (int)floor(h[0] - n[0] * 0.01) + g_win[0], vy = (int)floor(h[1] - n[1] * 0.01) + g_win[1], vz = (int)floor(h[2] - n[2] * 0.01) + g_win[2];
-    return get(vx, vy, vz) == g_farId;
+    int id = get(vx, vy, vz);
+    if (g_farId == 126) { // the plant field: plants and the ground cells that carry one
+        return id == 26;
+    }
+    return id == g_farId;
 }
 
 typedef struct { double pix, pixBig, blk, blkBig; long n, nb; } Inst;
@@ -244,9 +250,16 @@ static void test_flicker(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, in
 // Far plants (grass, flowers, ground cover): the same 8 x 8 block measure as the forest, over pixels whose block is an upright plant (id 26). Before the plant
 // fix a far plant pixel took its class from the noisy depth normal (an axis aligned normal reads as a solid face), the face dependent light, and a visibility per
 // trace texel; the report limits are against vanilla (no relight) like the forest's.
+// The plant field as the game sees it beyond the 8 chunk voxel window: the columns are unknown, only the heightmap (MOTION_BLOCKING_NO_LEAVES: the ground, plants do
+// not count) is known. The voxels stay in the CPU scene, so the measured pixels are the same plants.
+static void plants_unknown(void) {
+    for (int cx = -7; cx <= 6; cx++) for (int cz = -8; cz <= -3; cz++) set_column_known(cx, cz, 0);
+    for (int wz = -125; wz < 125; wz++) for (int wx = -125; wx < 125; wx++) g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)((int)hill_h(wx, wz) + 2);
+}
+static int g_unknownTag = 0;
 static void test_plants(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, int preset) {
-    const char *pn = preset == 2 ? "High" : "Medium";
-    g_farId = 26;
+    const char *pn = preset == 2 ? (g_unknownTag ? "High (beyond the window)" : "High") : (g_unknownTag ? "Medium (beyond the window)" : "Medium");
+    g_farId = 126;
     Inst lit = measure_rgb(d, seq, scene, fr, g_rgbP, preset, preset, 7, 0, 0, NULL);
     Inst flo = measure_rgb(d, seq, scene, fr, g_rgbP, preset, preset, 6, 0, 0, NULL);
     Inst vis = measure_rgb(d, seq, scene, fr, g_rgbP, preset, preset, 7, 1, 1, NULL);
@@ -257,7 +270,7 @@ static void test_plants(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, int
     CHECK(lit.n > 20000 && lit.nb > 300, "%s: too few far plant samples (%ld px, %ld blocks)", pn, lit.n, lit.nb);
     // Absolute limits, measured before the plant fix (Medium / High): relight without shadows 0.0031 / 0.0015, final 0.0041 / 0.0026 (5.4 / 2.1 % of the blocks above 0.02),
     // visibility 0.0123 / 0.0104; after: 0.0006, 0.0014 / 0.0013 (0.8 / 0.7 %), 0.0073 / 0.0068. (vanilla's own plant color does not change between steps in this fixture, the geometry is baked into the input color).
-    double maxFace = getenv("PM_PLANT_MAX_FACE") ? atof(getenv("PM_PLANT_MAX_FACE")) : 0.0012;
+    double maxFace = getenv("PM_PLANT_MAX_FACE") ? atof(getenv("PM_PLANT_MAX_FACE")) : (g_unknownTag ? 0.0018 : 0.0012); // beyond the window (before the fix 0.0428): the ground texels between the plants share the pixel blocks
     double maxLit = getenv("PM_PLANT_MAX_LIT") ? atof(getenv("PM_PLANT_MAX_LIT")) : 0.0022;
     double maxVis = getenv("PM_PLANT_MAX_VIS") ? atof(getenv("PM_PLANT_MAX_VIS")) : 0.0095;
     double maxBig = getenv("PM_PLANT_MAX_BIG") ? atof(getenv("PM_PLANT_MAX_BIG")) : 2.5;
@@ -613,6 +626,12 @@ int main(void) {
             build_plants();
             scene = upload_scene(d, &seq);
             for (int preset = 1; preset <= 2; preset++) test_plants(d, &seq, &scene, frP, preset);
+            free_scene(&scene);
+            plants_unknown();
+            scene = upload_scene(d, &seq);
+            g_unknownTag = 1;
+            for (int preset = 1; preset <= 2; preset++) test_plants(d, &seq, &scene, frP, preset);
+            g_unknownTag = 0;
             free_scene(&scene);
             // A fresh device for the review scene: after this many passes the Metal 4 harness failed its next submit after the scene swap (queue error 1, not
             // seen in engine paths; the committed test with fewer passes before the swap did not show it).

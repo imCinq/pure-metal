@@ -433,7 +433,9 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
 - Same symptom as the old far leaves (grass, flowers and leaf litter flickering a little when moving at distance): a far plant pixel took its class from the noisy depth
   normal and its light from the face it showed. Fix: sun_far_leaf_block also accepts the plant ids 26 (upright) and 27 (flat cover) as the block right behind the surface, so
   far plants take the whole far foliage path: one visibility per block from its camera facing anchor, face independent light, faded in with sun_far_t. Beyond the voxel
-  window the existing heightmap fallback already treats anything above the ground surface (plants included) as foliage.
+  window (unknown columns, the far hillsides in the second report) the heightmap fallback only counted surfaces more than a block above the ground, so every plant there kept
+  the per face light (block change 0.043 on the test field); it now counts everything above the ground surface (a ground pixel's own point lies below the top face): 0.0014.
+  The test field has grass, sparse flowers and crop rows, and runs known and unknown.
 - Test (tools/test_shaders_flicker.m, a grass and ground cover hillside with stone pillars, 40 to 120 blocks, Medium / High, 8 x 8 block change): relight without shadows
   0.0031 / 0.0015 -> 0.0006 / 0.0006, final luminance 0.0041 / 0.0026 -> 0.0014 / 0.0013, blocks above 0.02 5.4 / 2.1 % -> 0.8 / 0.7 %, visibility 0.0123 / 0.0104 ->
   0.0073 / 0.0068. The checks fail on the code before the fix.
