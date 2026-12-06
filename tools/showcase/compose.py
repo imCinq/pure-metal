@@ -117,7 +117,10 @@ def overlays(tmp: Path, size: tuple[int, int], half: int, lt: list[float], rt: l
         badge(d, m, m, LEFT, fps_at(lt, t), la, ll, s)
         badge(d, half + m, m, RIGHT, fps_at(rt, t), ra, rl, s)
         cw = d.textlength(caption, font=foot)
-        d.text(((size[0] - cw) / 2, size[1] - int(44 * s)), caption, font=foot, fill=(235, 238, 245, 200))
+        cx, cy = (size[0] - cw) / 2, size[1] - int(48 * s)
+        p = int(14 * s)
+        d.rounded_rectangle((cx - p, cy - int(8 * s), cx + cw + p, cy + int(30 * s)), radius=int(14 * s), fill=(12, 14, 18, 190))
+        d.text((cx, cy), caption, font=foot, fill=(235, 238, 245, 225))
         img.save(tmp / f"ov_{i:04d}.png")
 
 
