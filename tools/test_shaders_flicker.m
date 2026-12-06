@@ -47,16 +47,41 @@ static void build_forest(void) {
     fill_heightmap();
 }
 
+// A hillside of grass (id 26, crossed cutout quads) with ground cover (id 27, flat, drawn as nothing by the CPU cast: the shadow trace and the relight see the id) and
+// stone pillars that throw shadows over it, 40 to 120 blocks away: the far plants of the flicker report (grass, flowers and leaf litter on the ground).
+static float *g_rgbP[NSTEP];
+static void build_plants(void) {
+    memset(g_vox, 0, VOL_BYTES);
+    for (int wz = -125; wz < 125; wz++) for (int wx = -125; wx < 125; wx++) {
+        int h = (int)hill_h(wx, wz);
+        for (int y = 50; y <= h; y++) put(wx, y, wz, 1);
+    }
+    rng_state = 777u;
+    for (int wz = -122; wz <= -36; wz++) for (int wx = -100; wx <= 100; wx++) {
+        int h = (int)hill_h(wx, wz);
+        if (get(wx, h + 1, wz)) continue;
+        uint32_t k = rnd() % 100u;
+        if (k < 62u) put(wx, h + 1, wz, 26);
+        else if (k < 70u) put(wx, h + 1, wz, 27);
+    }
+    for (int gz = -118; gz <= -40; gz += 9) for (int gx = -96; gx <= 96; gx += 9) {
+        int tx = gx + (int)(rnd() % 3), tz = gz + (int)(rnd() % 3), base = (int)hill_h(tx, tz) + 1;
+        for (int y = 0; y < 5; y++) put(tx, base + y, tz, 1);
+    }
+    finish_scene();
+    fill_heightmap();
+}
 static double lum(const float *p) { return 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]; }
 
 // Far foliage: a leaf voxel right behind the hit, 40 to 120 blocks away.
+static int g_farId = 2; // the voxel id the measured pixels belong to: 2 leaves, 26 upright plants
 static int far_leaf(const Frame *f, int i) {
     if (f->depth[i] <= 0.0f) return 0;
     double w = f->view[i];
     if (w < 40.0 || w > 120.0) return 0;
     const double *h = f->hit + i * 3, *n = f->nrm + i * 3;
     int vx = (int)floor(h[0] - n[0] * 0.01) + g_win[0], vy = (int)floor(h[1] - n[1] * 0.01) + g_win[1], vz = (int)floor(h[2] - n[2] * 0.01) + g_win[2];
-    return get(vx, vy, vz) == 2;
+    return get(vx, vy, vz) == g_farId;
 }
 
 typedef struct { double pix, pixBig, blk, blkBig; long n, nb; } Inst;
@@ -214,6 +239,32 @@ static void test_flicker(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, in
         printf("  %s %s far foliage visibility: %.1f %% lit (> 0.9), %.1f %% shadowed (< 0.5)\n", mode_name(d), pn, 100.0 * litN / fmax(n, 1), 100.0 * darkN / fmax(n, 1));
         CHECK(litN > n / 10 && darkN > n / 10, "%s: the fixture needs lit and shadowed far foliage (%ld lit, %ld shadowed of %ld)", pn, litN, darkN, n);
     }
+}
+
+// Far plants (grass, flowers, ground cover): the same 8 x 8 block measure as the forest, over pixels whose block is an upright plant (id 26). Before the plant
+// fix a far plant pixel took its class from the noisy depth normal (an axis aligned normal reads as a solid face), the face dependent light, and a visibility per
+// trace texel; the report limits are against vanilla (no relight) like the forest's.
+static void test_plants(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, int preset) {
+    const char *pn = preset == 2 ? "High" : "Medium";
+    g_farId = 26;
+    Inst lit = measure_rgb(d, seq, scene, fr, g_rgbP, preset, preset, 7, 0, 0, NULL);
+    Inst flo = measure_rgb(d, seq, scene, fr, g_rgbP, preset, preset, 6, 0, 0, NULL);
+    Inst vis = measure_rgb(d, seq, scene, fr, g_rgbP, preset, preset, 7, 1, 1, NULL);
+    Inst van = measure_rgb(d, seq, scene, fr, g_rgbP, preset, preset, 0, 0, 0, NULL);
+    g_farId = 2;
+    printf("  %s %s far plants (40..120 blocks, %ld px pairs, %ld blocks): luminance 8x8 blocks mean %.4f (>0.02: %.1f %%), no-shadow floor %.4f, visibility blocks %.4f, vanilla %.4f\n",
+           mode_name(d), pn, lit.n, lit.nb, lit.blk, lit.blkBig, flo.blk, vis.blk, van.blk);
+    CHECK(lit.n > 20000 && lit.nb > 300, "%s: too few far plant samples (%ld px, %ld blocks)", pn, lit.n, lit.nb);
+    // Absolute limits, measured before the plant fix (Medium / High): relight without shadows 0.0031 / 0.0015, final 0.0041 / 0.0026 (5.4 / 2.1 % of the blocks above 0.02),
+    // visibility 0.0123 / 0.0104; after: 0.0006, 0.0014 / 0.0013 (0.8 / 0.7 %), 0.0073 / 0.0068. (vanilla's own plant color does not change between steps in this fixture, the geometry is baked into the input color).
+    double maxFace = getenv("PM_PLANT_MAX_FACE") ? atof(getenv("PM_PLANT_MAX_FACE")) : 0.0012;
+    double maxLit = getenv("PM_PLANT_MAX_LIT") ? atof(getenv("PM_PLANT_MAX_LIT")) : 0.0022;
+    double maxVis = getenv("PM_PLANT_MAX_VIS") ? atof(getenv("PM_PLANT_MAX_VIS")) : 0.0095;
+    double maxBig = getenv("PM_PLANT_MAX_BIG") ? atof(getenv("PM_PLANT_MAX_BIG")) : 2.5;
+    CHECK(flo.blk <= maxFace, "%s: far plant faces flicker in the relight without shadows (8x8 block change %.4f)", pn, flo.blk);
+    CHECK(lit.blk <= maxLit, "%s: far plants flicker (8x8 block change %.4f)", pn, lit.blk);
+    CHECK(lit.blkBig <= maxBig, "%s: far plant blocks change by more than 0.02 (%.1f %%)", pn, lit.blkBig);
+    CHECK(vis.blk <= maxVis, "%s: far plant visibility flickers (8x8 block change %.4f)", pn, vis.blk);
 }
 
 // Review cases at a distance (pixel size of 2940 x 1846 at fovy 70), Medium and High:
@@ -534,6 +585,19 @@ int main(void) {
         make_game_rgb(frG, pixDeg * M_PI / 180.0, default_cfg().brightness);
         static Frame frR[NSTEP];
         for (int k = 0; k < NSTEP; k++) randomize_faces(&frR[k], &fr[k], k);
+        static Frame frP[NSTEP];
+        build_plants();
+        for (int k = 0; k < NSTEP; k++) {
+            Cam c = { { 0.5, 67.6, 6.5 }, 0.25 * pixDeg * k, 4.0, fovy };
+            make_frame(&frP[k], FW, FH, &c, 0.0, 0.25 * (k & 1));
+            g_rgbP[k] = malloc((size_t)FW * FH * 3 * sizeof(float));
+            for (int i = 0; i < FW * FH; i++) {
+                const double *n = frP[k].nrm + i * 3;
+                float sh = fabs(n[0]) > 0.5 ? 0.6f : (n[1] > 0.5 ? 1.0f : (n[1] < -0.5 ? 0.5f : 0.8f));
+                for (int j = 0; j < 3; j++) g_rgbP[k][i * 3 + j] = 0.5f * sh;
+            }
+        }
+        build_forest();
         int ran = 0;
         Frame rf;
         for (int m4 = 0; m4 <= 1; m4++) {
@@ -545,6 +609,10 @@ int main(void) {
             for (int preset = 1; preset <= 2; preset++) test_flicker(d, &seq, &scene, fr, preset);
             for (int preset = 1; preset <= 2; preset++) test_game(d, &seq, &scene, frG, preset);
             for (int preset = 1; preset <= 2; preset++) test_random_faces(d, &seq, &scene, frR, fr, preset);
+            free_scene(&scene);
+            build_plants();
+            scene = upload_scene(d, &seq);
+            for (int preset = 1; preset <= 2; preset++) test_plants(d, &seq, &scene, frP, preset);
             free_scene(&scene);
             // A fresh device for the review scene: after this many passes the Metal 4 harness failed its next submit after the scene swap (queue error 1, not
             // seen in engine paths; the committed test with fewer passes before the swap did not show it).
@@ -570,7 +638,7 @@ int main(void) {
             printf("PASS shaders flicker (%s), %d checks\n", d->m4 ? "Metal 4" : "Metal 3", g_checks);
             pm_device_destroy(d);
         }
-        for (int k = 0; k < NSTEP; k++) { free_frame(&fr[k]); free(g_rgb[k]); free_frame(&frG[k]); free(g_rgbG[k]); free_frame(&frR[k]); free(g_rgbR[k]); }
+        for (int k = 0; k < NSTEP; k++) { free_frame(&fr[k]); free(g_rgb[k]); free_frame(&frG[k]); free(g_rgbG[k]); free_frame(&frR[k]); free(g_rgbR[k]); free_frame(&frP[k]); free(g_rgbP[k]); }
         free(g_skyl);
         if (!ran) { printf("FAIL no Metal backend ran\n"); return 1; }
     }

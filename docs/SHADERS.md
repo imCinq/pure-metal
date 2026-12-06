@@ -428,6 +428,17 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   gaps at 145 blocks: 0 of 350 lit; near range below 16 blocks: about 35 Medium and 7 High silhouette pixels in front of far foliage with only far texels in
   reach now take the nearest of them instead of 1). The game-like flicker check has a real limit (1.4 x Low; 1.16 x measured).
 
+### Far plants (Medium and High)
+
+- Same symptom as the old far leaves (grass, flowers and leaf litter flickering a little when moving at distance): a far plant pixel took its class from the noisy depth
+  normal and its light from the face it showed. Fix: sun_far_leaf_block also accepts the plant ids 26 (upright) and 27 (flat cover) as the block right behind the surface, so
+  far plants take the whole far foliage path: one visibility per block from its camera facing anchor, face independent light, faded in with sun_far_t. Beyond the voxel
+  window the existing heightmap fallback already treats anything above the ground surface (plants included) as foliage.
+- Test (tools/test_shaders_flicker.m, a grass and ground cover hillside with stone pillars, 40 to 120 blocks, Medium / High, 8 x 8 block change): relight without shadows
+  0.0031 / 0.0015 -> 0.0006 / 0.0006, final luminance 0.0041 / 0.0026 -> 0.0014 / 0.0013, blocks above 0.02 5.4 / 2.1 % -> 0.8 / 0.7 %, visibility 0.0123 / 0.0104 ->
+  0.0073 / 0.0068. The checks fail on the code before the fix.
+- Not verified without the game: the look of far grass (real quads and mipmapped cutouts).
+
 ## Volumetric clouds (P1)
 
 - Rendered in P1 so water, glass, particles and rain draw in front naturally and water reflections see them. Vanilla cloud

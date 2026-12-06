@@ -8024,6 +8024,12 @@ bool sun_far_leaf_block(constant VoxP &p, constant SunP &s, texture3d<uint, acce
         blk = int3(floor(q));
         return true;
     }
+    if (id == 26u || id == 27u) {
+        // Ground foliage (id 26 upright plants, 27 flat cover): the plant's own block, lit like a far leaf block (no face, one visibility per block). The plant
+        // cells are empty for every shadow trace; the anchor of the block is its camera facing face like a leaf's.
+        blk = int3(floor(q));
+        return true;
+    }
     if (id != 0u && !sun_is_leaf(id)) {
         // A solid block right behind: the ground or a trunk, unless the surface is a leaf face whose view ray leaves the leaf block at once into the solid
         // block (a grazing pixel at the edge next to a log): the block behind the face plane nearest the surface decides.
