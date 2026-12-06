@@ -44,6 +44,11 @@ public final class TestShaderToggles {
         }
     }
 
+    static int quality(final Shaders.Preset value) {
+        setPreset(value);
+        return Shaders.quality();
+    }
+
     static boolean anyOn() {
         for (Shaders.Toggle t : Shaders.Toggle.values()) {
             if (Shaders.isOn(t)) {
@@ -79,7 +84,7 @@ public final class TestShaderToggles {
         check("test starts without -Dpuremetal.shaders", System.getProperty("puremetal.shaders") == null);
 
         // 1. Each preset sets the toggles.
-        for (Shaders.Preset p : new Shaders.Preset[] {Shaders.Preset.OFF, Shaders.Preset.LOW, Shaders.Preset.MEDIUM, Shaders.Preset.HIGH}) {
+        for (Shaders.Preset p : new Shaders.Preset[] {Shaders.Preset.OFF, Shaders.Preset.LOW, Shaders.Preset.MEDIUM, Shaders.Preset.HIGH, Shaders.Preset.ULTRA}) {
             setPreset(p);
             boolean want = Shaders.presetDefault(p);
             boolean ok = true;
@@ -180,6 +185,57 @@ public final class TestShaderToggles {
         keep.setProperty("shaders", "low");
         Shaders.storeToggles(keep, 0);
         check("toggle save keeps the shaders key", "low".equals(keep.getProperty("shaders")));
+
+        // 3e. Ultra: defaults on, the toggles work, quality tiers, High-only gates at High and Ultra.
+        setPreset(Shaders.Preset.ULTRA);
+        check("Ultra defaults: all four toggles on", Shaders.isOn(Shaders.Toggle.SHADOWS) && Shaders.isOn(Shaders.Toggle.CLOUDS)
+            && Shaders.isOn(Shaders.Toggle.WATER) && Shaders.isOn(Shaders.Toggle.GLOW));
+        check("Ultra saved as ultra", "ultra".equals(store.getProperty("shaders")));
+        check("Ultra label", Shaders.label(Shaders.Preset.ULTRA).equals("Ultra"));
+        check("Ultra: the toggles are not blocked by the preset", Shaders.blocked(Shaders.Toggle.GLOW, Shaders.Preset.ULTRA) != Shaders.Blocked.PRESET);
+        if (!flagFalse("puremetal.shadersWater")) {
+            check("Ultra: waterSsr() true with Water on", Shaders.waterSsr());
+            Shaders.setToggle(Shaders.Toggle.WATER, false);
+            check("Ultra: WATER off turns off water()", !Shaders.water());
+            check("Ultra: WATER off turns off waterSsr()", !Shaders.waterSsr());
+            Shaders.setToggle(Shaders.Toggle.WATER, true);
+        }
+        if (!flagFalse("puremetal.shadersBloom") && !flagFalse("puremetal.shadersHaze") && !flagFalse("puremetal.shadersShafts")) {
+            Shaders.setToggle(Shaders.Toggle.GLOW, false);
+            check("Ultra: GLOW off turns off bloom()", !Shaders.bloom());
+            check("Ultra: GLOW off turns off shafts()", !Shaders.shafts());
+            Shaders.setToggle(Shaders.Toggle.GLOW, true);
+        }
+        allToggles(true);
+        check("quality OFF is 0", quality(Shaders.Preset.OFF) == 0);
+        check("quality LOW is 0", quality(Shaders.Preset.LOW) == 0);
+        check("quality MEDIUM is 1", quality(Shaders.Preset.MEDIUM) == 1);
+        check("quality HIGH is 2", quality(Shaders.Preset.HIGH) == 2);
+        check("quality ULTRA is 3", quality(Shaders.Preset.ULTRA) == 3);
+        // High-only gates are on at both High and Ultra.
+        if (!flagFalse("puremetal.shadersWater")) {
+            setPreset(Shaders.Preset.HIGH);
+            check("High: waterSsr() true", Shaders.waterSsr());
+            setPreset(Shaders.Preset.ULTRA);
+            check("Ultra: waterSsr() true (High-only gate)", Shaders.waterSsr());
+            setPreset(Shaders.Preset.MEDIUM);
+            check("Medium: waterSsr() false", !Shaders.waterSsr());
+        }
+        // Persistence: old config values, and the ultra round trip.
+        check("old config high parses to High", Shaders.parse("high", "test") == Shaders.Preset.HIGH);
+        check("ultra parses to Ultra", Shaders.parse("ultra", "test") == Shaders.Preset.ULTRA);
+        check("unknown value falls back to Off", Shaders.parse("bogus", "test") == Shaders.Preset.OFF);
+        setPreset(Shaders.Preset.ULTRA);
+        Shaders.setToggle(Shaders.Toggle.CLOUDS, false);
+        int ultraBits = Shaders.bitsFrom(store, Shaders.Preset.ULTRA);
+        check("ultra round trip keeps clouds off", !Shaders.onIn(ultraBits, Shaders.Toggle.CLOUDS));
+        check("ultra round trip keeps water on", Shaders.onIn(ultraBits, Shaders.Toggle.WATER));
+        Properties oldHigh = new Properties();
+        oldHigh.setProperty("shaders", "high");
+        check("old high config with no toggle keys: water on", Shaders.onIn(Shaders.bitsFrom(oldHigh, Shaders.Preset.HIGH), Shaders.Toggle.WATER));
+        allToggles(true);
+        setPreset(Shaders.Preset.HIGH);
+        setPreset(Shaders.Preset.MEDIUM);
 
         // 4. Persistence: the saved text, and a reload from it, keep the toggles.
         setPreset(Shaders.Preset.HIGH);

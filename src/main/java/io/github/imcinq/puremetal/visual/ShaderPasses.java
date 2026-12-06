@@ -424,7 +424,7 @@ public final class ShaderPasses {
             p.ambient[i] = aoOnly ? 0.0F : (float)SUN_LIGHT.ambient[i];
         }
         p.bounce = aoOnly ? 0.0F : (float)SUN_LIGHT.bounce;
-        boolean high = Shaders.preset() == Shaders.Preset.HIGH;
+        boolean high = Shaders.quality() >= 2;
         p.divisor = high ? 2 : 4;
         p.taps = high ? 16 : 12;
         p.passes = high ? 2 : 1;
@@ -531,7 +531,7 @@ public final class ShaderPasses {
         if (!EffectiveCamera.inverse(m.viewProjection, m.inverseViewProjection)) {
             return false;
         }
-        m.high = Shaders.preset() == Shaders.Preset.HIGH;
+        m.high = Shaders.quality() >= 2;
         m.camX = CLOUD_CAMERA[0];
         m.camY = CLOUD_CAMERA[1];
         m.camZ = CLOUD_CAMERA[2];
@@ -659,7 +659,7 @@ public final class ShaderPasses {
         }
         m.flags = flags;
         m.debugView = ShadersIsolate.viewBloom() ? AtmosModel.DEBUG_BLOOM : DEBUG_SHAFTS ? AtmosModel.DEBUG_SHAFTS : AtmosModel.DEBUG_NONE;
-        m.high = Shaders.preset() == Shaders.Preset.HIGH;
+        m.high = Shaders.quality() >= 2;
         m.rain = rain;
         m.thunder = thunder;
         System.arraycopy(SKY.sunDir, 0, m.sunDir, 0, 3);

@@ -68,7 +68,7 @@ public final class VoxelFeed {
     }
 
     static boolean wantedFor(final Shaders.Preset preset, final boolean forcedOff) {
-        return !forcedOff && (preset == Shaders.Preset.MEDIUM || preset == Shaders.Preset.HIGH);
+        return !forcedOff && (preset == Shaders.Preset.MEDIUM || preset == Shaders.Preset.HIGH || preset == Shaders.Preset.ULTRA);
     }
 
     public static boolean running() {

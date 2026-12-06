@@ -68,7 +68,7 @@ public final class ShadersOptions {
             value -> Tooltip.create(tooltip()),
             (caption, value) -> label(value),
             new OptionInstance.Enum<>(
-                List.of(Shaders.Preset.OFF, Shaders.Preset.LOW, Shaders.Preset.MEDIUM, Shaders.Preset.HIGH),
+                List.of(Shaders.Preset.OFF, Shaders.Preset.LOW, Shaders.Preset.MEDIUM, Shaders.Preset.HIGH, Shaders.Preset.ULTRA),
                 Codec.STRING.xmap(name -> Shaders.Preset.valueOf(name), Shaders.Preset::name)
             ),
             Shaders.preset(),

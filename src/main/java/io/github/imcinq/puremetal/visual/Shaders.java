@@ -17,7 +17,7 @@ import org.slf4j.LoggerFactory;
  */
 public final class Shaders {
     public enum Preset {
-        OFF, LOW, MEDIUM, HIGH
+        OFF, LOW, MEDIUM, HIGH, ULTRA
     }
 
     private static final Logger LOGGER = LoggerFactory.getLogger("Pure Metal");
@@ -55,7 +55,12 @@ public final class Shaders {
 
     /** What a preset sets the toggles to: Medium and High on, Off and Low off. */
     public static boolean presetDefault(final Preset value) {
-        return value == Preset.MEDIUM || value == Preset.HIGH;
+        return atLeastMedium(value);
+    }
+
+    /** Medium, High and Ultra: the presets where the effects run. Off and Low: none of them. */
+    static boolean atLeastMedium(final Preset value) {
+        return value == Preset.MEDIUM || value == Preset.HIGH || value == Preset.ULTRA;
     }
 
     private static int bit(final Toggle toggle) {
@@ -160,7 +165,7 @@ public final class Shaders {
         return p == null ? Preset.OFF : parse(p.getProperty("shaders", "off"), "shaders");
     }
 
-    private static Preset parse(final String value, final String source) {
+    static Preset parse(final String value, final String source) {
         String v = value.trim().toLowerCase(Locale.ROOT);
         for (Preset candidate : Preset.values()) {
             if (candidate.name().toLowerCase(Locale.ROOT).equals(v)) {
@@ -191,6 +196,16 @@ public final class Shaders {
             bits = toggleBits;
         }
         persist(value, bits);
+    }
+
+    /** The shader quality tier: 0 for Off and Low, 1 Medium, 2 High, 3 Ultra. */
+    public static int quality() {
+        return switch (preset) {
+            case OFF, LOW -> 0;
+            case MEDIUM -> 1;
+            case HIGH -> 2;
+            case ULTRA -> 3;
+        };
     }
 
     public static boolean forced() {
@@ -265,7 +280,7 @@ public final class Shaders {
      */
     public static boolean bloom() {
         Preset p = preset;
-        return !BLOOM_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && isOn(Toggle.GLOW) && !ShadersIsolate.bloomOff();
+        return !BLOOM_FORCED_OFF && atLeastMedium(p) && isOn(Toggle.GLOW) && !ShadersIsolate.bloomOff();
     }
 
     /**
@@ -274,7 +289,7 @@ public final class Shaders {
      */
     public static boolean haze() {
         Preset p = preset;
-        return !HAZE_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && isOn(Toggle.GLOW) && !ShadersIsolate.hazeOff();
+        return !HAZE_FORCED_OFF && atLeastMedium(p) && isOn(Toggle.GLOW) && !ShadersIsolate.hazeOff();
     }
 
     private static final boolean SHADOWS_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersShadows"));
@@ -285,7 +300,7 @@ public final class Shaders {
      */
     public static boolean shadows() {
         Preset p = preset;
-        return !SHADOWS_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && isOn(Toggle.SHADOWS);
+        return !SHADOWS_FORCED_OFF && atLeastMedium(p) && isOn(Toggle.SHADOWS);
     }
 
     private static final boolean AO_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersAo"));
@@ -321,7 +336,7 @@ public final class Shaders {
      * false (the vanilla clouds stay, nothing is allocated).
      */
     public static boolean clouds() {
-        return !CLOUDS_FORCED_OFF && (preset == Preset.MEDIUM || preset == Preset.HIGH) && isOn(Toggle.CLOUDS) && !ShadersIsolate.cloudsOff();
+        return !CLOUDS_FORCED_OFF && atLeastMedium(preset) && isOn(Toggle.CLOUDS) && !ShadersIsolate.cloudsOff();
     }
 
     /** Phase 7 cloud shadows in the relight: with {@link #clouds()}, unless the F3+K "cloud shadows off" mode. */
@@ -336,18 +351,18 @@ public final class Shaders {
      * F3+K "water off" mode (A/B). Off and Low: false (vanilla water, nothing is allocated, no terrain variant is used).
      */
     public static boolean water() {
-        return !WATER_FORCED_OFF && (preset == Preset.MEDIUM || preset == Preset.HIGH) && isOn(Toggle.WATER) && !ShadersIsolate.waterOff();
+        return !WATER_FORCED_OFF && atLeastMedium(preset) && isOn(Toggle.WATER) && !ShadersIsolate.waterOff();
     }
 
     /** Phase 8 screen space reflections on the water: High only. */
     public static boolean waterSsr() {
-        return water() && preset == Preset.HIGH;
+        return water() && (preset == Preset.HIGH || preset == Preset.ULTRA);
     }
 
     /** Phase 9 light shafts (P2a, overworld sun): Medium and High, unless -Dpuremetal.shadersShafts=false or the F3+K "shafts off" mode. */
     public static boolean shafts() {
         Preset p = preset;
-        return !SHAFTS_FORCED_OFF && (p == Preset.MEDIUM || p == Preset.HIGH) && isOn(Toggle.GLOW) && !ShadersIsolate.shaftsOff();
+        return !SHAFTS_FORCED_OFF && atLeastMedium(p) && isOn(Toggle.GLOW) && !ShadersIsolate.shaftsOff();
     }
 
     public static String label(final Preset value) {
@@ -356,6 +371,7 @@ public final class Shaders {
             case LOW -> "Low";
             case MEDIUM -> "Medium";
             case HIGH -> "High";
+            case ULTRA -> "Ultra";
         };
     }
 
