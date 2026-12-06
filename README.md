@@ -4,7 +4,7 @@ A native Metal renderer for Minecraft on Apple Silicon Macs, now with built-in s
 
 [Shaders](#shaders) · [Install](#install) · [Performance](#performance) · [Requirements](#requirements)
 
-<!-- Hero screenshot (shaders) goes here -->
+![Pure Metal Shaders: cherry grove at sunset with light shafts](docs/gallery/0-shaders-cherry.webp)
 
 - **[Shaders](#shaders):** Built in and optional, from Low to Ultra: real sun shadows, a real sky with sunsets, volumetric clouds with cloud shadows, reflective water, glow and light shafts. Plus **Waving Leaves**. Off costs nothing.
 - **Faster terrain:** [Fast Terrain](#fast-terrain) (macOS 15+) and [Terrain LOD](#more-options) at render distance 16+, on by default. Fast Terrain cuts terrain GPU work roughly in half with the same visuals, and Terrain LOD simplifies distant blocks and foliage.
@@ -33,7 +33,7 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 - **Waving Leaves:** leaves, or leaves and plants, sway gently in the wind (any preset from Low).
 - Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
 
-<!-- Shader screenshots go here (2 x 2 grid) -->
+![Pure Metal Shaders: autumn forest at sunset with volumetric clouds](docs/gallery/4-shaders-sunset.webp)
 
 **Pure Metal vs Metal Shaders (M5 Air, 2940x1846)**
 
