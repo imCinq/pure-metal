@@ -135,7 +135,9 @@ public final class ShaderPasses {
         }
         boolean packed = closeWindow();
         if (!packed && !forceLightPass()) {
-            noteFrameWithoutPacked();
+            if (needsLightData()) {
+                noteFrameWithoutPacked();
+            }
             return;
         }
         lightAllocated = true;
@@ -154,8 +156,16 @@ public final class ShaderPasses {
         boolean cloudsStaged = skyStaged && !voxelDebug && prepareClouds((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL));
         boolean waterSky = skyStaged || worldSize != 0L && prepareUnderwaterSky((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL));
         boolean waterStaged = waterSky && !voxelDebug && prepareWater((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL), false);
-        boolean done = pass instanceof FrontendRenderPassAccessor accessor
-            && MetalShaders.segmentLight(accessor.puremetal$backend(), lightFlags() | skyFlags(skyStaged), voxelDebug, sun);
+        boolean needLight = packed || needsLightData();
+        int flags = lightFlags() | skyFlags(skyStaged) | (!needLight && skyStaged ? 8 : 0);
+        boolean done;
+        if (!needLight && skyStaged && !voxelDebug && !sun && !cloudsStaged && !waterStaged && !io.github.imcinq.puremetal.bench.PassTiming.ENABLED
+            && pass instanceof FrontendRenderPassAccessor inPassAccessor && MetalShaders.skyInPass(inPassAccessor.puremetal$backend(), flags)) {
+            done = true;
+        } else {
+            done = pass instanceof FrontendRenderPassAccessor accessor
+                && MetalShaders.segmentLight(accessor.puremetal$backend(), flags, voxelDebug, sun);
+        }
         openWaterWindow(waterStaged, false);
         noteSkyResult(skyStaged, done);
         noteCloudResult(cloudsStaged, done && MetalShaders.cloudsDrawn());
@@ -183,7 +193,9 @@ public final class ShaderPasses {
         }
         boolean packed = closeWindow();
         if (!packed && !forceLightPass()) {
-            noteFrameWithoutPacked();
+            if (needsLightData()) {
+                noteFrameWithoutPacked();
+            }
             return;
         }
         lightAllocated = true;
@@ -193,7 +205,9 @@ public final class ShaderPasses {
         boolean cloudsStaged = skyStaged && !voxelDebug && prepareClouds(depth.getWidth(0), depth.getHeight(0));
         boolean waterSky = skyStaged || prepareUnderwaterSky(depth.getWidth(0), depth.getHeight(0));
         boolean waterStaged = waterSky && !voxelDebug && prepareWater(depth.getWidth(0), depth.getHeight(0), true);
-        long size = MetalShaders.standaloneLight(color, depth, lightFlags() | skyFlags(skyStaged), voxelDebug, sun);
+        boolean needLight = packed || needsLightData();
+        int flags = lightFlags() | skyFlags(skyStaged) | (!needLight && skyStaged ? 8 : 0);
+        long size = MetalShaders.standaloneLight(color, depth, flags, voxelDebug, sun);
         openWaterWindow(waterStaged, true);
         noteSkyResult(skyStaged, size != 0);
         noteCloudResult(cloudsStaged, size != 0 && MetalShaders.cloudsDrawn());
@@ -218,13 +232,18 @@ public final class ShaderPasses {
      */
     public static void beginOpaque(final @Nullable Object worldColor) {
         packedPipelines = 0;
-        if (!enabled() || worldColor == null || (packBroken && packBrokenGeneration == Shaders.generation())) {
+        if (!enabled() || !needsLightData() || worldColor == null || (packBroken && packBrokenGeneration == Shaders.generation())) {
             packOpen = false;
             packWorldColor = null;
             return;
         }
         packWorldColor = worldColor;
         packOpen = true;
+    }
+
+    /** True when any pass this frame consumes the decoded RG8Uint light texture (False on Low and when Shadows + Glow are both off). */
+    private static boolean needsLightData() {
+        return DEBUG_LIGHT || SEGMENT_TEST || sunWanted() || atmosWanted || voxelDebugWanted();
     }
 
     /** True while the window is open and {@code colorTexture} is the world color texture: pass setups of terrain pipelines may use their pack variant. */

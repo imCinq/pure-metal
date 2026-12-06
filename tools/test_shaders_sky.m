@@ -585,7 +585,8 @@ static void bench(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib) {
                 if (i >= 0 && ms > 0) { if (m == 1) sky[ns++] = ms; else light[nl++] = ms; }
                 assert(pm_shaders_resolve_graded(d, color, out8, frame, (uint32_t)i, 1.0f / 255.0f, 0, m == 1 ? blocks[0].grade : NULL) == 1);
                 submit_and_wait(d, seq);
-                ms = take_span(d, m == 1 ? "Pure Metal grading" : "Pure Metal upscale", buf);
+                ms = take_span(d, m == 1 ? "Pure Metal grading" : "Pure Metal shaders resolve", buf);
+                if (ms < 0 && m == 0) ms = take_span(d, "Pure Metal upscale", buf);
                 if (i >= 0 && ms > 0) { if (m == 1) grade[ng++] = ms; else res[nr++] = ms; }
             }
         }

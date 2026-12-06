@@ -96,6 +96,11 @@ public final class MetalShaders {
         return device != null && block.isDirect() && MetalNative.shadersSkyParams(device.handle(), MemoryUtil.memAddress(block), bytes) == 1;
     }
 
+    /** Draws the analytic sky directly inside the open world pass (Low / light-free classic path, no pass split). False: fallback to segmentLight. */
+    public static boolean skyInPass(final RenderPassBackend backend, final int flags) {
+        return backend instanceof MetalRenderPass pass && pass.inPass(device -> MetalNative.shadersSkyInpass(device, flags) == 1);
+    }
+
     /** Phase 7: the clouds were composited by the last P1 step (render thread). */
     private static boolean cloudsDrawn;
 
