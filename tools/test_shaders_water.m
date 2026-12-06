@@ -1370,7 +1370,7 @@ static void test_body_height(PMDevice *d, uint64_t *seq, Ctx *x) {
             lo = fmin(lo, m); hi = fmax(hi, m);
         }
         printf("  %s water body luminance over camera height 60..230, scene %d: %.1f to %.1f (ratio %.3f)\n", d->m4 ? "Metal 4" : "Metal 3", scenes[si], lo, hi, hi / lo);
-        CHECK(hi / lo < 1.12, "water body brightness depends on the camera height (scene %d: %.1f to %.1f)", scenes[si], lo, hi);
+        CHECK(hi / lo < 1.06, "water body brightness depends on the camera height (scene %d: %.1f to %.1f)", scenes[si], lo, hi);
     }
     // The A/B view of the game (F3 + K "water body: clear sky light", view 9): the body light from the analytic clear sky, no clouds, so no height dependence at all.
     {

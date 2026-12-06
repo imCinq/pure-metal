@@ -11479,11 +11479,11 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
                 bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudShape), 0);
                 bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudWeather), 1);
             }
-            // The sky the water sees is the sky over the water, not over the camera: the hemisphere march starts at most 64 blocks under the cloud base, so a
+            // The sky the water sees is the sky over the water, not over the camera: the hemisphere march starts at a fixed height, 64 blocks under the cloud base (a camera below it moved the toward the sun ray across cloud puffs, 3.6 blocks per block of climb), so a
             // camera flying into (or above) the cloud layer no longer changes the light of the water body (its straight up and toward the sun samples) by the
             // layer's own interior (rain look: the lake lost a quarter of its light within 20 blocks of climbing into the layer).
             PMCloudParams hc = d->shCloud;
-            hc.cam[1] = fminf(hc.cam[1], hc.slab[0] - 64.0f);
+            hc.cam[1] = hc.slab[0] - 64.0f;
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &hc, sizeof(PMCloudParams), 0);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shWaterSky, sizeof(PMSkyParams), 1);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &wp, sizeof(wp), 2);
