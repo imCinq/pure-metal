@@ -231,8 +231,8 @@ public final class ShaderCostBench {
         if (window.isIconified() || !window.isFocused() || minecraft.gui.screen() != null || minecraft.isPaused() || minecraft.player == null) {
             throw new IllegalStateException("The game lost focus, paused, or left the benchmark world");
         }
-        if (minecraft.options.fullscreen().get() || window.isExclusiveFullscreen() || window.getWidth() != WIDTH || window.getHeight() != HEIGHT) {
-            throw new IllegalStateException("Need a focused windowed " + WIDTH + "x" + HEIGHT + " framebuffer, got "
+        if (window.getWidth() != WIDTH || window.getHeight() != HEIGHT) {
+            throw new IllegalStateException("Need a focused " + WIDTH + "x" + HEIGHT + " framebuffer, got "
                 + window.getWidth() + "x" + window.getHeight());
         }
     }
