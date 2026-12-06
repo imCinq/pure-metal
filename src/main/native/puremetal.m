@@ -11980,6 +11980,126 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float zW = as_type<float>(key);
     // (something nearer than the water, glass, a boat, an entity, terrain hiding this water, fails the pass's depth test against the water depth)
     if (!(zW > 0.0) || zW > 1.0) return o;
+    if (wa_under_c) {
+        // Phase 9, the camera under water (slim pass: no snapshot, no SSR, the hemisphere sky only; blk.w 2 on the OIT path, where the water was discarded).
+        // The underside (face 1, the surface seen from below): Snell's window, inside the critical angle (asin(1 / 1.333), 48.6 degrees) the sky refracted
+        // through the surface, its Fresnel transmittance falling to 0 at the window's edge, outside it total internal reflection, the water below seen in the
+        // mirror (vanilla's water fog color, lifted like the phase 9 in-scatter, x 1.8). The two swell layers of the top at half their slope, faded by the same footprint rule.
+        // Fast path: early return for non-underside classic faces, provably exact conservative TIR early-out (max wave tile |g| = 2.6845 < 2.70) skipping gx/gy and both
+        // anisotropic swell taps outside Snell's window, linear ray derivatives for gx/gy (eliminating 4 per-pixel 4x4 matrix multiplies), and compile-time swell constants.
+        uint face = (info >> 27) & 7u;
+        if (face != 1u && w.blk.w <= 1.5) return o; // classic: vanilla's water is already in the pixel
+        float2 ndc = (floor(fpos) + 0.5) * w.size.zw * 2.0 - 1.0;
+        float4 h = w.invVP * float4(ndc, zW, 1.0);
+        float3 P = h.xyz / h.w;
+        float4 c2 = w.invVP[2];
+        bool c2Ok = abs(c2.w) > 1e-12;
+        float3 C = c2Ok ? c2.xyz / c2.w : float3(0.0);
+        if (!cl_fin4(float4(C, 0.0)) || dot(C, C) > 64.0) { C = float3(0.0); c2Ok = false; }
+        float3 V = P - C;
+        float dist = length(V);
+        V = V / max(dist, 1e-6);
+        bool flow = (info & (1u << 30)) != 0u;
+        float3 rgb;
+        if (face == 1u) {
+            float fpu = dist * w.cam.w;
+            float invFpu = 1.0 / max(fpu, 1e-6);
+            // WA_K[2] = (-117, -44), |k| = 125 exact; WA_K[3] = (300, -125), |k| = 325 exact.
+            const float lmin2 = 1024.0 / 125.0 / 12.0;
+            const float lmin3 = 1024.0 / 325.0 / 12.0;
+            float f2 = saturate((lmin2 * invFpu - 3.0) * (1.0 / 3.0));
+            float f3 = saturate((lmin3 * invFpu - 3.0) * (1.0 / 3.0));
+            float ampU = 1.4 * (flow ? w.wave.y : w.wave.x) * (1.0 + w.wave.w * w.moonCol.w);
+            float sMax = (0.10 * f2 + 0.07 * f3) * ampU * 2.70;
+            // Critical angle: kk <= 0 iff ci <= sqrt(1 - 1/1.333^2) = 0.661225. Max possible ci for |sl| <= sMax is (V.y + sMax*sqrt(1-V.y^2))/sqrt(1+sMax^2).
+            bool tirCertain = (dbg != 2u) && (V.y <= 0.6612)
+                && (V.y + sMax * sqrt(max(1.0 - V.y * V.y, 0.0)) <= 0.6612 * sqrt(1.0 + sMax * sMax));
+            if (tirCertain) {
+                rgb = dbg == 3u ? float3(0.0, 1.0, 0.0) : (max(w.fogCol.rgb, 0.0) * 1.8);
+            } else {
+                float2 sl = float2(0.0);
+                if (f2 > 0.0 || f3 > 0.0) {
+                    float hgt = P.y - C.y;
+                    float sg = hgt >= 0.0 ? 1.0 : -1.0;
+                    float2 gx = float2(fpu, 0.0);
+                    float2 gy = float2(0.0, fpu);
+                    if (c2Ok) {
+                        float sgn = (h.w * c2.w) >= 0.0 ? 1.0 : -1.0;
+                        float3 r0 = (h.xyz * c2.w - c2.xyz * h.w) * sgn;
+                        float4 c0 = w.invVP[0], c1 = w.invVP[1];
+                        float3 rxU = r0 + (c0.xyz * c2.w - c2.xyz * c0.w) * (2.0 * w.size.z * sgn);
+                        float3 ryU = r0 + (c1.xyz * c2.w - c2.xyz * c1.w) * (2.0 * w.size.w * sgn);
+                        if (rxU.y * sg > 0.0 && rxU.y * rxU.y > 1e-10 * dot(rxU, rxU)) gx = (C + rxU * (hgt / rxU.y)).xz - P.xz;
+                        if (ryU.y * sg > 0.0 && ryU.y * ryU.y > 1e-10 * dot(ryU, ryU)) gy = (C + ryU * (hgt / ryU.y)).xz - P.xz;
+                        float glen = max(length(gx), length(gy));
+                        if (glen > 64.0 * fpu) { float sc = 64.0 * fpu / glen; gx *= sc; gy *= sc; }
+                    }
+                    float2 wxz = P.xz + w.cam.xz;
+                    if (f2 > 0.0) {
+                        const float2 r2 = float2(-117.0 / 1024.0, -44.0 / 1024.0);
+                        const float2 rn2 = float2(-117.0 / 125.0, -44.0 / 125.0);
+                        float2 u = float2(r2.x * wxz.x - r2.y * wxz.y, r2.y * wxz.x + r2.x * wxz.y) + w.offs[1].xy;
+                        float2 ux = float2(r2.x * gx.x - r2.y * gx.y, r2.y * gx.x + r2.x * gx.y);
+                        float2 uy = float2(r2.x * gy.x - r2.y * gy.y, r2.y * gy.x + r2.x * gy.y);
+                        float2 g = tile.sample(wa_tile_s, u, gradient2d(ux, uy)).xy;
+                        sl += float2(rn2.x * g.x + rn2.y * g.y, -rn2.y * g.x + rn2.x * g.y) * (0.10 * ampU * f2);
+                    }
+                    if (f3 > 0.0) {
+                        const float2 r3 = float2(300.0 / 1024.0, -125.0 / 1024.0);
+                        const float2 rn3 = float2(300.0 / 325.0, -125.0 / 325.0);
+                        float2 u = float2(r3.x * wxz.x - r3.y * wxz.y, r3.y * wxz.x + r3.x * wxz.y) + w.offs[1].zw;
+                        float2 ux = float2(r3.x * gx.x - r3.y * gx.y, r3.y * gx.x + r3.x * gx.y);
+                        float2 uy = float2(r3.x * gy.x - r3.y * gy.y, r3.y * gy.x + r3.x * gy.y);
+                        float2 g = tile.sample(wa_tile_s, u, gradient2d(ux, uy)).xy;
+                        sl += float2(rn3.x * g.x + rn3.y * g.y, -rn3.y * g.x + rn3.x * g.y) * (0.07 * ampU * f3);
+                    }
+                }
+                float3 Nd = normalize(float3(sl.x, -1.0, sl.y));
+                float ci = -dot(Nd, V);
+                if (ci < 0.02) { Nd = normalize(Nd - V * (0.02 - ci)); ci = max(-dot(Nd, V), 0.02); }
+                ci = clamp(ci, 0.02, 1.0);
+                const float eta = 1.333;
+                float kk = 1.0 - eta * eta * (1.0 - ci * ci);
+                float F = 1.0;
+                float3 win = float3(0.0);
+                if (kk > 0.0) {
+                    float ct = sqrt(kk);
+                    float3 Tr = normalize(eta * V + (eta * ci - ct) * Nd);
+                    float omt = 1.0 - ct;
+                    float omt2 = omt * omt;
+                    F = mix(1.0, 0.02 + 0.98 * omt2 * omt2 * omt, smoothstep(0.0, 0.25, kk));
+                    float sky = float((info >> 19) & 15u) * (1.0 / 15.0);
+                    float skyVis = smoothstep(0.30, 1.0, sky);
+                    float sv2 = skyVis * skyVis;
+                    win = max(hemi.sample(wa_lin, wa_hemi_uv(Tr)).rgb, 0.0) * sv2;
+                    float tw = 1.5 * w.cam.w * (1.0 + 1.0 / max(ct, 0.15));
+                    float lk = 1.0 / (1.0 / 6500.0 + 0.5 * tw * tw);
+                    win += w.sunCol.rgb * (1.6 * w.sun.w * (lk * (1.0 / 6500.0)) * exp2(-(1.0 - dot(Tr, w.sun.xyz)) * lk * 1.44269504f) * sv2);
+                    win *= clamp(1.0 + 1.8 * dot(sl, w.sun.xz * rsqrt(max(dot(w.sun.xz, w.sun.xz), 1e-4))), 0.7, 1.35);
+                }
+                float3 tir = max(w.fogCol.rgb, 0.0) * 1.8;
+                rgb = win * (1.0 - F) + tir * F;
+                if (dbg == 2u) rgb = Nd * 0.5 + 0.5;
+                if (dbg == 3u) rgb = float3(kk > 0.0 ? 1.0 : 0.0, 1.0, 0.0);
+            }
+        } else {
+            // other faces on the OIT path (discarded there): vanilla's look, its texture over what is behind (the floor term of the top)
+            float3 tint = float3(float(info & 63u) * (1.0 / 63.0), float((info >> 6) & 127u) * (1.0 / 127.0), float((info >> 13) & 63u) * (1.0 / 63.0));
+            float sky = float((info >> 19) & 15u) * (1.0 / 15.0);
+            rgb = tint * w.offs[3].rgb * (sky * sky) + max(dst.rgb, 0.0) * w.offs[3].w;
+        }
+        float fogu = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
+        rgb = mix(rgb, w.fogCol.rgb, saturate(fogu));
+        if (dbg == 1u) {
+            float3 tint = float3(float(info & 63u) * (1.0 / 63.0), float((info >> 6) & 127u) * (1.0 / 127.0), float((info >> 13) & 63u) * (1.0 / 63.0));
+            rgb = tint * 0.5 + float3(flow ? 0.3 : 0.0, 0.0, face == 1u ? 0.3 : 0.0);
+        }
+        if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
+        o.color = float4(clamp(rgb, 0.0, 60000.0), dst.a);
+        o.depth = zW;
+        o.keep = true;
+        return o;
+    }
     float3 tint = float3(float(info & 63u) / 63.0, float((info >> 6) & 127u) / 127.0, float((info >> 13) & 63u) / 63.0);
     float sky = float((info >> 19) & 15u) / 15.0;
     float blk = float((info >> 23) & 15u) / 15.0;
@@ -11993,70 +12113,6 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float3 V = P - C;
     float dist = length(V);
     V = V / max(dist, 1e-6);
-    if (wa_under_c) {
-        // Phase 9, the camera under water (slim pass: no snapshot, no SSR, the hemisphere sky only; blk.w 2 on the OIT path, where the water was discarded).
-        // The underside (face 1, the surface seen from below): Snell's window, inside the critical angle (asin(1 / 1.333), 48.6 degrees) the sky refracted
-        // through the surface, its Fresnel transmittance falling to 0 at the window's edge, outside it total internal reflection, the water below seen in the
-        // mirror (vanilla's water fog color, lifted like the phase 9 in-scatter, x 1.8). The two swell layers of the top at half their slope, faded by the same footprint rule.
-        // The window's rim is softened (see below).
-        float3 rgb;
-        if (face == 1u) {
-            float fpu = dist * w.cam.w;
-            float hgt = P.y - C.y;
-            float sg = hgt >= 0.0 ? 1.0 : -1.0;
-            float3 rx = wa_ray(w, ndc + float2(2.0 * w.size.z, 0.0));
-            float3 ry = wa_ray(w, ndc + float2(0.0, 2.0 * w.size.w));
-            float2 gx = rx.y * sg > 1e-5 ? (C + rx * (hgt / rx.y)).xz - P.xz : float2(fpu, 0.0);
-            float2 gy = ry.y * sg > 1e-5 ? (C + ry * (hgt / ry.y)).xz - P.xz : float2(0.0, fpu);
-            float glen = max(length(gx), length(gy));
-            gx = glen > 64.0 * fpu ? gx * (64.0 * fpu / glen) : gx;
-            gy = glen > 64.0 * fpu ? gy * (64.0 * fpu / glen) : gy;
-            float ampU = 1.4 * (flow ? w.wave.y : w.wave.x) * (1.0 + w.wave.w * w.moonCol.w);
-            float2 sl = wa_swells(w, tile, P.xz + w.cam.xz, gx, gy, fpu, ampU);
-            float3 Nd = normalize(float3(sl.x, -1.0, sl.y)); // the top's normal (-sx, 1, -sy), turned down
-            float ci = -dot(Nd, V);
-            if (ci < 0.02) { Nd = normalize(Nd - V * (0.02 - ci)); ci = max(-dot(Nd, V), 0.02); }
-            ci = clamp(ci, 0.02, 1.0); // a rounded ci over 1 would give ct over 1 and a negative Fresnel base
-            const float eta = 1.333;
-            float kk = 1.0 - eta * eta * (1.0 - ci * ci);
-            float F = 1.0;
-            float3 win = float3(0.0);
-            if (kk > 0.0) {
-                float ct = sqrt(kk);
-                float3 Tr = normalize(eta * V + (eta * ci - ct) * Nd);
-                // Fresnel, then the window's rim softened (as a rough surface blurs it): at the critical angle the transmitted angle's derivative is
-                // infinite, so a wave normal would flip a pixel between sky and mirror (shimmer); the rim now fades over kk 0..0.25 (about 41 to 48.6 deg).
-                F = mix(1.0, 0.02 + 0.98 * pow(1.0 - ct, 5.0), smoothstep(0.0, 0.25, kk));
-                float skyVis = smoothstep(0.30, 1.0, sky);
-                win = max(hemi.sample(wa_lin, wa_hemi_uv(Tr)).rgb, 0.0) * (skyVis * skyVis);
-                // The sun's image through the facets: a narrow lobe (about 1 degree) of the refracted direction, so the ripples break the sun into a wobbling,
-                // glittering patch (the hemisphere's corona alone is too smooth to show them).
-                // The lobe is widened by the pixel's refracted footprint (about 1.5 wave-normal pixel steps) with its energy kept, so it cannot go sub-pixel and shimmer.
-                float tw = 1.5 * w.cam.w * (1.0 + 1.0 / max(ct, 0.15));
-                float lk = 1.0 / (1.0 / 6500.0 + 0.5 * tw * tw);
-                win += w.sunCol.rgb * (1.6 * w.sun.w * (lk * (1.0 / 6500.0)) * exp(-(1.0 - dot(Tr, w.sun.xyz)) * lk) * skyVis * skyVis);
-                // Facets tilted toward the sun pass more of the glow (a stand-in for the caustic network of the sky radiance): the window gets a soft, moving texture.
-                win *= clamp(1.0 + 1.8 * dot(sl, w.sun.xz * rsqrt(max(dot(w.sun.xz, w.sun.xz), 1e-4))), 0.7, 1.35);
-            }
-            float3 tir = max(w.fogCol.rgb, 0.0) * 1.8;
-            rgb = win * (1.0 - F) + tir * F;
-            if (dbg == 2u) rgb = Nd * 0.5 + 0.5;
-            if (dbg == 3u) rgb = float3(kk > 0.0 ? 1.0 : 0.0, 1.0, 0.0); // test view: Snell's discriminant sign (red inside the window), the underside
-        } else if (w.blk.w > 1.5) {
-            // other faces on the OIT path (discarded there): vanilla's look, its texture over what is behind (the floor term of the top)
-            rgb = tint * w.offs[3].rgb * (sky * sky) + max(dst.rgb, 0.0) * w.offs[3].w;
-        } else {
-            return o; // classic: vanilla's water is already in the pixel
-        }
-        float fogu = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
-        rgb = mix(rgb, w.fogCol.rgb, saturate(fogu));
-        if (dbg == 1u) rgb = tint * 0.5 + float3(flow ? 0.3 : 0.0, 0.0, face == 1u ? 0.3 : 0.0);
-        if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
-        o.color = float4(clamp(rgb, 0.0, 60000.0), dst.a);
-        o.depth = zW;
-        o.keep = true;
-        return o;
-    }
     float3 Ng = face == 1u ? float3(0.0, -1.0, 0.0) : face == 2u ? float3(1.0, 0.0, 0.0) : face == 3u ? float3(-1.0, 0.0, 0.0)
         : face == 4u ? float3(0.0, 0.0, 1.0) : face == 5u ? float3(0.0, 0.0, -1.0) : float3(0.0, 1.0, 0.0);
     bool flat = face == 0u || face == 6u;
