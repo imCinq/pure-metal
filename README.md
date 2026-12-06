@@ -114,9 +114,9 @@ Experimental:
 
 ## Distant Horizons
 
-**Distant Horizons** support is on by default on **Fabric**. DH **3.3.4** has been visually tested and 3.3.3 was checked in Loom. Other 3.3.x versions whose key classes match 3.3.4 also run, with an "untested version" note in F3 and a log warning. Keep DH's rendering engine on **AUTO**. Distant terrain may take time to generate.
+**Distant Horizons** support is on by default on **Fabric**. DH **3.3.4** and **3.4.0** have been tested in-game and 3.3.3 was checked in Loom. Other 3.3.x or 3.4.x versions whose key classes match 3.3.4 or 3.4.0 also run, with an "untested version" note in F3 and a log warning. Keep DH's rendering engine on **AUTO**. Distant terrain may take time to generate.
 
-On NeoForge, or with an unsupported DH version (including 3.3.x versions whose checked classes differ, or 3.2, 3.4, 4.x and so on), Pure Metal falls back to the normal backend and doesn't use Metal while DH is installed. To turn the support off, see [JVM options](#jvm-options).
+On NeoForge, or with an unsupported DH version (including 3.3.x or 3.4.x versions whose checked classes differ, or 3.2, 3.5, 4.x and so on), Pure Metal falls back to the normal backend and doesn't use Metal while DH is installed. To turn the support off, see [JVM options](#jvm-options).
 
 ![Distant Horizons](docs/gallery/3-distant-horizons.webp)
 

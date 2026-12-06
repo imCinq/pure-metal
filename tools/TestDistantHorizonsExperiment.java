@@ -30,11 +30,19 @@ public final class TestDistantHorizonsExperiment {
                 String note = status.note();
                 if (note != null && (note.length() > 32 || note.indexOf('\u2014') >= 0)) throw new AssertionError("Bad F3 note for " + status);
             }
+            for (String v : new String[] {"3.3.4", "3.3.5-b", "3.4.0", "3.4.1+fix"})
+                if (!DistantHorizonsExperiment.isSupportedLine(v)) throw new AssertionError(v + " must be a supported line");
+            for (String v : new String[] {"3.3", "3.5.0", "4.0.0", "3.4.x", "3.34.0", null})
+                if (DistantHorizonsExperiment.isSupportedLine(v)) throw new AssertionError(v + " must not be a supported line");
             if (DistantHorizonsExperiment.Status.OFF.note() != null || DistantHorizonsExperiment.Status.NOT_INSTALLED.note() != null)
                 throw new AssertionError("F3 must stay silent when the flag is off or DH is absent");
             if (args.length > 0) {
                 try (var archive = FileSystems.newFileSystem(Path.of(args[0]))) {
-                    if (!DistantHorizonsExperiment.hasVerifiedClasses(name -> {
+                    var meta = java.util.regex.Pattern.compile("\"version\"\\s*:\\s*\"([^\"]+)\"").matcher(Files.readString(archive.getPath("/fabric.mod.json")));
+                    if (!meta.find()) throw new AssertionError("No version in DH fabric.mod.json");
+                    String version = meta.group(1);
+                    if (!DistantHorizonsExperiment.isSupportedLine(version)) throw new AssertionError("DH " + version + " is not a supported line");
+                    if (!DistantHorizonsExperiment.hasVerifiedClasses(DistantHorizonsExperiment.classesFor(version), name -> {
                         Path path = archive.getPath("/" + name);
                         return Files.exists(path) ? java.util.Optional.of(path) : java.util.Optional.empty();
                     })) throw new AssertionError("DH release classes do not match");
