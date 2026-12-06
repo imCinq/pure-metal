@@ -31,7 +31,7 @@ TIME = int(os.environ.get("SHOWCASE_TIME", "11500"))  # late golden hour: god ra
 OPTIONS = {
     "renderDistance": "16", "simulationDistance": "12", "maxFps": "260", "enableVsync": "false",
     "fullscreen": "true", "exclusiveFullscreen": "false", "fovEffectScale": "0.0", "bobView": "false",
-    "inactivityFpsLimit": '"minimized"', "fov": "0.0", "onboardAccessibility": "false",
+    "inactivityFpsLimit": '"minimized"', "improvedTransparency": "true", "fov": "0.0", "onboardAccessibility": "false",
 }
 RENDERERS = {
     "metal-shaders": {
