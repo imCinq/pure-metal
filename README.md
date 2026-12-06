@@ -35,7 +35,7 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 
 ![Pure Metal Shaders: autumn forest at sunset with volumetric clouds](docs/gallery/4-shaders-sunset.webp)
 
-**Pure Metal vs Metal Shaders (M5 Air, 2940x1846)**
+**Pure Metal vs [Metal Shaders](https://github.com/GaelQuinta/minecraft-metal-shaders) (M5 Air, 2940x1846)**
 
 *Ultra in both, native resolution (no dynamic resolution), VSync off, Improved Transparency on, render distance 16. Same world, same 20 second spectator flight and time of day, one run each. Metal Shaders runs without Sodium, since the two are incompatible; Pure Metal ran without Sodium too.*
 
