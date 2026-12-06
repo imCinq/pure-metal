@@ -885,3 +885,35 @@ tooltip box; the phase 0 text is cut off there and still says colors stay vanill
 Phase 1 also adds a one-time Java log line when the segment first runs (the phase 0 stats line needs device labels and NSLog,
 so the 2026-12-03 launch could not prove the probe ran; the image was unchanged).
 Each phase: implement, offline test, in-game owner check, review, local commit.
+
+## Optimization pass: water and sun (no visible change)
+
+Offline measurements at 2940 x 1846 on the M5 (Metal 4), interleaved A/B, minimum of the run medians (the GPU is shared with other work, so medians are
+noisier). The water scene is `tools/test_shaders_water.m` with `PM_WATER_FOREST=14 PM_WATER_YAW=0.05`: a lake with a tree covered shore and rolling hills
+(the plain scene has too little geometry for the SSR to be representative). The sun numbers are `tools/test_shaders_sun.m` (`PM_SUN_PERF_ONLY=1 PM_SUN_BIG=1`).
+
+Water, what changed:
+
+- **SSR walk (High and Ultra)**: the Hi-Z pyramid has 10 levels (was 7; cells up to 512 px) and the walk starts 4 levels above its finest level instead of at
+  it. An empty cell is skipped whatever its level, so the result does not depend on where the walk starts: a ray that meets something on the way goes down level by
+  level to the same cell as before. The old walk spent most of its iterations climbing one level per empty cell, then crawled at 64 px per step. Measured
+  (forest, 3 interleaved repeats, minimum): High water pass 5.42 to 2.84 ms (marking + sky + Hi-Z + pass: 6.28 to 3.74), Ultra 6.83 to 3.66 (7.99 to 4.88).
+- **Back facing rays**: a ray whose confidence factor `smoothstep(-0.25, 0.05, dot(R, normalize(P)))` is exactly 0 returns before the march (it would return
+  confidence 0 anyway). Free for steep views.
+- **Body sky light once per frame**: the 9 upward and 4 sun side hemisphere taps of the water body, and the cloud transmittance taps toward the sun and the moon, were
+  evaluated for every water pixel. They are the same for all of them, so `pm_wa_vs` (a vertex stage with 3 invocations) evaluates them (same sampler, directions and
+  accumulation order) and hands them to the fragment stage flat. The hemisphere map is bound to the vertex stage too (texture 3, buffers 0 and 1). Medium
+  water pass: 2.36 ms to 1.74 ms in the forest scene (1.87 to 1.31 plain; marking + sky + pass 2.81 to 2.26).
+
+Rejected: a climb of two levels per empty cell (no gain over the start level), starting 5 or 6 levels up (within 0.05 ms of 4).
+
+Image compare (`tools/test_shaders_water.m` look dumps, `PM_WATER_RAW_OUT`, 960 x 540, six looks, classic and OIT, Metal 3 and 4, Medium, Ultra and High; plain and forest
+scenes): every pixel within one RGBA16F step (0.00049 at 1.0) except, with the full resolution march (Ultra) in the forest scene, 3 pixels of the sunset lake
+(up to 0.28), 1 of the night look (0.016) and 2 of the rain look (0.12): rays that end in a different cell because the walk entered it at a different offset. High: 1 pixel 0.0012.
+
+## Sun: profile (not optimized further in this pass)
+
+Medium relight is 2.27 ms; ablations (sun bench): depth and surface reconstruction 0.23 (the full screen color read and write alone), classification and
+visibility 0.6 to 1.1 (of which the four texel reads of the 2 x 2 shadow neighbourhood 0.27), the AO upsample 0.24 to 0.39, lighting arithmetic 0.4. A terrain with
+no trees or plants costs 1.6 to 1.95 ms: the common path, not the foliage, dominates. The LUT lookup, the `pow`, the plane check read and the fog terms are each below
+0.04 ms. High sun trace 2.46 ms: the voxel walk 1.48, contact shadows 0.26, classification and the AO downsample 0.7.
