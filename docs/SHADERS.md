@@ -911,6 +911,22 @@ Image compare (`tools/test_shaders_water.m` look dumps, `PM_WATER_RAW_OUT`, 960 
 scenes): every pixel within one RGBA16F step (0.00049 at 1.0) except, with the full resolution march (Ultra) in the forest scene, 3 pixels of the sunset lake
 (up to 0.28), 1 of the night look (0.016) and 2 of the rain look (0.12): rays that end in a different cell because the walk entered it at a different offset. High: 1 pixel 0.0012.
 
+## Sun relight split pipeline (built, bit exact, rejected: slower)
+
+Idea (from the offline challenger): the relight cost is register pressure from the rare leaf and general search paths, so a lean pipeline for the uniform, plant fast and
+coplanar pixels plus the full one for the rest should win. Built and measured on the real shader: the lean relight is the same function with a function constant that
+compiles out the leaf search, the general texel search and the far foliage walk, and discards those pixels (the far test is a prefix of `sun_far_leaf_block` that
+returns false only when the full walk would). Both draws sit in one render pass; the lean draw marks the pixels it settled in a memoryless Stencil8 (tile memory, never
+stored), the full draw runs where the stencil is not set.
+
+- **Exact**: PM_SUN_REF_TOL=0 against the unsplit build, Medium, 2940 x 1846, Metal 3 and 4: 0 of 16281720 channels differ in the final color, the visibility view and the AO view.
+- **Slower**: relight pass, 5 interleaved runs, Metal 3 / Metal 4 medians: Medium 2.29 / 2.29 ms unsplit vs 2.74 / 2.74 split (+19 %); High 2.44 / 2.42 vs 2.76 / 2.77 (+14 %).
+- **Why**: the lean draw alone takes 1.55 ms (62 % of the unsplit 2.5 for 58 % of the pixels), the full draw on the rest 1.2 ms, so even with no overhead the sum (2.7) is
+  above the unsplit pass. Per pixel the lean pixels are not cheaper than the average pixel; the cost is not occupancy. Ablations of the lean draw: return after the surface 0.15,
+  after classification 0.96, plant path (wall test: 5 depth reads and a voxel probe) 0.4 of it, AO upsample 0.22, far walk prefix 0.05. Deferred pixels also pay the
+  prelude twice (once per draw). A tile or indirect routing would not change this: the work per surviving pixel is the same.
+- The patch is not kept in the tree. Next real levers are exact savings inside the leaf and general paths, not routing.
+
 ## Sun: profile (not optimized further in this pass)
 
 Medium relight is 2.27 ms; ablations (sun bench): depth and surface reconstruction 0.23 (the full screen color read and write alone), classification and
