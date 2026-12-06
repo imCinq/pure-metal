@@ -11716,9 +11716,15 @@ fragment float4 pm_at_mask_fs(AtV in [[stage_in]], texture2d<float, access::read
                               constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]]) {
     int2 base = int2(floor(in.pos.xy)) * 4;
     int2 lim = int2(p.size.xy) - 1;
+    // A tent over 8 x 8 pixels (the texel's 4 x 4 block and 2 pixels around it, weights 1 3 5 7 7 5 3 1): the foliage's small gaps move across a plain 4 x 4 box
+    // as a crawl when the camera moves by less than a texel; the wider tent keeps the same mean and moves smoothly.
+    const float tw[8] = { 1.0, 3.0, 5.0, 7.0, 7.0, 5.0, 3.0, 1.0 };
     float n = 0.0;
-    for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) n += depth.read(uint2(min(base + int2(i, j), lim))).r > 0.0 ? 0.0 : 1.0;
-    float v = n * (1.0 / 16.0);
+    for (int j = 0; j < 8; j++) for (int i = 0; i < 8; i++) {
+        int2 q = clamp(base + int2(i - 2, j - 2), int2(0), lim);
+        n += (depth.read(uint2(q)).r > 0.0 ? 0.0 : 1.0) * tw[i] * tw[j];
+    }
+    float v = n * (1.0 / 1024.0);
     if (v > 0.0 && cfg.z != 0u) {
         float3 dir = at_ray(in.a, in.b);
         float4 clip = p.cloudVP * float4(dir, 0.0);
@@ -11884,9 +11890,9 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
         sh = shaftT.sample(at_lin, in.pos.xy * ex.zw).r;
         // the sky is bright already: less veil on it, the rays show on the trees and the ground. Terrain converges to the sky's 0.6 as vanilla's fog takes over, so a fogged
         // ridge and the sky behind it get the same share (no outline, no flicker at the silhouette).
-        float air = sky ? 0.6 : mix(1.0 - exp(-dist * (1.0 / 40.0)), 0.6, at_vfog(P, dist, p));
+        float air = sky ? 0.6 : mix(0.6 + 0.4 * (1.0 - exp(-dist * (1.0 / 40.0))), 0.6, at_vfog(P, dist, p)); // starts at the sky's 0.6, so a near silhouette does not jump
         float ph = 0.6 * at_lobe(dot(dir, p.sun.xyz), 0.70) + 0.4 * at_lobe(dot(dir, p.sun.xyz), 0.35);
-        sh = sh * sh * (3.0 - 2.0 * sh); // contrast: partly blocked paths fade, open gaps stay lit, so the rays read against the veil
+        sh = smoothstep(0.02, 0.5, sh); // lifted contrast: through foliage only a fraction of the path is open sky, so a plain smoothstep(0, 1) crushes the rays
         c += p.sunCol.rgb * (p.sun.w * p.shaft.w * sh * ph * air);
     }
     if ((fl & 4u) != 0u) {

@@ -260,7 +260,7 @@ static NSString *scene_source(void) {
      "vertex V scene_vs(uint vid [[vertex_id]]) { float2 p = float2((vid << 1) & 2, vid & 2); V o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o; }\n"
      "struct Scn { float4x4 vp; float4 a; float4 b; float4 c; float4 d; float4 e; float4 f; };\n"
      "struct SO { float4 color [[color(0)]]; float depth [[depth(any)]]; };\n"
-     "float ground_y(constant Scn &s, float3 p) { return s.a.x - clamp((p.x - s.a.z) * s.a.y, -4.0, s.a.w) + 0.4 * sin(p.z * 0.11) * step(0.5, s.a.y); }\n"
+     "float ground_y(constant Scn &s, float3 p) { float dep = clamp((p.x - s.a.z) * s.a.y, -4.0, s.a.w) - 0.4 * sin(p.z * 0.11) * step(0.5, s.a.y); if (s.f.w > 0.5) dep = floor(dep + 0.5); return s.a.x - dep; }\n"
      "float2 box_hit(float3 dir, float3 lo, float3 hi) {\n"
      "  float3 inv = 1.0 / select(dir, float3(1e-9), abs(dir) < 1e-9);\n"
      "  float3 t0 = lo * inv, t1 = hi * inv; float3 a = min(t0, t1), b = max(t0, t1);\n"
@@ -370,6 +370,7 @@ static NSString *scene_source(void) {
 typedef struct { simd_float4x4 vp; float a[4], b[4], c[4], d[4], e[4], f[4]; } Scn;
 
 #define PHASE_BLOCK_MAX 0.06
+#define FLIP_BLOCK_MAX 0.04
 typedef struct {
     const char *name;
     int scene;
@@ -431,6 +432,7 @@ static void wave_offsets(double seconds, float *offs) {
     }
 }
 
+static bool g_stepFloor; // the scene's seabed in whole block steps, like the game's
 static void setup(const Look *L, int w, int h, float dx, float dz, double seconds, Frame *f) {
     memset(f, 0, sizeof(*f));
     f->k = sb[L->scene].sky;
@@ -459,6 +461,7 @@ static void setup(const Look *L, int w, int h, float dx, float dz, double second
     f->s.e[3] = L->scene == NIGHT || L->scene == NEWMOON ? 0.22f : L->scene == RAIN ? 0.6f : 1.0f;
     f->s.f[0] = L->uniform ? 1.0f : 0.0f;
     f->s.f[1] = (float)seconds;
+    f->s.f[3] = g_stepFloor ? 1.0f : 0.0f;
     memcpy(f->k.invViewProj, &inv, 64);
     f->k.size[0] = w; f->k.size[1] = h;
     // clouds (the cloud test's setup)
@@ -1308,6 +1311,63 @@ static void test_looks(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
     img_free(&a);
 }
 
+// ---- water colour under vertical camera motion (sunset lake, seabed in whole block steps) -------------------------------------------------------------------
+static const Look LAKE = { "lake-down", SUNSET, 0.05f, -0.80f, 4.0f, { 0.25f, 0.46f, 0.89f }, 0, 0, 0, 0, 0, 1, 0, 0.15f, -25.0f, 6.0f };
+static double lake_frame(PMDevice *d, uint64_t *seq, Ctx *x, Img *a, void *out8, int W, int H, float height, uint8_t *g8, float *lum) {
+    Look L = LAKE;
+    L.height = height;
+    Frame f;
+    setup(&L, W, H, 0, 0, 1234.5, &f);
+    frame(d, seq, x, &L, &f, a->color, a->depth, W, H, MODE_CLASSIC, 8, 0, NULL, NULL, false, false);
+    readback16(d, seq, a->color, W, H, a->px);
+    graded8(d, seq, a->color, out8, W, H, L.scene, g8);
+    double m = 0;
+    for (size_t i = 0; i < (size_t)W * H; i++) { lum[i] = 0.2126f * g8[i * 4] + 0.7152f * g8[i * 4 + 1] + 0.0722f * g8[i * 4 + 2]; m += lum[i]; }
+    return m / ((double)W * H);
+}
+static void test_flip(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
+    const int W = 960, H = 540;
+    Img a;
+    img_init(d, &a, W, H);
+    void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+    uint8_t *g[2] = { malloc((size_t)W * H * 4), malloc((size_t)W * H * 4) };
+    float *lum[2] = { malloc((size_t)W * H * 4), malloc((size_t)W * H * 4) };
+    g_stepFloor = true;
+    static const float heights[] = { 4, 6, 9, 14, 20, 30, 45 };
+    const int N = (int)(sizeof(heights) / sizeof(heights[0]));
+    double worstFrac = 0;
+    uint8_t *sheet = out ? calloc((size_t)(W / 2) * N * (H / 2), 4) : NULL;
+    for (int i = 0; i < N; i++) {
+        double mean = lake_frame(d, seq, x, &a, out8, W, H, heights[i], g[0], lum[0]);
+        double mean2 = lake_frame(d, seq, x, &a, out8, W, H, heights[i] * 1.04f, g[1], lum[1]);
+        // 8x8 blocks of the lower half (water only): mean luminance change for a 4 % higher camera
+        int bad = 0, blocks = 0;
+        for (int by = H / 2; by < H / 8 * 8; by += 8) for (int bx = 0; bx < W / 8 * 8; bx += 8) {
+            double s0 = 0, s1 = 0;
+            for (int y = by; y < by + 8; y++) for (int xx = bx; xx < bx + 8; xx++) { s0 += lum[0][(size_t)y * W + xx]; s1 += lum[1][(size_t)y * W + xx]; }
+            blocks++;
+            if (fabs(s1 - s0) > 0.25 * fmax(s0, 8.0 * 8.0 * 12.0)) bad++;
+        }
+        double frac = (double)bad / blocks;
+        worstFrac = fmax(worstFrac, frac);
+        printf("  %s water colour, camera %.0f -> %.1f blocks high: mean luminance %.1f / %.1f, %.2f %% of the water blocks change by more than 25 %%\n",
+               d->m4 ? "Metal 4" : "Metal 3", heights[i], heights[i] * 1.04f, mean, mean2, 100.0 * frac);
+        if (sheet) for (int y = 0; y < H / 2; y++) for (int xx = 0; xx < W / 2; xx++) for (int c = 0; c < 4; c++)
+            sheet[((size_t)(i * (H / 2) + y) * (W / 2) + xx) * 4 + c] = g[0][((size_t)(y * 2) * W + xx * 2) * 4 + c];
+    }
+    if (sheet) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/water-flip.png", out);
+        write_png(path, sheet, W / 2, N * (H / 2));
+        free(sheet);
+    }
+    g_stepFloor = false;
+    CHECK(worstFrac < FLIP_BLOCK_MAX, "water colour flips under a 4 %% camera height change (%.3f of the blocks)", worstFrac);
+    free(g[0]); free(g[1]); free(lum[0]); free(lum[1]);
+    pm_release(out8);
+    img_free(&a);
+}
+
 int main(void) {
     @autoreleasepool {
         const char *dir = getenv("PM_WATER_DIR"), *msl = getenv("PM_WATER_MSL");
@@ -1354,6 +1414,7 @@ int main(void) {
             if (!only || strstr(only, "under")) test_under(d, &seq, &x);
             if ((!only || strstr(only, "under")) && !(getenv("PM_WATER_BENCH") && !strcmp(getenv("PM_WATER_BENCH"), "0"))) bench_under(d, &seq, &x);
             if ((!only || strstr(only, "bench")) && !(getenv("PM_WATER_BENCH") && !strcmp(getenv("PM_WATER_BENCH"), "0"))) bench(d, &seq, &x);
+            if (!only || strstr(only, "flip")) test_flip(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             if (!only || strstr(only, "look")) test_looks(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             pm_release(zeroShadow);
             pm_release(x.dsAlways);

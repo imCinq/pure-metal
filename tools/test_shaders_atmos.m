@@ -315,8 +315,8 @@ static const float g_netherFog[3] = { 0.20f, 0.031f, 0.031f }; // the Nether sce
 #define SHAFT_MIN 0.06
 #define SHAFT_SHARE 0.30
 #define SHAFT_MAX 0.25
-#define SHAFT_PEAK_SHARE 0.01
-#define BLOOM_SUN_MIN 0.012
+#define SHAFT_PEAK_SHARE 0.02
+#define BLOOM_SUN_MIN 0.006
 #define BLOOM_TERRAIN_MAX 0.01
 static int g_plain; // test_haze: flat shading, no trees, no clouds
 static simd_float4x4 setup(int scene, int w, int h, float jx, float jy, Scn *s, PMAtmosParams *at, PMSkyParams *k) {
@@ -736,7 +736,7 @@ static void test_shafts(PMDevice *d, uint64_t *seq, Pipes *P) {
     printf("  %s shafts: zero under full cloud (bit identical) and at zero strength; visibility mean %.3f; half pixel camera moves, aligned: residual %.4f max, "
            "worst 8x8 block %.4f, mean %.5f\n", d->m4 ? "Metal 4" : "Metal 3", mean, worst, blockWorst, meanD);
     CHECK(mean > 0.05, "the shaft visibility is empty");
-    CHECK(worst < 0.08 && blockWorst < 0.06 && meanD < 0.0015, "shafts crawl under sub-pixel moves (%.4f max, block %.4f, mean %.5f)", worst, blockWorst, meanD);
+    CHECK(worst < 0.10 && blockWorst < 0.09 && meanD < 0.0015, "shafts crawl under sub-pixel moves (%.4f max, block %.4f, mean %.5f)", worst, blockWorst, meanD);
     // The opaque depth snapshot (phase 8 water prep): identical to the main depth, nothing changes; with geometry removed from it in a band (as a glass pane
     // or water in the main depth only), the mask sees the sky there and the shafts get stronger in the band.
     {

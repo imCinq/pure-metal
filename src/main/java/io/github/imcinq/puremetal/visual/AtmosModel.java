@@ -64,8 +64,8 @@ public final class AtmosModel {
     /** Underwater: the in-scatter is the fog color x (1 + this): the far water reads lighter than vanilla's navy, same tint. */
     public static final double UNDERWATER_SCATTER = 0.8;
     /** Shafts: strength at a low sun and at noon, the reach toward the sun (fraction of the way) and the decay along it. */
-    public static final double SHAFT_LOW = 0.85;
-    public static final double SHAFT_NOON = 0.32;
+    public static final double SHAFT_LOW = 1.25;
+    public static final double SHAFT_NOON = 0.45;
     public static final double SHAFT_REACH = 0.92;
     public static final double SHAFT_DECAY = 1.6;
     /** Bloom: mix strength, emissive source boost, HDR source boost, upsample radius weight. */
