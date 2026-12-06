@@ -78,7 +78,6 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         .setBinding(TerrainLodConfig::setRatioPercent, TerrainLodConfig::ratioPercent)))
                 .addOptionGroup(builder.createOptionGroup()
                     .setName(Lang.text("puremetal.options.section.visuals"))
-                    // Waving Leaves and Wind Strength go here later.
                     .addOption(builder.createEnumOption(id("shaders"), io.github.imcinq.puremetal.visual.Shaders.Preset.class)
                         .setName(io.github.imcinq.puremetal.visual.ShadersOptions.name())
                         .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.tooltip())
@@ -91,7 +90,8 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.SHADOWS, "shaders_shadows"))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.CLOUDS, "shaders_clouds"))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.WATER, "shaders_water"))
-                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.GLOW, "shaders_glow")))
+                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.GLOW, "shaders_glow"))
+                    .addOption(wavingOption(builder)))
                 .addOptionGroup(builder.createOptionGroup()
                     .setName(Lang.text("puremetal.options.section.misc"))
                     .addOption(builder.createBooleanOption(id("generation_fps_cap"))
@@ -163,6 +163,24 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
             .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
             .setBinding(value -> io.github.imcinq.puremetal.visual.Shaders.stageToggle(toggle, value),
                 () -> io.github.imcinq.puremetal.visual.Shaders.isOn(toggle));
+    }
+
+    /** Waving Leaves: Off, Leaves or Leaves + Plants. Its default follows the preset; greyed out while the preset is Off. */
+    private static net.caffeinemc.mods.sodium.api.config.structure.EnumOptionBuilder<io.github.imcinq.puremetal.visual.Shaders.Wave> wavingOption(
+        final ConfigBuilder builder) {
+        final var presetId = id("shaders");
+        return builder.createEnumOption(id(ShaderToggleLive.WAVE_PATH), io.github.imcinq.puremetal.visual.Shaders.Wave.class)
+            .setName(io.github.imcinq.puremetal.visual.ShadersOptions.waveName())
+            .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.waveTooltip())
+            .setImpact(OptionImpact.LOW)
+            .setElementNameProvider(io.github.imcinq.puremetal.visual.ShadersOptions::waveLabel)
+            .setDefaultProvider(state -> io.github.imcinq.puremetal.visual.Shaders.waveDefault(
+                state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)), presetId)
+            .setEnabledProvider(state -> io.github.imcinq.puremetal.visual.Shaders.waveBlocked(
+                state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)) == io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE,
+                presetId, ConfigState.UPDATE_ON_REBUILD)
+            .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
+            .setBinding(io.github.imcinq.puremetal.visual.Shaders::stageWave, io.github.imcinq.puremetal.visual.Shaders::wave);
     }
 
     /** The Metal 4 toggle: still bound to its saved value, but greyed out where Metal 4 cannot run. */

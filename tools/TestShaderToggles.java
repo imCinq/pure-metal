@@ -336,6 +336,73 @@ public final class TestShaderToggles {
         Shaders.commitStaged();
         check("Apply: preset Medium, then the manual Glow on wins", Shaders.isOn(Shaders.Toggle.GLOW));
 
+        // 7. Waving Leaves: Off / Leaves / Leaves + Plants, default Leaves + Plants from Low up, greyed out with Shaders Off, persists, a preset pick resets it.
+        {
+            boolean flag = flagFalse("puremetal.shadersWaving");
+            Shaders.metalActive = () -> true;
+            for (Shaders.Preset p : new Shaders.Preset[] {Shaders.Preset.LOW, Shaders.Preset.MEDIUM, Shaders.Preset.HIGH, Shaders.Preset.ULTRA}) {
+                check("waveDefault " + p + " is Leaves + Plants", Shaders.waveDefault(p) == Shaders.Wave.PLANTS);
+            }
+            check("waveDefault Off is Off", Shaders.waveDefault(Shaders.Preset.OFF) == Shaders.Wave.OFF);
+            setPreset(Shaders.Preset.OFF);
+            check("Off: Waving Leaves is greyed out (preset)", Shaders.waveBlocked() == Shaders.Blocked.PRESET);
+            check("Off: waveMode is Off", Shaders.waveMode() == Shaders.Wave.OFF);
+            Shaders.setWave(Shaders.Wave.PLANTS);
+            check("Off: even a stored Leaves + Plants gives waveMode Off (no patch, no cost)", Shaders.waveMode() == Shaders.Wave.OFF);
+            for (Shaders.Preset p : new Shaders.Preset[] {Shaders.Preset.LOW, Shaders.Preset.MEDIUM, Shaders.Preset.HIGH, Shaders.Preset.ULTRA}) {
+                setPreset(Shaders.Preset.OFF);
+                setPreset(p);
+                check("preset " + p + " sets Waving Leaves to Leaves + Plants", Shaders.wave() == Shaders.Wave.PLANTS);
+                check("preset " + p + " saves shadersWaving=plants", "plants".equals(store.getProperty("shadersWaving")));
+                check("preset " + p + ": not greyed out", Shaders.waveBlocked() == (flag ? Shaders.Blocked.DEBUG : Shaders.Blocked.NONE));
+                check("preset " + p + ": waveMode follows the value", Shaders.waveMode() == (flag ? Shaders.Wave.OFF : Shaders.Wave.PLANTS));
+            }
+            setPreset(Shaders.Preset.LOW);
+            Shaders.setWave(Shaders.Wave.LEAVES);
+            check("the player can change it", Shaders.wave() == Shaders.Wave.LEAVES && "leaves".equals(store.getProperty("shadersWaving")));
+            check("a Low toggle save keeps the wave key", Shaders.wave() == Shaders.Wave.LEAVES);
+            allToggles(true);
+            check("toggle saves leave the wave alone", Shaders.wave() == Shaders.Wave.LEAVES && "leaves".equals(store.getProperty("shadersWaving")));
+            setPreset(Shaders.Preset.LOW);
+            check("choosing the same preset keeps the player's value", Shaders.wave() == Shaders.Wave.LEAVES);
+            setPreset(Shaders.Preset.MEDIUM);
+            check("choosing another preset resets it", Shaders.wave() == Shaders.Wave.PLANTS && "plants".equals(store.getProperty("shadersWaving")));
+            Shaders.setWave(Shaders.Wave.OFF);
+            check("Off value gives waveMode Off", Shaders.waveMode() == Shaders.Wave.OFF && Shaders.wave() == Shaders.Wave.OFF);
+            // persistence: read back
+            Properties saved = new Properties();
+            saved.setProperty("shadersWaving", "leaves");
+            check("read back leaves", Shaders.waveFrom(saved, Shaders.Preset.HIGH) == Shaders.Wave.LEAVES);
+            saved.setProperty("shadersWaving", " Off ");
+            check("read back off (trim, case)", Shaders.waveFrom(saved, Shaders.Preset.HIGH) == Shaders.Wave.OFF);
+            saved.setProperty("shadersWaving", "garbage");
+            check("a bad value takes the preset default", Shaders.waveFrom(saved, Shaders.Preset.HIGH) == Shaders.Wave.PLANTS);
+            check("a missing key takes the preset default", Shaders.waveFrom(new Properties(), Shaders.Preset.LOW) == Shaders.Wave.PLANTS
+                && Shaders.waveFrom(null, Shaders.Preset.OFF) == Shaders.Wave.OFF);
+            // Apply staging: the preset reset runs first, an explicit wave edit wins; a wave edit alone keeps the preset.
+            setPreset(Shaders.Preset.MEDIUM);
+            Shaders.setWave(Shaders.Wave.PLANTS);
+            Shaders.stageWave(Shaders.Wave.LEAVES);
+            Shaders.stagePreset(Shaders.Preset.HIGH);
+            Shaders.commitStaged();
+            check("one Apply: preset High, then the explicit Leaves wins", Shaders.preset() == Shaders.Preset.HIGH && Shaders.wave() == Shaders.Wave.LEAVES);
+            Shaders.stagePreset(Shaders.Preset.ULTRA);
+            Shaders.commitStaged();
+            check("one Apply with a preset only resets the wave", Shaders.wave() == Shaders.Wave.PLANTS);
+            Shaders.stageWave(Shaders.Wave.OFF);
+            Shaders.commitStaged();
+            check("a wave edit alone keeps the preset", Shaders.preset() == Shaders.Preset.ULTRA && Shaders.wave() == Shaders.Wave.OFF);
+            // blocked by the renderer
+            Shaders.metalActive = () -> false;
+            check("no Metal renderer greys it out", Shaders.waveBlocked(Shaders.Preset.HIGH) == (flag ? Shaders.Blocked.DEBUG : Shaders.Blocked.METAL));
+            Shaders.metalActive = () -> true;
+            check("Off preset reports PRESET whatever else", Shaders.waveBlocked(Shaders.Preset.OFF) == Shaders.Blocked.PRESET);
+            // Low is NOT blocked (the four toggles are)
+            check("Low: toggles blocked, Waving Leaves not", Shaders.blocked(Shaders.Toggle.CLOUDS, Shaders.Preset.LOW) == Shaders.Blocked.PRESET
+                && Shaders.waveBlocked(Shaders.Preset.LOW) == (flag ? Shaders.Blocked.DEBUG : Shaders.Blocked.NONE));
+            Shaders.metalActive = () -> false;
+        }
+
         // 8. Sodium shape check for the optional page mixins, against the real Sodium jar (set -Dpuremetal.test.sodiumJar=PATH, with ASM on the classpath).
         String sodiumJar = System.getProperty("puremetal.test.sodiumJar");
         if (sodiumJar == null) {

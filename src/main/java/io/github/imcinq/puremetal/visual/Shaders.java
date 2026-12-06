@@ -37,6 +37,14 @@ public final class Shaders {
         }
     }
 
+    /**
+     * Waving Leaves (Shaders 1.0.0): Off, Leaves (leaf blocks sway) or Leaves + Plants (also grass, flowers, crops, saplings, ferns and tall plants, tops
+     * only). One well tuned strength, no strength option. Persisted as {@code shadersWaving=off|leaves|plants}. Needs Shaders Low or higher.
+     */
+    public enum Wave {
+        OFF, LEAVES, PLANTS
+    }
+
     /** Why a toggle is greyed out: the preset is Off or Low, a -Dpuremetal.shaders* flag forces it off, or water needs the Metal renderer. */
     public enum Blocked {
         NONE, PRESET, DEBUG, METAL
@@ -44,6 +52,7 @@ public final class Shaders {
 
     private static volatile Preset preset = readPreset();
     private static volatile int toggleBits = bitsFrom(ScaleConfig.readProperties(), preset);
+    private static volatile Wave wave = waveFrom(ScaleConfig.readProperties(), preset);
     private static volatile long generation;
 
     /** The runtime water gate (ShaderPasses): MetalUpscaler.active(). A seam so the offline test can stub it. */
@@ -105,6 +114,32 @@ public final class Shaders {
         return (bits & bit(toggle)) != 0;
     }
 
+    /** What a preset sets Waving Leaves to: Leaves + Plants from Low upward, Off with Shaders Off (where the option is greyed out). */
+    public static Wave waveDefault(final Preset value) {
+        return value == Preset.OFF ? Wave.OFF : Wave.PLANTS;
+    }
+
+    /** The Waving Leaves value saved in {@code p} for {@code value}; a missing or bad key takes the preset default. */
+    static Wave waveFrom(final Properties p, final Preset value) {
+        Wave result = waveDefault(value);
+        String saved = p == null ? null : p.getProperty(WAVE_KEY);
+        if (saved != null) {
+            String v = saved.trim().toLowerCase(Locale.ROOT);
+            for (Wave candidate : Wave.values()) {
+                if (candidate.name().toLowerCase(Locale.ROOT).equals(v)) {
+                    result = candidate;
+                }
+            }
+        }
+        return result;
+    }
+
+    static final String WAVE_KEY = "shadersWaving";
+
+    static void storeWave(final Properties p, final Wave value) {
+        p.setProperty(WAVE_KEY, value.name().toLowerCase(Locale.ROOT));
+    }
+
     /** Writes the preset and the four toggles into {@code p}, the way the settings file keeps them. */
     static void store(final Properties p, final Preset value, final int bits) {
         p.setProperty("shaders", value.name().toLowerCase(Locale.ROOT));
@@ -118,13 +153,17 @@ public final class Shaders {
         }
     }
 
-    private static void persist(final Preset value, final int bits) {
-        writer.accept(p -> store(p, value, bits));
+    private static void persist(final Preset value, final int bits, final Wave waving) {
+        writer.accept(p -> {
+            store(p, value, bits);
+            storeWave(p, waving);
+        });
     }
 
     /** Sodium Apply: the preset and toggle edits of one Apply, saved together by {@link #commitStaged()} after every setter has run. */
     private static Preset stagedPreset;
     private static final Boolean[] STAGED_TOGGLES = new Boolean[Toggle.values().length];
+    private static Wave stagedWave;
 
     /** Sodium's preset setter: staged until {@link #commitStaged()}. */
     public static void stagePreset(final Preset value) {
@@ -140,6 +179,13 @@ public final class Shaders {
         }
     }
 
+    /** Sodium's Waving Leaves setter: staged until {@link #commitStaged()}. */
+    public static void stageWave(final Wave value) {
+        synchronized (Shaders.class) {
+            stagedWave = value;
+        }
+    }
+
     /**
      * Sodium calls this once per Apply, after all option setters (its storage handler's afterSave). The preset reset runs first, then the
      * explicit toggle edits, so one Apply saves exactly what the player chose, whatever order the setters ran in.
@@ -147,7 +193,10 @@ public final class Shaders {
     public static void commitStaged() {
         final Preset preset;
         final Boolean[] toggles;
+        final Wave waving;
         synchronized (Shaders.class) {
+            waving = stagedWave;
+            stagedWave = null;
             preset = stagedPreset;
             stagedPreset = null;
             toggles = STAGED_TOGGLES.clone();
@@ -161,6 +210,9 @@ public final class Shaders {
             if (on != null) {
                 setToggle(toggle, on);
             }
+        }
+        if (waving != null) {
+            setWave(waving);
         }
     }
 
@@ -194,16 +246,19 @@ public final class Shaders {
             return;
         }
         final int bits;
+        final Wave waving;
         synchronized (Shaders.class) {
             if (value == preset) {
                 return;
             }
             preset = value;
             toggleBits = defaultBits(value);
+            wave = waveDefault(value);
             generation++;
             bits = toggleBits;
+            waving = wave;
         }
-        persist(value, bits);
+        persist(value, bits, waving);
     }
 
     /** Replaces the preset and toggle bits for the isolated cost benchmark without saving any value. */
@@ -212,6 +267,7 @@ public final class Shaders {
         if (disabled != null) bits &= ~bit(disabled);
         preset = value;
         toggleBits = bits;
+        wave = waveDefault(value);
         generation++;
     }
 
@@ -261,6 +317,61 @@ public final class Shaders {
             bits = next;
         }
         writer.accept(p -> storeToggles(p, bits));
+    }
+
+    /** The saved Waving Leaves value (what the option shows). The effect reads {@link #waveMode()}. */
+    public static Wave wave() {
+        return wave;
+    }
+
+    /** Sets Waving Leaves, saves it and bumps {@link #generation()}. Ignored while Shaders is Off (the option is greyed out there). */
+    public static void setWave(final Wave value) {
+        if (value == null || ScaleConfig.benchLocked()) {
+            return;
+        }
+        synchronized (Shaders.class) {
+            if (value == wave) {
+                return;
+            }
+            wave = value;
+            generation++;
+        }
+        writer.accept(p -> storeWave(p, value));
+    }
+
+    private static final boolean WAVE_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersWaving"));
+
+    /** Why Waving Leaves is greyed out with {@code value} as the preset: Shaders Off, a -Dpuremetal.shadersWaving=false flag, or no Metal renderer. */
+    public static Blocked waveBlocked(final Preset value) {
+        if (value == Preset.OFF) {
+            return Blocked.PRESET;
+        }
+        if (WAVE_FORCED_OFF) {
+            return Blocked.DEBUG;
+        }
+        return metalActive.getAsBoolean() ? Blocked.NONE : Blocked.METAL;
+    }
+
+    /** {@link #waveBlocked(Preset)} for the live preset. */
+    public static Blocked waveBlocked() {
+        return waveBlocked(preset);
+    }
+
+    /**
+     * The Waving Leaves mode the terrain draws with: Off with Shaders Off (no variant is ever asked for, nothing runs), with the debug flag, or when the player
+     * chose Off. Two volatile reads.
+     */
+    public static Wave waveMode() {
+        return preset == Preset.OFF || WAVE_FORCED_OFF ? Wave.OFF : wave;
+    }
+
+    /** The label of one Waving Leaves value (Sodium page and vanilla screen). */
+    public static String waveLabel(final Wave value) {
+        return switch (value) {
+            case OFF -> "Off";
+            case LEAVES -> "Leaves";
+            case PLANTS -> "Leaves + Plants";
+        };
     }
 
     /** Why the toggle is greyed out with {@code value} as the preset, or NONE. */

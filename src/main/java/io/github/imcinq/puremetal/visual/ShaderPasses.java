@@ -301,6 +301,7 @@ public final class ShaderPasses {
         gradeOverworld = false;
         atmosWanted = false;
         if (!enabled()) {
+            WaveSprites.clear();
             return;
         }
         boolean shadows = Shaders.shadows();
@@ -324,6 +325,8 @@ public final class ShaderPasses {
         gradeOverworld = overworldSky;
         gradeRain = rain;
         gradeThunder = thunder;
+        // Waving Leaves (Low and up, when chosen): the wind block of this frame, on the real time clock; Off clears the flag and does nothing else.
+        WaveSprites.update(animatedSeconds(), camera.pos.x, camera.pos.z, rain, thunder);
         double tilt = skyTilt ? SunModel.TILT_DEGREES : 0.0;
         SunModel.direction(sky.sunAngle, tilt, SKY.sunDir);
         gradeSunElevation = SunModel.elevationOf(SKY.sunDir);
