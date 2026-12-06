@@ -11754,7 +11754,11 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     // and the level 0 steps are skipped; positive: full resolution (Ultra).
     float L = abs(w.misc.w);
     int minLevel = w.misc.w < 0.0 ? 1 : 0;
-    int maxIt = 96;
+    // misc.z: a cost probe for the bench (0 normal, 1 64 blocks, 2 48 steps, 3 3 bisection steps, 4 no march)
+    int probe = int(w.misc.z);
+    if (probe == 4) return float4(0.0);
+    if (probe == 1) L = min(L, 64.0);
+    int maxIt = probe == 2 ? 48 : 96;
     float4 c0 = w.vp * float4(P, 1.0);
     float4 c1 = w.vp * float4(P + R * L, 1.0);
     if (c1.w < 0.05) {
@@ -11809,7 +11813,8 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     if (!hit) return float4(0.0);
     // bisection between the last free sample and the hit
     float lo = tPrev, hi = hitT;
-    for (int b = 0; b < 5; b++) {
+    int bisect = probe == 3 ? 3 : 5;
+    for (int b = 0; b < bisect; b++) {
         float m = 0.5 * (lo + hi);
         float3 p = s0 + st * m;
         float zs = snapD.read(uint2(clamp(p.xy, float2(0.0), w.size.xy - 1.0))).x;

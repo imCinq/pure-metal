@@ -49,7 +49,9 @@ public final class ShaderCostBench {
     private enum Phase { TITLE, JOIN, PREWARM, SETTLE, RECORD, DRAIN, DONE }
 
     private record Scene(String name, int time) {}
-    private record Config(String name, Preset preset, boolean all, Toggle disabled) {}
+    private record Config(String name, Preset preset, boolean all, Toggle disabled, int probe) {
+        Config(final String name, final Preset preset, final boolean all, final Toggle disabled) { this(name, preset, all, disabled, 0); }
+    }
     private record Slice(int repeat, Scene scene, Config config) {}
     private record Stats(int samples, double medianMs, double p95Ms, double maxMs) {}
     private record Trial(int repeat, String scene, String config, Map<String, Stats> passes) {}
@@ -72,6 +74,19 @@ public final class ShaderCostBench {
     private ShaderCostBench() {}
 
     private static List<Slice> slices() {
+        if (Boolean.getBoolean("puremetal.bench.ssrProbe")) {
+            // short run: Ultra at the golden lake, the water SSR cost probes, forward then reversed
+            List<Config> probes = List.of(
+                new Config("Ultra (SSR normal)", Preset.ULTRA, false, null, 0),
+                new Config("Ultra (SSR 64 blocks)", Preset.ULTRA, false, null, 1),
+                new Config("Ultra (SSR 48 steps)", Preset.ULTRA, false, null, 2),
+                new Config("Ultra (SSR 3 bisection)", Preset.ULTRA, false, null, 3),
+                new Config("Ultra (SSR no march)", Preset.ULTRA, false, null, 4));
+            List<Slice> out = new ArrayList<>();
+            for (Config c : probes) out.add(new Slice(1, GOLDEN, c));
+            for (int i = probes.size() - 1; i >= 0; i--) out.add(new Slice(2, GOLDEN, probes.get(i)));
+            return List.copyOf(out);
+        }
         List<Config> configs = List.of(
             new Config("Off", Preset.OFF, false, null),
             new Config("Medium (defaults)", Preset.MEDIUM, false, null),
@@ -280,6 +295,7 @@ public final class ShaderCostBench {
         if (!slice.scene().equals(previous)) UserBench.runSetup(minecraft, "time set " + slice.scene().time());
         Config config = slice.config();
         Shaders.setBenchPreset(config.preset(), config.all(), config.disabled());
+        io.github.imcinq.puremetal.visual.WaterModel.ssrProbe = config.probe();
         LOGGER.info("SHADER-BENCH slice {}/{} repeat={} {} {}", sliceIndex + 1, SLICES.size(), slice.repeat(), slice.scene().name(), config.name());
         settleFrames = 0;
         enter(Phase.SETTLE, now);
