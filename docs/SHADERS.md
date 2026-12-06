@@ -896,3 +896,54 @@ Exact-output GPU optimization pass on the phase 7 cloud passes and phase 9 atmos
 - **Bloom (`pm_at_bloom_pre_fs`, `pm_at_bloom_down_fs`, `pm_at_bloom_up_fs`)**: switched to a zero-varying vertex shader (`pm_at_simple_vs`); in prefilter, reused the 4 exact reads for the center tap `e` (averaging before `at_sane` clamp to match hardware bilinear order), shared outer and inner bilinear taps across 2x2 pixel quads via `quad_shuffle_xor` / `quad_broadcast` (`at_13_quad`, reducing 13 bilinear taps to 5.25), specialized `fc_at_light`, and skipped `light.read` when pixel luma <= 0.30.
 - **Light shafts (`pm_at_mask_fs`, `pm_at_shaft_blur_fs`)**: replaced 64 per-pixel `depth.read` calls in the 8x8 tent mask with 16 hardware `depth.gather` calls (4x fewer texture instructions, exact); precomputed normalized radial blur weights on CPU (`PMAtBlurP`) and specialized unrolled 8-tap (Medium/High) and 12-tap (Ultra) pipelines (`fc_at_taps`) with `pm_at_simple_vs`.
 - **Haze composite (`pm_at_composite_fs`)**: specialized Overworld production pipelines (`fc_at_ow`, `fc_at_shafts`, `fc_at_bloom`) to strip Nether/End/Underwater/Debug code; interpolated `p.invVP * float4(ndc, 0.0, 1.0)` in `pm_at_vs` for exact 1-FMA reconstruction (`in.a + invVP[2] * z`); precomputed height-fog `rhoEff`, `fogInv`, and `shaftCol` on CPU (`PMAtCompEx`); reused `vf` across haze and shafts, skipped haze work when `vf >= 1.0` or `vis == 0.0`, and fast-pathed sky pixels when shafts are inactive.
+
+## Optimization pass: water and sun (no visible change)
+
+Offline measurements at 2940 x 1846 on the M5 (Metal 4), interleaved A/B, minimum of the run medians (the GPU is shared with other work, so medians are
+noisier). The water scene is `tools/test_shaders_water.m` with `PM_WATER_FOREST=14 PM_WATER_YAW=0.05`: a lake with a tree covered shore and rolling hills
+(the plain scene has too little geometry for the SSR to be representative). The sun numbers are `tools/test_shaders_sun.m` (`PM_SUN_PERF_ONLY=1 PM_SUN_BIG=1`).
+
+Water, what changed (the look is the approved one: see the check below):
+
+- **Body sky light once per frame**: the 9 upward and 4 sun side hemisphere taps of the water body, and the cloud transmittance taps toward the sun and the moon, were
+  evaluated for every water pixel. They are the same for all of them, so `pm_wa_vs` (a vertex stage with 3 invocations) evaluates them (same sampler, directions and
+  accumulation order) and hands them to the fragment stage flat. The hemisphere map is bound to the vertex stage too (texture 3, buffers 0 and 1). Water
+  pass (forest scene, 3 interleaved repeats, minimum, Metal 4 / Metal 3): Medium 2.65 to 1.76 / 2.66 to 1.65 ms, High 8.07 to 6.02 / 7.24 to 6.07, Ultra 8.14 to 6.11 /
+  7.09 to 6.32 (the High and Ultra gain also comes from the cheaper shading, not from the SSR march). The result can differ from the per pixel evaluation by one code on a few pixels (float
+  rounding of the hoisted sum).
+
+Rejected, because the graded output changed (the owner rule is no visible change):
+
+- **SSR walk start four levels up with a 10 level Hi-Z pyramid**: about 2.6 ms faster on the High and Ultra water pass, but the 96 step cap and the per step
+  offsets mean the start level changes which samples are taken. Graded 8-bit output, 2940 x 1846, six frame moving sequence: Ultra 128 to 170 pixels per frame at
+  3 or more codes (max 197), High 84 to 120 (max 205), and the positions move every frame, so it sparkles in motion.
+- **Early out for rays heading back to the camera**: exact on paper, but it changes the generated code and with it some hit decisions (Ultra: up to 109 codes).
+- **A taller Hi-Z pyramid with the walk start unchanged (8, 9, 10 levels)**: faster, but not exact (see the table below). The pyramid stays at 7 levels.
+
+Look check (`tools/test_shaders_water.m` with `PM_WATER_SEQ=dir`, `PM_WATER_FOREST=14`, run once per build, then compare the .rgba8 files): graded 8-bit output at
+2940 x 1846, six frame moving sequence (pan and pitch), golden hour and rain, Medium, Ultra and High, Metal 3 and Metal 4, against the build before this pass:
+maximum 1 code and 0 pixels at 2 or more codes on all 36 frames (at most 8 pixels differ by 1 code per frame, from the hoist). Hi-Z level count with the walk
+start unchanged, same check, 2 or more codes over the 36 frames: 7 levels 0 pixels, 8 levels 520, 9 levels 676, 10 levels 684 (max 90 codes).
+
+## Sun relight split pipeline (built, bit exact, rejected: slower)
+
+Idea (from the offline challenger): the relight cost is register pressure from the rare leaf and general search paths, so a lean pipeline for the uniform, plant fast and
+coplanar pixels plus the full one for the rest should win. Built and measured on the real shader: the lean relight is the same function with a function constant that
+compiles out the leaf search, the general texel search and the far foliage walk, and discards those pixels (the far test is a prefix of `sun_far_leaf_block` that
+returns false only when the full walk would). Both draws sit in one render pass; the lean draw marks the pixels it settled in a memoryless Stencil8 (tile memory, never
+stored), the full draw runs where the stencil is not set.
+
+- **Exact**: PM_SUN_REF_TOL=0 against the unsplit build, Medium, 2940 x 1846, Metal 3 and 4: 0 of 16281720 channels differ in the final color, the visibility view and the AO view.
+- **Slower**: relight pass, 5 interleaved runs, Metal 3 / Metal 4 medians: Medium 2.29 / 2.29 ms unsplit vs 2.74 / 2.74 split (+19 %); High 2.44 / 2.42 vs 2.76 / 2.77 (+14 %).
+- **Why**: the lean draw alone takes 1.55 ms (62 % of the unsplit 2.5 for 58 % of the pixels), the full draw on the rest 1.2 ms, so even with no overhead the sum (2.7) is
+  above the unsplit pass. Per pixel the lean pixels are not cheaper than the average pixel; the cost is not occupancy. Ablations of the lean draw: return after the surface 0.15,
+  after classification 0.96, plant path (wall test: 5 depth reads and a voxel probe) 0.4 of it, AO upsample 0.22, far walk prefix 0.05. Deferred pixels also pay the
+  prelude twice (once per draw). A tile or indirect routing would not change this: the work per surviving pixel is the same.
+- The patch is not kept in the tree. Next real levers are exact savings inside the leaf and general paths, not routing.
+
+## Sun: profile (not optimized further in this pass)
+
+Medium relight is 2.27 ms; ablations (sun bench): depth and surface reconstruction 0.23 (the full screen color read and write alone), classification and
+visibility 0.6 to 1.1 (of which the four texel reads of the 2 x 2 shadow neighbourhood 0.27), the AO upsample 0.24 to 0.39, lighting arithmetic 0.4. A terrain with
+no trees or plants costs 1.6 to 1.95 ms: the common path, not the foliage, dominates. The LUT lookup, the `pow`, the plane check read and the fog terms are each below
+0.04 ms. High sun trace 2.46 ms: the voxel walk 1.48, contact shadows 0.26, classification and the AO downsample 0.7.
