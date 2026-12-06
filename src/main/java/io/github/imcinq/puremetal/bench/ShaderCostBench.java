@@ -191,6 +191,12 @@ public final class ShaderCostBench {
         boolean shaderOverride = System.getProperties().stringPropertyNames().stream()
             .anyMatch(key -> key.startsWith("puremetal.shaders"));
         if (shaderOverride) throw new IllegalStateException("Remove the Shaders overrides and isolation flags for this run");
+        // Sodium forces exclusive fullscreen on a fresh game directory; the bench measures in normal (non-exclusive) fullscreen.
+        minecraft.options.exclusiveFullscreen().set(false);
+        minecraft.options.fullscreen().set(true);
+        minecraft.getWindow().setExclusiveFullscreen(false);
+        minecraft.getWindow().setFullscreen(true);
+        minecraft.getWindow().updateFullscreenIfChanged();
         directory = gameDir;
         Shaders.setBenchPreset(Preset.OFF, false, null);
         enter(Phase.JOIN, now);
