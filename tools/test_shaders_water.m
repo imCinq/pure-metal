@@ -484,7 +484,7 @@ static void setup(const Look *L, int w, int h, float dx, float dz, double second
     f->w.cam[0] = fmodf(1000.5f + dx, 1024.0f); f->w.cam[1] = 63.0f + L->height; f->w.cam[2] = fmodf(723.75f + dz, 1024.0f);
     f->w.cam[3] = 2.0f * tanf(FOV * 0.5f) / h;
     wave_offsets(seconds, f->w.offs);
-    f->w.misc[3] = L->high ? 96.0f : 0.0f;
+    f->w.misc[3] = L->high == 2 ? -96.0f : L->high ? 96.0f : 0.0f; // 2: the half resolution march (High)
     f->w.fog[0] = 1e5f; f->w.fog[1] = 1e5f + 1.0f; f->w.fog[2] = rd * 0.9f; f->w.fog[3] = rd;
     f->w.fogCol[0] = f->k.fog[0]; f->w.fogCol[1] = f->k.fog[1]; f->w.fogCol[2] = f->k.fog[2]; f->w.fogCol[3] = 1.0f;
     f->clear[0] = f->k.fog[0]; f->clear[1] = f->k.fog[1]; f->clear[2] = f->k.fog[2]; f->clear[3] = 0.0f;
@@ -739,12 +739,16 @@ static void test_ssr(PMDevice *d, uint64_t *seq, Ctx *x) {
     Look L = BASE;
     L.glass = 0; L.floater = 1; L.pitch = -0.22f; L.yaw = 0.6f;
     Frame f;
-    for (int high = 0; high <= 1; high++) {
-        L.high = high;
-        setup(&L, W, H, 0, 0, 1234.5, &f);
-        frame(d, seq, x, &L, &f, (high ? s : m).color, (high ? s : m).depth, W, H, MODE_CLASSIC, 1, 3, NULL, NULL, false, false);
-        img_read(d, seq, high ? &s : &m);
-    }
+    L.high = 0;
+    setup(&L, W, H, 0, 0, 1234.5, &f);
+    frame(d, seq, x, &L, &f, m.color, m.depth, W, H, MODE_CLASSIC, 1, 3, NULL, NULL, false, false);
+    img_read(d, seq, &m);
+    int fullHits = 0;
+    for (int mode = 1; mode <= 2; mode++) { // 1: full resolution (Ultra), 2: half resolution (High)
+    L.high = mode;
+    setup(&L, W, H, 0, 0, 1234.5, &f);
+    frame(d, seq, x, &L, &f, s.color, s.depth, W, H, MODE_CLASSIC, 1, 3, NULL, NULL, false, false);
+    img_read(d, seq, &s);
     check_finite(s.px, (size_t)W * H, "SSR");
     // The brightest opaque color in the frame (what any reflection may show at most): from the same frame without water.
     float maxScene = 0.0f;
@@ -772,10 +776,13 @@ static void test_ssr(PMDevice *d, uint64_t *seq, Ctx *x) {
         float mag = (b[0] + b[2]) * 0.5f - b[1], magM = (a[0] + a[2]) * 0.5f - a[1];
         if (dist > 2.5f * floaterDist && mag - magM > 0.05f) leaks++;
     }
-    printf("  %s SSR: %d water pixels reflect the scene, %d leaks from in front, %d brighter than the scene\n", d->m4 ? "Metal 4" : "Metal 3", hits, leaks, bright);
+    printf("  %s SSR %s: %d water pixels reflect the scene, %d leaks from in front, %d brighter than the scene\n", d->m4 ? "Metal 4" : "Metal 3", mode == 1 ? "full resolution" : "half resolution", hits, leaks, bright);
     CHECK(hits > 500, "SSR found nothing to reflect");
     CHECK(leaks == 0 && bright == 0, "SSR leaks %d bright %d", leaks, bright);
     checks += 3;
+    if (mode == 1) fullHits = hits;
+    else CHECK(hits > fullHits * 0.6 && hits < fullHits * 1.4, "half resolution SSR reflects %d pixels against %d at full resolution", hits, fullHits);
+    }
     img_free(&m); img_free(&s);
 }
 
@@ -953,9 +960,9 @@ static void bench(PMDevice *d, uint64_t *seq, Ctx *x) {
     img_init(d, &m, BW, BH);
     free(m.px); free(m.z); m.px = NULL; m.z = NULL;
     char *buf = malloc(1 << 16);
-    double r[2][5][ROUNDS];
+    double r[3][5][ROUNDS]; // the High index: 0 Medium (no SSR), 1 Ultra (full resolution SSR), 2 High (half resolution SSR)
     int levels = 0;
-    int hiMin = getenv("PM_WATER_HIGH") ? atoi(getenv("PM_WATER_HIGH")) : 0, hiMax = getenv("PM_WATER_HIGH") ? hiMin : 1;
+    int hiMin = getenv("PM_WATER_HIGH") ? atoi(getenv("PM_WATER_HIGH")) : 0, hiMax = getenv("PM_WATER_HIGH") ? hiMin : 2;
     for (int round = 0; round < ROUNDS; round++) for (int high = hiMin; high <= hiMax; high++) {
         Look L = BASE;
         L.high = high; L.clouds = 1; L.glass = 0; L.yaw = 0.5f; L.pitch = -0.18f; L.height = 6.0f;
@@ -979,7 +986,7 @@ static void bench(PMDevice *d, uint64_t *seq, Ctx *x) {
     const char *nm[5] = { "water mark (P1 snapshot)", "water sky", "water ssr (Hi-Z)", "water (P1.5, in the pass)", "T marking (vs the vanilla draw)" };
     for (int high = hiMin; high <= hiMax; high++) {
         double tot = 0.0;
-        printf("  %s cost %s at %dx%d (%d Hi-Z levels):", d->m4 ? "Metal 4" : "Metal 3", high ? "High" : "Medium", BW, BH, levels);
+        printf("  %s cost %s at %dx%d (%d Hi-Z levels):", d->m4 ? "Metal 4" : "Metal 3", high == 2 ? "High" : high ? "Ultra" : "Medium", BW, BH, levels);
         for (int k = 0; k < 5; k++) {
             qsort(r[high][k], ROUNDS, sizeof(double), cmpd);
             printf(" %s %.3f ms (%.3f..%.3f);", nm[k], r[high][k][ROUNDS / 2], r[high][k][0], r[high][k][ROUNDS - 1]);

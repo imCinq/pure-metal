@@ -13,7 +13,7 @@
 //   8. nothing non-finite is ever written, also from garbage depth, a zero sized frame and absurd parameters;
 //   9. Off and Low: pm_shaders_sun_pass is never called there (Java), the native entry refuses mismatched sizes and wrong textures and encodes nothing;
 //  10. GPU time of the whole sun pass at 2560 x 1440 on a random terrain (printed). The terrain is realistic by default: ground at volume y 128, shapes, trees,
-//      grass drawn as crossed cutout quads and cutout leaves in the depth buffer (silhouettes), light data in 40 x 40 pixel patches; PM_SUN_PRESET=medium or high
+//      grass drawn as crossed cutout quads and cutout leaves in the depth buffer (silhouettes), light data in 40 x 40 pixel patches; PM_SUN_PRESET=medium, high or ultra
 //      sets the game's settings and AO, PM_SUN_BIG=1 the 2940 x 1846 render size, PM_SUN_CAVE=1 sky light 0..4. PM_SUN_DUMP / PM_SUN_REF write and compare the
 //      final color, visibility and AO views of one frame (tools/test_shaders_speed_compare.sh: a base revision against the working tree).
 // clang -fobjc-arc -O2 -mmacosx-version-min=14.0 -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface tools/test_shaders_sun.m -o /tmp/pm-shaders-sun
@@ -1404,7 +1404,8 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     SunCfg c = default_cfg();
     const char *preset = getenv("PM_SUN_PRESET"); // medium or high: the game's settings (and AO mode) for that preset
     if (preset && !strcmp(preset, "medium")) { c.div = 4; c.taps = 12; c.passes = 1; }
-    if (preset && !strcmp(preset, "high")) { c.div = 2; c.taps = 16; c.passes = 2; }
+    if (preset && !strcmp(preset, "high")) { c.div = 2; c.taps = 12; c.passes = 1; }  // High: half resolution, 12 taps, one pass
+    if (preset && !strcmp(preset, "ultra")) { c.div = 2; c.taps = 16; c.passes = 2; } // Ultra: today's old High
     if (getenv("PM_SUN_TAPS")) c.taps = atoi(getenv("PM_SUN_TAPS"));
     if (getenv("PM_SUN_DIV")) c.div = atoi(getenv("PM_SUN_DIV"));
     if (getenv("PM_SUN_PASSES")) c.passes = atoi(getenv("PM_SUN_PASSES"));
@@ -1414,7 +1415,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     PMSunParams *sp = calloc(1, sizeof(PMSunParams));
     fill_params(&f, &c, vp, sp);
     sp->res[1] = 1.0f; sp->res[2] = (float)c.top; // leaf coverage on and the heightmap cut as the game sends them
-    if (preset) sp->res[3] = !strcmp(preset, "high") ? 2.0f : 1.0f;
+    if (preset) sp->res[3] = !strcmp(preset, "medium") ? 1.0f : 2.0f;
     if (getenv("PM_SUN_AO")) sp->res[3] = (float)atoi(getenv("PM_SUN_AO")); // phase 5 AO: 1 Medium, 2 High
     // PM_SUN_RGBA8=1 measures an 8-bit world target (the light data then goes in through an RGBA8 copy; no image compare)
     int rgba8 = getenv("PM_SUN_RGBA8") != NULL;

@@ -79,6 +79,8 @@ public final class AtmosModel {
     public int flags;
     public int debugView;
     public boolean high;
+    /** Taps of each of the three radial shaft blur passes: 8 (Medium and High), 12 (Ultra). */
+    public int shaftTaps = 8;
     public final float[] inverseViewProjection = new float[16];
     public final float[] viewProjection = new float[16];
     public int width;
@@ -217,7 +219,7 @@ public final class AtmosModel {
         o = vec4(out, o, fog[0], Math.max(fog[1], fog[0] + 1.0e-3), fog[2], Math.max(fog[3], fog[2] + 1.0e-3));
         o = vec4(out, o, BLOOM_STRENGTH, BLOOM_EMISSIVE, BLOOM_HDR, BLOOM_RADIUS);
         o = vec4(out, o, dim[0], dim[1], dim[2], dim[3]);
-        o = vec4(out, o, dim2[0], dim2[1], dim2[2], dim2[3]);
+        o = vec4(out, o, dim2[0], dim2[1], shaftTaps, dim2[3]);
         o = vec4(out, o, 0.0, 0.0, SHAFT_REACH, 0.0); // sun screen position and fade: native
         for (int i = 192; i < PARAM_BYTES; i += 4) {
             ok &= Float.isFinite(out.getFloat(i));

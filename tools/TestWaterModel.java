@@ -89,6 +89,13 @@ public final class TestWaterModel {
         check(b.getFloat(336) == (float)WaterModel.ABSORPTION, "absorb row");
         check(b.getFloat(364) == (float)WaterModel.SSR_DISTANCE, "SSR distance on High");
         check(b.getFloat(400 + 8) == 1.0F / 16.0F, "still rectangle");
+        noon.ssrHalf = true;
+        ByteBuffer bh = ByteBuffer.allocate(WaterModel.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        noon.fill(bh);
+        check(bh.getFloat(364) == -(float)WaterModel.SSR_DISTANCE, "half resolution SSR is a negative distance");
+        noon.high = false;
+        noon.fill(bh);
+        check(bh.getFloat(364) == 0.0F, "SSR off on Medium");
         check(b.getFloat(160 + 12) > 0.5F, "noon sun glint");
         // The camera wrap: positions WRAP apart give the same block.
         WaterModel far = model(SCENES[0]);

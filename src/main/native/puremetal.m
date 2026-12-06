@@ -10719,7 +10719,11 @@ float wa_hiz(texture2d<float, access::read> snapD, texture2d<float, access::read
 }
 float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2d<float, access::read> hzEven, uint levels, texture2d<float, access::read> snapD,
               texture2d<float> snapC, float3 P, float3 R) {
-    float L = w.misc.w;
+    // misc.w: the ray length in blocks; negative: the half resolution march (High) walks the Hi-Z pyramid from level 1, so the ray advances in 2 x 2 pixel cells
+    // and the level 0 steps are skipped; positive: full resolution (Ultra).
+    float L = abs(w.misc.w);
+    int minLevel = w.misc.w < 0.0 ? 1 : 0;
+    int maxIt = 96;
     float4 c0 = w.vp * float4(P, 1.0);
     float4 c1 = w.vp * float4(P + R * L, 1.0);
     if (c1.w < 0.05) {
@@ -10736,10 +10740,10 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     if (n < 1.0) return float4(0.0);
     float3 st = d / n;
     float t = 1.5, tPrev = 0.0;
-    int level = 0;
+    int level = minLevel;
     bool hit = false;
     float hitT = 0.0;
-    for (int it = 0; it < 96 && t < n; it++) {
+    for (int it = 0; it < maxIt && t < n; it++) {
         float3 p = s0 + st * t;
         if (p.x < 0.0 || p.y < 0.0 || p.x >= w.size.x || p.y >= w.size.y) break;
         float cell = float(1 << level);
@@ -10759,8 +10763,8 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
             level = min(level + 1, int(levels) - 1);
             continue;
         }
-        if (level > 0) { level--; continue; }
-        // level 0: the ray reaches behind this pixel's surface; thickness test in view distance
+        if (level > minLevel) { level--; continue; }
+        // lowest level: the ray reaches behind this pixel's surface; thickness test in view distance
         float zs = snapD.read(uint2(p.xy)).x;
         if (p.z < zs && zs > 0.0) {
             float2 ndc = p.xy * w.size.zw * 2.0 - 1.0;
@@ -10943,7 +10947,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         hm.rgb *= 0.2;
     }
     float3 refl = max(hm.rgb, 0.0) * skyVis;
-    if (wa_ssr_c && flat && w.misc.w > 0.0) {
+    if (wa_ssr_c && flat && w.misc.w != 0.0) {
         float4 ss = wa_ssr(w, hzOdd, hzEven, hizLevels, snapD, snapC, P, R);
         refl = mix(refl, ss.rgb, saturate(ss.a));
     }
@@ -11346,7 +11350,7 @@ PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthVie
             return 0;
         }
         if (d->shWater.size[0] != (float)color.width || d->shWater.size[1] != (float)color.height) return 0;
-        bool ssr = d->shWater.misc[3] > 0.0f;
+        bool ssr = d->shWater.misc[3] != 0.0f;
         // Phase 9, under water (blk.w > 0): the slim pass reads no snapshot; when the mark buffer needs its clear (after a resize or a skipped frame) it is
         // filled with zeros by a blit, otherwise only the marking and the underside shading run.
         bool slim = d->shWater.blk[3] > 0.5f;
@@ -11433,7 +11437,7 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
         if (!d) return 0;
         d->shWaterSkyDone = 0;
         if (!d->shWaterPrepared) return 0;
-        bool ssr = d->shWater.misc[3] > 0.0f && d->shWaterHizLevels >= 2;
+        bool ssr = d->shWater.misc[3] != 0.0f && d->shWaterHizLevels >= 2;
         bool hemiClouds = d->shWaterClouds && d->shCloudShape && d->shCloudWeather;
         id<MTLRenderPipelineState> hemiPipe = ensure_water_pipeline(d, hemiClouds ? 1 : 0);
         id<MTLRenderPipelineState> hizPipe = ssr ? ensure_water_pipeline(d, 4) : nil;
@@ -11503,7 +11507,7 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         if (!d) return 0;
         if (flags & 2) {
             if (!d->shWaterPrepared || !d->shWaterSkyDone || !d->shWaterMark) return 0;
-            bool ssr = d->shWater.misc[3] > 0.0f && d->shWaterHizBuilt;
+            bool ssr = d->shWater.misc[3] != 0.0f && d->shWaterHizBuilt;
             bool clouds = d->shWaterClouds && d->shCloudShape && d->shCloudHistC[d->shCloudCur] && d->shCloudHistD[d->shCloudCur];
             bool under = d->shWater.blk[3] > 0.5f;
             for (int f = 0; f < 4; f++) if (!ensure_water_pipeline(d, under ? 21 + f : 5 + ((f << 2) | (ssr ? 2 : 0) | (clouds ? 1 : 0)))) return 0;
@@ -11526,7 +11530,7 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         if (ax < 0 || ay < 0 || aw <= 0 || ah <= 0 || ax >= d->passWidth || ay >= d->passHeight) return 0;
         if (aw > d->passWidth - ax) aw = d->passWidth - ax;
         if (ah > d->passHeight - ay) ah = d->passHeight - ay;
-        bool ssr = d->shWater.misc[3] > 0.0f && d->shWaterHizBuilt;
+        bool ssr = d->shWater.misc[3] != 0.0f && d->shWaterHizBuilt;
         bool clouds = d->shWaterClouds && d->shCloudShape && d->shCloudHistC[d->shCloudCur] && d->shCloudHistD[d->shCloudCur];
         int v = (depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? 8 : 0) | (color.pixelFormat == MTLPixelFormatRGBA16Float ? 4 : 0)
             | (ssr ? 2 : 0) | (clouds ? 1 : 0);
@@ -11737,7 +11741,8 @@ fragment float4 pm_at_shaft_blur_fs(AtV in [[stage_in]], texture2d<float> src [[
     float2 uv = in.pos.xy * st.zw;
     float2 dv = p.shaft.xy - uv;
     float acc = 0.0, ws = 0.0;
-    for (int j = 0; j < 8; j++) {
+    int taps = max(int(p.dim2.z + 0.5), 8); // 8 (Medium, High), 12 (Ultra)
+    for (int j = 0; j < taps; j++) {
         float t = float(j) * st.x;
         float w = exp2(-st.y * t);
         acc += w * src.sample(at_lin, uv + dv * t).r;
@@ -12154,7 +12159,8 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
             bind_bytes(d, e, PM_STAGE_FRAGMENT, cfg, sizeof(cfg), 1);
             sun_close_pass(d, e);
             float reach = fminf(fmaxf(p.shaft[2], 0.0f), 1.0f);
-            float steps[3] = { reach / 512.0f, reach / 64.0f, reach / 8.0f };
+            float nt = fmaxf(floorf(p.dim2[2] + 0.5f), 8.0f); // the taps per pass: each pass steps nt times farther than the one before (a gapless nt^3 tap average)
+            float steps[3] = { reach / (nt * nt * nt), reach / (nt * nt), reach / nt };
             int src = 0;
             for (int k = 0; k < 3; k++) {
                 int dstI = src == 1 ? 2 : 1;

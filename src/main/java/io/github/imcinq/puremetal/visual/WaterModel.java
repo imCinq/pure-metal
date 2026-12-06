@@ -73,6 +73,8 @@ public final class WaterModel {
     /** Phase 9: the camera is under water (the slim pass: marking and the underside's Snell's window, no snapshot, no SSR). */
     public boolean under;
     public boolean high;
+    /** With {@link #high}: the screen space reflections march in 2 x 2 pixel cells (High); false is the full resolution march (Ultra). */
+    public boolean ssrHalf;
     /** 0 off, 1 the mark view (-Dpuremetal.shadersDebug=water), 2 normals, 3 reflection (F3+K). */
     public int debugView;
     /** Vanilla's fog: environmental start and end, render distance start and end, color (rgb, a). */
@@ -148,7 +150,7 @@ public final class WaterModel {
         double floor = under ? 1.0 : night;
         vec4(out, o + 192, vanillaSky[0] * FLOOR * floor, vanillaSky[1] * FLOOR * floor, vanillaSky[2] * FLOOR * floor, FLOOR_SEABED * floor);
         vec4(out, o + 208, ABSORPTION, TURBIDITY, SCATTER, REFRACTION);
-        vec4(out, o + 224, debugView, REACTIVE_CAP, 0.0, high ? SSR_DISTANCE : 0.0);
+        vec4(out, o + 224, debugView, REACTIVE_CAP, 0.0, high ? (ssrHalf ? -SSR_DISTANCE : SSR_DISTANCE) : 0.0); // the sign: negative marches in 2 x 2 pixel cells
         vec4(out, o + 240, fog[0], fog[1], fog[2], fog[3]);
         vec4(out, o + 256, fogColor[0], fogColor[1], fogColor[2], fogColor[3]);
         vec4(out, o + 272, still[0], still[1], still[2], still[3]);

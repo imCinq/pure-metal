@@ -13,6 +13,25 @@ No shimmer, crawling noise, halos, banding, ghosting, light leaks, acne or peter
 weather and time of day; stable at every Render Scale and with MetalFX Temporal; Off is byte-identical to today with zero
 cost. The old "textures and colors stay vanilla" tooltip is dropped; the final tooltip is written from what ships.
 
+## Presets
+
+Shaders.quality(): 1 Medium, 2 High, 3 Ultra. Each toggle stays On/Off; the preset picks its quality. GPU cost at 2940 x 1846 (offline tests, ms).
+
+| Feature | Medium | High | Ultra |
+|---|---|---|---|
+| Sun shadows | quarter res, 12 taps, 1 pass | half res, 12 taps, 1 pass | half res, 16 taps, 2 passes |
+| AO | standard | high | high |
+| Clouds | quarter res trace, 48 steps, 4 light steps, reach 300 | half res trace, 48 steps, 4 light steps, reach 300 | half res trace, 64 steps, 6 light steps, reach 400 |
+| Water reflections | sky and clouds | + screen space, march from 2x2 cells | + screen space, full resolution march |
+| Light shafts | 8 taps | 8 taps | 12 taps |
+| Cost: sun passes | 2.8 | 4.6 | 5.2 |
+| Cost: clouds | 1.55 | 2.25 | 2.5 to 2.6 |
+| Cost: water | 1.9 | 5.6 to 5.8 | 5.8 to 5.9 |
+
+Notes: the High SSR is a coarser march of the same Hi-Z, not a half resolution render with an upsample (the water shade runs inside the world pass), so nothing is
+upsampled and there are no halos or leaks; it finds about 84 % of Ultra's hits and saves only about 4 % of the water cost. Before the tiers existed, Medium and
+Ultra were today's Medium and old High.
+
 ## Frame order
 
 | Step | When | What |

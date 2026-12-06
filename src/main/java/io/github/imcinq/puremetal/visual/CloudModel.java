@@ -56,7 +56,10 @@ public final class CloudModel {
     public static final int FLOOR_H = 270;
 
     // ---- inputs, set by the caller each frame ----
+    /** The march and light parameters of the top tier (Ultra: 64 steps, 6 light steps, 400 blocks, 16 shadow samples). */
     public boolean high;
+    /** The trace at half resolution (High and Ultra); Medium traces at quarter resolution. */
+    public boolean halfRes;
     public double camX;
     public double camY;
     public double camZ;
@@ -115,6 +118,7 @@ public final class CloudModel {
     private double prevCloudHeight;
     private long prevGeneration;
     private boolean prevHigh;
+    private boolean prevHalf;
     private int prevTraceW;
     private int prevTraceH;
     private int prevFullW;
@@ -154,8 +158,8 @@ public final class CloudModel {
 
     /** Computes this frame's values from the inputs (once per frame, before {@link #fill}). */
     public void compute() {
-        traceWidth = traceSize(fullWidth, high, FLOOR_W);
-        traceHeight = traceSize(fullHeight, high, FLOOR_H);
+        traceWidth = traceSize(fullWidth, high || halfRes, FLOOR_W);
+        traceHeight = traceSize(fullHeight, high || halfRes, FLOOR_H);
         double r = clamp(rain, 0.0, 1.0);
         double th = clamp(thunder, 0.0, 1.0);
         double dt = havePrev ? seconds - prevSeconds : 0.0;
@@ -205,7 +209,7 @@ public final class CloudModel {
         double dx = camX - prevCamX;
         double dy = camY - prevCamY;
         double dz = camZ - prevCamZ;
-        reset = !havePrev || timeGap || generation != prevGeneration || high != prevHigh || dx * dx + dy * dy + dz * dz > 32.0 * 32.0
+        reset = !havePrev || timeGap || generation != prevGeneration || high != prevHigh || halfRes != prevHalf || dx * dx + dy * dy + dz * dz > 32.0 * 32.0
             || angleDegrees(sunDir, prevSunDir) > 1.0 || Math.abs(r - prevRain) > 0.05 || Math.abs(th - prevThunder) > 0.05 || cloudHeight != prevCloudHeight
             || traceWidth != prevTraceW || traceHeight != prevTraceH || fullWidth != prevFullW || fullHeight != prevFullH;
         if (!havePrev) {
@@ -229,6 +233,7 @@ public final class CloudModel {
         prevCloudHeight = cloudHeight;
         prevGeneration = generation;
         prevHigh = high;
+        prevHalf = halfRes;
         prevTraceW = traceWidth;
         prevTraceH = traceHeight;
         prevFullW = fullWidth;

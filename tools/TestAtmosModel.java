@@ -106,6 +106,17 @@ public final class TestAtmosModel {
             }
         }
         check(maxShaftLow > 0.4 && shaftNoon > 0.1 && shaftNoon < maxShaftLow, "shafts strongest at a low sun: " + maxShaftLow + " vs noon " + shaftNoon);
+        // Quality tiers: only the shaft tap count (dim2.z) differs.
+        ByteBuffer tb = ByteBuffer.allocate(AtmosModel.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        AtmosModel t8 = atmos(SCENES[0], sun);
+        t8.fill(b);
+        t8.shaftTaps = 12;
+        t8.fill(tb);
+        int diff = 0;
+        for (int i = 0; i < AtmosModel.PARAM_BYTES; i++) {
+            diff += b.get(i) != tb.get(i) ? 1 : 0;
+        }
+        check(b.getFloat(0) == b.getFloat(0) && diff > 0 && diff <= 4, "shaft taps change only one float: " + diff + " bytes");
         // Rain is denser than clear (the first haze float).
         SunModel.direction(0.0, SunModel.TILT_DEGREES, sun);
         atmos(SCENES[0], sun).fill(b);

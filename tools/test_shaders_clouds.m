@@ -263,7 +263,7 @@ static simd_float3 view_dir(const View *v, const PMSkyParams *k) {
 static void setup_frame(const View *v, int w, int h, simd_float3 fwd, Frame *f) {
     memset(f, 0, sizeof(*f));
     f->k = blocks[v->scene].sky;
-    f->c = blocks[v->scene].cloud[v->high ? 1 : 0];
+    f->c = blocks[v->scene].cloud[v->high == 1 ? 1 : 0]; // high: 0 Medium, 1 Ultra (the top tier's parameters, half resolution), 2 High (Medium's parameters, half resolution)
     simd_float4x4 vp = camera_vp(fwd, 70.0f * (float)M_PI / 180.0f, (float)w / h);
     simd_float4x4 inv = simd_inverse(vp);
     f->cam.vp = vp;
@@ -972,9 +972,9 @@ static void bench(PMDevice *d, uint64_t *seq, Ctx *x) {
     void *color = pm_retain(make_tex(d, MTLPixelFormatRGBA16Float, BW, BH));
     void *depth = pm_retain(make_tex(d, MTLPixelFormatDepth32Float, BW, BH));
     char *buf = malloc(1 << 16);
-    double r[2][4][ROUNDS];
+    double r[3][4][ROUNDS];
     // A realistic view: golden hour toward the sun, 30 % sky, broken cumulus (the trace is the costly pass where it sees the most cloud).
-    for (int round = 0; round < ROUNDS; round++) for (int high = 0; high <= 1; high++) {
+    for (int round = 0; round < ROUNDS; round++) for (int high = 0; high <= 2; high++) {
         View v = { "bench", GOLDEN, 0.3f, 0.12f, 72.0f, high };
         Frame f;
         setup_frame(&v, BW, BH, view_dir(&v, &blocks[GOLDEN].sky), &f);
@@ -1005,12 +1005,12 @@ static void bench(PMDevice *d, uint64_t *seq, Ctx *x) {
         qsort(t, ROUNDS, sizeof(double), cmpd); qsort(e, ROUNDS, sizeof(double), cmpd);
         double sh = (t[ROUNDS / 2] - e[ROUNDS / 2]) / 32.0;
         printf("  %s cloud shadow pass (golden hour, 256x256, wall clock): %.3f ms\n", d->m4 ? "Metal 4" : "Metal 3", sh);
-        for (int high = 0; high <= 1; high++) for (int round = 0; round < ROUNDS; round++) r[high][0][round] = sh;
+        for (int high = 0; high <= 2; high++) for (int round = 0; round < ROUNDS; round++) r[high][0][round] = sh;
     }
     const char *nm[4] = { "cloud shadow", "clouds (trace)", "cloud upsample", "clouds temporal" };
-    for (int high = 0; high <= 1; high++) {
+    for (int high = 0; high <= 2; high++) {
         double tot = 0.0;
-        printf("  %s cost %s at %dx%d:", d->m4 ? "Metal 4" : "Metal 3", high ? "High" : "Medium", BW, BH);
+        printf("  %s cost %s at %dx%d:", d->m4 ? "Metal 4" : "Metal 3", high == 2 ? "High" : high ? "Ultra" : "Medium", BW, BH);
         for (int k = 0; k < 4; k++) {
             qsort(r[high][k], ROUNDS, sizeof(double), cmpd);
             printf(" %s %.3f ms (%.3f..%.3f)", nm[k], r[high][k][ROUNDS / 2], r[high][k][0], r[high][k][ROUNDS - 1]);

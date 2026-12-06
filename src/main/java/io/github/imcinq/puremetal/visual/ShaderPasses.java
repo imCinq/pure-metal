@@ -424,10 +424,13 @@ public final class ShaderPasses {
             p.ambient[i] = aoOnly ? 0.0F : (float)SUN_LIGHT.ambient[i];
         }
         p.bounce = aoOnly ? 0.0F : (float)SUN_LIGHT.bounce;
-        boolean high = Shaders.quality() >= 2;
+        // Quality tiers (docs/SHADERS.md, Presets): Medium quarter resolution shadows, 12 taps, 1 pass; High half resolution, 12 taps, 1 pass (sharper, cheaper than
+        // Ultra); Ultra half resolution, 16 taps, 2 passes. The AO is the high one from High up.
+        int quality = Shaders.quality();
+        boolean high = quality >= 2;
         p.divisor = high ? 2 : 4;
-        p.taps = high ? 16 : 12;
-        p.passes = high ? 2 : 1;
+        p.taps = quality >= 3 ? 16 : 12;
+        p.passes = quality >= 3 ? 2 : 1;
         p.aoMode = !Shaders.gtao() ? SunPass.AO_OFF : high ? SunPass.AO_HIGH : SunPass.AO_MEDIUM;
         LeafMasks.fill(p.masks);
         p.fog[0] = camera.fogData.environmentalStart;
@@ -531,7 +534,8 @@ public final class ShaderPasses {
         if (!EffectiveCamera.inverse(m.viewProjection, m.inverseViewProjection)) {
             return false;
         }
-        m.high = Shaders.quality() >= 2;
+        m.high = Shaders.quality() >= 3;
+        m.halfRes = Shaders.quality() >= 2;
         m.camX = CLOUD_CAMERA[0];
         m.camY = CLOUD_CAMERA[1];
         m.camZ = CLOUD_CAMERA[2];
@@ -660,6 +664,7 @@ public final class ShaderPasses {
         m.flags = flags;
         m.debugView = ShadersIsolate.viewBloom() ? AtmosModel.DEBUG_BLOOM : DEBUG_SHAFTS ? AtmosModel.DEBUG_SHAFTS : AtmosModel.DEBUG_NONE;
         m.high = Shaders.quality() >= 2;
+        m.shaftTaps = Shaders.quality() >= 3 ? 12 : 8;
         m.rain = rain;
         m.thunder = thunder;
         System.arraycopy(SKY.sunDir, 0, m.sunDir, 0, 3);
@@ -799,6 +804,7 @@ public final class ShaderPasses {
         m.thunder = gradeThunder;
         m.seconds = System.nanoTime() * 1.0e-9;
         m.high = Shaders.waterSsr() && !waterUnder;
+        m.ssrHalf = Shaders.quality() < 3;
         m.under = waterUnder;
         int view = ShadersIsolate.waterView();
         m.debugView = view != 0 ? view : DEBUG_WATER ? 1 : 0;
