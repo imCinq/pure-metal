@@ -25,9 +25,11 @@
 - Smooth Frame Pacing now works with FPS caps below the display's refresh rate, pacing frames evenly at the cap instead of only at full refresh.
 - Distant Horizons now runs on Metal on NeoForge too.
 - When another mod made Metal turn off at launch, the settings screens name that mod.
+- The settings screen only mentions Fast Terrain when it's off, and says why.
 
 **Fixes**
 - Fixed a rare Metal 4 GPU page fault caused by recycled texture resource IDs.
+- Fixed a warning screen on NeoForge at launch caused by an outdated mod icon setting.
 
 ## 0.6.1
 
