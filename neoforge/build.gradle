@@ -81,8 +81,10 @@ neoForge {
 def nativeOut = rootProject.layout.buildDirectory.file('native/libpuremetal.dylib')
 
 processResources {
-	dependsOn rootProject.tasks.named('buildNative')
+	dependsOn rootProject.tasks.named('buildNative'), rootProject.tasks.named('buildVibrantVisuals')
 	from(nativeOut) { into 'natives' }
+	from(rootProject.layout.buildDirectory.dir('vibrantvisuals')) { into 'assets/puremetal/vibrantvisuals' }
+	from(rootProject.file('vibrantvisuals/shaders')) { include 'materials.txt'; into 'assets/puremetal/vibrantvisuals' }
 	def ver = project.version.toString()
 	inputs.property 'version', ver
 	filesMatching('META-INF/neoforge.mods.toml') { expand 'version': ver }

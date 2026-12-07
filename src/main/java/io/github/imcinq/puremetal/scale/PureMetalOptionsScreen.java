@@ -18,6 +18,7 @@ import net.minecraft.network.chat.Component;
 public final class PureMetalOptionsScreen extends OptionsSubScreen {
     private List<OptionInstance<Boolean>> shaderToggles = List.of();
     private OptionInstance<io.github.imcinq.puremetal.visual.Shaders.Wave> wavingOption;
+    private OptionInstance<io.github.imcinq.puremetal.visual.Shaders.Preset> shadersOption;
 
     public PureMetalOptionsScreen(final Screen lastScreen, final Options options) {
         super(lastScreen, options, Component.literal("Pure Metal"));
@@ -27,6 +28,13 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
     private void refreshShaderControls() {
         if (this.list == null) {
             return;
+        }
+        if (this.shadersOption != null) {
+            // The Shaders level is Pure Metal's own: shown only under Shader Style Pure Metal Shaders.
+            var w = this.list.findOption(this.shadersOption);
+            if (w != null) {
+                w.visible = io.github.imcinq.puremetal.visual.Shaders.style() == io.github.imcinq.puremetal.visual.Shaders.Style.PURE_METAL;
+            }
         }
         if (this.wavingOption != null) {
             var wave = io.github.imcinq.puremetal.visual.Shaders.wave();
@@ -72,7 +80,8 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         this.list.addSmall(LodOptions.vanilla());
         this.list.addHeader(Lang.text("puremetal.options.section.visuals"));
         var shaders = io.github.imcinq.puremetal.visual.ShadersOptions.vanilla(this::refreshShaderControls);
-        this.list.addSmall(shaders);
+        this.shadersOption = shaders;
+        this.list.addSmall(io.github.imcinq.puremetal.visual.ShadersOptions.styleVanilla(this::refreshShaderControls), shaders);
         if (io.github.imcinq.puremetal.visual.Shaders.forced()) {
             var shadersWidget = this.list.findOption(shaders);
             if (shadersWidget != null) {

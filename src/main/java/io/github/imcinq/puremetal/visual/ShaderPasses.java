@@ -6,6 +6,7 @@ import io.github.imcinq.puremetal.backend.MetalShaders;
 import io.github.imcinq.puremetal.mixin.FrontendRenderPassAccessor;
 import io.github.imcinq.puremetal.backend.MetalVoxels;
 import io.github.imcinq.puremetal.bench.ShaderCostBench;
+import io.github.imcinq.puremetal.visual.vibrantvisuals.VibrantVisuals;
 import io.github.imcinq.puremetal.visual.voxel.VoxelDebug;
 import io.github.imcinq.puremetal.visual.voxel.VoxelFeed;
 import io.github.imcinq.puremetal.visual.voxel.VoxelShapes;
@@ -93,6 +94,8 @@ public final class ShaderPasses {
     private static boolean loggedSun;
     /** The packing window (render thread only): open between the head of executeSolid and the P1 hook, for passes that draw into {@link #packWorldColor}. */
     private static boolean packOpen;
+    /** The open window packs Vibrant Visuals' G-buffer (Shader Style Vibrant Visuals) instead of the light alpha. */
+    private static boolean packVibrantVisuals;
     /** A light pass ran since the last release (its private light texture may exist). */
     private static boolean lightAllocated;
     private static @Nullable Object packWorldColor;
@@ -121,7 +124,7 @@ public final class ShaderPasses {
 
     /** True when the Shaders plumbing must run. Cheap: a static boolean and a volatile read. */
     public static boolean enabled() {
-        return SEGMENT_TEST || Shaders.preset() != Shaders.Preset.OFF;
+        return SEGMENT_TEST || Shaders.preset() != Shaders.Preset.OFF || Shaders.vibrantVisuals();
     }
 
     /**
@@ -131,6 +134,11 @@ public final class ShaderPasses {
      */
     public static void afterOpaqueClassic(final RenderPass pass) {
         if (!enabled()) {
+            return;
+        }
+        if (Shaders.vibrantVisuals()) {
+            closeWindow();
+            VibrantVisuals.afterOpaqueClassic(pass);
             return;
         }
         boolean packed = closeWindow();
@@ -191,6 +199,11 @@ public final class ShaderPasses {
         if (!enabled()) {
             return;
         }
+        if (Shaders.vibrantVisuals()) {
+            closeWindow();
+            VibrantVisuals.afterOpaqueOit(color, depth);
+            return;
+        }
         boolean packed = closeWindow();
         if (!packed && !forceLightPass()) {
             if (needsLightData()) {
@@ -235,7 +248,9 @@ public final class ShaderPasses {
      */
     public static void beginOpaque(final @Nullable Object worldColor) {
         packedPipelines = 0;
-        if (!enabled() || !needsLightData() || worldColor == null || (packBroken && packBrokenGeneration == Shaders.generation())) {
+        packVibrantVisuals = Shaders.vibrantVisuals();
+        if (!enabled() || !(packVibrantVisuals ? VibrantVisuals.packReady() : needsLightData()) || worldColor == null
+            || (packBroken && packBrokenGeneration == Shaders.generation())) {
             packOpen = false;
             packWorldColor = null;
             return;
@@ -255,8 +270,18 @@ public final class ShaderPasses {
         return packOpen;
     }
 
+    /** The pack variant to use in the open window: Vibrant Visuals' G-buffer rather than the light alpha. */
+    public static boolean packVibrantVisuals() {
+        return packVibrantVisuals;
+    }
+
     public static boolean packTarget(final Object colorTexture) {
         return packOpen && colorTexture == packWorldColor;
+    }
+
+    /** {@code colorTexture} is the world color of this frame's packing window, also after it closed (Vibrant Visuals' water marks only the world's water). */
+    public static boolean worldTarget(final Object colorTexture) {
+        return colorTexture == packWorldColor;
     }
 
     /** A pass set a pipeline's pack variant in the window: the frame has (or may have) packed alpha for P1 to decode. */
@@ -268,7 +293,6 @@ public final class ShaderPasses {
     private static boolean closeWindow() {
         boolean packed = packedPipelines > 0;
         packOpen = false;
-        packWorldColor = null;
         packedPipelines = 0;
         return packed;
     }
@@ -322,9 +346,23 @@ public final class ShaderPasses {
         skySuppressed = false;
         gradeOverworld = false;
         atmosWanted = false;
+        VibrantVisuals.capture(state);
         if (!enabled()) {
             WaveSprites.clear();
             if (dhReady) {
+                dhReady = false;
+                MetalShaders.dhParams(null);
+            }
+            return;
+        }
+        if (Shaders.vibrantVisuals()) {
+            // Vibrant Visuals draws the world: Pure Metal's own effects free what they hold (static checks when nothing is allocated).
+            WaveSprites.clear();
+            releaseClouds();
+            releaseWater();
+            releaseAtmos();
+            if (dhReady) {
+                // Pure Metal's Distant Horizons LOD shading is part of its own look
                 dhReady = false;
                 MetalShaders.dhParams(null);
             }
@@ -529,6 +567,9 @@ public final class ShaderPasses {
 
     /** The sky renderer mixin asks: leave out vanilla's sky disc and sunrise fan this frame (the P1 sky draws them). One static check with Shaders Off. */
     public static boolean skyReplaceActive() {
+        if (VibrantVisuals.replacesSky()) {
+            return true;
+        }
         // The preset applies on every backend; only Pure Metal draws the replacement (OpenGL or Vulkan keep vanilla's sky).
         return skyWanted && enabled() && Shaders.sky() && io.github.imcinq.puremetal.backend.MetalUpscaler.active();
     }
@@ -804,6 +845,10 @@ public final class ShaderPasses {
      * nothing unless captureFrame asked for it and the HDR world target is in place. One static check with Shaders Off.
      */
     public static void atmosphere(final com.mojang.blaze3d.pipeline.RenderTarget main) {
+        if (Shaders.vibrantVisuals()) {
+            VibrantVisuals.composite(main);
+            return;
+        }
         if (!atmosWanted) {
             return;
         }
@@ -937,13 +982,18 @@ public final class ShaderPasses {
 
     /** The atlas rectangles of the still, flowing and overlay water sprites (the ones the terrain draws water with). */
     private static boolean waterSprites(final WaterModel m) {
+        return waterSpriteRects(m.still, m.flow, m.over);
+    }
+
+    /** The atlas rectangles (u0, v0, u1, v1) of the still, flowing and overlay water sprites; false when the fluid models are not loaded. */
+    public static boolean waterSpriteRects(final float[] still, final float[] flow, final float[] over) {
         net.minecraft.client.renderer.block.FluidStateModelSet set = Minecraft.getInstance().getModelManager().getFluidStateModelSet();
         net.minecraft.client.renderer.block.FluidModel model = set == null ? null
             : set.get(net.minecraft.world.level.material.Fluids.WATER.defaultFluidState());
         if (model == null) {
             return false;
         }
-        return rect(model.stillMaterial(), m.still) && rect(model.flowingMaterial(), m.flow) && rect(model.overlayMaterial(), m.over);
+        return rect(model.stillMaterial(), still) && rect(model.flowingMaterial(), flow) && rect(model.overlayMaterial(), over);
     }
 
     private static boolean rect(final net.minecraft.client.resources.model.sprite.Material.@Nullable Baked material, final float[] out) {
@@ -1230,6 +1280,11 @@ public final class ShaderPasses {
         return true;
     }
 
+    /** The view rotation of the level draw (column-major, vanilla's own matrix); the array is reused. */
+    public static float[] viewRotation() {
+        return VIEW_ROTATION;
+    }
+
     /** The camera position of the level draw (world, double precision) into out[0..2]; false before the first capture. */
     public static boolean cameraPosition(final double[] out) {
         if (!haveCamera) {
@@ -1286,6 +1341,7 @@ public final class ShaderPasses {
 
     /** Frees the light texture on the native side (the HDR world target went away: Shaders off, no level). */
     public static void releaseLight() {
+        VibrantVisuals.release();
         releaseAtmos(); // independent of the light texture: the atmosphere can run without P1 (its targets are not tied to it)
         if (dhReady) {
             dhReady = false;

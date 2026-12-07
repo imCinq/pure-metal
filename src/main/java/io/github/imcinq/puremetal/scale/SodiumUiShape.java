@@ -32,6 +32,7 @@ import org.objectweb.asm.tree.TypeInsnNode;
 public final class SodiumUiShape {
     public static final String LIST = "net/caffeinemc/mods/sodium/client/gui/widgets/OptionListWidget";
     public static final String PARENT = "net/caffeinemc/mods/sodium/client/gui/widgets/AbstractParentWidget";
+    static final String SCROLLABLE = "net/caffeinemc/mods/sodium/client/gui/options/control/AbstractScrollable";
     static final String MOD_OPTIONS = "Lnet/caffeinemc/mods/sodium/client/config/structure/ModOptions;";
     static final String PAGE = "Lnet/caffeinemc/mods/sodium/client/config/structure/Page;";
     static final String ADD_CHILD = "(Lnet/minecraft/client/gui/components/events/GuiEventListener;)Lnet/minecraft/client/gui/components/events/GuiEventListener;";
@@ -40,7 +41,8 @@ public final class SodiumUiShape {
     public static final List<String> OURS = List.of(
         "io/github/imcinq/puremetal/mixin/ui/sodium/OptionListWidgetMixin",
         "io/github/imcinq/puremetal/scale/SodiumNoteWidget",
-        "io/github/imcinq/puremetal/scale/SodiumStarWidget");
+        "io/github/imcinq/puremetal/scale/SodiumStarWidget",
+        "io/github/imcinq/puremetal/scale/ShaderStyleUi");
     private static final String SODIUM = "net/caffeinemc/";
 
     private SodiumUiShape() {}
@@ -56,6 +58,9 @@ public final class SodiumUiShape {
             if (!declaresField(list, "entryHeight", "I", false)) return "OptionListWidget.entryHeight changed";
             if (!declaresMethod(parent, "addRenderableChild", ADD_CHILD, false)) return "AbstractParentWidget.addRenderableChild changed";
             if (!subclassOf(read, LIST, PARENT)) return "OptionListWidget no longer extends AbstractParentWidget";
+            ClassNode scrollable = read.apply(SCROLLABLE);
+            if (scrollable == null || !subclassOf(read, LIST, SCROLLABLE)
+                || !declaresField(scrollable, "scrollbar", "Lnet/caffeinemc/mods/sodium/client/gui/widgets/ScrollbarWidget;", false)) return "AbstractScrollable.scrollbar changed";
             String locals = renderAllPagesLocals(list);
             if (locals != null) return locals;
             Set<String> ours = new HashSet<>();

@@ -31,6 +31,8 @@ final class MetalPipeline implements BackendRenderPipeline {
     private static final int NO_DEPTH = -1;
     /** Added to a depth format code to name the RGBA16F color variant; every plain key is below it ({@code HDR_KEY - 1} is the no-depth HDR key). */
     private static final int HDR_KEY = MetalConst.FORMAT_NAMES.size() + 1;
+    /** Pack state slots per variant: every state key (depth format, with and without HDR color) + 1. */
+    private static final int PACK_SLOTS = 2 * (MetalConst.FORMAT_NAMES.size() + 1);
 
     private final MetalDevice device;
     private final String name;
@@ -112,9 +114,10 @@ final class MetalPipeline implements BackendRenderPipeline {
      */
     private volatile @Nullable List<StageSource> packSources;
     private final Object packLock = new Object();
-    private long vertexFunctionPack;
-    private long fragmentFunctionPack;
-    private boolean packFunctionsFailed;
+    // Per variant: [0] light packing (PM_LIGHT_PACK), [1] Vibrant Visuals' G-buffer (PM_VIBRANT_VISUALS), the same patched stages with the other constant set.
+    private final long[] vertexFunctionPack = new long[2];
+    private final long[] fragmentFunctionPack = new long[2];
+    private final boolean[] packFunctionsFailed = new boolean[2];
     /** Pack states per state key slot: 0 = not built, {@link #STATE_FAILED} = failed. */
     private volatile java.util.concurrent.atomic.AtomicLongArray packStates; // allocated by the first packState request (never for pipelines that never pack)
     /** Render thread only: pack states already queued for a background build. */
@@ -141,11 +144,10 @@ final class MetalPipeline implements BackendRenderPipeline {
      */
     private volatile @Nullable StageSource waveVertex;
     private final Object waveLock = new Object();
-    private long vertexFunctionWave;
-    private long vertexFunctionWavePack;
-    private boolean waveFailed;
-    private boolean wavePackFailed;
-    /** Wave states per (packed, state key slot): 0 = not built, {@link #STATE_FAILED} = failed. */
+    /** Wave vertex functions per kind: 0 plain, 1 light packing, 2 Vibrant Visuals' G-buffer. */
+    private final long[] vertexFunctionWave = new long[3];
+    private final boolean[] waveFailed = new boolean[3];
+    /** Wave states per (kind, state key slot): 0 = not built, {@link #STATE_FAILED} = failed. */
     private volatile java.util.concurrent.atomic.@Nullable AtomicLongArray waveStates;
     private boolean[] waveStateQueued;
     private boolean[] waterStateQueued;
@@ -432,22 +434,22 @@ final class MetalPipeline implements BackendRenderPipeline {
 
     /**
      * The state of the wave variant (the same state with the wave vertex function) for a pass with this depth format, or 0 when it is not (yet) available: the
-     * caller then draws the state it has (the light packing state or the plain one), so no draw is skipped or stalled. {@code packed}: the draw is in the light
-     * packing window, so the variant is built from the light packing functions. The first call per format queues the build on a worker. Never for a pipeline
-     * whose family waits, drew strict, or that is closed. Render thread only.
+     * caller then draws the state it has (the light packing state or the plain one), so no draw is skipped or stalled. {@code kind}: 0 plain; 1 the draw is in
+     * the light packing window, so the variant is built from the light packing functions; 2 the same with Vibrant Visuals' G-buffer functions. The first call per
+     * format queues the build on a worker. Never for a pipeline whose family waits, drew strict, or that is closed. Render thread only.
      */
-    long waveState(final int depthFormat, final boolean hdrColor, final boolean packed) {
+    long waveState(final int depthFormat, final boolean hdrColor, final int kind) {
         if (this.waveVertex == null || this.closed || (this.waitFamily != null && !this.waitFamily.strict()) || (this.terrain && this.family.strict())
-            || (packed && this.packSources == null)) {
+            || (kind != 0 && this.packSources == null)) {
             return 0L;
         }
         int key = hdrColor ? depthFormat + HDR_KEY : depthFormat;
         int slots = 2 * (MetalConst.FORMAT_NAMES.size() + 1);
-        int slot = (packed ? slots : 0) + key + 1;
+        int slot = kind * slots + key + 1;
         java.util.concurrent.atomic.AtomicLongArray states = this.waveStates;
         if (states == null) {
-            this.waveStateQueued = new boolean[2 * slots];
-            this.waveStates = states = new java.util.concurrent.atomic.AtomicLongArray(2 * slots);
+            this.waveStateQueued = new boolean[3 * slots];
+            this.waveStates = states = new java.util.concurrent.atomic.AtomicLongArray(3 * slots);
         }
         long state = states.get(slot);
         if (state > 0L) {
@@ -455,20 +457,20 @@ final class MetalPipeline implements BackendRenderPipeline {
         }
         if (state == 0L && !this.waveStateQueued[slot]) {
             this.waveStateQueued[slot] = true;
-            STRICT_WORKERS.execute(() -> this.buildWaveState(key, packed, slot));
+            STRICT_WORKERS.execute(() -> this.buildWaveState(key, kind, slot));
         }
         return 0L;
     }
 
     /** Worker thread: patches and compiles the wave vertex function once per kind, then builds the state for one state key and publishes it. */
-    private void buildWaveState(final int key, final boolean packed, final int slot) {
+    private void buildWaveState(final int key, final int kind, final int slot) {
         if (!this.beginStrictJob()) {
             return;
         }
         java.util.concurrent.atomic.AtomicLongArray states = this.waveStates;
         try {
-            long vertex = this.ensureWaveFunction(packed);
-            long fragment = vertex == 0L ? 0L : packed ? (this.ensurePackFunctions() ? this.fragmentFunctionPack : 0L) : this.fragmentFunction;
+            long vertex = this.ensureWaveFunction(kind);
+            long fragment = vertex == 0L ? 0L : kind != 0 ? (this.ensurePackFunctions(kind == 2) ? this.fragmentFunctionPack[kind - 1] : 0L) : this.fragmentFunction;
             if (vertex == 0L || fragment == 0L) {
                 states.set(slot, STATE_FAILED);
                 return;
@@ -476,7 +478,7 @@ final class MetalPipeline implements BackendRenderPipeline {
             long state = this.createState(key, vertex, fragment);
             states.set(slot, state == 0L ? STATE_FAILED : state);
             if (state != 0L) {
-                LOGGER.info("Pure Metal: Waving Leaves variant ready for {} (state key {}{})", this.name, key, packed ? ", light packing" : "");
+                LOGGER.info("Pure Metal: Waving Leaves variant ready for {} (state key {}{})", this.name, key, kind == 2 ? ", Vibrant Visuals G-buffer" : kind == 1 ? ", light packing" : "");
             }
         } catch (RuntimeException e) {
             states.set(slot, STATE_FAILED);
@@ -486,18 +488,17 @@ final class MetalPipeline implements BackendRenderPipeline {
         }
     }
 
-    /** The wave vertex function (0 when the patch does not fit or the compile fails); packed: built from the light packing vertex stage. */
-    private long ensureWaveFunction(final boolean packed) {
+    /** The wave vertex function (0 when the patch does not fit or the compile fails); kind 1 and 2: built from the light packing vertex stage. */
+    private long ensureWaveFunction(final int kind) {
         synchronized (this.waveLock) {
-            if (packed ? this.wavePackFailed : this.waveFailed) {
+            if (this.waveFailed[kind]) {
                 return 0L;
             }
-            long existing = packed ? this.vertexFunctionWavePack : this.vertexFunctionWave;
-            if (existing != 0L) {
-                return existing;
+            if (this.vertexFunctionWave[kind] != 0L) {
+                return this.vertexFunctionWave[kind];
             }
             StageSource stage = this.waveVertex;
-            if (packed) {
+            if (kind != 0) {
                 stage = null;
                 for (StageSource candidate : this.packSources) {
                     if (!candidate.fragment()) {
@@ -512,26 +513,19 @@ final class MetalPipeline implements BackendRenderPipeline {
                 } else {
                     MetalShaderTranslator.Result patched = new MetalShaderTranslator.Result(text, stage.msl().entryPoint());
                     String label = stage.label() + " wave";
-                    long function = stage.constant() >= 0
-                        ? this.device.compileFunction(patched, label, stage.constant(), 1, this.relaxedBase)
+                    int constant = kind == 2 ? io.github.imcinq.puremetal.lod.LightPackShaderPatch.VIBRANT_VISUALS_CONSTANT_ID : stage.constant();
+                    long function = constant >= 0
+                        ? this.device.compileFunction(patched, label, constant, 1, this.relaxedBase)
                         : this.device.compileFunction(patched, label, -1, 0, this.relaxedBase);
                     if (function != 0L) {
-                        if (packed) {
-                            this.vertexFunctionWavePack = function;
-                        } else {
-                            this.vertexFunctionWave = function;
-                        }
+                        this.vertexFunctionWave[kind] = function;
                         return function;
                     }
                 }
             } catch (RuntimeException e) {
                 LOGGER.error("Pure Metal couldn't compile the Waving Leaves function for {}: {}", this.name, Redact.home(e.getMessage()));
             }
-            if (packed) {
-                this.wavePackFailed = true;
-            } else {
-                this.waveFailed = true;
-            }
+            this.waveFailed[kind] = true;
             return 0L;
         }
     }
@@ -797,16 +791,16 @@ final class MetalPipeline implements BackendRenderPipeline {
      * state); later calls return it once published. Never available for a pipeline whose family drew or turned strict (the strict fallback has no pack
      * variant) or that is closed. Render thread only.
      */
-    long packState(final int depthFormat, final boolean hdrColor) {
+    long packState(final int depthFormat, final boolean hdrColor, final boolean vibrantVisuals) {
         if (this.packSources == null || this.closed || (this.waitFamily != null && !this.waitFamily.strict()) || (this.terrain && this.family.strict())) {
             return 0L;
         }
         int key = hdrColor ? depthFormat + HDR_KEY : depthFormat;
-        int slot = key + 1;
+        int slot = (vibrantVisuals ? PACK_SLOTS : 0) + key + 1;
         java.util.concurrent.atomic.AtomicLongArray states = this.packStates;
         if (states == null) {
-            this.packStateQueued = new boolean[2 * (MetalConst.FORMAT_NAMES.size() + 1)];
-            this.packStates = states = new java.util.concurrent.atomic.AtomicLongArray(2 * (MetalConst.FORMAT_NAMES.size() + 1));
+            this.packStateQueued = new boolean[2 * PACK_SLOTS];
+            this.packStates = states = new java.util.concurrent.atomic.AtomicLongArray(2 * PACK_SLOTS);
         }
         long state = states.get(slot);
         if (state > 0L) {
@@ -814,56 +808,70 @@ final class MetalPipeline implements BackendRenderPipeline {
         }
         if (state == 0L && !this.packStateQueued[slot]) {
             this.packStateQueued[slot] = true;
-            STRICT_WORKERS.execute(() -> this.buildPackState(key));
+            STRICT_WORKERS.execute(() -> this.buildPackState(key, vibrantVisuals, slot));
         }
         return 0L;
     }
 
     /** Worker thread: compiles the pack functions once, then builds the state for one state key and publishes it. */
-    private void buildPackState(final int key) {
+    private void buildPackState(final int key, final boolean vibrantVisuals, final int slot) {
         if (!this.beginStrictJob()) {
             return;
         }
+        int v = vibrantVisuals ? 1 : 0;
         try {
-            int slot = key + 1;
-            if (!this.ensurePackFunctions()) {
+            if (!this.ensurePackFunctions(vibrantVisuals)) {
                 this.packStates.set(slot, STATE_FAILED);
                 return;
             }
-            long state = this.createState(key, this.vertexFunctionPack, this.fragmentFunctionPack);
+            long state = this.createState(key, this.vertexFunctionPack[v], this.fragmentFunctionPack[v]);
             this.packStates.set(slot, state == 0L ? STATE_FAILED : state);
             if (state != 0L) {
-                LOGGER.info("Pure Metal: light packing variant ready for {} (state key {})", this.name, key);
+                LOGGER.info("Pure Metal: {} variant ready for {} (state key {})", vibrantVisuals ? "Vibrant Visuals G-buffer" : "light packing", this.name, key);
             }
         } catch (RuntimeException e) {
-            this.packStates.set(key + 1, STATE_FAILED);
+            this.packStates.set(slot, STATE_FAILED);
             LOGGER.error("Pure Metal couldn't build the light packing variant for {}; it draws without light data: {}", this.name, Redact.home(e.getMessage()));
         } finally {
             this.endStrictJob();
         }
     }
 
-    private boolean ensurePackFunctions() {
+    private boolean ensurePackFunctions(final boolean vibrantVisuals) {
+        int v = vibrantVisuals ? 1 : 0;
         synchronized (this.packLock) {
-            if (this.packFunctionsFailed) {
+            if (this.packFunctionsFailed[v]) {
                 return false;
             }
-            if (this.vertexFunctionPack != 0L && this.fragmentFunctionPack != 0L) {
+            if (this.vertexFunctionPack[v] != 0L && this.fragmentFunctionPack[v] != 0L) {
                 return true;
             }
             List<StageSource> sources = this.packSources;
+            int constant = vibrantVisuals ? io.github.imcinq.puremetal.lod.LightPackShaderPatch.VIBRANT_VISUALS_CONSTANT_ID : -1;
             try {
                 for (StageSource stage : sources) {
-                    long function = this.device.compileFunction(stage.msl(), stage.label(), stage.constant(), 1, this.relaxedBase);
+                    MetalShaderTranslator.Result msl = stage.msl();
+                    if (vibrantVisuals && stage.fragment()) {
+                        // Vibrant Visuals: the block material from the atlas grid (without the patch the stage draws with material 0)
+                        String text = io.github.imcinq.puremetal.visual.vibrantvisuals.VibrantVisualsMaterials.fragment(msl.source());
+                        if (text != null) {
+                            msl = new MetalShaderTranslator.Result(text, msl.entryPoint());
+                        } else {
+                            LOGGER.info("Pure Metal: the Vibrant Visuals material patch does not fit {}; its blocks draw without materials", this.name);
+                        }
+                    }
+                    long function = this.device.compileFunction(msl, stage.label(), vibrantVisuals ? constant : stage.constant(), 1, this.relaxedBase);
                     if (stage.fragment()) {
-                        this.fragmentFunctionPack = function;
+                        this.device.releaseFunction(this.fragmentFunctionPack[v]);
+                        this.fragmentFunctionPack[v] = function;
                     } else {
-                        this.vertexFunctionPack = function;
+                        this.device.releaseFunction(this.vertexFunctionPack[v]);
+                        this.vertexFunctionPack[v] = function;
                     }
                 }
-                return this.vertexFunctionPack != 0L && this.fragmentFunctionPack != 0L;
+                return this.vertexFunctionPack[v] != 0L && this.fragmentFunctionPack[v] != 0L;
             } catch (RuntimeException e) {
-                this.packFunctionsFailed = true;
+                this.packFunctionsFailed[v] = true;
                 LOGGER.error("Pure Metal couldn't compile the light packing functions for {}: {}", this.name, Redact.home(e.getMessage()));
                 return false;
             }
@@ -1198,8 +1206,10 @@ final class MetalPipeline implements BackendRenderPipeline {
             }
         }
         synchronized (this.packLock) {
-            this.device.releaseFunction(this.vertexFunctionPack);
-            this.device.releaseFunction(this.fragmentFunctionPack);
+            for (int v = 0; v < 2; v++) {
+                this.device.releaseFunction(this.vertexFunctionPack[v]);
+                this.device.releaseFunction(this.fragmentFunctionPack[v]);
+            }
         }
         java.util.concurrent.atomic.AtomicLongArray wave = this.waveStates;
         for (int i = 0; wave != null && i < wave.length(); i++) {
@@ -1209,8 +1219,9 @@ final class MetalPipeline implements BackendRenderPipeline {
             }
         }
         synchronized (this.waveLock) {
-            this.device.releaseFunction(this.vertexFunctionWave);
-            this.device.releaseFunction(this.vertexFunctionWavePack);
+            for (long function : this.vertexFunctionWave) {
+                this.device.releaseFunction(function);
+            }
         }
         java.util.concurrent.atomic.AtomicLongArray water = this.waterStates;
         for (int i = 0; water != null && i < water.length(); i++) {

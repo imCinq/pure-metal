@@ -35,15 +35,19 @@ public final class TestLightPackShaders {
         try {r.run(); return false;} catch (IllegalArgumentException e) {return true;}
     }
 
-    /** True when the SPIR-V has OpDecorate %x SpecId 78. */
+    /** True when the SPIR-V has OpDecorate %x SpecId 78 (light packing) and SpecId 79 (Vibrant Visuals' G-buffer). */
     static boolean hasSpecId78(java.nio.ByteBuffer spv) {
+        return hasSpecId(spv, LightPackShaderPatch.CONSTANT_ID) && hasSpecId(spv, LightPackShaderPatch.VIBRANT_VISUALS_CONSTANT_ID);
+    }
+
+    static boolean hasSpecId(java.nio.ByteBuffer spv, int id) {
         var b = spv.duplicate().order(ByteOrder.LITTLE_ENDIAN);
         int[] w = new int[b.remaining() / 4];
         b.asIntBuffer().get(w);
         for (int i = 5; i < w.length; ) {
             int op = w[i] & 0xFFFF, len = w[i] >>> 16;
             if (len == 0) return false;
-            if (op == 71 && len >= 4 && w[i + 2] == 1 && w[i + 3] == LightPackShaderPatch.CONSTANT_ID) return true;
+            if (op == 71 && len >= 4 && w[i + 2] == 1 && w[i + 3] == id) return true;
             i += len;
         }
         return false;
@@ -137,6 +141,14 @@ public final class TestLightPackShaders {
                     check(tag + " a mod include declaring location 7 is detected", !LightPackShaderPatch.expandedFree(fsh, n -> n.equals("sodium:fog.glsl") ? "layout(location = 7) in float modVarying;\n" : sodiumLookup.apply(n)));
                     check(tag + " missing _vert_init refused", refused(() -> LightPackShaderPatch.patch(vsh.replace("_vert_init();", ""), true, true)));
                     check(tag + " changed include refused by the shape check", !LightPackShaderPatch.sodiumIncludeOk(cv.replace("/ vec2(256.0)", "/ vec2(128.0)")));
+                    // Sodium Extra's fog shape patch (FogShaderTransformer, 0.9.5) adds varyings at locations 4 and 5 and keeps the light patch's anchors
+                    String xv = vsh.replace("layout(location = 1) out vec2 v_TexCoord;", "layout(location = 1) out vec2 v_TexCoord;\nlayout(location = 4) out float v_PlanarDistance;\nlayout(location = 5) out vec2 v_SodiumExtraCylindricalDistance;")
+                        .replace("gl_Position = u_ProjectionMatrix * u_ModelViewMatrix * vec4(position, 1.0);", "v_PlanarDistance = abs((u_ModelViewMatrix * vec4(position, 1.0)).z);\n\n    v_SodiumExtraCylindricalDistance = vec2(length(position.xz), abs(position.y));\n    gl_Position = u_ProjectionMatrix * u_ModelViewMatrix * vec4(position, 1.0);");
+                    String xf = fsh.replace("layout(location = 1) in vec2 v_TexCoord;", "layout(location = 1) in vec2 v_TexCoord;\nlayout(location = 4) in float v_PlanarDistance;\nlayout(location = 5) in vec2 v_SodiumExtraCylindricalDistance;");
+                    Set<String> fog = Set.of("USE_FOG", "USE_VERTEX_COMPRESSION");
+                    check(tag + " Sodium Extra fog shape: light patch applies and compiles", !xv.equals(vsh) && !xf.equals(fsh)
+                        && compiles(LightPackShaderPatch.patch(xv, true, true), "sodium:blocks/block_layer_opaque", false, fog, includes, true)
+                        && compiles(LightPackShaderPatch.patch(xf, true, false), "sodium:blocks/block_layer_opaque", true, fog, includes, true));
                 }
             }
         }

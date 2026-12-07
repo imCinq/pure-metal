@@ -57,6 +57,14 @@ public final class MetalVoxels {
     private static long debugParams;
     private static long sunParams;
     private static long copiesIssued;
+    /**
+     * Volume boxes copied since the last {@link #drainDirty} (texture x, y, z and size w, h, d as {@link #copy} takes them: x and y are the world x and z
+     * modulo 256, z the volume y), for Vibrant Visuals' shadow map, which retraces only what they cover. Sections stacked in one column merge; -1: more than
+     * {@link #DIRTY_MAX} boxes.
+     */
+    public static final int DIRTY_MAX = 128;
+    private static final int[] dirty = new int[DIRTY_MAX * 6];
+    private static int dirtyCount;
     private static long bytesStaged;
     private static long batches;
 
@@ -283,6 +291,9 @@ public final class MetalVoxels {
         MemoryUtil.memPutInt(record + 40, 0);
         MemoryUtil.memPutInt(record + 44, 0);
         copiesIssued++;
+        if (target == TARGET_VOLUME) {
+            noteDirty(x, y, z, w, h, d);
+        }
     }
 
     private static void flushTarget(final int target) {
@@ -327,6 +338,38 @@ public final class MetalVoxels {
         return copiesIssued;
     }
 
+    private static void noteDirty(final int x, final int y, final int z, final int w, final int h, final int d) {
+        if (dirtyCount < 0) {
+            return;
+        }
+        int o = (dirtyCount - 1) * 6;
+        if (dirtyCount > 0 && dirty[o] == x && dirty[o + 1] == y && dirty[o + 3] == w && dirty[o + 4] == h && dirty[o + 2] + dirty[o + 5] == z) {
+            dirty[o + 5] += d; // the next section up the same column
+            return;
+        }
+        if (dirtyCount == DIRTY_MAX) {
+            dirtyCount = -1;
+            return;
+        }
+        o = dirtyCount++ * 6;
+        dirty[o] = x;
+        dirty[o + 1] = y;
+        dirty[o + 2] = z;
+        dirty[o + 3] = w;
+        dirty[o + 4] = h;
+        dirty[o + 5] = d;
+    }
+
+    /** Copies the volume boxes copied since the last call into {@code out} ({@link #DIRTY_MAX} * 6 ints) and forgets them; returns their count, -1 when they overflowed. */
+    public static int drainDirty(final int[] out) {
+        int n = dirtyCount;
+        if (n > 0) {
+            System.arraycopy(dirty, 0, out, 0, n * 6);
+        }
+        dirtyCount = 0;
+        return n;
+    }
+
     public static long batchesIssued() {
         return batches;
     }
@@ -342,6 +385,19 @@ public final class MetalVoxels {
     static boolean debugPass(final long deviceHandle, final long colorView, final long depthView) {
         return active() && debugParams != 0L
             && MetalNative.shadersVoxelDebug(deviceHandle, colorView, depthView, volume, coarse, debugParams, DEBUG_PARAM_BYTES) != 0;
+    }
+
+    /** Vibrant Visuals' voxel shadow map (MetalVibrantVisuals): the volume, the coarse grid and the native address of the voxel block; 0 while inactive. */
+    static long volumeHandle() {
+        return volume;
+    }
+
+    static long coarseHandle() {
+        return coarse;
+    }
+
+    static long debugParamsAddress() {
+        return debugParams;
     }
 
     /** A little endian view of the sun parameter block (SunPass.PARAM_BYTES bytes), valid until {@link #release}; null when inactive. */

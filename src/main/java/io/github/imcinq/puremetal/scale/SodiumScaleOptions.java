@@ -78,13 +78,23 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         .setBinding(TerrainLodConfig::setRatioPercent, TerrainLodConfig::ratioPercent)))
                 .addOptionGroup(builder.createOptionGroup()
                     .setName(Lang.text("puremetal.options.section.visuals"))
+                    .addOption(builder.createEnumOption(id("shaders_style"), io.github.imcinq.puremetal.visual.Shaders.Style.class)
+                        .setName(io.github.imcinq.puremetal.visual.ShadersOptions.styleName())
+                        .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.styleTooltip())
+                        .setImpact(OptionImpact.MEDIUM)
+                        .setElementNameProvider(io.github.imcinq.puremetal.visual.ShadersOptions::styleLabel)
+                        .setDefaultValue(io.github.imcinq.puremetal.visual.Shaders.Style.PURE_METAL)
+                        .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
+                        .setBinding(io.github.imcinq.puremetal.visual.Shaders::stageStyle, io.github.imcinq.puremetal.visual.Shaders::style))
                     .addOption(builder.createEnumOption(id("shaders"), io.github.imcinq.puremetal.visual.Shaders.Preset.class)
                         .setName(io.github.imcinq.puremetal.visual.ShadersOptions.name())
                         .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.tooltip())
                         .setImpact(OptionImpact.MEDIUM)
                         .setElementNameProvider(io.github.imcinq.puremetal.visual.ShadersOptions::label)
                         .setDefaultValue(io.github.imcinq.puremetal.visual.Shaders.Preset.OFF)
-                        .setEnabled(!io.github.imcinq.puremetal.visual.Shaders.forced())
+                        // Pure Metal's own level only: the settings list mixins hide it under Vibrant Visuals (ShaderStyleUi).
+                        .setEnabledProvider(state -> !io.github.imcinq.puremetal.visual.Shaders.forced() && state.readEnumOption(id("shaders_style"),
+                            io.github.imcinq.puremetal.visual.Shaders.Style.class) == io.github.imcinq.puremetal.visual.Shaders.Style.PURE_METAL, id("shaders_style"))
                         .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
                         .setBinding(io.github.imcinq.puremetal.visual.Shaders::stagePreset, io.github.imcinq.puremetal.visual.Shaders::preset))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.SHADOWS, "shaders_shadows"))
@@ -147,10 +157,11 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
         return Identifier.fromNamespaceAndPath("puremetal", path);
     }
 
-    /** One of the four Shaders toggles: its default follows the preset, and it is greyed out while the preset is Off or Low (or it is blocked). */
+    /** One of the four Shaders toggles: its default follows the preset, and it is greyed out while the preset is Off or Low, under Vibrant Visuals (or it is blocked). */
     private static BooleanOptionBuilder shaderToggle(final ConfigBuilder builder, final io.github.imcinq.puremetal.visual.Shaders.Toggle toggle,
                                                      final String path) {
         final var presetId = id("shaders");
+        final var styleId = id("shaders_style");
         return builder.createBooleanOption(id(path))
             .setName(io.github.imcinq.puremetal.visual.ShadersOptions.toggleName(toggle))
             .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.toggleTooltip(toggle))
@@ -158,17 +169,19 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
             .setDefaultProvider(state -> io.github.imcinq.puremetal.visual.Shaders.presetDefault(
                 state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class), toggle), presetId)
             .setEnabledProvider(state -> io.github.imcinq.puremetal.visual.Shaders.blocked(toggle,
+                state.readEnumOption(styleId, io.github.imcinq.puremetal.visual.Shaders.Style.class),
                 state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)) == io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE,
-                presetId, ConfigState.UPDATE_ON_REBUILD)
+                presetId, styleId, ConfigState.UPDATE_ON_REBUILD)
             .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
             .setBinding(value -> io.github.imcinq.puremetal.visual.Shaders.stageToggle(toggle, value),
                 () -> io.github.imcinq.puremetal.visual.Shaders.isOn(toggle));
     }
 
-    /** Waving Leaves: Off, Leaves or Leaves + Plants. Its default follows the preset; greyed out while the preset is Off. */
+    /** Waving Leaves: Off, Leaves or Leaves + Plants. Its default follows the preset; greyed out while the preset is Off or under Vibrant Visuals. */
     private static net.caffeinemc.mods.sodium.api.config.structure.EnumOptionBuilder<io.github.imcinq.puremetal.visual.Shaders.Wave> wavingOption(
         final ConfigBuilder builder) {
         final var presetId = id("shaders");
+        final var styleId = id("shaders_style");
         return builder.createEnumOption(id(ShaderToggleLive.WAVE_PATH), io.github.imcinq.puremetal.visual.Shaders.Wave.class)
             .setName(io.github.imcinq.puremetal.visual.ShadersOptions.waveName())
             .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.waveTooltip())
@@ -177,8 +190,9 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
             .setDefaultProvider(state -> io.github.imcinq.puremetal.visual.Shaders.waveDefault(
                 state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)), presetId)
             .setEnabledProvider(state -> io.github.imcinq.puremetal.visual.Shaders.waveBlocked(
+                state.readEnumOption(styleId, io.github.imcinq.puremetal.visual.Shaders.Style.class),
                 state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)) == io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE,
-                presetId, ConfigState.UPDATE_ON_REBUILD)
+                presetId, styleId, ConfigState.UPDATE_ON_REBUILD)
             .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
             .setBinding(io.github.imcinq.puremetal.visual.Shaders::stageWave, io.github.imcinq.puremetal.visual.Shaders::wave);
     }

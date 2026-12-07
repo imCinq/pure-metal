@@ -1,0 +1,251 @@
+# Vibrant Visuals pass table, written by tools/vibrantvisuals/TranslateVibrantVisuals.java. Do not edit.
+ubo 704
+u gbufferModelView mat4 0
+u gbufferModelViewInverse mat4 64
+u gbufferProjection mat4 128
+u gbufferProjectionInverse mat4 192
+u pmDepthParams vec4 256
+u pmDhDepthParams vec4 272
+u pmFaceShade vec4 288
+u pmSkyClear vec4 304
+u vvAmbient vec4 320
+u vvFog vec4 336
+u vvHalo vec4 352
+u vvHorizon vec4 368
+u vvKey vec4 384
+u vvMoon vec4 400
+u vvShadowOrigin vec4 416
+u vvShadowParams vec4 432
+u vvShadowX vec4 448
+u vvShadowY vec4 464
+u vvShadowZ vec4 480
+u vvSun vec4 496
+u vvWeather vec4 512
+u vvZenith vec4 528
+u cameraPosition vec3 544
+u fogColor vec3 560
+u moonPosition vec3 576
+u shadowLightPosition vec3 592
+u sunPosition vec3 608
+u eyeBrightnessSmooth ivec2 624
+u cloudHeight float 632
+u cloudTime float 636
+u far float 640
+u frameCounter int 644
+u frameTime float 648
+u frameTimeCounter float 652
+u heldBlockLightValue int 656
+u heldBlockLightValue2 int 660
+u isEyeInWater int 664
+u near float 668
+u nightVision float 672
+u rainStrength float 676
+u thunderStrength float 680
+u viewHeight float 684
+u viewWidth float 688
+u worldTime int 692
+pass overworld pm_depth targets 0
+vs 
+fs 0:pmDepth 1:pmDhDepth
+pass overworld pm_unpack targets 1,2,0,4
+vs 
+fs 0:colortex7 1:depthtex1 2:pmWorld
+pass overworld deferred targets 0,5,15
+vs 
+fs 0:colortex0 1:colortex1 2:colortex2 3:colortex7 4:depthtex1 5:shadowtex0 6:cloudTex
+pass overworld pm_water targets 3
+vs 
+fs 0:depthtex1 1:pmWorld 2:pmDepth 3:pmWater
+pass overworld pm_rescale targets 0,4
+vs 
+fs 0:colortex0 1:colortex4 2:colortex7 3:depthtex0 4:depthtex1 5:cloudTex 6:pmDepth
+pass overworld vv_volume targets 8
+vs 
+fs 0:colortex2 1:colortex3 2:depthtex0 3:depthtex1 4:shadowtex0 5:cloudTex
+pass overworld vv_reflect targets 6
+vs 
+fs 0:colortex0 1:colortex3 2:depthtex0
+pass overworld vv_scene targets 0
+vs 
+fs 0:colortex0 1:colortex2 2:colortex3 3:colortex4 4:colortex5 5:colortex6 6:colortex8 7:depthtex1 8:shadowtex0 9:cloudTex
+pass overworld vv_exposure targets 7
+vs 
+fs 0:colortex0 1:colortex7
+pass overworld vv_down1 targets 9
+vs 
+fs 0:colortex0 1:colortex7 2:colortex15
+pass overworld vv_down2 targets 10
+vs 
+fs 0:colortex9
+pass overworld vv_down3 targets 11
+vs 
+fs 0:colortex10
+pass overworld vv_down4 targets 12
+vs 
+fs 0:colortex11
+pass overworld vv_down5 targets 13
+vs 
+fs 0:colortex12
+pass overworld vv_down6 targets 14
+vs 
+fs 0:colortex13
+pass overworld vv_up5 targets 13
+vs 
+fs 0:colortex13 1:colortex14
+pass overworld vv_up4 targets 12
+vs 
+fs 0:colortex12 1:colortex13
+pass overworld vv_up3 targets 11
+vs 
+fs 0:colortex11 1:colortex12
+pass overworld vv_up2 targets 10
+vs 
+fs 0:colortex10 1:colortex11
+pass overworld vv_up1 targets 9
+vs 
+fs 0:colortex9 1:colortex10
+pass overworld final targets out
+vs 
+fs 0:colortex0 1:colortex7 2:colortex9 3:colortex12 4:colortex14
+pass nether pm_depth targets 0
+vs 
+fs 0:pmDepth 1:pmDhDepth
+pass nether pm_unpack targets 1,2,0,4
+vs 
+fs 0:colortex7 1:depthtex1 2:pmWorld
+pass nether deferred targets 0,5,15
+vs 
+fs 0:colortex0 1:colortex1 2:colortex2 3:colortex7 4:depthtex1 5:shadowtex0 6:cloudTex
+pass nether pm_water targets 3
+vs 
+fs 0:depthtex1 1:pmWorld 2:pmDepth 3:pmWater
+pass nether pm_rescale targets 0,4
+vs 
+fs 0:colortex0 1:colortex4 2:colortex7 3:depthtex0 4:depthtex1 5:cloudTex 6:pmDepth
+pass nether vv_volume targets 8
+vs 
+fs 
+pass nether vv_reflect targets 6
+vs 
+fs 0:colortex0 1:colortex3 2:depthtex0
+pass nether vv_scene targets 0
+vs 
+fs 0:colortex0 1:colortex2 2:colortex3 3:colortex4 4:colortex5 5:colortex6 6:colortex8 7:depthtex1 8:shadowtex0 9:cloudTex
+pass nether vv_exposure targets 7
+vs 
+fs 0:colortex0 1:colortex7
+pass nether vv_down1 targets 9
+vs 
+fs 0:colortex0 1:colortex7 2:colortex15
+pass nether vv_down2 targets 10
+vs 
+fs 0:colortex9
+pass nether vv_down3 targets 11
+vs 
+fs 0:colortex10
+pass nether vv_down4 targets 12
+vs 
+fs 0:colortex11
+pass nether vv_down5 targets 13
+vs 
+fs 0:colortex12
+pass nether vv_down6 targets 14
+vs 
+fs 0:colortex13
+pass nether vv_up5 targets 13
+vs 
+fs 0:colortex13 1:colortex14
+pass nether vv_up4 targets 12
+vs 
+fs 0:colortex12 1:colortex13
+pass nether vv_up3 targets 11
+vs 
+fs 0:colortex11 1:colortex12
+pass nether vv_up2 targets 10
+vs 
+fs 0:colortex10 1:colortex11
+pass nether vv_up1 targets 9
+vs 
+fs 0:colortex9 1:colortex10
+pass nether final targets out
+vs 
+fs 0:colortex0 1:colortex7 2:colortex9 3:colortex12 4:colortex14
+pass end pm_depth targets 0
+vs 
+fs 0:pmDepth 1:pmDhDepth
+pass end pm_unpack targets 1,2,0,4
+vs 
+fs 0:colortex7 1:depthtex1 2:pmWorld
+pass end deferred targets 0,5,15
+vs 
+fs 0:colortex0 1:colortex1 2:colortex2 3:colortex4 4:colortex7 5:depthtex1 6:shadowtex0 7:cloudTex
+pass end pm_water targets 3
+vs 
+fs 0:depthtex1 1:pmWorld 2:pmDepth 3:pmWater
+pass end pm_rescale targets 0,4
+vs 
+fs 0:colortex0 1:colortex4 2:colortex7 3:depthtex0 4:depthtex1 5:cloudTex 6:pmDepth
+pass end vv_volume targets 8
+vs 
+fs 0:colortex2 1:colortex3 2:depthtex0 3:depthtex1 4:shadowtex0 5:cloudTex
+pass end vv_reflect targets 6
+vs 
+fs 0:colortex0 1:colortex3 2:depthtex0
+pass end vv_scene targets 0
+vs 
+fs 0:colortex0 1:colortex2 2:colortex3 3:colortex4 4:colortex5 5:colortex6 6:colortex8 7:depthtex1 8:shadowtex0 9:cloudTex
+pass end vv_exposure targets 7
+vs 
+fs 0:colortex0 1:colortex7
+pass end vv_down1 targets 9
+vs 
+fs 0:colortex0 1:colortex7 2:colortex15
+pass end vv_down2 targets 10
+vs 
+fs 0:colortex9
+pass end vv_down3 targets 11
+vs 
+fs 0:colortex10
+pass end vv_down4 targets 12
+vs 
+fs 0:colortex11
+pass end vv_down5 targets 13
+vs 
+fs 0:colortex12
+pass end vv_down6 targets 14
+vs 
+fs 0:colortex13
+pass end vv_up5 targets 13
+vs 
+fs 0:colortex13 1:colortex14
+pass end vv_up4 targets 12
+vs 
+fs 0:colortex12 1:colortex13
+pass end vv_up3 targets 11
+vs 
+fs 0:colortex11 1:colortex12
+pass end vv_up2 targets 10
+vs 
+fs 0:colortex10 1:colortex11
+pass end vv_up1 targets 9
+vs 
+fs 0:colortex9 1:colortex10
+pass end final targets out
+vs 
+fs 0:colortex0 1:colortex7 2:colortex9 3:colortex12 4:colortex14
+buffer 0 RGBA16F clear 1
+buffer 1 RGBA16F clear 1
+buffer 2 RGBA16F clear 1
+buffer 3 RGBA32F clear 1
+buffer 4 RGBA16F clear 1
+buffer 5 R11F_G11F_B10F clear 1
+buffer 6 RGBA16F clear 0.5
+buffer 7 RGBA32F keep 2x2
+buffer 8 RGBA16F clear 0.5
+buffer 9 RGBA16F clear 0.5
+buffer 10 RGBA16F clear 0.25
+buffer 11 RGBA16F clear 0.125
+buffer 12 RGBA16F clear 0.0625
+buffer 13 RGBA16F clear 0.03125
+buffer 14 RGBA16F clear 0.015625
+buffer 15 RGBA8 clear 1

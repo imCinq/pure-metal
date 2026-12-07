@@ -58,6 +58,8 @@ public final class MetalNative {
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
     private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersSkyInpass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_dhParams, H_passBindDh, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease;
+    private static MethodHandle H_vvLibrary, H_vvPipeline, H_vvTexture, H_vvTextureRgba8, H_vvClear, H_vvPass, H_vvShadowPipeline, H_vvShadow, H_vvBuffer, H_vvBufferClear, H_vvBindWater,
+        H_vvWaterPipeline, H_vvWaterResolve, H_vvMaterialGrid, H_vvBindMaterials;
 
     private MetalNative() {
     }
@@ -254,6 +256,21 @@ public final class MetalNative {
         H_shadersWaterRelease = fn("pm_shaders_water_release", false, null, L);
         H_shadersAtmos = fn("pm_shaders_atmos", false, I, L, L, L, L, I);
         H_shadersAtmosRelease = fn("pm_shaders_atmos_release", false, null, L);
+        H_vvLibrary = fn("pm_vv_library", false, L, L, L, L);
+        H_vvPipeline = fn("pm_vv_pipeline", false, L, L, L, L, L, L, I);
+        H_vvTexture = fn("pm_vv_texture", false, L, L, I, I, I, L);
+        H_vvTextureRgba8 = fn("pm_vv_texture_rgba8", false, L, L, I, I, L);
+        H_vvClear = fn("pm_vv_clear", false, I, L, L, L, I);
+        H_vvPass = fn("pm_vv_pass", false, I, L, L, L, I, L, L, I, L, I, L);
+        H_vvShadowPipeline = fn("pm_vv_shadow_pipeline", false, L, L);
+        H_vvShadow = fn("pm_vv_shadow", false, I, L, L, L, L, L, L, L, I, L, I, L, I, L, I);
+        H_vvBuffer = fn("pm_vv_buffer", false, L, L, L);
+        H_vvBufferClear = fn("pm_vv_buffer_clear", false, I, L, L);
+        H_vvBindWater = fn("pm_vv_bind_water", false, I, L, L, L);
+        H_vvMaterialGrid = fn("pm_vv_material_grid", false, I, L, L, I, I);
+        H_vvBindMaterials = fn("pm_vv_bind_materials", false, I, L);
+        H_vvWaterPipeline = fn("pm_vv_water_pipeline", false, L, L);
+        H_vvWaterResolve = fn("pm_vv_water_resolve", false, I, L, L, L, L);
     }
 
     /**
@@ -1181,6 +1198,143 @@ public final class MetalNative {
     static int shadersAtmos(final long device, final long color, final long depth, final long params, final int bytes) {
         try {
             return (int) H_shadersAtmos.invokeExact(device, color, depth, params, bytes);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: the library of one dimension from metallib bytes at {@code bytes} ({@code length} long). 0 on failure. */
+    static long vvLibrary(final long device, final long bytes, final long length) {
+        try {
+            return (long) H_vvLibrary.invokeExact(device, bytes, length);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: a pipeline from functions {@code vs}/{@code fs} (C strings) of {@code library} with {@code count} attachment format codes at {@code formats}. 0 on failure. */
+    static long vvPipeline(final long device, final long library, final long vs, final long fs, final long formats, final int count) {
+        try {
+            return (long) H_vvPipeline.invokeExact(device, library, vs, fs, formats, count);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: a private render target texture (format code, size, C string label). 0 on failure. */
+    static long vvTexture(final long device, final int format, final int width, final int height, final long label) {
+        try {
+            return (long) H_vvTexture.invokeExact(device, format, width, height, label);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: a read-only RGBA8 texture filled from {@code pixels} (width * height * 4 bytes). 0 on failure. */
+    static long vvTextureRgba8(final long device, final int width, final int height, final long pixels) {
+        try {
+            return (long) H_vvTextureRgba8.invokeExact(device, width, height, pixels);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: clears {@code count} textures (pointer array) to the colors at {@code rgba} (4 floats each). Returns how many were cleared. */
+    static int vvClear(final long device, final long targets, final long rgba, final int count) {
+        try {
+            return (int) H_vvClear.invokeExact(device, targets, rgba, count);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: one fullscreen pass (see pm_vv_pass). Returns 1 when encoded. */
+    static int vvPass(final long device, final long pipeline, final long targets, final int targetCount, final long textures, final long samplers, final int texCount,
+        final long ubo, final int uboBytes, final long label) {
+        try {
+            return (int) H_vvPass.invokeExact(device, pipeline, targets, targetCount, textures, samplers, texCount, ubo, uboBytes, label);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: the pipeline of the voxel shadow map pass (see pm_vv_shadow_pipeline). 0 on failure. */
+    static long vvShadowPipeline(final long device) {
+        try {
+            return (long) H_vvShadowPipeline.invokeExact(device);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: traces the shadow map from the voxel volume, reusing {@code old}, over {@code rectCount} rects or all of it (see pm_vv_shadow). 1 when encoded. */
+    static int vvShadow(final long device, final long pipeline, final long target, final long old, final long volume, final long coarse, final long vox,
+        final int voxBytes, final long params, final int paramBytes, final long rects, final int rectCount, final long boxes, final int boxCount) {
+        try {
+            return (int) H_vvShadow.invokeExact(device, pipeline, target, old, volume, coarse, vox, voxBytes, params, paramBytes, rects, rectCount, boxes, boxCount);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: a private buffer (the water mark buffer). 0 on failure. */
+    static long vvBuffer(final long device, final long bytes) {
+        try {
+            return (long) H_vvBuffer.invokeExact(device, bytes);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: fills a buffer with zeros on the frame's blit encoder. 1 when encoded. */
+    static int vvBufferClear(final long device, final long buffer) {
+        try {
+            return (int) H_vvBufferClear.invokeExact(device, buffer);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: replaces the block material grid (width x height bytes at {@code grid}; 0 drops it). 1 when a grid is held. */
+    static int vvMaterialGrid(final long device, final long grid, final int width, final int height) {
+        try {
+            return (int) H_vvMaterialGrid.invokeExact(device, grid, width, height);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: binds the material grid for a Vibrant Visuals G-buffer draw in the open render pass. 1 when bound. */
+    static int vvBindMaterials(final long device) {
+        try {
+            return (int) H_vvBindMaterials.invokeExact(device);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: binds the water mark buffer and the 64 byte info block at {@code info} for a water mark variant in the open render pass. 1 when bound. */
+    static int vvBindWater(final long device, final long buffer, final long info) {
+        try {
+            return (int) H_vvBindWater.invokeExact(device, buffer, info);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: the pipeline of the water mark resolve pass. 0 on failure. */
+    static long vvWaterPipeline(final long device) {
+        try {
+            return (long) H_vvWaterPipeline.invokeExact(device);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Vibrant Visuals: resolves the water marks into an RGBA32F texture (see pm_vv_water_resolve). 1 when encoded. */
+    static int vvWaterResolve(final long device, final long pipeline, final long target, final long buffer) {
+        try {
+            return (int) H_vvWaterResolve.invokeExact(device, pipeline, target, buffer);
         } catch (Throwable t) {
             throw rethrow(t);
         }

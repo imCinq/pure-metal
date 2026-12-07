@@ -15760,3 +15760,5 @@ PM_EXPORT int pm_surface_destroy(PMSurface *s) {
     if (shownContext) shown_context_release(shownContext);
     return 1;
 }
+
+#include "vibrantvisuals.inc.m"
