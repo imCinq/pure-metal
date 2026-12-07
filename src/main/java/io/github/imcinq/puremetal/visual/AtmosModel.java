@@ -31,7 +31,7 @@ public final class AtmosModel {
     public static final int DEBUG_SHAFTS = 2;
 
     /** Overworld haze density per block at {@link #HAZE_BASE} (clear weather): about 15 % at 100 blocks, 28 % at 200 near sea level. */
-    public static final double HAZE_DENSITY = 1.0 / 600.0;
+    public static final double HAZE_DENSITY = 1.0 / 420.0;
     public static final double HAZE_BASE = 64.0;
     public static final double HAZE_HEIGHT = 60.0;
     /** Rain multiplies the density by 1 + 3 rain (+ 1.5 thunder). */
@@ -59,10 +59,10 @@ public final class AtmosModel {
     /** End: a light violet haze toward the horizon color of the End sky (see PM_ATMOS_FN). */
     public static final double END_DENSITY = 1.0 / 260.0;
     /** Underwater: extinction per block = UNDERWATER_SIGMA x -ln(fog color) + UNDERWATER_BASE (reds die first). */
-    public static final double UNDERWATER_SIGMA = 0.0045;
-    public static final double UNDERWATER_BASE = 0.0015;
-    /** Underwater: the in-scatter is the fog color x (1 + this): the far water reads lighter than vanilla's navy, same tint. */
-    public static final double UNDERWATER_SCATTER = 0.8;
+    public static final double UNDERWATER_SIGMA = 0.0038;
+    public static final double UNDERWATER_BASE = 0.0014;
+    /** Underwater: the in-scatter is the fog color x (1 + this): soft BSL teal-aqua haze instead of neon cobalt blue. */
+    public static final double UNDERWATER_SCATTER = 0.35;
     /** Shafts: strength at a low sun and at noon, the reach toward the sun (fraction of the way) and the decay along it. */
     public static final double SHAFT_LOW = 1.25;
     public static final double SHAFT_NOON = 0.45;
@@ -195,8 +195,15 @@ public final class AtmosModel {
             case MODE_UNDERWATER -> {
                 density = 0.0;
                 invHeight = 0.0;
+                // Remap vanilla's neon royal-blue water fog toward a softer BSL aquamarine-teal while preserving biome tint.
+                double fb = clamp(fc[2], 0.04, 1.0);
+                double tr = Math.max(fc[0], fb * 0.30);
+                double tg = Math.max(fc[1], fb * 0.72);
+                hazeColor[0] = 0.25 * fc[0] + 0.75 * (tr * 0.70);
+                hazeColor[1] = 0.25 * fc[1] + 0.75 * (tg * 0.90);
+                hazeColor[2] = 0.25 * fc[2] + 0.75 * (fb * 0.86);
                 for (int i = 0; i < 3; i++) {
-                    dim[i] = UNDERWATER_SIGMA * -Math.log(clamp(fc[i], 0.02, 1.0)) + UNDERWATER_BASE;
+                    dim[i] = UNDERWATER_SIGMA * -Math.log(clamp(hazeColor[i], 0.04, 1.0)) + UNDERWATER_BASE;
                 }
                 dim[3] = UNDERWATER_SCATTER;
             }

@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.1.0
+
+![Pure Metal 1.1.0 Shaders: water, volumetric clouds, and Distant Horizons Lite LODs](docs/gallery/5-shaders-1.1.0.webp)
+
+**Shaders Visual Overhaul**
+- Reworked sky, atmosphere, and lighting balance with softer, more natural saturation while preserving Waving Leaves and plants.
+- Reworked volumetric clouds: cleaner edges without silhouette cracks or strobing, reduced temporal ghosting/trailing, softer sunlit undersides, and fixed per-preset cloud shadow step counts to prevent shadow pops as sun elevation changes.
+- Reworked water above and below the surface: unified exact-normal shading across flat ceilings (Snell's window + TIR), sloped flowing water, and vertical waterfall sides, with cleaner ripples, reflections, and shorelines.
+
+**Distant Horizons: Lite LOD Shaders & Performance**
+- Added Lite LOD Shaders for Distant Horizons: distant LOD terrain now receives Pure Metal's sun relighting, canopy ambient lift, subtle distant sun glow, and a lightweight far-LOD animated water pass with sky Fresnel reflections and sun glint.
+- Enabled relaxed Metal math (`MTLMathModeRelaxed`) on Distant Horizons pipelines when Fast Terrain is active.
+- Automatically hides Distant Horizons' blocky clouds when Pure Metal's volumetric clouds are active, and keeps Pure Metal's volumetric clouds rendering even when Distant Horizons disables vanilla clouds.
+- This is a lite version, not final.
+
+**Shader Optimizations**
+- Reduced per-pixel ALU and division overhead in Hi-Z SSR (`wa_ssr`), water surface/waves (`wa_shade`, `wa_waves`), and sun normal reconstruction (`sun_normal_raw`).
+
+**Fixes**
+- Fixed the vanilla Pure Metal settings screen stacking duplicate option lists when clicking the Shaders preset button.
+
 ## 1.0.0
 
 **New: Shaders** (built in, optional: Off, Low, Medium, High, Ultra)

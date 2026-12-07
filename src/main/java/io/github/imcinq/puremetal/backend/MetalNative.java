@@ -57,7 +57,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersSkyInpass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersSkyInpass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_dhParams, H_passBindDh, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease;
 
     private MetalNative() {
     }
@@ -247,6 +247,8 @@ public final class MetalNative {
         H_passBindWave = fn("pm_pass_bind_wave", false, I, L);
         H_waveGrid = fn("pm_wave_grid", false, I, L, L, I, I);
         H_waveParams = fn("pm_wave_params", false, I, L, L);
+        H_dhParams = fn("pm_dh_params", false, I, L, L);
+        H_passBindDh = fn("pm_pass_bind_dh", false, I, L);
         H_shadersWaterSky = fn("pm_shaders_water_sky", false, I, L);
         H_shadersWaterInpass = fn("pm_shaders_water_inpass", false, I, L, I);
         H_shadersWaterRelease = fn("pm_shaders_water_release", false, null, L);
@@ -1126,6 +1128,24 @@ public final class MetalNative {
     static int waveParams(final long device, final long params) {
         try {
             return (int) H_waveParams.invokeExact(device, params);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Distant Horizons LOD shaders: the 28 floats of this frame's shading block (0 clears). */
+    static int dhParams(final long device, final long params) {
+        try {
+            return (int) H_dhParams.invokeExact(device, params);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Distant Horizons LOD shaders: binds the fragment shading block at buffer 27 in the open pass. */
+    static int passBindDh(final long device) {
+        try {
+            return (int) H_passBindDh.invokeExact(device);
         } catch (Throwable t) {
             throw rethrow(t);
         }

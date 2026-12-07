@@ -241,7 +241,7 @@ public final class TestSunModel {
         SunModel look = new SunModel();
         look.compute(0.0, Math.PI, 0, 0.0, 0.0);
         double noonLuma = look.color[0] + look.color[1] + look.color[2];
-        check(look.ambient[2] > look.ambient[0] * 1.5 && look.ambient[2] > 0.35 && look.ambient[2] < 0.7, "noon ambient is not blue (" + look.ambient[2] + ")");
+        check(look.ambient[2] > look.ambient[0] * 1.25 && look.ambient[2] > 0.35 && look.ambient[2] < 0.7, "noon ambient is not blue (" + look.ambient[2] + ")");
         check(look.bounce >= SunModel.BOUNCE - 1.0e-9 && look.bounce <= SunModel.BOUNCE * SunModel.EXPOSURE_MAX + 1.0e-9, "noon bounce");
         look.compute(Math.toRadians(-90.0 + 10.0 + (30.0 * 0.0)), Math.PI, 0, 0.0, 0.0);
         check(look.color[0] > look.color[2] * 1.5 && look.color[0] + look.color[1] + look.color[2] < noonLuma, "golden hour is not warmer and weaker than noon");

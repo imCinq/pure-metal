@@ -57,7 +57,7 @@ public final class SkyModel {
      * The floor gives the night a navy sky (vanilla's night sky color is 0, a tint alone cannot lift it) and keeps the sunset zenith blue-violet, never grey.
      */
     private static final double[] ANCHORS = {-14.0, -7.0, 1.0, 12.0, 30.0};
-    private static final double[][] ZENITH_TINT = {{1.0, 1.0, 1.0}, {0.60, 0.80, 1.30}, {0.75, 0.80, 1.15}, {0.55, 0.72, 0.92}, {0.50, 0.76, 0.96}};
+    private static final double[][] ZENITH_TINT = {{1.0, 1.0, 1.0}, {0.60, 0.80, 1.30}, {0.78, 0.82, 1.12}, {0.68, 0.78, 0.92}, {0.68, 0.80, 0.94}};
     private static final double[] RAIN_TINT = {0.70, 0.72, 0.75};
     private static final double[][] ZENITH_FLOOR = {{0.020, 0.032, 0.075}, {0.03, 0.05, 0.14}, {0.02, 0.02, 0.05}, {0, 0, 0}, {0, 0, 0}};
     /** Sunset band layers: gold near the horizon and the sun (sunset and sunrise), peach-pink wider, dusty rose in rain, the pink belt opposite the sun. */
@@ -407,13 +407,14 @@ public final class SkyModel {
     // ---- P2b grading --------------------------------------------------------------------------------------------------------------------------------
 
     // Rows at ANCHORS (night, blue hour, sunset, golden hour, noon): white balance, vibrance, contrast, shade tint and strength, overall gain.
-    private static final double[][] WB = {{0.80, 0.93, 1.22}, {0.86, 0.95, 1.18}, {1.16, 0.98, 0.76}, {1.12, 1.00, 0.80}, {1.03, 1.00, 0.96}};
-    private static final double[][] VIBRANCE = {{0.80}, {1.00}, {1.15}, {1.20}, {1.25}};
-    private static final double[][] CONTRAST = {{1.00}, {1.05}, {1.08}, {1.10}, {1.12}};
-    private static final double[][] SHADE_TINT = {{0.86, 0.95, 1.20}, {0.86, 0.95, 1.20}, {0.88, 0.86, 1.30}, {0.78, 0.90, 1.32}, {0.80, 0.94, 1.28}};
-    private static final double[][] SHADE_STRENGTH = {{0.20}, {0.40}, {0.75}, {0.80}, {0.70}};
-    private static final double[][] GAIN = {{1.12}, {1.0}, {1.0}, {1.0}, {1.0}};
-    private static final double[] WB_RAIN = {0.96, 1.00, 1.05};
+    // Dialed back toward BSL's clean, natural color grading (less oversaturated sunlight/shadows).
+    private static final double[][] WB = {{0.86, 0.95, 1.15}, {0.90, 0.97, 1.12}, {1.09, 0.99, 0.86}, {1.06, 1.00, 0.90}, {1.01, 1.00, 0.99}};
+    private static final double[][] VIBRANCE = {{0.84}, {0.98}, {1.05}, {1.07}, {1.05}};
+    private static final double[][] CONTRAST = {{1.00}, {1.02}, {1.03}, {1.04}, {1.04}};
+    private static final double[][] SHADE_TINT = {{0.90, 0.96, 1.12}, {0.90, 0.96, 1.12}, {0.90, 0.92, 1.14}, {0.88, 0.94, 1.12}, {0.90, 0.96, 1.10}};
+    private static final double[][] SHADE_STRENGTH = {{0.16}, {0.26}, {0.35}, {0.36}, {0.32}};
+    private static final double[][] GAIN = {{1.10}, {1.02}, {1.03}, {1.05}, {1.08}};
+    private static final double[] WB_RAIN = {0.97, 1.00, 1.03};
     public static final double VIBRANCE_MAX = 1.25;
     public static final int GRADE_FLOATS = 12;
 

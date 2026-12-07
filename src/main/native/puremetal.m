@@ -636,6 +636,8 @@ typedef struct PMDevice {
     void *waveGrid;
     int waveW, waveH, waveParamsOk;
     float waveParams[12];
+    int dhParamsOk;
+    float dhParams[28];
     int shWaterValid, shWaterPrepared, shWaterDirty, shWaterClouds, shWaterCloudSh, shWaterReadLogged, shWaterSkyDone, shWaterHizBuilt;
     PMWaterParams shWater;
     PMSkyParams shWaterSky;
@@ -8565,20 +8567,40 @@ Surf sun_surf(constant SunP &s, texture2d<float, access::read> depth, int2 c) {
     if (c.x < 0 || c.y < 0 || c.x >= int(s.dims.x) || c.y >= int(s.dims.y)) return r;
     float z = depth.read(uint2(c)).x;
     if (!sun_depth_ok(z)) return r;
-    float2 ndc = (float2(c) + 0.5) / float2(float(s.dims.x), float(s.dims.y)) * 2.0 - 1.0;
+    float2 ndc = (float2(c) + 0.5) * float2(1.0 / float(s.dims.x), 1.0 / float(s.dims.y)) * 2.0 - 1.0;
     float4 h = s.invViewProj * float4(ndc, z, 1.0);
     if (!sun_above(h.w, 0x33d6bf95u)) return r;
-    float3 pp = h.xyz / h.w;
     float ww = 1.0 / h.w;
+    float3 pp = h.xyz * ww;
+    if (!(sun_below(ww, 0x47c35000u) && sun_below(pp.x, 0x47c35000u) && sun_below(pp.y, 0x47c35000u) && sun_below(pp.z, 0x47c35000u))) return r;
+    r.p = pp; r.w = ww; r.ok = true;
+    return r;
+}
+Surf sun_surf_h(float4 base, float4 col2, texture2d<float, access::read> depth, int2 c, int2 dims) {
+    Surf r; r.p = float3(0.0); r.w = 1.0; r.ok = false;
+    if (c.x < 0 || c.y < 0 || c.x >= dims.x || c.y >= dims.y) return r;
+    float z = depth.read(uint2(c)).x;
+    if (!sun_depth_ok(z)) return r;
+    float4 h = base + col2 * z;
+    if (!sun_above(h.w, 0x33d6bf95u)) return r;
+    float ww = 1.0 / h.w;
+    float3 pp = h.xyz * ww;
     if (!(sun_below(ww, 0x47c35000u) && sun_below(pp.x, 0x47c35000u) && sun_below(pp.y, 0x47c35000u) && sun_below(pp.z, 0x47c35000u))) return r;
     r.p = pp; r.w = ww; r.ok = true;
     return r;
 }
 float3 sun_normal_raw(constant SunP &s, texture2d<float, access::read> depth, int2 c, Surf c0) {
-    Surf l = sun_surf(s, depth, c + int2(-1, 0));
-    Surf r = sun_surf(s, depth, c + int2(1, 0));
-    Surf u = sun_surf(s, depth, c + int2(0, -1));
-    Surf d = sun_surf(s, depth, c + int2(0, 1));
+    int2 dims = int2(int(s.dims.x), int(s.dims.y));
+    float2 invD = float2(1.0 / float(s.dims.x), 1.0 / float(s.dims.y));
+    float2 ndc = (float2(c) + 0.5) * invD * 2.0 - 1.0;
+    float4 base = s.invViewProj * float4(ndc, 0.0, 1.0);
+    float4 dxh = s.invViewProj[0] * (2.0 * invD.x);
+    float4 dyh = s.invViewProj[1] * (2.0 * invD.y);
+    float4 c2 = s.invViewProj[2];
+    Surf l = sun_surf_h(base - dxh, c2, depth, c + int2(-1, 0), dims);
+    Surf r = sun_surf_h(base + dxh, c2, depth, c + int2(1, 0), dims);
+    Surf u = sun_surf_h(base - dyh, c2, depth, c + int2(0, -1), dims);
+    Surf d = sun_surf_h(base + dyh, c2, depth, c + int2(0, 1), dims);
     float dl = l.ok ? abs(l.w - c0.w) : 1.0e9;
     float dr = r.ok ? abs(r.w - c0.w) : 1.0e9;
     float du = u.ok ? abs(u.w - c0.w) : 1.0e9;
@@ -10570,7 +10592,7 @@ float2 cl_segment(constant CloudP &c, float3 dir) {
         t0 = rb.y; t1 = rt.y;
     } else if (cy <= T) {
         t0 = 0.0; t1 = rt.y;
-        if (rb.x > 0.0) t1 = min(t1, rb.x);
+        if (rb.x > 0.0 && rb.y > c.slab.w) t1 = min(t1, rb.x);
     } else if (rt.y > 0.0) {
         t0 = max(rt.x, 0.0);
         t1 = rb.x > 0.0 ? rb.x : rt.y;
@@ -10615,9 +10637,9 @@ fragment float pm_cl_shadow_fs(ClV in [[stage_in]], texture3d<float> shape [[tex
     float B = c.slab.x, H = c.slab.y, invH = 1.0 / H;
     float ly = max(L.y, 0.03);
     float len = H / ly;
-    // At least shadowL.w steps and at most 32 blocks per step (low sun: long slanted paths), up to 32; two sub-texel rays on the diagonal with staggered
+    // Fixed step count per preset (16/24/32) so sample positions never pop as sun elevation changes; two sub-texel rays on the diagonal with staggered
     // steps (a filter over the texel), so a cloud edge spreads over the texel and drifting clouds change the texels smoothly instead of popping.
-    uint n = uint(clamp(ceil(len * (1.0 / 32.0)), c.shadowL.w, 32.0));
+    uint n = uint(clamp(c.shadowL.w * 2.0, 16.0, 32.0));
     float invN = 1.0 / float(n);
     float ds = len * invN;
     float2 dnx = L.xz * ds;
@@ -10768,26 +10790,31 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
     float T = 1.0, wsum = 0.0, dsum = 0.0, enter = -1.0;
     if (t1 > t0) {
         float len = t1 - t0;
-        uint n = uint(clamp(ceil(len / (c.march.x * 0.6667)), 1.0, c.march.y));
+        // Use <=12-block coarse steps when the ray path through the slab is short (overhead clouds), scaling smoothly up to march.y steps at the horizon.
+        // Prevents 32-48 block jumps from skipping over 15-25 block cloud rims and creating stippled fringes.
+        uint n = uint(clamp(ceil(len * (1.0 / 12.0)), 1.0, c.march.y));
         float ds = len / float(n);
         float jit = fract(cl_hash(px, 0u) + c.march.w);
         float3 Ld = c.light.xyz;
         float cosT = dot(dir, Ld);
-        float ph0 = min(c.phase.y * cl_hg(cosT, c.phase.x) + c.phase.z * cl_hg(cosT, 0.90) + c.phase.w * cl_hg(cosT, c.misc.w), 8.0);
-        float ph1 = min(c.phase.y * cl_hg(cosT, c.phase.x * 0.5) + c.phase.z * cl_hg(cosT, 0.45) + c.phase.w * cl_hg(cosT, c.misc.w * 0.5), 8.0);
-        float ph2 = min(c.phase.y * cl_hg(cosT, c.phase.x * 0.25) + c.phase.z * cl_hg(cosT, 0.225) + c.phase.w * cl_hg(cosT, c.misc.w * 0.25), 8.0);
+        float ph0 = min(c.phase.y * cl_hg(cosT, c.phase.x) + c.phase.z * cl_hg(cosT, 0.88) + c.phase.w * cl_hg(cosT, c.misc.w), 3.2);
+        float ph1 = min(c.phase.y * cl_hg(cosT, c.phase.x * 0.5) + c.phase.z * cl_hg(cosT, 0.44) + c.phase.w * cl_hg(cosT, c.misc.w * 0.5), 3.2);
+        float ph2 = min(c.phase.y * cl_hg(cosT, c.phase.x * 0.25) + c.phase.z * cl_hg(cosT, 0.22) + c.phase.w * cl_hg(cosT, c.misc.w * 0.25), 3.2);
         float ms = c.misc.z;
         float3 ambTop = fr.ambTop.xyz;
         float3 ambBot = fr.ambBot.xyz;
         float3 lightColNorm = c.lightCol.rgb * fr.ambTop.w;
         float powderW = c.light.w * (0.5 - 0.5 * cosT);
         float dsf = clamp(ds * 0.25, min(ds, 4.0), 8.0);
-        float t = t0 + ds * jit;
         bool fine = false;
+        float st0 = t0 < 120.0 ? min(ds, 10.0) : ds;
+        float t = t0 + st0 * jit;
         uint empty = 0u;
-        uint budget = n + 48u;
+        uint fineSteps = 0u;
+        uint budget = n + 64u;
         for (uint i = 0u; i < budget && t < t1; i++) {
-            float st = fine ? min(dsf, max(t * 0.02, 3.0)) : ds;
+            float coarseSt = t < 120.0 ? min(ds, 10.0) : ds;
+            float st = fine ? min(dsf, max(t * 0.02, 2.0)) : coarseSt;
             float3 p = dir * t;
             float h = cl_alt(c, p);
             float hn = (h - c.slab.x) * fr.ambBot.w;
@@ -10808,16 +10835,19 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
                                 e -= 0.06 * detW * dt * smoothstep(0.3, 0.9, hn);
                             }
                             if (e > 0.0) {
-                                if (!fine && t < 2500.0) {
+                                if (!fine && t < 2500.0 && fineSteps < 48u) {
                                     fine = true;
                                     empty = 0u;
-                                    t = max(t - ds, t0) + dsf * jit;
+                                    float tb = max(t - coarseSt, t0);
+                                    float stf = min(dsf, max(tb * 0.02, 2.0));
+                                    t = tb + stf * jit;
+                                    fineSteps++;
                                     continue;
                                 }
-                                float base = saturate(e * 24.0);
+                                float base = saturate(e * 12.0);
                                 if (detW > 0.0) {
                                     float dn = detail.sample(cl_rep, float3(nx * c.scales.z, h * c.scales.z)).x;
-                                    base *= 1.0 - detW * (1.0 - base * 0.6) * dn;
+                                    base *= 1.0 - detW * (1.0 - base * 0.65) * dn;
                                 }
                                 float dens = base * (0.75 + 0.25 * hn);
                                 if (dens > 0.0) {
@@ -10842,8 +10872,9 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
                 }
             }
             if (fine) {
+                fineSteps++;
                 empty = hit ? 0u : empty + 1u;
-                if (empty >= 8u) fine = false;
+                if (empty >= 8u || fineSteps >= 48u) fine = false;
             }
             t += st;
         }
@@ -10934,25 +10965,34 @@ fragment ClHistOut pm_cl_temporal_fs(ClV in [[stage_in]], texture2d<float, acces
     if (lr > 0.1375) { o.color = cur.read(bestQ); return o; }
     float4 h = cl_catrom(hist, uv, c.size.xy);
     if (!cl_fin4(h)) { o.color = cur.read(bestQ); return o; }
-    // The neighbourhood clamp only where the reprojection is uncertain: compute 3x3 min/max only when clampW > 0.
+    // Clamp Catmull-Rom ringing (prevents cyan/dark halos on sharp cloud edges).
+    h = float4(max(h.rgb, 0.0), saturate(h.a));
+    // Neighbourhood clamp: triggered by parallax uncertainty, cloud-depth mismatch (prevents sky pixels from dragging stale clouds), or screen motion.
     float3 Pz = C + dir * d0.z + c.delta.xyz - float3(c.wind.z, 0.0, c.wind.w);
     float4 clipz = c.prevVP * float4(Pz, 1.0);
     float2 uvz = clipz.w > 1e-4 ? clipz.xy / clipz.w * 0.5 + 0.5 : uv;
     float unc = length((uvz - uv) * c.size.xy);
-    float clampW = saturate(unc * 2.0 - 0.5);
-    float4 c0 = (traced || clampW > 0.0) ? cur.read(bestQ) : float4(0.0);
+    float cdiff = abs(log2(max(d0.x, 1.0) / max(hd.x, 1.0)));
+    float2 curUv = (float2(px) + 0.5) / c.size.xy;
+    float motion = length((uv - curUv) * c.size.xy);
+    float clampW = saturate(max(max(unc * 1.5 - 0.15, (cdiff - 0.15) * 4.0), (motion - 0.8) * 1.2));
+    float4 c0 = cur.read(bestQ);
     if (clampW > 0.0) {
+        // Cross (5-tap) neighborhood clamp avoids the wide 6x6 halo of a full 3x3 box while still keeping soft edges stable.
         float4 mn = c0, mx = c0;
-        for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
-            if (i == 0 && j == 0) continue;
-            float4 v = cur.read(uint2(clamp(q + int2(i, j), int2(0), qlim)));
+        int2 co[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+        for (int k = 0; k < 4; k++) {
+            float4 v = cur.read(uint2(clamp(q + co[k], int2(0), qlim)));
             mn = min(mn, v); mx = max(mx, v);
         }
-        float4 pad = (mx - mn) * 0.05;
+        float4 pad = (mx - mn) * 0.04;
         h = mix(h, clamp(h, mn - pad, mx + pad), clampW);
     }
-    float a = traced ? c.misc.x * 2.0 : 0.0;
-    o.color = traced ? mix(h, c0, a) : h;
+    float nearBlend = saturate(1.0 - d0.x * (1.0 / 64.0));
+    float edgeDiff = saturate((abs(c0.a - h.a) - 0.08) * 4.0) * saturate((cdiff - 0.10) * 4.0);
+    float a = traced ? mix(c.misc.x * 2.0, 0.60, max(nearBlend, saturate((motion - 0.8) * 0.30)))
+                     : max(nearBlend * saturate(max(unc, motion) - 0.4) * 0.45, edgeDiff * 0.28);
+    o.color = a > 0.0 ? mix(h, c0, a) : h;
     float shift = length(P - C) - length(Pp - C);
     o.depth = float4(max(mix(hd.x + shift, d0.x, a), 0.0), d0.y, max(mix(hd.z + shift, d0.z, a), 0.0), 0.0);
     if (!cl_fin4(o.color) || !cl_fin4(o.depth)) { o.color = (traced || clampW > 0.0) ? c0 : cur.read(bestQ); o.depth = d0; }
@@ -11648,9 +11688,10 @@ fragment WaPrepOut pm_wa_prep_fs(ClV in [[stage_in]], texture2d<float, access::r
     o.color = world.read(px);
     o.depth = depth.read(px).x;
     if (wa_clear_c && px.x < sz.x && px.y < sz.y) {
-        uint i = (px.y * sz.x + px.x) * 2u;
+        uint i = (px.y * sz.x + px.x) * 3u;
         mark[i] = 0u;
         mark[i + 1u] = 0u;
+        mark[i + 2u] = 0u;
     }
     return o;
 }
@@ -11688,34 +11729,38 @@ struct WaWave { float2 slope; float lost; float drawn; };
 // Slope of the water surface at world position x z (blocks), with the screen footprint gradients gx gy (blocks per pixel along x and y, on the plane) and the isotropic
 // footprint fp. The tile holds unit RMS slopes of a band of sinusoids (4 to 12 cycles per tile); each layer is faded out before its shortest wave gets under about 3
 // pixels, and the slope variance it loses is returned (the glint widens by it instead of sparkling).
+constant float2 WA_R[4] = { float2(24.0 / 1024.0, 7.0 / 1024.0), float2(-33.0 / 1024.0, 56.0 / 1024.0), float2(-117.0 / 1024.0, -44.0 / 1024.0), float2(300.0 / 1024.0, -125.0 / 1024.0) };
+constant float2 WA_RN[4] = { float2(24.0 / 25.0, 7.0 / 25.0), float2(-33.0 / 65.0, 56.0 / 65.0), float2(-117.0 / 125.0, -44.0 / 125.0), float2(300.0 / 325.0, -125.0 / 325.0) };
+constant float WA_LMIN[4] = { 1024.0 / 25.0 / 12.0, 1024.0 / 65.0 / 12.0, 1024.0 / 125.0 / 12.0, 1024.0 / 325.0 / 12.0 };
+constant float WA_INV_LMIN[4] = { 25.0 * 12.0 / 1024.0, 65.0 * 12.0 / 1024.0, 125.0 * 12.0 / 1024.0, 325.0 * 12.0 / 1024.0 };
+constant float WA_INV_CELL[12] = { 1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125, 0.00390625, 0.001953125, 0.0009765625, 0.00048828125 };
 WaWave wa_waves(constant WaterP &w, texture2d<float> tile, float2 x, float2 gx, float2 gy, float fp, float amp, float ripple) {
     WaWave o;
     o.slope = float2(0.0);
-    o.lost = 0.0;
     o.drawn = 0.0;
     // the two finest layers are not drawn (a calmer, more readable mirror); their slope variance still widens the glint
     o.lost = (WA_SLOPE[4] * WA_SLOPE[4] + WA_SLOPE[5] * WA_SLOPE[5]) * ripple * ripple;
+    float invFp = 1.0 / max(fp, 1e-6);
     for (int i = 0; i < 4; i++) {
-        float2 r = WA_K[i] * (1.0 / 1024.0);
-        float kl = length(WA_K[i]);
+        float2 r = WA_R[i];
         float2 off = (i & 1) == 0 ? w.offs[i >> 1].xy : w.offs[i >> 1].zw;
         float2 u = float2(r.x * x.x - r.y * x.y, r.y * x.x + r.x * x.y) + off;
         float2 ux = float2(r.x * gx.x - r.y * gx.y, r.y * gx.x + r.x * gx.y);
         float2 uy = float2(r.x * gy.x - r.y * gy.y, r.y * gy.x + r.x * gy.y);
         float s = WA_SLOPE[i] * (i >= 3 ? ripple : amp);
-        float lmin = 1024.0 / kl / 12.0;
-        float f = saturate((lmin / max(fp, 1e-6) - 3.0) / 3.0);
+        float f = saturate((WA_LMIN[i] * invFp - 3.0) * (1.0 / 3.0));
         // the slope variance this layer loses: all of it as it fades out, and the part inside the pixel while it is visible (Toksvig style), so the glint
         // widens instead of sparkling on sub-pixel waves
-        float kf = fp / lmin;
-        o.lost += s * s * ((1.0 - f * f) + f * f * min(kf * kf, 1.0) * 0.5);
+        float kf = fp * WA_INV_LMIN[i];
+        float f2 = f * f;
+        o.lost += s * s * ((1.0 - f2) + f2 * min(kf * kf, 1.0) * 0.5);
         if (f <= 0.0) continue;
         float2 g = tile.sample(wa_tile_s, u, gradient2d(ux, uy)).xy;
         // back to world axes (the inverse rotation; the tile holds unit RMS slopes)
-        float2 rn = WA_K[i] / kl;
+        float2 rn = WA_RN[i];
         float2 gw = float2(rn.x * g.x + rn.y * g.y, -rn.y * g.x + rn.x * g.y);
         o.slope += gw * (s * f);
-        o.drawn += s * s * f * f;
+        o.drawn += s * s * f2;
     }
     return o;
 }
@@ -11775,6 +11820,10 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     float n = max(abs(d.x), abs(d.y));
     if (n < 1.0) return float4(0.0);
     float3 st = d / n;
+    bool2 stSmall = abs(st.xy) < 1e-6;
+    float2 invSt = select(1.0 / st.xy, float2(0.0), stSmall);
+    float2 stepDir = step(0.0, st.xy);
+    float4 invC2 = w.invVP[2];
     float t = 1.5, tPrev = 0.0;
     int level = minLevel;
     bool hit = false;
@@ -11784,10 +11833,9 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
         if (p.x < 0.0 || p.y < 0.0 || p.x >= w.size.x || p.y >= w.size.y) break;
         float cell = float(1 << level);
         // t at the next cell boundary of this level (along the major axis direction of motion)
-        float2 cp = floor(p.xy / cell);
-        float2 nb = (cp + step(0.0, st.xy)) * cell;
-        float2 dt2 = (nb - p.xy) / select(st.xy, float2(1e-6), abs(st.xy) < 1e-6);
-        dt2 = select(dt2, float2(1e9), abs(st.xy) < 1e-6);
+        float2 cp = floor(p.xy * WA_INV_CELL[level]);
+        float2 nb = (cp + stepDir) * cell;
+        float2 dt2 = select((nb - p.xy) * invSt, float2(1e9), stSmall);
         float tc = t + max(min(dt2.x, dt2.y), 0.0) + 0.01;
         float zEnd = s0.z + st.z * min(tc, n);
         float rayMin = min(p.z, zEnd);
@@ -11800,13 +11848,15 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
             continue;
         }
         if (level > minLevel) { level--; continue; }
-        // lowest level: the ray reaches behind this pixel's surface; thickness test in view distance
+        // lowest level: the ray reaches behind this pixel's surface; thickness test in view distance (1 matmul instead of 2)
         float zs = snapD.read(uint2(p.xy)).x;
         if (p.z < zs && zs > 0.0) {
             float2 ndc = p.xy * w.size.zw * 2.0 - 1.0;
-            float3 a = wa_unproject(w, ndc, zs), b = wa_unproject(w, ndc, max(p.z, 1e-7));
-            float behind = length(b) - length(a);
-            if (behind < 0.6 + 0.03 * length(a)) { hit = true; hitT = t; break; }
+            float4 base = w.invVP * float4(ndc, 0.0, 1.0);
+            float4 ha = base + invC2 * zs, hb = base + invC2 * max(p.z, 1e-7);
+            float la = length(ha.xyz / ha.w);
+            float behind = length(hb.xyz / hb.w) - la;
+            if (behind < 0.6 + 0.03 * la) { hit = true; hitT = t; break; }
         }
         tPrev = t;
         t = tc;
@@ -11833,6 +11883,34 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     if (!cl_fin4(col)) return float4(0.0);
     return float4(max(col.rgb, 0.0), conf);
 }
+float3 wa_unpack_oct(uint u) {
+    float2 o = float2(u & 65535u, u >> 16) * (2.0 / 65535.0) - 1.0;
+    float3 n = float3(o.x, 1.0 - abs(o.x) - abs(o.y), o.y);
+    if (n.y < 0.0) n.xz = (1.0 - abs(n.zx)) * select(float2(-1.0), float2(1.0), n.xz >= 0.0);
+    return normalize(n);
+}
+float2 wa_under_plane_sl(constant WaterP &w, texture2d<float> tile, float2 pos, float2 gx, float2 gy, float f2, float f3, float ampU) {
+    float2 sl = float2(0.0);
+    if (f2 > 0.0) {
+        const float2 r2 = float2(-117.0 / 1024.0, -44.0 / 1024.0);
+        const float2 rn2 = float2(-117.0 / 125.0, -44.0 / 125.0);
+        float2 u = float2(r2.x * pos.x - r2.y * pos.y, r2.y * pos.x + r2.x * pos.y) + w.offs[1].xy;
+        float2 ux = float2(r2.x * gx.x - r2.y * gx.y, r2.y * gx.x + r2.x * gx.y);
+        float2 uy = float2(r2.x * gy.x - r2.y * gy.y, r2.y * gy.x + r2.x * gy.y);
+        float2 g = tile.sample(wa_tile_s, u, gradient2d(ux, uy)).xy;
+        sl += float2(rn2.x * g.x + rn2.y * g.y, -rn2.y * g.x + rn2.x * g.y) * (0.10 * ampU * f2);
+    }
+    if (f3 > 0.0) {
+        const float2 r3 = float2(300.0 / 1024.0, -125.0 / 1024.0);
+        const float2 rn3 = float2(300.0 / 325.0, -125.0 / 325.0);
+        float2 u = float2(r3.x * pos.x - r3.y * pos.y, r3.y * pos.x + r3.x * pos.y) + w.offs[1].zw;
+        float2 ux = float2(r3.x * gx.x - r3.y * gx.y, r3.y * gx.x + r3.x * gx.y);
+        float2 uy = float2(r3.x * gy.x - r3.y * gy.y, r3.y * gy.x + r3.x * gy.y);
+        float2 g = tile.sample(wa_tile_s, u, gradient2d(ux, uy)).xy;
+        sl += float2(rn3.x * g.x + rn3.y * g.y, -rn3.y * g.x + rn3.x * g.y) * (0.07 * ampU * f3);
+    }
+    return sl;
+}
 struct WaShade { float4 color; float depth; bool keep; };
 // Shades one pixel: keep = false leaves it as it was (no water, or something in front of the water).
 WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst, device uint *mark,
@@ -11846,25 +11924,23 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     uint2 px = uint2(fpos);
     uint W = uint(w.size.x);
     if (px.x >= W || px.y >= uint(w.size.y)) return o;
-    uint idx = (px.y * W + px.x) * 2u;
+    uint idx = (px.y * W + px.x) * 3u;
     uint key = mark[idx];
     if (key == 0u) return o;
     uint info = mark[idx + 1u];
+    uint npack = mark[idx + 2u];
     mark[idx] = 0u;
     mark[idx + 1u] = 0u;
+    mark[idx + 2u] = 0u;
     uint dbg = uint(w.misc.x + 0.5);
     float zW = as_type<float>(key);
     // (something nearer than the water, glass, a boat, an entity, terrain hiding this water, fails the pass's depth test against the water depth)
     if (!(zW > 0.0) || zW > 1.0) return o;
     if (wa_under_c) {
-        // Phase 9, the camera under water (slim pass: no snapshot, no SSR, the hemisphere sky only; blk.w 2 on the OIT path, where the water was discarded).
-        // The underside (face 1, the surface seen from below): Snell's window, inside the critical angle (asin(1 / 1.333), 48.6 degrees) the sky refracted
-        // through the surface, its Fresnel transmittance falling to 0 at the window's edge, outside it total internal reflection, the water below seen in the
-        // mirror (vanilla's water fog color, lifted like the phase 9 in-scatter, x 1.8). The two swell layers of the top at half their slope, faded by the same footprint rule.
-        // Fast path: early return for non-underside classic faces, provably exact conservative TIR early-out (wave tile |g| <= 2.6845 at any texel, bound 2.75, see "Optimization pass: sky, grading, underside" in docs/SHADERS.md) skipping gx/gy and both
-        // anisotropic swell taps outside Snell's window, linear ray derivatives for gx/gy (eliminating 4 per-pixel 4x4 matrix multiplies), and compile-time swell constants.
+        // Unified water-to-air underwater shading for all faces 1..6 (flat ceiling, sloped flowing water, and vertical waterfall sides):
+        // uses the exact packed geometric normal from WaterMarkPatch, triplanar 2D ripples, unified Snell/Fresnel optics, and refracted snapC/snapD lookup.
         uint face = (info >> 27) & 7u;
-        if (face != 1u && w.blk.w <= 1.5) return o; // classic: vanilla's water is already in the pixel
+        if (face == 0u && w.blk.w <= 1.5) return o;
         float2 ndc = (floor(fpos) + 0.5) * w.size.zw * 2.0 - 1.0;
         float4 h = w.invVP * float4(ndc, zW, 1.0);
         float3 P = h.xyz / h.w;
@@ -11876,92 +11952,119 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         float dist = length(V);
         V = V / max(dist, 1e-6);
         bool flow = (info & (1u << 30)) != 0u;
+        float3 fcU = max(w.fogCol.rgb, 0.0);
+        float fbU = clamp(fcU.b, 0.04, 1.0);
+        float3 aquaU = mix(fcU, float3(max(fcU.r, fbU * 0.25) * 0.60, max(fcU.g, fbU * 0.72) * 0.88, fbU * 0.86), 0.78);
         float3 rgb;
-        if (face == 1u) {
+        if (face >= 1u) {
+            float3 Ng = npack != 0u ? wa_unpack_oct(npack) : (face == 1u ? float3(0.0, -1.0, 0.0) : face == 2u ? float3(1.0, 0.0, 0.0)
+                : face == 3u ? float3(-1.0, 0.0, 0.0) : face == 4u ? float3(0.0, 0.0, 1.0) : face == 5u ? float3(0.0, 0.0, -1.0) : float3(0.0, -1.0, 0.0));
+            if (dot(Ng, V) > 0.0) Ng = -Ng;
             float fpu = dist * w.cam.w;
             float invFpu = 1.0 / max(fpu, 1e-6);
-            // WA_K[2] = (-117, -44), |k| = 125 exact; WA_K[3] = (300, -125), |k| = 325 exact.
             const float lmin2 = 1024.0 / 125.0 / 12.0;
             const float lmin3 = 1024.0 / 325.0 / 12.0;
             float f2 = saturate((lmin2 * invFpu - 3.0) * (1.0 / 3.0));
             float f3 = saturate((lmin3 * invFpu - 3.0) * (1.0 / 3.0));
-            float ampU = 1.4 * (flow ? w.wave.y : w.wave.x) * (1.0 + w.wave.w * w.moonCol.w);
-            // 2.75 bounds |g| of every tile sample: bilinear, mip and anisotropic filtering are convex combinations of mip 0 texels, whose max |g| is 2.6845
-            // (deterministic bake; the bake logs and fails the tile if it ever exceeds 2.75); the swell slope is the sum of two rotated samples, 0.10 and 0.07 times amp.
-            float sMax = (0.10 * f2 + 0.07 * f3) * ampU * 2.75;
-            // Critical angle: kk <= 0 iff ci <= sqrt(1 - 1/1.333^2) = 0.661225. Max possible ci for |sl| <= sMax is (V.y + sMax*sqrt(1-V.y^2))/sqrt(1+sMax^2).
-            bool tirCertain = (dbg != 2u) && (V.y <= 0.6612)
-                && (V.y + sMax * sqrt(max(1.0 - V.y * V.y, 0.0)) <= 0.6612 * sqrt(1.0 + sMax * sMax));
-            if (tirCertain) {
-                rgb = dbg == 3u ? float3(0.0, 1.0, 0.0) : (max(w.fogCol.rgb, 0.0) * 1.8);
-            } else {
-                float2 sl = float2(0.0);
-                if (f2 > 0.0 || f3 > 0.0) {
-                    float hgt = P.y - C.y;
-                    float sg = hgt >= 0.0 ? 1.0 : -1.0;
-                    float2 gx = float2(fpu, 0.0);
-                    float2 gy = float2(0.0, fpu);
-                    if (c2Ok) {
-                        float sgn = (h.w * c2.w) >= 0.0 ? 1.0 : -1.0;
-                        float3 r0 = (h.xyz * c2.w - c2.xyz * h.w) * sgn;
-                        float4 c0 = w.invVP[0], c1 = w.invVP[1];
-                        float3 rxU = r0 + (c0.xyz * c2.w - c2.xyz * c0.w) * (2.0 * w.size.z * sgn);
-                        float3 ryU = r0 + (c1.xyz * c2.w - c2.xyz * c1.w) * (2.0 * w.size.w * sgn);
-                        if (rxU.y * sg > 0.0 && rxU.y * rxU.y > 1e-10 * dot(rxU, rxU)) gx = (C + rxU * (hgt / rxU.y)).xz - P.xz;
-                        if (ryU.y * sg > 0.0 && ryU.y * ryU.y > 1e-10 * dot(ryU, ryU)) gy = (C + ryU * (hgt / ryU.y)).xz - P.xz;
-                        float glen = max(length(gx), length(gy));
-                        if (glen > 64.0 * fpu) { float sc = 64.0 * fpu / glen; gx *= sc; gy *= sc; }
-                    }
-                    float2 wxz = P.xz + w.cam.xz;
-                    if (f2 > 0.0) {
-                        const float2 r2 = float2(-117.0 / 1024.0, -44.0 / 1024.0);
-                        const float2 rn2 = float2(-117.0 / 125.0, -44.0 / 125.0);
-                        float2 u = float2(r2.x * wxz.x - r2.y * wxz.y, r2.y * wxz.x + r2.x * wxz.y) + w.offs[1].xy;
-                        float2 ux = float2(r2.x * gx.x - r2.y * gx.y, r2.y * gx.x + r2.x * gx.y);
-                        float2 uy = float2(r2.x * gy.x - r2.y * gy.y, r2.y * gy.x + r2.x * gy.y);
-                        float2 g = tile.sample(wa_tile_s, u, gradient2d(ux, uy)).xy;
-                        sl += float2(rn2.x * g.x + rn2.y * g.y, -rn2.y * g.x + rn2.x * g.y) * (0.10 * ampU * f2);
-                    }
-                    if (f3 > 0.0) {
-                        const float2 r3 = float2(300.0 / 1024.0, -125.0 / 1024.0);
-                        const float2 rn3 = float2(300.0 / 325.0, -125.0 / 325.0);
-                        float2 u = float2(r3.x * wxz.x - r3.y * wxz.y, r3.y * wxz.x + r3.x * wxz.y) + w.offs[1].zw;
-                        float2 ux = float2(r3.x * gx.x - r3.y * gx.y, r3.y * gx.x + r3.x * gx.y);
-                        float2 uy = float2(r3.x * gy.x - r3.y * gy.y, r3.y * gy.x + r3.x * gy.y);
-                        float2 g = tile.sample(wa_tile_s, u, gradient2d(ux, uy)).xy;
-                        sl += float2(rn3.x * g.x + rn3.y * g.y, -rn3.y * g.x + rn3.x * g.y) * (0.07 * ampU * f3);
-                    }
+            // Same calm ripple amplitude across still/flow transitions for seamless continuity.
+            float ampU = 0.40 * (1.0 + w.wave.w * w.moonCol.w);
+            float3 G = float3(0.0);
+            if (f2 > 0.0 || f3 > 0.0) {
+                // Local plane ray-intersection derivatives for exact 3D footprint gradients on any face orientation.
+                float3 dx3 = float3(fpu, 0.0, 0.0), dy3 = float3(0.0, 0.0, fpu);
+                if (c2Ok) {
+                    float sgn = (h.w * c2.w) >= 0.0 ? 1.0 : -1.0;
+                    float3 r0 = (h.xyz * c2.w - c2.xyz * h.w) * sgn;
+                    float4 c0 = w.invVP[0], c1 = w.invVP[1];
+                    float3 rxU = r0 + (c0.xyz * c2.w - c2.xyz * c0.w) * (2.0 * w.size.z * sgn);
+                    float3 ryU = r0 + (c1.xyz * c2.w - c2.xyz * c1.w) * (2.0 * w.size.w * sgn);
+                    float denom0 = dot(Ng, P - C);
+                    float dxD = dot(Ng, rxU), dyD = dot(Ng, ryU);
+                    if (dxD * denom0 > 0.0 && dxD * dxD > 1e-10 * dot(rxU, rxU)) dx3 = (C + rxU * (denom0 / dxD)) - P;
+                    if (dyD * denom0 > 0.0 && dyD * dyD > 1e-10 * dot(ryU, ryU)) dy3 = (C + ryU * (denom0 / dyD)) - P;
+                    float glen = max(length(dx3), length(dy3));
+                    if (glen > 64.0 * fpu) { float sc = 64.0 * fpu / glen; dx3 *= sc; dy3 *= sc; }
                 }
-                float3 Nd = normalize(float3(sl.x, -1.0, sl.y));
-                float ci = -dot(Nd, V);
-                if (ci < 0.02) { Nd = normalize(Nd - V * (0.02 - ci)); ci = max(-dot(Nd, V), 0.02); }
-                ci = clamp(ci, 0.02, 1.0);
-                const float eta = 1.333;
-                float kk = 1.0 - eta * eta * (1.0 - ci * ci);
-                float F = 1.0;
-                float3 win = float3(0.0);
-                if (kk > 0.0) {
-                    float ct = sqrt(kk);
-                    float3 Tr = normalize(eta * V + (eta * ci - ct) * Nd);
-                    float omt = 1.0 - ct;
-                    float omt2 = omt * omt;
-                    F = mix(1.0, 0.02 + 0.98 * omt2 * omt2 * omt, smoothstep(0.0, 0.25, kk));
-                    float sky = float((info >> 19) & 15u) * (1.0 / 15.0);
-                    float skyVis = smoothstep(0.30, 1.0, sky);
-                    float sv2 = skyVis * skyVis;
-                    win = max(hemi.sample(wa_lin, wa_hemi_uv(Tr)).rgb, 0.0) * sv2;
-                    float tw = 1.5 * w.cam.w * (1.0 + 1.0 / max(ct, 0.15));
-                    float lk = 1.0 / (1.0 / 6500.0 + 0.5 * tw * tw);
-                    win += w.sunCol.rgb * (1.6 * w.sun.w * (lk * (1.0 / 6500.0)) * exp2(-(1.0 - dot(Tr, w.sun.xyz)) * lk * 1.44269504f) * sv2);
-                    win *= clamp(1.0 + 1.8 * dot(sl, w.sun.xz * rsqrt(max(dot(w.sun.xz, w.sun.xz), 1e-4))), 0.7, 1.35);
+                float3 X = P + w.cam.xyz;
+                float3 aN = abs(Ng);
+                float3 tw = aN * aN; tw = tw * tw;
+                tw /= max(tw.x + tw.y + tw.z, 1e-6);
+                if (tw.y > 0.005) {
+                    float2 sl = wa_under_plane_sl(w, tile, X.xz, dx3.xz, dy3.xz, f2, f3, ampU);
+                    G += float3(sl.x, 0.0, sl.y) * tw.y;
                 }
-                float3 tir = max(w.fogCol.rgb, 0.0) * 1.8;
-                rgb = win * (1.0 - F) + tir * F;
-                if (dbg == 2u) rgb = Nd * 0.5 + 0.5;
-                if (dbg == 3u) rgb = float3(kk > 0.0 ? 1.0 : 0.0, 1.0, 0.0);
+                if (tw.x > 0.005) {
+                    float2 sl = wa_under_plane_sl(w, tile, X.zy, dx3.zy, dy3.zy, f2, f3, ampU);
+                    G += float3(0.0, sl.y, sl.x) * tw.x;
+                }
+                if (tw.z > 0.005) {
+                    float2 sl = wa_under_plane_sl(w, tile, X.xy, dx3.xy, dy3.xy, f2, f3, ampU);
+                    G += float3(sl.x, sl.y, 0.0) * tw.z;
+                }
+                G -= Ng * dot(G, Ng);
             }
+            float3 Nd = normalize(Ng + G);
+            float ci = -dot(Nd, V);
+            if (ci < 0.02) {
+                Nd = normalize(mix(Ng, Nd, 0.25));
+                ci = max(-dot(Nd, V), 0.02);
+            }
+            ci = clamp(ci, 0.02, 1.0);
+            const float eta = 1.333;
+            float kk = 1.0 - eta * eta * (1.0 - ci * ci);
+            float F = 1.0;
+            float3 Lair = float3(0.0);
+            if (kk > 0.0) {
+                float ct = sqrt(kk);
+                float3 Tr = normalize(eta * V + (eta * ci - ct) * Nd);
+                // Exact unpolarized Fresnel (water -> air): reaches 1.0 continuously at the critical angle.
+                float rs = (eta * ci - ct) / max(eta * ci + ct, 1e-5);
+                float rp = (ci - eta * ct) / max(ci + eta * ct, 1e-5);
+                F = clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
+                // Sky/sun fallback along refracted ray Tr.
+                float sky = float((info >> 19) & 15u) * (1.0 / 15.0);
+                float skyVis = smoothstep(0.30, 1.0, sky);
+                float sv2 = skyVis * skyVis;
+                float3 skyCol;
+                if (Tr.y >= -0.02) {
+                    float3 TrUp = Tr.y < 0.0 ? normalize(float3(Tr.x, 0.0, Tr.z)) : Tr;
+                    skyCol = max(hemi.sample(wa_lin, wa_hemi_uv(TrUp)).rgb, 0.0) * (1.30 * sv2);
+                    float tws = 1.5 * w.cam.w * (1.0 + 1.0 / max(ct, 0.15));
+                    float lk = 1.0 / (1.0 / 6500.0 + 0.5 * tws * tws);
+                    skyCol += w.sunCol.rgb * (1.6 * w.sun.w * (lk * (1.0 / 6500.0)) * exp2(-(1.0 - dot(TrUp, w.sun.xyz)) * lk * 1.44269504f) * sv2);
+                    skyCol *= clamp(1.0 + 0.45 * dot(G.xz, w.sun.xz * rsqrt(max(dot(w.sun.xz, w.sun.xz), 1e-4))), 0.85, 1.20);
+                } else {
+                    skyCol = aquaU * 0.85;
+                }
+                // Trace refracted ray P + t*Tr against opaque snapD/snapC so blocks/leaves behind waterfalls or ceilings refract cleanly.
+                float3 hitCol = skyCol;
+                float hitW = 0.0;
+                const float steps[6] = { 0.35, 0.9, 2.0, 4.0, 8.0, 16.0 };
+                for (int si = 0; si < 6; si++) {
+                    float4 cp = w.vp * float4(P + Tr * steps[si], 1.0);
+                    if (cp.w <= 1e-4) break;
+                    float2 suv = cp.xy / cp.w * 0.5 + 0.5;
+                    if (any(suv < 0.0) || any(suv > 1.0)) break;
+                    float rayZ = cp.z / cp.w;
+                    uint2 spx = uint2(clamp(suv * w.size.xy, float2(0.0), w.size.xy - 1.0));
+                    float zs = snapD.read(spx).x;
+                    if (zs > 0.0 && zs < zW && rayZ <= zs) {
+                        float2 ef = min(suv, 1.0 - suv);
+                        hitW = saturate(min(ef.x, ef.y) * 16.0);
+                        hitCol = max(snapC.sample(wa_lin, suv).rgb, 0.0);
+                        break;
+                    }
+                }
+                Lair = mix(skyCol, hitCol, hitW);
+            }
+            // Unified liquid-water TIR reflection on every face.
+            float rip = clamp(dot(G, float3(2.4, 2.0, 2.2)), -0.32, 0.45);
+            float3 Lwater = aquaU * (0.72 + 0.30 * rip) + float3(0.04, 0.12, 0.15) * pow(max(rip, 0.0), 1.4);
+            rgb = Lair * (1.0 - F) + Lwater * F;
+            if (dbg == 2u) rgb = Nd * 0.5 + 0.5;
+            if (dbg == 3u) rgb = float3(kk > 0.0 ? 1.0 : 0.0, 1.0, 0.0);
         } else {
-            // other faces on the OIT path (discarded there): vanilla's look, its texture over what is behind (the floor term of the top)
+            // face == 0 on OIT path (top seen from above while head is under water): vanilla fallback
             float3 tint = float3(float(info & 63u) * (1.0 / 63.0), float((info >> 6) & 127u) * (1.0 / 127.0), float((info >> 13) & 63u) * (1.0 / 63.0));
             float sky = float((info >> 19) & 15u) * (1.0 / 15.0);
             rgb = tint * w.offs[3].rgb * (sky * sky) + max(dst.rgb, 0.0) * w.offs[3].w;
@@ -11984,16 +12087,19 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     uint face = (info >> 27) & 7u;
     bool flow = (info & (1u << 30)) != 0u;
     float2 ndc = (floor(fpos) + 0.5) * w.size.zw * 2.0 - 1.0;
-    float3 P = wa_unproject(w, ndc, zW);
-    float4 ch = w.invVP * float4(0.0, 0.0, 1.0, 0.0);
-    float3 C = abs(ch.w) > 1e-12 ? ch.xyz / ch.w : float3(0.0);
-    if (!cl_fin4(float4(C, 0.0)) || dot(C, C) > 64.0) C = float3(0.0);
+    float4 hP = w.invVP * float4(ndc, zW, 1.0);
+    float3 P = hP.xyz / hP.w;
+    float4 ch = w.invVP[2];
+    bool chOk = abs(ch.w) > 1e-12;
+    float3 C = chOk ? ch.xyz / ch.w : float3(0.0);
+    if (!cl_fin4(float4(C, 0.0)) || dot(C, C) > 64.0) { C = float3(0.0); chOk = false; }
     float3 V = P - C;
     float dist = length(V);
     V = V / max(dist, 1e-6);
     float3 Ng = face == 1u ? float3(0.0, -1.0, 0.0) : face == 2u ? float3(1.0, 0.0, 0.0) : face == 3u ? float3(-1.0, 0.0, 0.0)
         : face == 4u ? float3(0.0, 0.0, 1.0) : face == 5u ? float3(0.0, 0.0, -1.0) : float3(0.0, 1.0, 0.0);
     bool flat = face == 0u || face == 6u;
+    bool side = face >= 2u && face <= 5u;
     float rain = w.moonCol.w;
     float amp = (flow ? w.wave.y : w.wave.x) * (1.0 + w.wave.w * rain);
     float ripple = w.wave.z * (1.0 + 2.0 * w.wave.w * rain) * (flow ? 1.4 : 1.0);
@@ -12002,20 +12108,36 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float2 slope = float2(0.0);
     float fp = dist * w.cam.w;
     if (flat && -V.y > 0.0) {
-        // footprint on the plane: the rays of the next pixel in x and y hit the surface's plane
-        float3 rx = wa_ray(w, ndc + float2(2.0 * w.size.z, 0.0));
-        float3 ry = wa_ray(w, ndc + float2(0.0, 2.0 * w.size.w));
+        // Linear ray derivatives on the horizontal water plane (eliminates 4 full 4x4 matrix multiplies per water pixel).
         float hgt = P.y - C.y;
-        float2 gx = rx.y < -1e-5 ? (C + rx * (hgt / rx.y)).xz - P.xz : float2(fp, 0.0);
-        float2 gy = ry.y < -1e-5 ? (C + ry * (hgt / ry.y)).xz - P.xz : float2(0.0, fp);
-        float glen = max(length(gx), length(gy));
-        gx = glen > 64.0 * fp ? gx * (64.0 * fp / glen) : gx;
-        gy = glen > 64.0 * fp ? gy * (64.0 * fp / glen) : gy;
+        float2 gx = float2(fp, 0.0), gy = float2(0.0, fp);
+        if (chOk) {
+            float sgn = (hP.w * ch.w) >= 0.0 ? 1.0 : -1.0;
+            float3 r0 = (hP.xyz * ch.w - ch.xyz * hP.w) * sgn;
+            float4 c0 = w.invVP[0], c1 = w.invVP[1];
+            float3 rx = r0 + (c0.xyz * ch.w - ch.xyz * c0.w) * (2.0 * w.size.z * sgn);
+            float3 ry = r0 + (c1.xyz * ch.w - ch.xyz * c1.w) * (2.0 * w.size.w * sgn);
+            if (rx.y < 0.0 && rx.y * rx.y > 1e-10 * dot(rx, rx)) gx = (C + rx * (hgt / rx.y)).xz - P.xz;
+            if (ry.y < 0.0 && ry.y * ry.y > 1e-10 * dot(ry, ry)) gy = (C + ry * (hgt / ry.y)).xz - P.xz;
+            float glen = max(length(gx), length(gy));
+            if (glen > 64.0 * fp) { float sc = 64.0 * fp / glen; gx *= sc; gy *= sc; }
+        }
         WaWave wv = wa_waves(w, tile, P.xz + w.cam.xz, gx, gy, fp, amp, ripple);
         lost = wv.lost;
         drawn = wv.drawn;
         slope = wv.slope;
         N = normalize(float3(-wv.slope.x, 1.0, -wv.slope.y));
+    } else if (side) {
+        // Falling water / waterfall side faces: downward-scrolling ripples so waterfalls match realistic water.
+        float horiz = (face <= 3u ? P.z + w.cam.z : P.x + w.cam.x);
+        float vert = P.y + w.cam.y;
+        float2 u1 = float2(horiz * 0.22, vert * 0.14 + w.offs[1].x * 16.0);
+        float2 u2 = float2(horiz * 0.45 - 0.17, vert * 0.28 + w.offs[1].z * 12.0);
+        float mLod = clamp(log2(max(dist * 0.05, 1.0)), 0.0, 4.0);
+        float2 g = (tile.sample(wa_tile_s, u1, level(mLod)).xy * 0.14 + tile.sample(wa_tile_s, u2, level(mLod)).xy * 0.09) * amp;
+        float3 T = face <= 3u ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+        N = normalize(Ng + T * g.x + float3(0.0, 1.0, 0.0) * g.y);
+        slope = g;
     }
     float3 vv = -V;
     float ndv = dot(N, vv);
@@ -12026,7 +12148,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     }
     float3 R = reflect(V, N);
     if (flat && R.y < 0.01) { R.y = 0.01; R = normalize(R); }
-    float F = 0.02 + 0.98 * pow(1.0 - saturate(ndv), 4.0);
+    float F = 0.05 + 0.95 * pow(1.0 - saturate(ndv), 3.3);
     // reflection: sky and clouds, shaded by the water's sky light (no bright sky reflected in caves or under trees)
     float skyVis = smoothstep(0.30, 1.0, sky);
     skyVis *= skyVis;
@@ -12048,12 +12170,11 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     }
     // glint: GGX, the roughness widening at grazing angles and by the wave detail the footprint lost; the sun under a cloud (cloud shadow map, else the hemisphere's
     // cloud transmittance toward it) or below the horizon gives none; the moon by its phase
-    float a = 0.06 + 0.10 * pow(1.0 - ndv, 4.0);
+    float a = 0.038 + 0.08 * pow(1.0 - ndv, 4.0);
     float a2 = min(a * a + 2.0 * lost, 0.5);
-    // The glint sees the resolved waves at 0.3 of their slope, the rest of their variance as roughness: a narrow lobe on the full wave normal lights only
-    // where a swell facet hits the mirror angle exactly, which breaks a low sun's column into separate hard blobs along the swell crests.
-    float3 Nw = flat ? normalize(float3(-slope.x * 0.3, 1.0, -slope.y * 0.3)) : N;
-    float a2w = min(a2 + 2.0 * (1.0 - 0.3 * 0.3) * drawn, 0.5);
+    // The glint sees the resolved waves at 0.45 of their slope, the rest of their variance as roughness: crisp BSL-style sparkle without hard swell blobs.
+    float3 Nw = flat ? normalize(float3(-slope.x * 0.45, 1.0, -slope.y * 0.45)) : N;
+    float a2w = min(a2 + 2.0 * (1.0 - 0.45 * 0.45) * drawn, 0.5);
     float3 glint = float3(0.0);
     if (w.sun.w > 0.0 && flat) {
         float3 L = w.sun.xyz;
@@ -12092,7 +12213,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float zS0 = snapD.read(px).x;
     float th0 = 64.0;
     if (zS0 > 0.0 && zS0 <= 1.0) th0 = length(wa_unproject(w, ndc, zS0) - P);
-    float2 off = flat ? float2(N.x, N.z) * (w.absorb.w * saturate(th0 * 0.5) / max(fp, 1e-4)) : float2(0.0);
+    float2 off = (flat || side) ? (flat ? float2(N.x, N.z) : slope) * (w.absorb.w * saturate(th0 * 0.5) / max(fp, 1e-4)) : float2(0.0);
     off = clamp(off, -48.0, 48.0);
     // continuous (bilinear) so the refraction never snaps from pixel to pixel; refused where the offset point is not behind this water (the pillar's edge)
     float2 sp = clamp(floor(fpos) + 0.5 + off, float2(0.5), w.size.xy - 0.5);
@@ -12101,28 +12222,39 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     if (!(zS < zW)) { pq = px; zS = zS0; sp = floor(fpos) + 0.5; }
     float3 S = max(snapC.sample(wa_lin, sp * w.size.zw).rgb, 0.0);
     float thick = 64.0, below = 16.0;
+    float3 Pb = P;
     if (zS > 0.0 && zS <= 1.0) {
-        float3 Pb = wa_unproject(w, (float2(pq) + 0.5) * w.size.zw * 2.0 - 1.0, zS);
+        Pb = wa_unproject(w, (float2(pq) + 0.5) * w.size.zw * 2.0 - 1.0, zS);
         thick = clamp(length(Pb - P), 0.0, 64.0);
         below = clamp(P.y - Pb.y, 0.0, 64.0);
     }
     float3 Tv = exp(-sigma * thick);
-    float3 Td = exp(-sigma * below * 0.5);
+    float3 Td = exp(-sigma * below * 0.28);
     float sunBody = max(w.sun.y, 0.0) * w.amb.w * smoothstep(-0.05, 0.1, w.sun.y);
+    // Subtle sunlit seabed caustics through shallow clear water (BSL-inspired, 1 cheap tile tap using seabed world xz).
+    if (flat && zS > 0.0 && zS <= 1.0 && thick < 18.0 && w.sun.w > 0.0) {
+        float2 cuv = (Pb.xz + w.cam.xz) * 0.09 + w.offs[1].xy * 2.0;
+        float2 cg = tile.sample(wa_tile_s, cuv, level(clamp(log2(max(dist * 0.04, 1.0)), 0.0, 4.0))).xy;
+        float caust = pow(saturate(1.0 - length(cg) * 0.65), 3.0);
+        float cStr = (1.0 - rain) * sky * sky * smoothstep(0.05, 0.35, w.sun.y) * exp(-thick * 0.14) * saturate(thick * 1.5);
+        S *= 1.0 + caust * cStr * 0.45;
+    }
     // sky light on the water body (the hemisphere map straight up and toward the sun, see wa_body_sky): the same for every pixel, evaluated once per frame in the
     // vertex stage (pm_wa_vs) and handed over flat
     float3 skyAmb = skyAmbIn;
     float3 light = skyAmb * w.amb.rgb * (sky * sky) + w.sunCol.rgb * sunBody * sky + w.blk.rgb * (blk * blk);
-    // softened tint: the biome color through a thick body is less saturated than the texture's multiplier
-    // a low sun lights the water body from the side with its own (orange) color, through a less tinted body: the near water warms up at sunset
+    // softened tint: clean teal-blue depth gradient (BSL-style); low sun warms the water subtly at sunset
     float lowSun = smoothstep(-0.02, 0.04, w.sun.y) * (1.0 - smoothstep(0.08, 0.35, w.sun.y));
-    float3 scatter = pow(tint, float3(0.75, 0.5, 0.5)) * w.absorb.z * light + sqrt(tint) * w.sunCol.rgb * (0.3 * lowSun * sky);
+    float3 scatter = pow(tint, float3(0.80, 0.48, 0.45)) * w.absorb.z * light + sqrt(tint) * w.sunCol.rgb * (0.22 * lowSun * sky);
     float3 body = S * Tv * Td + scatter * (1.0 - Tv);
+    // Soft shoreline contact foam / edge brightening where shallow water meets terrain
+    float shore = flat && zS > 0.0 && zS <= 1.0 ? (1.0 - smoothstep(0.02, 0.32, thick)) * saturate(thick * 10.0) * sky : 0.0;
+    body = mix(body, max(body, light * 0.85), shore * 0.16);
     // the body never darker than vanilla's water under the same sky light: vanilla's translucent texture over the seabed (offs[3].rgb: vanilla's lightmap at
     // full sky light times the texture's average and alpha, w: 1 - alpha, the share of the seabed vanilla lets through at any depth)
     body = max(body, tint * w.offs[3].rgb * (sky * sky) + max(snapC.read(px).rgb, 0.0) * w.offs[3].w);
-    // only the up facing surface reflects: a vertical or downward face (a waterfall's side, the underside seen from below) is the body alone, at full weight
-    float Fr = flat ? F : 0.0;
+    // Upward faces reflect at full Fresnel; waterfall side faces reflect softly so falling water looks glossy and realistic too.
+    float Fr = flat ? F : (side ? F * 0.65 : 0.0);
     float3 rgb = mix(body, refl, Fr) + glint;
     // vanilla's fog over the water (the same distances as the terrain shader: spherical and cylindrical, camera relative)
     float fogv = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
@@ -12399,7 +12531,7 @@ static int ensure_water_targets(PMDevice *d, NSUInteger w, NSUInteger h, bool ss
     if (d->shWaterFailW == w && d->shWaterFailH == h) return 0;
     if (!(d->shWaterMark && d->shWaterW == w && d->shWaterH == h)) {
         water_release_targets(d);
-        id<MTLBuffer> mark = [DEV_MTL(d) newBufferWithLength:(NSUInteger)w * h * 8 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> mark = [DEV_MTL(d) newBufferWithLength:(NSUInteger)w * h * 12 options:MTLResourceStorageModePrivate];
         id<MTLTexture> sc = sun_target(d, MTLPixelFormatRGBA16Float, w, h, @"Pure Metal water snapshot");
         id<MTLTexture> sd = sun_target(d, MTLPixelFormatR32Float, w, h, @"Pure Metal water snapshot depth");
         id<MTLTexture> hm = sun_target(d, MTLPixelFormatRGBA16Float, PM_WATER_HEMI, PM_WATER_HEMI, @"Pure Metal water sky");
@@ -12494,9 +12626,8 @@ PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthVie
         }
         if (d->shWater.size[0] != (float)color.width || d->shWater.size[1] != (float)color.height) return 0;
         bool ssr = d->shWater.misc[3] != 0.0f;
-        // Phase 9, under water (blk.w > 0): the slim pass reads no snapshot; when the mark buffer needs its clear (after a resize or a skipped frame) it is
-        // filled with zeros by a blit, otherwise only the marking and the underside shading run.
-        bool slim = d->shWater.blk[3] > 0.5f;
+        // Take the opaque snapshot underwater too so non-flat/waterfall faces (sideU) can refract the clean world behind them instead of showing vanilla's water texture.
+        bool slim = false;
         end_blit(d);
         if (!water_tile_upload(d)) return 0;
         if (!ensure_water_targets(d, color.width, color.height, ssr)) return 0;
@@ -12622,6 +12753,35 @@ PM_EXPORT int pm_pass_bind_wave(PMDevice *d) {
         }
         [e setVertexBuffer:grid offset:0 atIndex:30];
         [e setVertexBytes:block length:sizeof(block) atIndex:27];
+        return 1;
+    }
+}
+
+// Distant Horizons LOD shader params (28 floats: sunDir, sunCol, ambCol, hazeCol, glowCol, cam, skyCol). NULL clears.
+PM_EXPORT int pm_dh_params(PMDevice *d, const float *params) {
+    if (!d) return 0;
+    d->dhParamsOk = 0;
+    if (!params) return 0;
+    const uint32_t *w = (const uint32_t *)params;
+    for (int i = 0; i < 28; i++) if ((w[i] & 0x7f800000u) == 0x7f800000u) return 0;
+    memcpy(d->dhParams, params, sizeof(d->dhParams));
+    d->dhParamsOk = 1;
+    return 1;
+}
+
+// Fragment binding for Distant Horizons terrain shader variant (PmDhParams at fragment buffer 27).
+PM_EXPORT int pm_pass_bind_dh(PMDevice *d) {
+    PM_ENC_SCOPE(PM_ENC_BIND);
+    @autoreleasepool {
+        if (!d || !d->render || !d->dhParamsOk) return 0;
+        id<MTLRenderCommandEncoder> e = REN(d);
+        PM_IF_M4(d) {
+            MTLGPUAddress addr = m4_inline(d, d->dhParams, sizeof(d->dhParams));
+            if (!addr) return 0;
+            m4_table_address(d, 27, addr);
+            return 1;
+        }
+        [e setFragmentBytes:d->dhParams length:sizeof(d->dhParams) atIndex:27];
         return 1;
     }
 }
