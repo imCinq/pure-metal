@@ -22,22 +22,22 @@ public final class SunModel {
     public static final double FADE_LOW = -3.0;
     public static final double FADE_HIGH = 5.0;
     /** Direct light of the sun at noon and at the golden hour, times the color (the framebuffer already holds vanilla's sky light, the relight adds only the difference). */
-    public static final double SUN_INTENSITY_NOON = 0.80;
-    public static final double SUN_INTENSITY_LOW = 0.70;
+    public static final double SUN_INTENSITY_NOON = 0.90;
+    public static final double SUN_INTENSITY_LOW = 0.76;
     public static final double MOON_INTENSITY = 0.12;
     public static final double MOON_SHADOW_FLOOR = 0.75;
     /** Elevation range (degrees) over which the look goes from the golden hour to the noon values. */
     public static final double LOOK_LOW = 4.0;
     public static final double LOOK_HIGH = 40.0;
-    /** Sun color, sky ambient color and level facing up, at the golden hour (low) and at noon (high); ambient is blue and scaled by the level. */
-    private static final double[] SUN_LOW = {1.00, 0.55, 0.25};
-    private static final double[] SUN_HIGH = {1.00, 0.86, 0.62};
-    private static final double[] AMB_LOW = {0.86, 0.86, 1.22};
-    private static final double[] AMB_HIGH = {0.80, 0.96, 1.22};
-    private static final double AMB_LEVEL_LOW = 0.40;
-    private static final double AMB_LEVEL_HIGH = 0.42;
+    /** Sun color, sky ambient color and level facing up, at the golden hour (low) and at noon (high); balanced BSL-like warmth without oversaturation. */
+    private static final double[] SUN_LOW = {1.00, 0.66, 0.38};
+    private static final double[] SUN_HIGH = {1.00, 0.93, 0.80};
+    private static final double[] AMB_LOW = {0.88, 0.90, 1.12};
+    private static final double[] AMB_HIGH = {0.86, 0.96, 1.12};
+    private static final double AMB_LEVEL_LOW = 0.42;
+    private static final double AMB_LEVEL_HIGH = 0.44;
     /** Strength of the warm ground bounce (the ground bounces some of the sun back to faces that look down or sideways). */
-    public static final double BOUNCE = 0.16;
+    public static final double BOUNCE = 0.14;
     /** Exposure normalization (until the phase 6 grading): lit open ground keeps about vanilla brightness at any sun height, at most this much gain (sun facing walls are weighed in, so they do not clip at a low sun). */
     public static final double EXPOSURE_MAX = 1.25;
     private static final double[] MOON_COLOR = {0.55, 0.68, 1.00};

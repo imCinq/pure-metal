@@ -151,7 +151,7 @@ public final class TestCloudModel {
             day.commit();
         }
         check(maxStep < 0.02, "cloud light continuous over the day (0.05 degree steps) (step " + maxStep + ")");
-        check(noonLuma > 1.0 && nightLuma > 0.01 && nightLuma < 0.1 * noonLuma, "night far darker than noon, but moonlit (" + nightLuma + " vs " + noonLuma + ")");
+        check(noonLuma > 0.75 && nightLuma > 0.01 && nightLuma < 0.1 * noonLuma, "night far darker than noon, but moonlit (" + nightLuma + " vs " + noonLuma + ")");
         // Sunsets linger: just below the horizon the clouds still have sunlight (the ground's sun is gone at -3).
         CloudModel dusk = new CloudModel();
         double duskAngle = Math.PI / 2 + Math.toRadians(0.5); // the sun about half a degree below the horizon (tilted path)

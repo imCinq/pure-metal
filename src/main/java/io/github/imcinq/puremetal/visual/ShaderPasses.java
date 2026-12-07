@@ -324,6 +324,10 @@ public final class ShaderPasses {
         atmosWanted = false;
         if (!enabled()) {
             WaveSprites.clear();
+            if (dhReady) {
+                dhReady = false;
+                MetalShaders.dhParams(null);
+            }
             return;
         }
         boolean shadows = Shaders.shadows();
@@ -359,10 +363,10 @@ public final class ShaderPasses {
             SKY.compute();
             skyFogData = camera.fogData;
             skyWanted = true;
-            // Phase 7: our clouds replace vanilla's (Medium and High, the vanilla cloud option not Off, a cloud color that vanilla would draw). Vanilla skips
-            // its clouds when the color is transparent, so this frame's extracted color loses its alpha; the next extraction restores it.
+            // Phase 7: our clouds replace vanilla's (Medium and High, the vanilla cloud option not Off unless Distant Horizons disabled vanilla clouds, and a cloud
+            // color that vanilla would draw). Vanilla skips its clouds when the color is transparent, so this frame's extracted color loses its alpha; the next extraction restores it.
             net.minecraft.client.renderer.state.level.LevelRenderState level0 = state.levelRenderState;
-            if (Shaders.clouds() && state.optionsRenderState.cloudStatus != net.minecraft.client.CloudStatus.OFF
+            if (Shaders.clouds() && (state.optionsRenderState.cloudStatus != net.minecraft.client.CloudStatus.OFF || DH_LOADED)
                 && (level0.cloudColor >>> 24) != 0 && io.github.imcinq.puremetal.backend.MetalUpscaler.active() && cloudBackoff == 0
                 && MetalShaders.cloudsReady()) {
                 cloudsWanted = true;
@@ -418,6 +422,13 @@ public final class ShaderPasses {
         captureAtmosphere(level, camera, sky, dimension, overworldSky, rain, thunder);
         // Phase 9: dimensions without sky light (Nether, End) keep the GTAO: the sun pass runs with no sun and no ambient, where its relight is the AO alone.
         boolean aoOnly = !dimension.hasSkyLight() && Shaders.gtao();
+        boolean dhOverworld = enabled() && overworldSky && atmospheric && sky.skybox == DimensionType.Skybox.OVERWORLD && !blindOrDark();
+        boolean sunComputed = false;
+        if (dhOverworld) {
+            SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), rain, thunder);
+            sunComputed = true;
+        }
+        stageDhParams(camera, dhOverworld, rain, thunder);
         if (!shadows || !atmospheric || !(overworldSky || aoOnly) || !lmOk) {
             return;
         }
@@ -430,7 +441,9 @@ public final class ShaderPasses {
             p.dayness = 0.0F;
             p.shadowFloor = 0.0F;
         } else {
-            SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), rain, thunder);
+            if (!sunComputed) {
+                SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), rain, thunder);
+            }
             if (!SUN_LIGHT.active && SUN_DEBUG == SunPass.DEBUG_NONE && !ShadersIsolate.viewActive()) {
                 return;
             }
@@ -546,6 +559,16 @@ public final class ShaderPasses {
     private static boolean warnedClouds;
     /** -Dpuremetal.shadersDebug=clouds: the clouds alone over grey. */
     private static final boolean DEBUG_CLOUDS = "clouds".equals(System.getProperty("puremetal.shadersDebug"));
+    private static final boolean DH_LOADED = detectDistantHorizons();
+
+    private static boolean detectDistantHorizons() {
+        try {
+            Class.forName("com.seibel.distanthorizons.core.api.internal.ClientApi", false, ShaderPasses.class.getClassLoader());
+            return true;
+        } catch (ClassNotFoundException ignored) {
+            return false;
+        }
+    }
 
     /** The level projection before the temporal jitter (the level projection hook, every frame). */
     public static void captureBaseProjection(final Matrix4f projection) {
@@ -718,6 +741,59 @@ public final class ShaderPasses {
         m.cameraSky = cameraSky;
         m.compute();
         atmosWanted = flags != 0;
+    }
+
+    private static volatile boolean dhReady;
+    private static java.nio.@Nullable ByteBuffer dhBlock;
+
+    /** True when Distant Horizons LOD terrain should draw with Pure Metal's shader variant this frame. */
+    public static boolean dhReady() {
+        return dhReady;
+    }
+
+    /** True when Pure Metal's volumetric clouds are active and Distant Horizons' own blocky clouds should be suppressed. */
+    public static boolean dhHideClouds() {
+        return cloudsWanted;
+    }
+
+    private static void stageDhParams(final CameraRenderState camera, final boolean active, final double rain, final double thunder) {
+        if (!active || camera.fogData == null || camera.fogData.color == null) {
+            if (dhReady) {
+                dhReady = false;
+                MetalShaders.dhParams(null);
+            }
+            return;
+        }
+        java.nio.ByteBuffer b = dhBlock;
+        if (b == null) {
+            b = java.nio.ByteBuffer.allocateDirect(DhShaderPatch.PARAM_FLOATS * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            dhBlock = b;
+        }
+        b.clear();
+        // 0: sunDir (xyz), dayness (w)
+        b.putFloat((float) SUN_LIGHT.dir[0]).putFloat((float) SUN_LIGHT.dir[1]).putFloat((float) SUN_LIGHT.dir[2]).putFloat((float) SUN_LIGHT.dayness);
+        // 1: sunCol (xyz, sRGB scale matching pm_sh_sun_relight_fs), shadowFloor (w)
+        b.putFloat((float) SUN_LIGHT.color[0]).putFloat((float) SUN_LIGHT.color[1]).putFloat((float) SUN_LIGHT.color[2]).putFloat((float) SUN_LIGHT.shadowFloor);
+        // 2: ambCol (xyz, sRGB scale matching pm_sh_sun_relight_fs), bounce (w)
+        b.putFloat((float) SUN_LIGHT.ambient[0]).putFloat((float) SUN_LIGHT.ambient[1]).putFloat((float) SUN_LIGHT.ambient[2]).putFloat((float) SUN_LIGHT.bounce);
+        // 3: horizonCol (sRGB vanilla fog / horizon sky color), clearness (w)
+        double rr = Math.max(0.0, Math.min(1.0, rain));
+        b.putFloat(camera.fogData.color.x()).putFloat(camera.fogData.color.y()).putFloat(camera.fogData.color.z()).putFloat((float) (1.0 - 0.7 * rr));
+        // 4: glowCol (sun forward glow), invFogEnd (w)
+        double gs = AtmosModel.GLOW_STRENGTH * (1.0 - 0.8 * rr);
+        double fogEnd = Math.max(camera.fogData.renderDistanceEnd, 64.0);
+        b.putFloat((float) (SUN_LIGHT.color[0] * gs)).putFloat((float) (SUN_LIGHT.color[1] * gs)).putFloat((float) (SUN_LIGHT.color[2] * gs)).putFloat((float) (1.0 / fogEnd));
+        // 5: camX (wrapped), camZ (wrapped), animated time (s), fogEnd
+        double cx = camera.pos.x;
+        double cz = camera.pos.z;
+        b.putFloat((float) (cx - Math.floor(cx / 1024.0) * 1024.0))
+         .putFloat((float) (cz - Math.floor(cz / 1024.0) * 1024.0))
+         .putFloat((float) animatedSeconds())
+         .putFloat((float) fogEnd);
+        // 6: skyCol (sRGB zenith sky color for DH water reflection), waterOn flag (w)
+        b.putFloat((float) SKY.zenith[0]).putFloat((float) SKY.zenith[1]).putFloat((float) SKY.zenith[2]).putFloat(Shaders.water() ? 1.0F : 0.0F);
+        b.flip();
+        dhReady = MetalShaders.dhParams(b);
     }
 
     /** -Dpuremetal.shadersDebug=shafts: the shaft visibility alone (white = open sky toward the sun). */
@@ -1211,6 +1287,10 @@ public final class ShaderPasses {
     /** Frees the light texture on the native side (the HDR world target went away: Shaders off, no level). */
     public static void releaseLight() {
         releaseAtmos(); // independent of the light texture: the atmosphere can run without P1 (its targets are not tied to it)
+        if (dhReady) {
+            dhReady = false;
+            MetalShaders.dhParams(null);
+        }
         cameraSkyLevel = null;
         if (!lightAllocated) {
             return; // Off: nothing was ever allocated, no native call per frame

@@ -147,6 +147,15 @@ public final class MetalShaders {
         return device != null && block.isDirect() && block.remaining() >= 48 && MetalNative.waveParams(device.handle(), MemoryUtil.memAddress(block)) == 1;
     }
 
+    /** Stages this frame's Distant Horizons LOD shader block (28 floats in a direct buffer); null clears it. */
+    public static boolean dhParams(final java.nio.ByteBuffer block) {
+        MetalDevice device = MetalDevice.current;
+        if (device == null) {
+            return false;
+        }
+        return MetalNative.dhParams(device.handle(), block != null && block.isDirect() && block.remaining() >= 112 ? MemoryUtil.memAddress(block) : 0L) == 1;
+    }
+
     // ---- Phase 8: water ----------------------------------------------------------------------------------------------------------------------------
 
     /** A water block was staged for this frame's P1 step (consumed by it). */

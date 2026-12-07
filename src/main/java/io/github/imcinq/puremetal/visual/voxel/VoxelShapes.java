@@ -5,12 +5,14 @@ import java.util.List;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.block.AmethystClusterBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.FlowerBedBlock;
 import net.minecraft.world.level.block.LeafLitterBlock;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.LiquidBlock;
+import net.minecraft.world.level.block.PointedDripstoneBlock;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
@@ -198,6 +200,11 @@ public final class VoxelShapes {
         }
         if ((block instanceof TransparentBlock && !(block instanceof TintedGlassBlock)) || block == Blocks.GLASS_PANE || block instanceof StainedGlassPaneBlock) {
             return EMPTY;
+        }
+        // Diagonal cross-quad blocks that have collision shapes (pointed dripstone, amethyst clusters): their 45-degree depth normal flips between X and Z
+        // faces per pixel/frame if treated as a pillar/small box, causing severe shadow and cave-AO flicker. Classify as upright cross-model (26).
+        if (block instanceof PointedDripstoneBlock || block instanceof AmethystClusterBlock) {
+            return UPRIGHT_PLANT;
         }
         // Snow: the collision shape is one layer lower than what is drawn (layers - 1), so the outline gives the real height (2 layers trace as 2, 8 as a block).
         VoxelShape shape = block instanceof SnowLayerBlock ? state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO) : state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);

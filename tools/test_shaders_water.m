@@ -176,7 +176,7 @@ static void test_mark_patch(PMDevice *d, const char *mslDir) {
             pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
             id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
             CHECK(ps, "%s pipeline: %s", name.UTF8String, err.localizedDescription.UTF8String);
-            id<MTLBuffer> mark = [dev newBufferWithLength:(NSUInteger)W * H * 8 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> mark = [dev newBufferWithLength:(NSUInteger)W * H * 12 options:MTLResourceStorageModeShared];
             memset(mark.contents, 0, mark.length);
             id<MTLBuffer> zeros = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
             memset(zeros.contents, 0, zeros.length);
@@ -226,7 +226,7 @@ static void test_mark_patch(PMDevice *d, const char *mslDir) {
             int water = 0, glass = 0;
             for (int y = 1; y < H - 1; y++) for (int x = 1; x < W - 1; x++) {
                 if (x == W / 2 - 1 || x == W / 2) continue;
-                uint32_t key = m[(y * W + x) * 2], inf = m[(y * W + x) * 2 + 1];
+                uint32_t key = m[(y * W + x) * 3], inf = m[(y * W + x) * 3 + 1];
                 float cr = h2f(c[(y * W + x) * 4]);
                 if (x < W / 2) {
                     float z; memcpy(&z, &key, 4);

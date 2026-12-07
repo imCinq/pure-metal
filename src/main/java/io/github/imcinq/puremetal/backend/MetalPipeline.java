@@ -149,6 +149,13 @@ final class MetalPipeline implements BackendRenderPipeline {
     private volatile java.util.concurrent.atomic.@Nullable AtomicLongArray waveStates;
     private boolean[] waveStateQueued;
     private boolean[] waterStateQueued;
+    /** Distant Horizons LOD shader variant: patched fragment stage for DH's terrain renderer, built lazily on a worker when Shaders is on. */
+    private volatile @Nullable StageSource dhFragment;
+    private final Object dhLock = new Object();
+    private long fragmentFunctionDh;
+    private boolean dhFailed;
+    private volatile java.util.concurrent.atomic.@Nullable AtomicLongArray dhStates;
+    private boolean[] dhStateQueued;
     /** Strict worker jobs running on this pipeline; guarded by strictLock. The last one releases a pipeline closed meanwhile. */
     private int strictJobs;
     final int primitive;
@@ -277,13 +284,16 @@ final class MetalPipeline implements BackendRenderPipeline {
         List<String> shaderNames = MathGroups.AB ? info.shaders().stream().map(s -> String.valueOf(s.name())).toList() : List.of();
         MathGroups.Group mathGroup = MathGroups.AB ? MathGroups.classify(info.name(), shaderNames) : MathGroups.Group.OTHER;
         boolean mathAb = MathGroups.AB && MathGroups.isSelected(mathGroup);
-        boolean relaxedBase = terrain && !ab && !MathGroups.AB;
-        List<StageSource> strictSources = relaxedBase ? new java.util.ArrayList<>() : null;
+        boolean dhPipeline = dhPipeline(info);
+        boolean relaxedBase = (terrain || (dhPipeline && FastTerrainMath.wanted())) && !ab && !MathGroups.AB;
+        List<StageSource> strictSources = (terrain && relaxedBase) ? new java.util.ArrayList<>() : null;
         List<StageSource> packList = new java.util.ArrayList<>(2);
         List<StageSource> waterList = new java.util.ArrayList<>(2);
         StageSource waveVertex = null;
+        StageSource dhFragment = null;
         boolean waveCandidate = waveCandidate(info);
         boolean waterCandidate = waterCandidate(info);
+        boolean dhTerrainCandidate = dhPipeline && dhTerrainCandidate(info);
         if (MathGroups.AB) {
             MathGroups.record(mathGroup, info.name(), shaderNames);
         }
@@ -297,7 +307,7 @@ final class MetalPipeline implements BackendRenderPipeline {
                     && msl.source().contains("function_constant(" + io.github.imcinq.puremetal.lod.LodTextureRepeat.EARLY_OUT_CONSTANT_ID + ")")
                     ? io.github.imcinq.puremetal.lod.LodTextureRepeat.EARLY_OUT_CONSTANT_ID : -1;
                 boolean fragment = shader.module().type() != ShaderType.VERTEX;
-                if (relaxedBase) {
+                if (strictSources != null) {
                     strictSources.add(new StageSource(msl, label, constant, fragment));
                 }
                 if (waterCandidate) {
@@ -305,6 +315,9 @@ final class MetalPipeline implements BackendRenderPipeline {
                 }
                 if (waveCandidate && !fragment) {
                     waveVertex = new StageSource(msl, label, constant, false);
+                }
+                if (dhTerrainCandidate && fragment) {
+                    dhFragment = new StageSource(msl, label, constant, true);
                 }
                 if (msl.source().contains("function_constant(" + io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID + ")")) {
                     packList.add(new StageSource(msl, label, io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID, fragment));
@@ -348,6 +361,9 @@ final class MetalPipeline implements BackendRenderPipeline {
             if (waveVertex != null && !ab && !mathAb && fragmentFunctionOff == 0L && fragmentFunctionFast == 0L && !io.github.imcinq.puremetal.bench.Bench.abRequested()) {
                 pipeline.waveVertex = waveVertex;
             }
+            if (dhFragment != null) {
+                pipeline.dhFragment = dhFragment;
+            }
             if (waterCandidate && waterList.size() == 2 && waterList.get(0).fragment() != waterList.get(1).fragment()
                 && !ab && !mathAb && fragmentFunctionOff == 0L && fragmentFunctionFast == 0L && !io.github.imcinq.puremetal.bench.Bench.abRequested()) {
                 pipeline.waterSources = waterList;
@@ -355,9 +371,11 @@ final class MetalPipeline implements BackendRenderPipeline {
                 pipeline.waterEarlyTests = pipeline.waterDiscards && info.depthStencilState() != null && !info.depthStencilState().writeDepth();
             }
             if (relaxedBase) {
-                LOGGER.info("Pure Metal: relaxed terrain math (vertex and fragment) compiled for {}", info.name());
-                // If the family has to switch to strict math (now or later) this pipeline builds its strict variant in the background first.
-                family.register(pipeline.strictListener);
+                LOGGER.info("Pure Metal: relaxed {} math (vertex and fragment) compiled for {}", terrain ? "terrain" : "DH", info.name());
+                if (family != null) {
+                    // If the family has to switch to strict math (now or later) this pipeline builds its strict variant in the background first.
+                    family.register(pipeline.strictListener);
+                }
             }
             // Build the variants up front so the render thread never stalls on a first draw. Vanilla only uses
             // D32_FLOAT depth targets; pipelines without depth testing still get drawn into passes that have one.
@@ -516,6 +534,111 @@ final class MetalPipeline implements BackendRenderPipeline {
             }
             return 0L;
         }
+    }
+
+    boolean dhCandidate() {
+        return this.dhFragment != null;
+    }
+
+    /** Distant Horizons LOD shader variant for this pass's depth and color format (0 until built or if patch fails). */
+    long dhState(final int depthFormat, final boolean hdrColor) {
+        if (this.dhFragment == null || this.closed) {
+            return 0L;
+        }
+        int key = hdrColor ? depthFormat + HDR_KEY : depthFormat;
+        int slots = 2 * (MetalConst.FORMAT_NAMES.size() + 1);
+        int slot = key + 1;
+        java.util.concurrent.atomic.AtomicLongArray states = this.dhStates;
+        if (states == null) {
+            this.dhStateQueued = new boolean[slots];
+            this.dhStates = states = new java.util.concurrent.atomic.AtomicLongArray(slots);
+        }
+        long state = states.get(slot);
+        if (state > 0L) {
+            return state;
+        }
+        if (state == 0L && !this.dhStateQueued[slot]) {
+            this.dhStateQueued[slot] = true;
+            STRICT_WORKERS.execute(() -> this.buildDhState(key, slot));
+        }
+        return 0L;
+    }
+
+    private void buildDhState(final int key, final int slot) {
+        if (!this.beginStrictJob()) {
+            return;
+        }
+        java.util.concurrent.atomic.AtomicLongArray states = this.dhStates;
+        try {
+            long fragment = this.ensureDhFunction();
+            if (fragment == 0L) {
+                states.set(slot, STATE_FAILED);
+                return;
+            }
+            long state = this.createState(key, this.vertexFunction, fragment);
+            states.set(slot, state == 0L ? STATE_FAILED : state);
+            if (state != 0L) {
+                LOGGER.info("Pure Metal: Distant Horizons LOD shader variant ready for {} (state key {})", this.name, key);
+            }
+        } catch (RuntimeException e) {
+            states.set(slot, STATE_FAILED);
+            LOGGER.error("Pure Metal couldn't build the Distant Horizons LOD shader variant for {}: {}", this.name, Redact.home(e.getMessage()));
+        } finally {
+            this.endStrictJob();
+        }
+    }
+
+    private long ensureDhFunction() {
+        synchronized (this.dhLock) {
+            if (this.dhFailed) {
+                return 0L;
+            }
+            if (this.fragmentFunctionDh != 0L) {
+                return this.fragmentFunctionDh;
+            }
+            StageSource stage = this.dhFragment;
+            try {
+                String text = stage == null ? null : io.github.imcinq.puremetal.visual.DhShaderPatch.fragment(stage.msl().source());
+                if (text != null) {
+                    MetalShaderTranslator.Result patched = new MetalShaderTranslator.Result(text, stage.msl().entryPoint());
+                    long fn = this.device.compileFunction(patched, stage.label() + " dh-shaders", -1, 0, this.relaxedBase);
+                    if (fn != 0L) {
+                        this.fragmentFunctionDh = fn;
+                        return fn;
+                    }
+                }
+            } catch (RuntimeException e) {
+                LOGGER.error("Pure Metal couldn't compile the Distant Horizons LOD shader function for {}: {}", this.name, Redact.home(e.getMessage()));
+            }
+            this.dhFailed = true;
+            return 0L;
+        }
+    }
+
+    private static boolean dhPipeline(final CreateInfo info) {
+        String pName = String.valueOf(info.name()).toLowerCase(java.util.Locale.ROOT);
+        if (pName.contains("distanthorizons")) {
+            return true;
+        }
+        for (CreateInfo.Shader shader : info.shaders()) {
+            if (String.valueOf(shader.name()).toLowerCase(java.util.Locale.ROOT).contains("distanthorizons")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean dhTerrainCandidate(final CreateInfo info) {
+        String pName = String.valueOf(info.name()).toLowerCase(java.util.Locale.ROOT);
+        if (pName.contains("terrain")) {
+            return true;
+        }
+        for (CreateInfo.Shader shader : info.shaders()) {
+            if (String.valueOf(shader.name()).toLowerCase(java.util.Locale.ROOT).contains("terrain")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Phase 8: vanilla or Sodium terrain programs in any shape but the opaque one (translucent, the OIT stages): the pipelines that may draw water. */
@@ -1099,6 +1222,16 @@ final class MetalPipeline implements BackendRenderPipeline {
         synchronized (this.waterLock) {
             this.device.releaseFunction(this.vertexFunctionWater);
             this.device.releaseFunction(this.fragmentFunctionWater);
+        }
+        java.util.concurrent.atomic.AtomicLongArray dh = this.dhStates;
+        for (int i = 0; dh != null && i < dh.length(); i++) {
+            long state = dh.get(i);
+            if (state != 0L && state != STATE_FAILED) {
+                MetalNative.release(state);
+            }
+        }
+        synchronized (this.dhLock) {
+            this.device.releaseFunction(this.fragmentFunctionDh);
         }
     }
 }

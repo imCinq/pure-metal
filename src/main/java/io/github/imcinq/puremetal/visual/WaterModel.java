@@ -16,24 +16,24 @@ public final class WaterModel {
     /** The camera position is sent modulo this many blocks (the wave layers' integer matrices make it seamless). */
     public static final double WRAP = 1024.0;
     /** RMS slope scale of still and flowing water, the ripple layers, and the extra roughness at full rain. */
-    public static final double STILL_AMPLITUDE = 0.32;
-    public static final double FLOW_AMPLITUDE = 0.7;
-    public static final double RIPPLE_AMPLITUDE = 0.35;
-    public static final double RAIN_BOOST = 0.45;
+    public static final double STILL_AMPLITUDE = 0.13;
+    public static final double FLOW_AMPLITUDE = 0.52;
+    public static final double RIPPLE_AMPLITUDE = 0.20;
+    public static final double RAIN_BOOST = 0.40;
     /** Layer drift speeds (tile units per second) and directions; the long swell moves slowest. */
     private static final double[] SPEED = {0.010, 0.022, 0.040, 0.075, 0.16, 0.30};
     private static final double[] ANGLE = {0.3, 2.1, 4.0, 5.6, 1.2, 3.3};
     /** Absorption per block per unit of -ln(tint), the turbidity floor per block, the scatter albedo and the refraction offset (blocks per unit slope). */
-    public static final double ABSORPTION = 0.22;
-    public static final double TURBIDITY = 0.03;
-    public static final double SCATTER = 1.0;
-    public static final double REFRACTION = 0.35;
+    public static final double ABSORPTION = 0.11;
+    public static final double TURBIDITY = 0.012;
+    public static final double SCATTER = 0.48;
+    public static final double REFRACTION = 0.18;
     /** Glint strengths: the sun, and the moon at full moon (0 at new moon). */
-    public static final double SUN_GLINT = 1.0;
-    public static final double MOON_GLINT = 0.30;
+    public static final double SUN_GLINT = 1.20;
+    public static final double MOON_GLINT = 0.35;
     private static final double[] MOON_COLOR = {0.55, 0.68, 1.00};
     /** Sky light on the water body (times the hemisphere map's zenith), and the direct sun on it. */
-    private static final double[] BODY_SKY = {0.55, 0.60, 0.65};
+    private static final double[] BODY_SKY = {0.30, 0.42, 0.54};
     public static final double BODY_SUN = 0.12;
     private static final double[] BLOCK_LIGHT = {1.00, 0.70, 0.42};
     public static final double BLOCK_LIGHT_LEVEL = 0.45;

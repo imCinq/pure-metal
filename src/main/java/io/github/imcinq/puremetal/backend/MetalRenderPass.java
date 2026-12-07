@@ -389,6 +389,21 @@ final class MetalRenderPass implements RenderPassBackend {
                 state = wave;
             }
         }
+        // When Pure Metal's volumetric clouds are active, suppress only Distant Horizons' cloud box group (leaving beacon beams and API generic objects intact).
+        if (io.github.imcinq.puremetal.visual.ShaderPasses.dhHideClouds()
+            && "distanthorizons:generic_objects".equals(metalPipeline.name())
+            && this.segmentTargets != null && this.segmentTargets.label() != null
+            && this.segmentTargets.label().contains("DistantHorizons:Clouds")) {
+            this.pipeline = null;
+            return;
+        }
+        // Distant Horizons LOD shaders: while Shaders is on in the Overworld, DH terrain draws through its patched relight + water variant.
+        if (state == 0L && io.github.imcinq.puremetal.visual.ShaderPasses.dhReady() && metalPipeline.dhCandidate()) {
+            long dh = metalPipeline.dhState(this.depthFormat, this.colorHdr);
+            if (dh != 0L && MetalNative.passBindDh(this.device) == 1) {
+                state = dh;
+            }
+        }
         if (state == 0L) {
             state = metalPipeline.state(this.depthFormat, this.colorHdr);
         }

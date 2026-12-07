@@ -21,7 +21,7 @@ public final class CloudModel {
     public static final double PERIOD = 8192.0;
     public static final double SHAPE_BLOCKS = 512.0;
     public static final double SHAPE_BLOCKS_VERTICAL = 256.0;
-    public static final double DETAIL_BLOCKS = 128.0;
+    public static final double DETAIL_BLOCKS = 64.0;
     public static final double WEATHER_BLOCKS = 8192.0;
     /** Longest march step in blocks (longer steps band at the horizon). */
     public static final double STEP_MAX = 48.0;
@@ -33,23 +33,23 @@ public final class CloudModel {
     public static final double COVERAGE_THUNDER = 1.0;
     public static final double WEATHER_SPREAD = 0.75;
     /** Extinction per block at density 1, clear and in rain. */
-    public static final double SIGMA_CLEAR = 0.08;
+    public static final double SIGMA_CLEAR = 0.048;
     public static final double SIGMA_RAIN = 0.12;
-    public static final double DETAIL_STRENGTH = 1.0;
+    public static final double DETAIL_STRENGTH = 0.72;
     public static final double WIND_SPEED = 4.0;
     public static final double WIND_SPEED_RAIN = 7.0;
     private static final double WIND_X = 0.94;
     private static final double WIND_Z = 0.342;
     /** The sun's light on the clouds is its color through the air above this altitude (meters of the sky model). */
     public static final double CLOUD_ALTITUDE = 2500.0;
-    public static final double SUN_INTENSITY = 1.05;
+    public static final double SUN_INTENSITY = 0.88;
     public static final double MOON_INTENSITY = 0.08;
     private static final double[] MOON_COLOR = {0.55, 0.68, 1.00};
     public static final int SHADOW_SIZE = 256;
     public static final double SHADOW_EXTENT = 1024.0;
-    public static final double SHADOW_STRENGTH = 0.8;
+    public static final double SHADOW_STRENGTH = 0.58;
     /** History weight of the new frame. */
-    public static final double TEMPORAL_ALPHA = 0.1;
+    public static final double TEMPORAL_ALPHA = 0.18;
     private static final double GOLDEN = 0.6180339887498949;
     /** Trace resolution floor (pixels) and divisors. */
     public static final int FLOOR_W = 480;
@@ -282,7 +282,7 @@ public final class CloudModel {
         o = vec4(out, o, shadowDir[0], shadowDir[1], shadowDir[2], high ? 16.0 : 12.0);
         o = vec4(out, o, Math.max(fogEnd, 16.0), 1.0 / HAZE_DISTANCE, high ? 400.0 : 300.0, debugMode);
         o = vec4(out, o, 1.0 / SHAPE_BLOCKS, 1.0 / SHAPE_BLOCKS_VERTICAL, 1.0 / DETAIL_BLOCKS, 1.0 / WEATHER_BLOCKS);
-        o = vec4(out, o, TEMPORAL_ALPHA, 0.35 + 0.15 * rr, 1.0, -0.30);
+        o = vec4(out, o, TEMPORAL_ALPHA, 0.66 + 0.06 * rr, 1.0, -0.30);
         for (int i = 192; i < PARAM_BYTES; i += 4) {
             ok &= Float.isFinite(out.getFloat(i));
         }

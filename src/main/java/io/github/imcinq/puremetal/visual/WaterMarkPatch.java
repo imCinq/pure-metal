@@ -39,6 +39,13 @@ public final class WaterMarkPatch {
     private static final String HELPER = """
         struct PmWaterInfo { float4 still; float4 flow; float4 over; uint4 size; };
         static inline bool pm_wm_in(float2 uv, float4 r) { return uv.x >= r.x && uv.y >= r.y && uv.x <= r.z && uv.y <= r.w; }
+        static inline uint pm_wm_pack_oct(float3 n) {
+            float s = abs(n.x) + abs(n.y) + abs(n.z);
+            float2 o = s > 1e-12 ? n.xz / s : float2(0.0);
+            if (n.y < 0.0) o = (1.0 - abs(o.yx)) * select(float2(-1.0), float2(1.0), o >= 0.0);
+            uint2 u = uint2(clamp(o * 0.5 + 0.5, 0.0, 1.0) * 65535.0 + 0.5);
+            return u.x | (u.y << 16);
+        }
         // Marks a water fragment (see WaterMarkPatch): true when the fragment is water.
         static inline bool pm_wm_mark(device atomic_uint* m, constant PmWaterInfo& w, float4 fc, float2 uv, float4 tint, float2 light, float3 p, float3 dx, float3 dy) {
             bool still = pm_wm_in(uv, w.still);
@@ -50,9 +57,11 @@ public final class WaterMarkPatch {
             if (dot(n, p) > 0.0) n = -n;
             float ln = length(n);
             uint face = 6u;
+            uint npack = 0u;
             if (ln > 1e-20) {
                 n = n / ln;
                 face = n.y > 0.97 ? 0u : n.y < -0.97 ? 1u : n.x > 0.97 ? 2u : n.x < -0.97 ? 3u : n.z > 0.97 ? 4u : n.z < -0.97 ? 5u : 6u;
+                npack = pm_wm_pack_oct(n);
             }
             float3 t = clamp(tint.rgb, float3(0.0), float3(1.0));
             uint sky = min(uint(clamp(light.y, 0.0, 1.0) * 16.0 + 0.5), 15u);
@@ -61,9 +70,12 @@ public final class WaterMarkPatch {
                 | (flow ? (1u << 30) : 0u) | (1u << 31);
             float z = clamp(fc.z, 1e-30, 1.0);
             uint key = as_type<uint>(z);
-            uint idx = (q.y * w.size.x + q.x) * 2u;
+            uint idx = (q.y * w.size.x + q.x) * 3u;
             uint old = atomic_fetch_max_explicit(m + idx, key, memory_order_relaxed);
-            if (key >= old) atomic_store_explicit(m + idx + 1u, info, memory_order_relaxed);
+            if (key >= old) {
+                atomic_store_explicit(m + idx + 1u, info, memory_order_relaxed);
+                atomic_store_explicit(m + idx + 2u, npack, memory_order_relaxed);
+            }
             return true;
         }
         """;

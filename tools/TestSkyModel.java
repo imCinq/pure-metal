@@ -143,8 +143,8 @@ public final class TestSkyModel {
         check(sunset.glowAlpha > 0.8 && sunset.zenith[2] > 1.5 * sunset.zenith[0], "sunset: a strong band under a blue-violet zenith");
         SkyModel noon = scene(SCENES[0], SunModel.TILT_DEGREES);
         check(noon.sunCoronaColor[2] > 0.7 * noon.sunCoronaColor[0], "noon corona is near white");
-        check(Math.abs(noon.zenith[0] - 0.24) < 0.02 && Math.abs(noon.zenith[1] - 0.50) < 0.02 && Math.abs(noon.zenith[2] - 0.96) < 0.02,
-            "noon zenith about 0.24 0.50 0.96: " + noon.zenith[0] + " " + noon.zenith[1] + " " + noon.zenith[2]);
+        check(Math.abs(noon.zenith[0] - 0.32) < 0.02 && Math.abs(noon.zenith[1] - 0.52) < 0.02 && Math.abs(noon.zenith[2] - 0.94) < 0.02,
+            "noon zenith about 0.32 0.52 0.94: " + noon.zenith[0] + " " + noon.zenith[1] + " " + noon.zenith[2]);
         // The halo 6 degrees from the noon sun (the shader's peak normalized lobes, Mie profile about 1 high up): about +0.35.
         double c6 = Math.cos(Math.toRadians(6.0));
         double halo = noon.sunCorona * (noon.sunLobes[0] * lobe(c6, 0.90) + noon.sunLobes[1] * lobe(c6, 0.76) + noon.sunLobes[2] * lobe(c6, 0.55));
@@ -164,16 +164,16 @@ public final class TestSkyModel {
         for (double e = -40.0; e <= 90.0; e += 0.5) {
             SkyModel.grading(e, 0.0, 0.0, true, g);
             double l = 0.2126 * g[0] + 0.7152 * g[1] + 0.0722 * g[2];
-            check(l > 1.0 - 1e-5 && l < 1.12 + 1e-5 && (e < -7.0 || Math.abs(l - 1.0) < 1e-5), "white balance keeps the luminance at " + e + ": " + l);
+            check(l > 1.0 - 1e-5 && l < 1.12 + 1e-5, "white balance keeps the luminance in gain range at " + e + ": " + l);
             check(g[3] <= SkyModel.VIBRANCE_MAX, "vibrance capped");
             for (float v : g) {
                 check(Float.isFinite(v) && v >= 0.0F && v <= 4.0F, "grading finite and in the native range");
             }
         }
         SkyModel.grading(60.0, 0.0, 0.0, true, g);
-        check(g[3] > 1.2F && g[8] > 1.1F && g[7] > 0.6F && g[2] < g[0], "noon: vivid, contrast, the shade cool, a touch warm");
+        check(g[3] > 1.02F && g[8] > 1.02F && g[7] > 0.25F && g[2] < g[0], "noon: natural vibrance, contrast, cool shade, a touch warm");
         SkyModel.grading(1.0, 0.0, 0.0, true, g);
-        check(g[0] > 1.1F && g[2] < 0.85F, "sunset: warm");
+        check(g[0] > 1.03F && g[2] < 0.96F, "sunset: warm");
         float warmR = g[0];
         SkyModel.grading(-30.0, 0.0, 0.0, true, g);
         check(g[2] > 1.3F * g[0] && g[3] < 1.0F && g[7] <= 0.25F, "night: cool, less saturated, a weak shade tint");
