@@ -12,7 +12,7 @@ A native Metal renderer for Minecraft on Apple Silicon Macs, now with built-in s
 - **MetalFX:** Optional [Render Scale](#render-scale) with MetalFX Temporal upscaling, an Auto mode, and MetalFX anti-aliasing at 100%.
 - **HDR Highlights:** Makes the sun, bright sky, lava, and glowing blocks brighter on HDR Mac displays without boosting menus or the HUD (optional).
 - **Frame pacing & battery:** Tear-free uncapped FPS by default (macOS shows only completed frames on each refresh), optional **Smooth Frame Pacing** with VSync, and **Battery Saver** to keep your Mac cooler.
-- **Mod support:** Works on **Fabric** and **NeoForge** with **Sodium**, plus [Distant Horizons](#distant-horizons) on both.
+- **Mod support:** Works on **Fabric** and **NeoForge** with **Sodium** and [Distant Horizons](#distant-horizons), including **Lite LOD Shaders** for distant terrain and water.
 - **Metal 4 & F3 info:** Experimental **Metal 4** mode (macOS 26+) and native GPU % timing on the F3 screen.
 
 ![Pure Metal vs OpenGL with Sodium: 315 vs 117 FPS](docs/gallery/1-sodium.webp)
@@ -31,6 +31,7 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 
 - **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
 - **Waving Leaves:** leaves, or leaves and plants, sway gently in the wind (any preset from Low).
+- **New in 1.1.0:** Softer lighting and less saturated colors, cleaner cloud edges with less ghosting, and steadier cloud shadows as the sun moves. Water has smoother ripples, reflections and shorelines, with more natural lighting underwater and on waterfalls.
 - Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
 
 ![Pure Metal Shaders: autumn forest at sunset with volumetric clouds](docs/gallery/4-shaders-sunset.webp)
@@ -147,6 +148,8 @@ Experimental:
 
 **Distant Horizons** runs on Metal on **Fabric** and **NeoForge**, on by default. DH **3.3.4** has been visually tested. Other DH versions run too as long as they keep the parts Pure Metal relies on; F3 then shows an "untested version" note. Keep DH's rendering engine on **AUTO**. Distant terrain may take time to generate.
 
+**Lite LOD Shaders** (1.1.0): Pure Metal's built-in shaders light distant terrain with sun and sky light, and give distant water animated waves, sky reflections and sun glints. These are lighter versions of the nearby effects. With volumetric clouds on, Pure Metal draws its own clouds instead of DH's blocky clouds.
+
 If a DH version changes those parts, Pure Metal falls back to the normal backend and doesn't use Metal while DH is installed. To turn the support off, see [JVM options](#jvm-options).
 
 ![Distant Horizons](docs/gallery/3-distant-horizons.webp)
@@ -201,9 +204,5 @@ Apache License 2.0, see [LICENSE](LICENSE).
 
 - Sodium Extra support
 - Wind Strength for Waving Leaves
-- Improved shader atmosphere, overall look and feel, and water
-- Improved shader performance
-- Shader support for Distant Horizons LODs
-- Improved Distant Horizons performance
 
 Plans can change.
