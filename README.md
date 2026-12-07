@@ -1,6 +1,6 @@
 # Pure Metal
 
-A native Metal renderer for Minecraft on Apple Silicon Macs, now with built-in shaders. Vanilla visuals and much higher FPS on Apple's Metal API instead of OpenGL, or turn on **Shaders** for real shadows, volumetric clouds and reflective water.
+A native Metal renderer for Minecraft on Apple Silicon Macs with built-in shaders. Vanilla visuals and much higher FPS on Apple's Metal API instead of OpenGL, or turn on **Shaders** for real shadows, volumetric clouds and reflective water.
 
 [Shaders](#shaders) · [Install](#install) · [Performance](#performance) · [Requirements](#requirements)
 
@@ -31,7 +31,7 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 
 - **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
 - **Waving Leaves:** leaves, or leaves and plants, sway gently in the wind (any preset from Low).
-- **Lighting, clouds and water:** Softer lighting and less saturated colors, cleaner cloud edges with less ghosting, and steadier cloud shadows as the sun moves. Water has smoother ripples, reflections and shorelines, with more natural lighting underwater and on waterfalls.
+- **Lighting, clouds and water:** Soft lighting, natural colors and volumetric clouds that cast shadows. Water has ripples, reflections and lighting that responds to the surface, from calm pools to flowing streams and waterfalls.
 - Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
 
 ![Pure Metal Shaders: autumn forest at sunset with volumetric clouds](docs/gallery/4-shaders-sunset.webp)
@@ -125,7 +125,7 @@ On by default. Keeps FPS steady while flying or exploring without Sodium, especi
 
 Optional, off by default. Draws the 3D world at fewer pixels and scales it up. Menus, chat and the HUD stay sharp.
 
-- **Render Scale:** Native, or 50 to 100%. Since 0.5.0 the upscale is merged into the next pass, so lower scales cost less extra work.
+- **Render Scale:** Native, or 50 to 100%. Upscaling runs as part of the next render pass.
 - **Auto Render Scale:** off by default. Lowers the scale when your GPU can't reach your FPS target and raises it when it can (100, 85, 70 or 60%). If a lower step doesn't make the game faster, it goes back up and waits before trying again.
 - **Upscaler:** Bilinear (fastest), MetalFX Spatial (sharper) or MetalFX Temporal (sharpest, steadiest image below 100%).
 
@@ -148,7 +148,7 @@ Experimental:
 
 **Distant Horizons** runs on Metal on **Fabric** and **NeoForge**, on by default. DH **3.3.4** has been visually tested. Other DH versions run too as long as they keep the parts Pure Metal relies on; F3 then shows an "untested version" note. Keep DH's rendering engine on **AUTO**. Distant terrain may take time to generate.
 
-**Lite LOD Shaders:** Pure Metal's built-in shaders light distant terrain with sun and sky light, and give distant water animated waves, sky reflections and sun glints. These are lighter versions of the nearby effects. With volumetric clouds on, Pure Metal draws its own clouds instead of DH's blocky clouds.
+**Lite LOD Shaders:** Pure Metal's built-in shaders light distant terrain with sun and sky light, and give distant water animated waves, sky reflections and sun glints. With volumetric clouds on, Pure Metal draws its own clouds instead of DH's blocky clouds.
 
 If a DH version changes those parts, Pure Metal falls back to the normal backend and doesn't use Metal while DH is installed. To turn the support off, see [JVM options](#jvm-options).
 
