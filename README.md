@@ -197,9 +197,13 @@ Bug reports go to the [issue tracker](https://github.com/imCinq/Pure-Metal/issue
 
 Apache License 2.0, see [LICENSE](LICENSE).
 
-## Coming later
+## Coming soon
 
 - Sodium Extra support
 - Wind Strength for Waving Leaves
+- Improved shader atmosphere, overall look and feel, and water
+- Improved shader performance
+- Shader support for Distant Horizons LODs
+- Improved Distant Horizons performance
 
 Plans can change.
