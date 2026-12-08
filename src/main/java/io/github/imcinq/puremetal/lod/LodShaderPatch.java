@@ -21,9 +21,14 @@ public final class LodShaderPatch {
     /** lod: 2x2 face repetition; earlyOut: bit-identical RGSS early-outs. The caller has proven the source stock. */
     public static String patch(String source, boolean sodium, boolean vertex, boolean lod, boolean earlyOut) {
         int location = sodium ? 4 : 5;
+        return patch(source, sodium, vertex, lod, earlyOut, location, location + 1);
+    }
+
+    /** Same as {@link #patch(String, boolean, boolean, boolean, boolean)} with explicit varying locations for {@code pmLocalPos} and {@code pmRepeatFace}. */
+    public static String patch(String source, boolean sodium, boolean vertex, boolean lod, boolean earlyOut, int posLocation, int flagLocation) {
         String qualifiers = vertex ? "out" : "in";
-        String varyings = "\nlayout(location = " + location + ") " + qualifiers + " vec3 pmLocalPos;\n"
-            + "layout(location = " + (location+1) + ") flat " + qualifiers + " uint pmRepeatFace;\n";
+        String varyings = "\nlayout(location = " + posLocation + ") " + qualifiers + " vec3 pmLocalPos;\n"
+            + "layout(location = " + flagLocation + ") flat " + qualifiers + " uint pmRepeatFace;\n";
         if (vertex) {
             if (!lod) return source;
             String init = sodium ? "pmLocalPos = _vert_position; pmRepeatFace = (_material_params & 128u) != 0u ? 1u : 0u;"

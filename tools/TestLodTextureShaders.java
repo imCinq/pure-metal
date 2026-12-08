@@ -206,6 +206,47 @@ public class TestLodTextureShaders {
                 }
                 System.out.println("PASS: before/after GPU fixtures exported with actual Sodium nearest/RGSS functions");
             }
+            // Issue #9 + full Sodium Extra support: Sodium Extra adds fog varyings at locations 4 and 5.
+            // Both LOD/RGSS (relocated to free locations 6 and 8) and light packing (location 7) must apply and compile cleanly.
+            try(var sodiumExtra=new Source() {
+                @Override public String getShader(Identifier sid, ShaderType type) {
+                    String text=super.getShader(sid,type);
+                    if(text==null || !sid.equals(Identifier.parse("sodium:blocks/block_layer_opaque"))) return text;
+                    String q=type==ShaderType.VERTEX?"out":"in";
+                    return text.replace("void main() {","layout(location = 4) "+q+" float v_PlanarDistance;\nlayout(location = 5) "+q+" vec2 v_SodiumExtraCylindricalDistance;\nvoid main() {");
+                }
+            }) {
+                var wrappedExtra=LodTextureRepeat.wrap(sodiumExtra);
+                var sid=Identifier.parse("sodium:blocks/block_layer_opaque");
+                String ev=wrappedExtra.getShader(sid,ShaderType.VERTEX), ef=wrappedExtra.getShader(sid,ShaderType.FRAGMENT);
+                check(LodTextureRepeat.ready(true),"Sodium Extra (loc 4/5) must enable Sodium LOD markers via free varying locations");
+                check(ev.contains("layout(location = 6) out vec3 pmLocalPos")&&ev.contains("layout(location = 8) flat out uint pmRepeatFace"),"Sodium Extra LOD varyings must relocate to 6 and 8");
+                check(ev.contains("PM_LIGHT_PACK")&&ef.contains("pmPackLightAlpha"),"Sodium Extra (loc 4/5) must apply light packing patch");
+                var defines=ShaderDefines.builder().define("USE_VERTEX_COMPRESSION").define("USE_FOG").build();
+                for(ShaderType type:ShaderType.values()) {
+                    try(var module=compiler.compileToSpv("sodium:blocks/block_layer_opaque",type==ShaderType.VERTEX?ev:ef,type,defines,wrappedExtra)) {
+                        var msl=MetalShaderTranslator.translate(new BackendRenderPipeline.CreateInfo.Shader("sodium:blocks/block_layer_opaque","main",module),emptyBindings,false);
+                        check(msl.source().contains("function_constant(78)"),"Sodium Extra light-packed MSL must expose function_constant(78)");
+                    }
+                }
+                System.out.println("PASS: Sodium Extra (loc 4/5) relocates LOD/RGSS to 6/8, keeps light packing at 7, and compiles to MSL with function_constant(78)");
+            }
+            // When LOD/RGSS is refused (e.g. a mod adding #define), light packing must still apply independently.
+            try(var sodiumMacro=new Source() {
+                @Override public String getShader(Identifier sid, ShaderType type) {
+                    String text=super.getShader(sid,type);
+                    if(text==null || !sid.equals(Identifier.parse("sodium:blocks/block_layer_opaque"))) return text;
+                    return text.replace("void main() {","#define MOD_EXTRA 1\nvoid main() {");
+                }
+            }) {
+                var wrappedMacro=LodTextureRepeat.wrap(sodiumMacro);
+                var sid=Identifier.parse("sodium:blocks/block_layer_opaque");
+                String mv=wrappedMacro.getShader(sid,ShaderType.VERTEX), mf=wrappedMacro.getShader(sid,ShaderType.FRAGMENT);
+                check(!LodTextureRepeat.ready(true),"Mod #define must disable Sodium LOD markers");
+                check(!mv.contains("pmRepeatFace")&&!mf.contains("pmRepeatFace"),"Mod #define must skip LOD patch");
+                check(mv.contains("PM_LIGHT_PACK")&&mf.contains("pmPackLightAlpha"),"Mod #define must still apply light packing patch");
+                System.out.println("PASS: Sodium shader with LOD refused still keeps light packing independently");
+            }
             original.custom=true;
             var custom=new Source(); custom.custom=true;
             var fallback=LodTextureRepeat.wrap(custom);

@@ -71,7 +71,13 @@ public final class TestSodiumLodShape {
                     expect("sample expression inside #ifdef", false, s.fsh(t -> once(t, "    vec4 color = u_UseRGSS", "#ifdef FOO\n    vec4 color = u_UseRGSS").replace("color *= v_Color;", "\n#else\n    vec4 color = vec4(1.0);\n#endif\n    color *= v_Color;")));
                     expect("macro defined", false, s.fsh(t -> "#define textureLod textureGrad\n" + t));
                     expect("CRLF line endings", false, s.fsh(t -> t.replace("\n", "\r\n")));
-                    expect("varying location 4 used", false, s.vsh(t -> once(t, "void main() {", "layout(location = 4) out vec3 other;\nvoid main() {")));
+                    expect("varying location 4 and 5 used (Sodium Extra) accepted", true, s.vsh(t -> once(t, "void main() {",
+                        "layout(location = 4) out float v_PlanarDistance;\nlayout(location = 5) out vec2 v_SodiumExtraCylindricalDistance;\nvoid main() {")));
+                    expect("all varying locations 4..15 taken", false, s.vsh(t -> {
+                        StringBuilder sb = new StringBuilder();
+                        for (int loc = 4; loc < 16; loc++) sb.append("layout(location = ").append(loc).append(") out float v_used").append(loc).append(";\n");
+                        return once(t, "void main() {", sb + "void main() {");
+                    }));
                     expect("second main", false, s.fsh(t -> t + "\nvoid main() {}\n"));
                     expect("_vert_init call removed", false, s.vsh(t -> once(t, "_vert_init();", "")));
                     expect("_vert_init call before main", false, s.vsh(t -> once(t, "_vert_init();", "").replace("void main() {", "void pre() {_vert_init();}\nvoid main() {")));

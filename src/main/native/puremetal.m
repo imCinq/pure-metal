@@ -8713,10 +8713,8 @@ bool sun_far_leaf_block(constant VoxP &p, constant SunP &s, texture3d<uint, acce
         return true;
     }
     if (id == 26u || id == 27u) {
-        // Ground foliage (id 26 upright plants, 27 flat cover): the plant's own block, lit like a far leaf block (no face, one visibility per block). The plant
-        // cells are empty for every shadow trace; the anchor of the block is its camera facing face like a leaf's.
-        blk = int3(floor(q));
-        return true;
+        // Upright plants (26) keep their single unified class-70 base-center trace at every distance; flat cover (27) keeps ground shading.
+        return false;
     }
     if (id != 0u && !sun_is_leaf(id)) {
         // A solid block right behind: the ground or a trunk, unless the surface is a leaf face whose view ray leaves the leaf block at once into the solid
@@ -8781,11 +8779,21 @@ float3 sun_far_anchor(constant VoxP &p, texture3d<uint, access::read> vol, int3 
     N[ba] = V[ba] < 0.0 ? 1.0 : -1.0;
     return c + N * 0.5;
 }
+// True when vb lies inside an upright plant voxel (id 26) and away from the solid floor/wall planes bordering that cell:
+// keeps thin 1-pixel grass blades classified as plants (face 6) even when depth normals or half-res texels hit the ground behind them.
+bool sun_is_plant_pix(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float w) {
+    if (sun_probe(p, vol, vb) != 26u) return false;
+    float eps = 0.02 + 0.0008 * w;
+    float3 fr = vb - floor(vb);
+    if (fr.x < eps || fr.x > 1.0 - eps || fr.z < eps || fr.z > 1.0 - eps) return false;
+    return fr.y > eps || sun_probe(p, vol, vb - float3(0.0, 0.04, 0.0)) == 26u;
+}
 // The receiver class from the depth normal (after the exact leaf face test failed): axis face, then the voxel behind it decides (leaf, plant, ground cover). The trace
 // and the relight both use it, so a pixel is a leaf in both or in neither (an inset leaf model off the whole block plane included).
 SunCls sun_classify_normal(constant VoxP &p, constant SunP &s, texture2d<float, access::read> depth, texture3d<uint, access::read> vol, int2 f, Surf c0, bool has, float3 vb) {
     SunCls r;
     r.leaf = false;
+    if (has && sun_is_plant_pix(p, vol, vb, c0.w)) { r.n = float3(0.0, 1.0, 0.0); r.face = 6u; return r; }
     float3 raw = sun_normal_raw(s, depth, f, c0);
     if (!has) { r.n = raw; r.face = 7u; return r; }
     float3 a = abs(raw);
@@ -9021,7 +9029,7 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
     bool has = ld.x != 255u;
     float3 vb = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + c0.p;
     bool exact = !sun_dbg_c || (uint(s.cfg.x + 0.5) & 8u) == 0u; // the debug flag 8 exists only in the debug trace (folded away in production)
-    // Far foliage: one visibility per leaf block (sun_far_anchor), faded in over sun_far_t; beyond the fade the texel is stored as class 6 + leaf with its block key.
+    // Far foliage: one visibility per cube leaf block (sun_far_anchor), faded in over sun_far_t; beyond the fade the texel is stored as class 6 + leaf with its block key.
     float tFar = 0.0;
     int3 fblk = int3(0);
     if (has && exact) {
@@ -9033,20 +9041,22 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
     if (farOnly) { cl.n = float3(0.0, 1.0, 0.0); cl.face = 2u; cl.leaf = true; } // no face needed (the AO of far foliage is faded out in the relight)
     else cl = sun_classify(p, s, depth, vol, f, c0, has, vb, exact);
     clo = cl;
-    float vis = 1.0;
-    float blocker = 0.0;
-    float occ = 0.0;
     uint flags = uint(s.cfg.x + 0.5);
     float3 L = s.light.xyz;
     float ndl = dot(cl.n, L);
     bool foliage = cl.leaf || cl.face == 6u || tFar > 0.0;
     bool receives = (flags & 1u) != 0u && (!has || ld.x > 4u) && (foliage || ndl > (cl.face == 7u ? -0.15 : 0.0));
+    // A back-facing solid face (ndl <= 0) is in self-shadow (vis 0), not sunlit (vis 1), so a thin grass blade or silhouette
+    // falling back to its visibility in the relight never steals fake sunlight from an untraced wall behind it.
+    float vis = (!receives && (flags & 1u) != 0u && (!has || ld.x > 4u)) ? 0.0 : 1.0;
+    float blocker = 0.0;
+    float occ = 0.0;
     if (receives) {
         // A plant (cross model, face 6) takes ONE visibility per block, traced from the block's base centre: all its pixels agree (no smudges, no shimmer).
         float3 vbS;
         float3 nS = cl.n;
         if (tFar > 0.0) {
-            // Far foliage: the block's own world locked origin; in the fade the origin slides from the pixel's own (leaf face anchor) to it (one trace, no switch).
+            // Far foliage (cube leaf blocks only): the block's own world locked origin; in the fade the origin slides from the pixel's own (leaf face anchor) to it.
             float3 nF;
             float3 aF = sun_far_anchor(p, vol, fblk, vb - c0.p, nF);
             vbS = farOnly ? aF : mix(cl.leaf ? sun_leaf_anchor(vb, cl.face, c0.w / max(s.pen.y, 1.0e-3)) : vb, aF, tFar);
@@ -9424,7 +9434,8 @@ float sun_tv(constant SunP &s, uint4 u) {
     return float(u.x) * (1.0 / 255.0) * (1.0 - s.shape.w * float(u.w >> 4) * (1.0 / 15.0));
 }
 // tF, eW: the far foliage fade and the face independent wrap it fades to (see the relight).
-float3 sun_term(constant SunP &s, float3 N, float3 v, float vis, bool foliage, float tF, float eW) {
+// leaf: true for tree leaf blocks (keeps 15 % canopy translucency in shadow), false for ground plants (respects hill shadows).
+float3 sun_term(constant SunP &s, float3 N, float3 v, float vis, bool foliage, bool leaf, float tF, float eW) {
     float3 L = s.light.xyz;
     float ndl = dot(N, L);
     float visE = mix(s.lightColor.w, 1.0, vis);
@@ -9432,7 +9443,7 @@ float3 sun_term(constant SunP &s, float3 N, float3 v, float vis, bool foliage, f
     if (foliage) {
         float wrap = mix(saturate((ndl + 0.5) / 1.5), eW, tF) * 0.9;
         float scatter = pow(saturate(dot(v, L)), 4.0) * 0.35;
-        return (c * wrap + c * float3(0.85, 1.0, 0.45) * scatter) * max(visE, 0.15); // leaf translucency: a shadowed leaf still shows 15 % of its wrap light
+        return (c * wrap + c * float3(0.85, 1.0, 0.45) * scatter) * (leaf ? max(visE, 0.15) : visE);
     }
     return c * (max(ndl, 0.0) * visE);
 }
@@ -9477,7 +9488,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     float vis = 1.0;
     uint face = 7u;
     bool leafPix = false;
-    float tFar = 0.0; // far foliage fade (sun_far_t), 0 unless the pixel's surface belongs to a leaf block (sun_far_leaf_block)
+    float tFar = 0.0; // far cube-leaf fade (sun_far_t), 0 unless the pixel's surface belongs to a leaf block (sun_far_leaf_block)
     float bandT = 0.0; // the fade of a pixel in the fade range, applied when it is foliage
     if (aoCave) {
         // A cave pixel (AO only, no sun): the surface class of the nearest shadow texel and nothing else (no visibility, no sun term below).
@@ -9554,11 +9565,12 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         }
     }
     if (!leafDone) {
-        // A plant texel nearest to a plant pixel on the same depth: its one visibility per block is used as it is (no 4 texel blend, no slow loop).
-        // Plant identity: texels of a tuft carry their block in td.x; a pixel with an axis aligned normal is a solid face and never takes plant lighting.
+        // A plant texel matching this plant block (2x2 first, then 4x4 ring for confirmed plant pixels so thin blades keep their own tuft's visibility
+        // instead of borrowing ground/wall visibility).
         float pid = sun_pid(vb);
+        bool plantPix = has && sun_is_plant_pix(p, vol, vb, c0.w);
         bool wallPix = false;
-        if ((u0.z & 79u) == 70u || (u1.z & 79u) == 70u || (u2.z & 79u) == 70u || (u3.z & 79u) == 70u) { // plant texels (far leaf texels are 6 + leaf)
+        if (!plantPix && ((u0.z & 79u) == 70u || (u1.z & 79u) == 70u || (u2.z & 79u) == 70u || (u3.z & 79u) == 70u)) { // plant texels (far leaf texels are 6 + leaf)
             // Is THIS pixel a plant? Same block id rule as the trace: a gap between blades shows the ground (a solid or flat cover block), which never takes plant lighting.
             float3 raw = sun_normal_raw(s, depth, f, c0);
             float3 ar = abs(raw);
@@ -9569,10 +9581,45 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         int kn = (fr.x >= 0.5 ? 1 : 0) + (fr.y >= 0.5 ? 2 : 0);
         uint4 un = kn == 0 ? u0 : (kn == 1 ? u1 : (kn == 2 ? u2 : u3));
         bool plantFast = false;
+        float plantVis = 1.0;
         if ((un.z & 79u) == 70u) {
             int2 tnp = min(h0 + int2(kn & 1, kn >> 1), lim - 1);
             float2 tdn = td.read(uint2(tnp)).xy;
-            plantFast = !wallPix && tdn.x == pid && abs(c0.w - tdn.y) * 0.5 <= 0.2 + 0.03 * c0.w;
+            if (!wallPix && tdn.x == pid && abs(c0.w - tdn.y) * 0.5 <= 0.2 + 0.03 * c0.w) {
+                plantFast = true;
+                plantVis = sun_tv(s, un);
+            }
+        }
+        if (!plantFast && plantPix) {
+            // Check the other 3 texels in the 2x2, then the 12-texel 4x4 ring, for this plant block's own class-70 texel.
+            float pv = 0.0, pw = 0.0;
+            float tolD = 0.25 + 0.03 * c0.w;
+            for (int k = 0; k < 4; k++) {
+                uint4 u = k == 0 ? u0 : (k == 1 ? u1 : (k == 2 ? u2 : u3));
+                if ((u.z & 79u) != 70u) continue;
+                float2 tdv = td.read(uint2(min(h0 + int2(k & 1, k >> 1), lim - 1))).xy;
+                if (tdv.x == pid && abs(c0.w - tdv.y) * 0.5 <= tolD) {
+                    float bw = ((k & 1) != 0 ? fr.x : 1.0 - fr.x) * ((k >> 1) != 0 ? fr.y : 1.0 - fr.y) + 1.0e-3;
+                    pv += sun_tv(s, u) * bw; pw += bw;
+                }
+            }
+            if (!(pw > 0.0)) {
+                for (int k = 0; k < 16; k++) {
+                    int2 o = int2(k & 3, k >> 2) - 1;
+                    if (o.x >= 0 && o.x <= 1 && o.y >= 0 && o.y <= 1) continue;
+                    int2 t = h0 + o;
+                    if (t.x < 0 || t.y < 0 || t.x >= lim.x || t.y >= lim.y) continue;
+                    uint4 u = pk.read(uint2(t));
+                    if ((u.z & 79u) != 70u) continue;
+                    float2 tdv = td.read(uint2(t)).xy;
+                    if (tdv.x == pid && abs(c0.w - tdv.y) * 0.5 <= tolD) {
+                        float2 dd2 = float2(o) - fr;
+                        float bw = exp(-0.5 * dot(dd2, dd2));
+                        pv += sun_tv(s, u) * bw; pw += bw;
+                    }
+                }
+            }
+            if (pw > 0.0) { plantFast = true; plantVis = pv / pw; }
         }
         bool uni = !plantFast && (u0.z & 64u) != 0u && all(u1 == u0) && all(u2 == u0) && all(u3 == u0) && (u0.z & 7u) != 7u;
         if (uni) {
@@ -9601,9 +9648,9 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
             cop = pd <= tol;
         }
         if (plantFast) {
-            vis = sun_tv(s, un);
+            vis = plantVis;
             face = 6u;
-            leafPix = (un.z & 8u) != 0u;
+            leafPix = false;
         } else if (cop) {
             float vt = mix(sun_tv(s, u0), sun_tv(s, u1), fr.x);
             float vb2 = mix(sun_tv(s, u2), sun_tv(s, u3), fr.x);
@@ -9632,7 +9679,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                     uint ax = tf >> 1;
                     float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
                     float pd = tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5;
-                    if (tf == 6u && (wallPix || tdv.x != pid)) pd = (u.z & 79u) == 78u ? 1.0e6 : 1.0e9; // a far leaf texel stays the nearest texel (1e9 lost to bestScore below 44 blocks: visibility 1)
+                    if (tf == 6u && (wallPix || tdv.x != pid)) pd = 1.0e6; // keep as fallback nearest texel (1e9 exceeded bestScore below 44 blocks, leaving vis = 1)
                     float score = pd / (tf < 6u ? tolP : tolB);
                     bool tHas = (u.z & 32u) != 0u;
                     float sw = tHas == has ? (has ? exp(-abs(float(ld.x) - float(u.w & 15u)) * 0.35) : 1.0) : 0.02;
@@ -9652,14 +9699,16 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                 face = bu.z & 7u;
                 leafPix = (bu.z & 8u) != 0u;
                 if (bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u && has && lf == 9u && (flags & 8u) == 0u) lf = sun_leaf_face(p, vol, vb, c0.p, c0.w); // a thin canopy edge between non-leaf texels
-                if (bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u && lf >= 6u) { // plants and leaves keep the nearest texel's face (their depth normals are noise)
-                    // No texel lies on this pixel's plane (a thin silhouette between texels): keep the nearest texel's visibility and take the face from the full resolution normal.
-                    float3 raw = sun_normal_raw(s, depth, f, c0);
-                    float3 ar = abs(raw);
-                    face = (ar.x >= ar.y && ar.x >= ar.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((ar.y >= ar.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
+                if ((bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u && lf >= 6u) || (wallPix && face == 6u)) { // plants and leaves keep the nearest texel's face (their depth normals are noise)
+                    // No texel lies on this pixel's plane (a thin silhouette between texels, or ground seen through grass): keep the nearest texel's visibility and classify
+                    // from the full resolution normal so thin grass blades stay face 6 and ground pixels never inherit plant face 6.
+                    SunCls cn = sun_classify_normal(p, s, depth, vol, f, c0, has, vb);
+                    face = cn.face;
+                    leafPix = cn.leaf;
                 }
             }
         }
+    if (plantPix) { face = 6u; leafPix = false; } // voxel-confirmed upright plant: never flip to ground/cube face when half-res texels miss thin blades
     if (lf < 6u) { face = lf; leafPix = true; } // a leaf pixel with no texel on its plane: the generic visibility, its own face
     else if (lf == 8u && leafPix) {
         // Off the whole block planes: the trace's own depth normal class decides (an inset leaf model stays foliage; a trunk or the ground seen through a gap never
@@ -9672,11 +9721,12 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     }
     }
     if (bandT > 0.0 && leafPix) tFar = bandT;
+    float aoFar = face == 6u ? sun_far_t(s, c0.w) : tFar;
     float3 N = face == 7u ? sun_normal_raw(s, depth, f, c0) : sun_face_n(face);
     // Phase 5: the AO of this pixel's own surface (1 for entities and other pixels without light data, emissive blocks, caves, far and fogged pixels).
     float aoV = 1.0;
-    // Far foliage fades its AO out with the face dependent terms: the AO of a far leaf pixel follows the depth of whatever hole or face it hits.
-    if (aoE && has && face != 7u && ld.y < 15u && tFar < 0.999) aoV = mix(ao_upsample(a, aoT, aoZt, f, c0, face, leafPix), 1.0, tFar);
+    // Far foliage fades its AO out with the face dependent terms: the AO of a far leaf/plant pixel follows the depth of whatever hole or face it hits.
+    if (aoE && has && face != 7u && ld.y < 15u && aoFar < 0.999) aoV = mix(ao_upsample(a, aoT, aoZt, f, c0, face, leafPix), 1.0, aoFar);
     if (mode == 4u) return float4(float3(aoV), dst.a);
     if (mode == 1u) return float4(float3(vis), dst.a);
     if (mode == 2u) return float4(mix(N * 0.5 + 0.5, float3(0.5), tFar), dst.a); // far foliage fades to grey: its light ignores the face
@@ -9701,7 +9751,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         fshF = mix(fshF, aw.x * 0.6 + aw.z * 0.8 + aw.y * (down ? 1.0 : 0.5), tFar);
         eW = dot(aw, saturate((-sign(v) * L + 0.5) / 1.5));
     }
-    float3 ambC = s.amb.xyz * hemi * (foliage ? 1.25 : 1.0);
+    float3 ambC = s.amb.xyz * hemi * (leafPix ? 1.25 : 1.0);
     float3 bounce = float3(1.0, 0.9, 0.7) * (s.amb.w * bwt);
     float3 R = float3(1.0);
     if (aoCave) {
@@ -9712,9 +9762,9 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         if (se < 0.0) se = sun_sky_estimate(p, s, hmap, vb);
         if (se > 0.5 && (flags & 4u) != 0u) {
             float3 a = mix(float3(1.0), ambC + bounce, day);
-            float3 sv = sun_term(s, N, v, vis, false, 0.0, 0.0);
+            float3 sv = sun_term(s, N, v, vis, false, false, 0.0, 0.0);
             if (sun_cloud_c) sv *= sun_cloud_shadow(csp, cloudSh, c0.p);
-            float3 s1 = sun_term(s, N, v, 1.0, false, 0.0, 0.0);
+            float3 s1 = sun_term(s, N, v, 1.0, false, false, 0.0, 0.0);
             R = (a + sv) / max(a + s1, 0.03);
         }
     } else if ((flags & 4u) != 0u) {
@@ -9722,7 +9772,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         float wB = float(lv & 255u) * (1.0 / 255.0);
         float lold = max(float((lv >> 8) & 255u) * 0.01, 0.12);
         float3 amb = mix(float3(1.0), (ambC + bounce) * pow(max(lold, 0.2), -s.fogColor.w), day);
-        float3 sunR = sun_term(s, N, v, vis, foliage, tFar, eW) / lold;
+        float3 sunR = sun_term(s, N, v, vis, foliage, leafPix, tFar, eW) / lold;
         if (sun_cloud_c) sunR *= sun_cloud_shadow(csp, cloudSh, c0.p);
         float fsh = mix(1.0, fshF, day);
         float3 xs = amb + sunR;

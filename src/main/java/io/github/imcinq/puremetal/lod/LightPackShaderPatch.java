@@ -49,14 +49,22 @@ public final class LightPackShaderPatch {
             && chunkVertex.contains("_vert_tex_light_coord = vec2(a_LightAndData.xy) / vec2(256.0);");
     }
 
-    private static final java.util.regex.Pattern CONFLICT = java.util.regex.Pattern.compile(
-        "location\\s*=\\s*" + LOCATION + "\\b|pmLightCoord|pmPackLightAlpha|\\bPM_LIGHT_PACK\\b");
+    private static final java.util.regex.Pattern NAME_CONFLICT = java.util.regex.Pattern.compile(
+        "pmLightCoord|pmPackLightAlpha|\\bPM_LIGHT_PACK\\b");
     private static final java.util.regex.Pattern INCLUDE = java.util.regex.Pattern.compile(
         "^\\s*#\\s*include\\s*[<\"]([^>\"]+)[>\"]", java.util.regex.Pattern.MULTILINE);
 
-    /** True when the text uses the varying location or a name this patch adds. */
+    /** True when the text uses the default varying location or a name this patch adds. */
     static boolean conflicts(final String text) {
-        return CONFLICT.matcher(text).find();
+        return conflicts(text, LOCATION);
+    }
+
+    /** True when the text uses {@code location} or a name this patch adds. */
+    static boolean conflicts(final String text, final int location) {
+        if (NAME_CONFLICT.matcher(text).find()) {
+            return true;
+        }
+        return (SodiumLodShape.usedLocationMask(text) & (1 << location)) != 0;
     }
 
     /**
@@ -64,11 +72,16 @@ public final class LightPackShaderPatch {
      * is free of {@link #conflicts}. An include that cannot be read counts as a conflict: the program then simply never packs.
      */
     public static boolean expandedFree(final String source, final java.util.function.Function<String, String> includes) {
-        return expandedFree(source, includes, new java.util.HashSet<>());
+        return expandedFree(source, includes, LOCATION);
     }
 
-    private static boolean expandedFree(final String text, final java.util.function.Function<String, String> includes, final java.util.Set<String> seen) {
-        if (conflicts(text)) {
+    /** Same as {@link #expandedFree(String, java.util.function.Function)} for an explicit varying {@code location}. */
+    public static boolean expandedFree(final String source, final java.util.function.Function<String, String> includes, final int location) {
+        return expandedFree(source, includes, location, new java.util.HashSet<>());
+    }
+
+    private static boolean expandedFree(final String text, final java.util.function.Function<String, String> includes, final int location, final java.util.Set<String> seen) {
+        if (conflicts(text, location)) {
             return false;
         }
         var matcher = INCLUDE.matcher(text);
@@ -76,7 +89,7 @@ public final class LightPackShaderPatch {
             String id = matcher.group(1);
             if (seen.add(id)) {
                 String included = includes.apply(id);
-                if (included == null || !expandedFree(included, includes, seen)) {
+                if (included == null || !expandedFree(included, includes, location, seen)) {
                     return false;
                 }
             }
@@ -85,36 +98,69 @@ public final class LightPackShaderPatch {
     }
 
     /**
+     * Picks a free varying location for light packing (preferring {@link #LOCATION}, otherwise the first free location in 4..15 not in {@code reservedMask})
+     * with all transitive includes expanded, or -1 if no location is free, an include is unreadable, or a patch name conflicts.
+     */
+    public static int pickLocation(final String vertex, final String fragment, final java.util.function.Function<String, String> includes, final int reservedMask) {
+        if (vertex == null || fragment == null) return -1;
+        if ((reservedMask & (1 << LOCATION)) == 0 && expandedFree(vertex, includes, LOCATION) && expandedFree(fragment, includes, LOCATION)) {
+            return LOCATION;
+        }
+        int uv = SodiumLodShape.expandedUsedLocations(vertex, includes);
+        if (uv < 0) return -1;
+        int uf = SodiumLodShape.expandedUsedLocations(fragment, includes);
+        if (uf < 0) return -1;
+        int[] chosen = SodiumLodShape.pickLocations(uv | uf, 1, 4, reservedMask);
+        if (chosen == null) return -1;
+        int loc = chosen[0];
+        return expandedFree(vertex, includes, loc) && expandedFree(fragment, includes, loc) ? loc : -1;
+    }
+
+    /**
      * Patches one stage. {@code sodium}: Sodium's block_layer_opaque (the light comes from {@code _vert_tex_light_coord}), otherwise a vanilla program
-     * whose vertex stage has the {@code ivec2 UV2} light input. The source must be a proven stock text (optionally already LOD patched). Idempotent:
-     * a text that already carries the patch is returned unchanged. Throws IllegalArgumentException when an anchor is missing or the location is taken.
+     * whose vertex stage has the {@code ivec2 UV2} light input. For vanilla programs the caller has proven the source stock; for Sodium it may also be a
+     * mod-modified shader (e.g. Sodium Extra's fog varyings at locations 4 and 5) as long as the vertex include, anchors and location 7 check out.
+     * Idempotent: a text that already carries the patch is returned unchanged. Throws IllegalArgumentException when an anchor is missing or the location is taken.
      */
     public static String patch(final String source, final boolean sodium, final boolean vertex) {
+        return patch(source, sodium, vertex, LOCATION);
+    }
+
+    /** Same as {@link #patch(String, boolean, boolean)} with an explicit varying {@code location}. */
+    public static String patch(final String source, final boolean sodium, final boolean vertex, final int location) {
         if (source.contains(MARKER)) {
             return source;
         }
-        if (!source.contains(MAIN) || source.indexOf(MAIN) != source.lastIndexOf(MAIN) || conflicts(source)) {
+        int mainAt = source.indexOf(MAIN);
+        if (mainAt < 0 || mainAt != source.lastIndexOf(MAIN) || conflicts(source, location)) {
             throw new IllegalArgumentException("Unsupported light packing shader shape");
         }
         String constant = "layout(constant_id = " + CONSTANT_ID + ") const bool " + MARKER + " = false;\n";
         if (vertex) {
             String init = sodium ? "_vert_init();" : null;
-            if (sodium && (!source.contains(init) || source.indexOf(init) != source.lastIndexOf(init))) {
-                throw new IllegalArgumentException("Unsupported Sodium vertex init");
+            if (sodium) {
+                if (!source.contains("#include <sodium:chunk_vertex.glsl>")) {
+                    throw new IllegalArgumentException("Unsupported Sodium vertex include");
+                }
+                int initAt = source.indexOf(init);
+                if (initAt < 0 || initAt != source.lastIndexOf(init) || initAt < mainAt) {
+                    throw new IllegalArgumentException("Unsupported Sodium vertex init");
+                }
             }
             if (!sodium && !source.contains("layout(location = 3) in ivec2 UV2;")) {
                 throw new IllegalArgumentException("Unsupported vanilla light input");
             }
             String write = sodium ? "pmLightCoord = " + MARKER + " ? _vert_tex_light_coord * 16.0 : vec2(0.0);"
                 : "pmLightCoord = " + MARKER + " ? vec2(UV2) * (1.0 / 16.0) : vec2(0.0);";
-            String declarations = "\n" + constant + "layout(location = " + LOCATION + ") out vec2 pmLightCoord;\n";
+            String declarations = "\n" + constant + "layout(location = " + location + ") out vec2 pmLightCoord;\n";
             String patched = source.replace(MAIN, declarations + MAIN + (sodium ? "" : "\n    " + write));
             return sodium ? patched.replace(init, init + "\n    " + write) : patched;
         }
-        if (!source.contains(FINAL_COLOR) || source.indexOf(FINAL_COLOR) != source.lastIndexOf(FINAL_COLOR)) {
+        int finalAt = source.indexOf(FINAL_COLOR);
+        if (finalAt < 0 || finalAt != source.lastIndexOf(FINAL_COLOR) || finalAt < mainAt) {
             throw new IllegalArgumentException("Unsupported fragment output");
         }
-        String declarations = "\n" + constant + "layout(location = " + LOCATION + ") in vec2 pmLightCoord;\n" + helper() + "\n";
+        String declarations = "\n" + constant + "layout(location = " + location + ") in vec2 pmLightCoord;\n" + helper() + "\n";
         String patched = source.replace(MAIN, declarations + MAIN);
         return patched.replace(FINAL_COLOR, FINAL_COLOR + "\n    if (" + MARKER + ") {\n        fragColor.a = pmPackLightAlpha(fragColor.a, pmLightCoord);\n    }");
     }

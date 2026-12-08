@@ -146,8 +146,9 @@ public final class LodTextureRepeat {
         final ShaderSource original;
         final boolean vanilla, vanillaEarlyOut, blockStock;
         private Boolean sodiumStock, sodiumLightInclude;
-        /** Per shader id: whether both stages take the light packing patch (decided once so the stages are never patched one without the other). */
-        private final java.util.Map<Identifier, Boolean> lightPatchable = new java.util.HashMap<>();
+        private int[] sodiumLodLocs;
+        /** Per shader id: chosen varying location for light packing, or -1 when light packing cannot apply (decided once for both stages). */
+        private final java.util.Map<Identifier, Integer> lightLocations = new java.util.HashMap<>();
         Source(ShaderSource original) {
             this.original = original;
             vanilla = stock(original.getShader(VANILLA, ShaderType.VERTEX), "001120e03dd7b9d690d3c98a1563334497c465f79ce14dc557d3d4caa02299a0")
@@ -157,37 +158,41 @@ public final class LodTextureRepeat {
             blockStock = stock(original.getShader(BLOCK, ShaderType.VERTEX), "3c2508a469916fa10c37d1e368b7de8e7505e289bb87c2134aaaf5fed992a9ea")
                 && stock(original.getShader(BLOCK, ShaderType.FRAGMENT), "bb8c8bbbae9227219e68ea3f0dab4ef6586c1dd4f745cab16c635c1553ed2ca9");
         }
-        /** True when the light packing patch applies to both stages of this proven stock program (the patch itself is applied by getShader). */
-        private synchronized boolean lightPackable(Identifier id, boolean isSodium) {
-            Boolean known = lightPatchable.get(id);
+        private String safeInclude(String name) {
+            try { return includeText(original, name); } catch (RuntimeException e) { return null; }
+        }
+        /** Varying location for the light packing patch of both stages, or -1 when it cannot be applied. */
+        private synchronized int lightLocation(Identifier id, boolean isSodium) {
+            Integer known = lightLocations.get(id);
             if (known == null) {
+                int loc = -1;
                 boolean ok = LIGHT_PACK;
                 if (ok && isSodium) {
-                    if (sodiumLightInclude == null) sodiumLightInclude = LightPackShaderPatch.sodiumIncludeOk(includeText(original, "sodium:chunk_vertex.glsl"));
+                    if (sodiumLightInclude == null) {
+                        sodiumLightInclude = LightPackShaderPatch.sodiumIncludeOk(safeInclude("sodium:chunk_vertex.glsl"));
+                    }
                     ok = sodiumLightInclude;
                 }
                 if (ok) {
                     try {
                         String vertex = original.getShader(id, ShaderType.VERTEX), fragment = original.getShader(id, ShaderType.FRAGMENT);
-                        ok = vertex != null && fragment != null;
-                        if (ok) {
-                            // The varying location and the names must be free in the program as the compiler sees it (includes expanded): a mod's include
-                            // that declares location 7 would otherwise fail the terrain compile even with Shaders off.
-                            java.util.function.Function<String, String> lookup = name -> {
-                                try { return includeText(original, name); } catch (RuntimeException e) { return null; }
-                            };
-                            ok = LightPackShaderPatch.expandedFree(vertex, lookup) && LightPackShaderPatch.expandedFree(fragment, lookup);
+                        int reserved = 0;
+                        if (isSodium && sodium() && sodiumLodLocs != null) {
+                            reserved = (1 << sodiumLodLocs[0]) | (1 << sodiumLodLocs[1]);
                         }
-                        if (ok) {
-                            LightPackShaderPatch.patch(vertex, isSodium, true);
-                            LightPackShaderPatch.patch(fragment, isSodium, false);
+                        if (vertex != null && fragment != null) {
+                            loc = LightPackShaderPatch.pickLocation(vertex, fragment, this::safeInclude, reserved);
+                        }
+                        if (loc >= 0) {
+                            LightPackShaderPatch.patch(vertex, isSodium, true, loc);
+                            LightPackShaderPatch.patch(fragment, isSodium, false, loc);
                         }
                     } catch (RuntimeException unsupported) {
-                        ok = false;
+                        loc = -1;
                     }
-                    if (!ok) LOGGER.info("Pure Metal: light packing patch not applied to {} (the shader text or an include is not the shape it expects, or uses varying location 7); Shaders light data stays off for it", id);
                 }
-                lightPatchable.put(id, known = ok);
+                if (LIGHT_PACK && loc < 0) LOGGER.info("Pure Metal: light packing patch not applied to {} (the shader text or an include is not the shape it expects, or no free varying location); Shaders light data stays off for it", id);
+                lightLocations.put(id, known = loc);
             }
             return known;
         }
@@ -195,30 +200,50 @@ public final class LodTextureRepeat {
         synchronized boolean sodium() {
             if (sodiumStock == null) {
                 String refusal;
+                int[] locs = null;
                 try {
-                    refusal = SodiumLodShape.refusal(original.getShader(SODIUM, ShaderType.VERTEX), original.getShader(SODIUM, ShaderType.FRAGMENT),
+                    String vertex = original.getShader(SODIUM, ShaderType.VERTEX);
+                    String fragment = original.getShader(SODIUM, ShaderType.FRAGMENT);
+                    refusal = SodiumLodShape.refusal(vertex, fragment,
                         includeText(original, "sodium:chunk_vertex.glsl"), includeText(original, "sodium:globals.glsl"));
+                    if (refusal == null) {
+                        locs = SodiumLodShape.freeLocations(vertex, fragment, this::safeInclude);
+                        if (locs == null) refusal = "no two free varying locations (or an include could not be read)";
+                    }
                 } catch (RuntimeException | LinkageError failed) {
                     refusal = "check failed: " + failed;
                 }
                 sodiumStock = refusal == null;
-                if (refusal == null) LOGGER.info("Pure Metal: Sodium terrain shader patch (LOD texture repeat, RGSS early-out) applied");
-                else LOGGER.info("Pure Metal: Sodium terrain shader left unpatched (LOD texture repeat and RGSS early-out off): {}", refusal);
+                sodiumLodLocs = locs;
+                if (refusal == null) {
+                    if (locs[0] == 4 && locs[1] == 5) LOGGER.info("Pure Metal: Sodium terrain shader patch (LOD texture repeat, RGSS early-out) applied");
+                    else LOGGER.info("Pure Metal: Sodium terrain shader patch (LOD texture repeat, RGSS early-out) applied (varying locations {}, {})", locs[0], locs[1]);
+                } else {
+                    LOGGER.info("Pure Metal: Sodium terrain LOD/RGSS shader patch skipped (LOD texture repeat and RGSS early-out off): {}", refusal);
+                }
             }
             return sodiumStock;
         }
         @Override public String getShader(Identifier id, ShaderType type) {
             String source = original.getShader(id, type);
-            boolean isSodium = id.equals(SODIUM), isBlock = id.equals(BLOCK);
-            boolean stock = (vanilla && id.equals(VANILLA)) || (isSodium && sodium()) || (isBlock && blockStock);
-            if (!stock) return source;
+            if (source == null) return null;
+            boolean isVanilla = id.equals(VANILLA), isSodium = id.equals(SODIUM), isBlock = id.equals(BLOCK);
+            if (!isVanilla && !isSodium && !isBlock) return source;
             String patched = source;
-            if (!isBlock) {
+            if ((isVanilla && vanilla) || (isSodium && sodium())) {
                 boolean lod = ENABLED, earlyOut = EARLY_OUT && (isSodium || vanillaEarlyOut);
-                if (lod || earlyOut) patched = patch(source, isSodium, type, lod, earlyOut);
+                if (lod || earlyOut) {
+                    patched = isSodium
+                        ? LodShaderPatch.patch(source, true, type == ShaderType.VERTEX, lod, earlyOut, sodiumLodLocs[0], sodiumLodLocs[1])
+                        : patch(source, false, type, lod, earlyOut);
+                }
             }
             // After the LOD patch: its anchors are not touched by this one and the other way round.
-            if (LIGHT_PACK && lightPackable(id, isSodium)) patched = LightPackShaderPatch.patch(patched, isSodium, type == ShaderType.VERTEX);
+            // For Sodium, light packing uses its own shape/include checks and free varying location, so it stays active even if the LOD/RGSS patch is skipped.
+            if (LIGHT_PACK && ((isVanilla && vanilla) || isSodium || (isBlock && blockStock))) {
+                int lightLoc = lightLocation(id, isSodium);
+                if (lightLoc >= 0) patched = LightPackShaderPatch.patch(patched, isSodium, type == ShaderType.VERTEX, lightLoc);
+            }
             return patched;
         }
         @Override public CachedIncludeSource getInclude(Identifier id) { return original.getInclude(id); }

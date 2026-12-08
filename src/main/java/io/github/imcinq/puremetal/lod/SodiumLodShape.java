@@ -2,6 +2,9 @@ package io.github.imcinq.puremetal.lod;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 /**
@@ -33,7 +36,8 @@ public final class SodiumLodShape {
         "void _vert_init() {\n    _vert_position = (_deinterleave_u20x3(a_Position) * VERTEX_SCALE) + VERTEX_OFFSET;",
         "    _material_params = a_LightAndData[2];",
     };
-    private static final Pattern LOCATION_4_5 = Pattern.compile("location\\s*=\\s*(4|5)(?![0-9])");
+    private static final Pattern LOCATION = Pattern.compile("location\\s*=\\s*([0-9]+)(?![0-9])");
+    private static final Pattern INCLUDE = Pattern.compile("^\\s*#\\s*include\\s*[<\"]([^>\"]+)[>\"]", Pattern.MULTILINE);
     private static final Pattern ASSIGN_POSITION = Pattern.compile("_vert_position\\s*([-+*/%&|^]|<<|>>)?=(?!=)");
     private static final Pattern ASSIGN_MATERIAL = Pattern.compile("_material_params\\s*([-+*/%&|^]|<<|>>)?=(?!=)");
     private static volatile String sampling;
@@ -64,9 +68,10 @@ public final class SodiumLodShape {
             if (text.contains("#define") || text.contains("#undef")) return "a macro is defined";
             if (text.contains("\r")) return "unexpected line endings";
             if (text.contains("pmLocalPos") || text.contains("pmRepeatFace") || text.contains("pmSample") || text.contains("PM_RGSS")) return "a Pure Metal name is already used";
-            // The patch adds varyings at locations 4 and 5.
-            if (LOCATION_4_5.matcher(text).find()) return "varying location 4 or 5 is already used";
+            // The patch adds two varyings; pick two free locations dynamically (e.g. 4, 5 for stock Sodium; 6, 8 when Sodium Extra uses 4, 5).
         }
+        int used = usedLocationMask(vertex) | usedLocationMask(fragment) | usedLocationMask(chunkVertex) | usedLocationMask(globals);
+        if (pickLocations(used, 2, 4, 1 << LightPackShaderPatch.LOCATION) == null) return "no two free varying locations";
         String vc = code(vertex), fc = code(fragment), cc = code(chunkVertex), gc = code(globals);
         if (!vc.contains("#include <sodium:chunk_vertex.glsl>")) return "the vertex shader does not include chunk_vertex.glsl";
         if (!fc.contains("#include <sodium:globals.glsl>")) return "the fragment shader does not include globals.glsl";
@@ -125,6 +130,64 @@ public final class SodiumLodShape {
         int n = 0;
         for (int i = text.indexOf(part); i >= 0; i = text.indexOf(part, i + 1)) n++;
         return n;
+    }
+
+    /** Bitmask of varying/attribute {@code location = N} declarations (0..30) in {@code text}. */
+    static int usedLocationMask(String text) {
+        int mask = 0;
+        var m = LOCATION.matcher(text);
+        while (m.find()) {
+            try {
+                int loc = Integer.parseInt(m.group(1));
+                if (loc >= 0 && loc < 31) mask |= 1 << loc;
+            } catch (NumberFormatException ignored) {}
+        }
+        return mask;
+    }
+
+    /** Bitmask of {@code location = N} declarations across {@code source} and every transitive include, or -1 if an include is unreadable. */
+    static int expandedUsedLocations(String source, Function<String, String> includes) {
+        return expandedUsedLocations(source, includes, new HashSet<>());
+    }
+
+    private static int expandedUsedLocations(String text, Function<String, String> includes, Set<String> seen) {
+        int mask = usedLocationMask(text);
+        var m = INCLUDE.matcher(text);
+        while (m.find()) {
+            String id = m.group(1);
+            if (seen.add(id)) {
+                String included = includes.apply(id);
+                if (included == null) return -1;
+                int sub = expandedUsedLocations(included, includes, seen);
+                if (sub < 0) return -1;
+                mask |= sub;
+            }
+        }
+        return mask;
+    }
+
+    /** Picks {@code count} free varying locations in {@code preferredStart..15} avoiding {@code usedMask | reservedMask}, or null if not enough are free. */
+    static int[] pickLocations(int usedMask, int count, int preferredStart, int reservedMask) {
+        int blocked = usedMask | reservedMask;
+        int[] out = new int[count];
+        int found = 0;
+        for (int loc = preferredStart; loc < 16 && found < count; loc++) {
+            if ((blocked & (1 << loc)) == 0) out[found++] = loc;
+        }
+        return found == count ? out : null;
+    }
+
+    /**
+     * Picks two free varying locations (in 4..15, avoiding {@link LightPackShaderPatch#LOCATION}) for the Sodium LOD patch with all transitive
+     * includes expanded, or null when fewer than two locations are free or an include cannot be read.
+     */
+    public static int[] freeLocations(String vertex, String fragment, Function<String, String> includes) {
+        if (vertex == null || fragment == null) return null;
+        int uv = expandedUsedLocations(vertex, includes);
+        if (uv < 0) return null;
+        int uf = expandedUsedLocations(fragment, includes);
+        if (uf < 0) return null;
+        return pickLocations(uv | uf, 2, 4, 1 << LightPackShaderPatch.LOCATION);
     }
 
     private static int matches(Pattern pattern, String text) {

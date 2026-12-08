@@ -1,5 +1,6 @@
 import io.github.imcinq.puremetal.lod.LightPackShaderPatch;
 import io.github.imcinq.puremetal.lod.LodShaderPatch;
+import io.github.imcinq.puremetal.lod.SodiumLodShape;
 import io.github.imcinq.puremetal.perf.CanonicalProgram;
 
 import java.nio.ByteOrder;
@@ -136,7 +137,36 @@ public final class TestLightPackShaders {
                     check(tag + " stock expanded source is free of location 7", LightPackShaderPatch.expandedFree(vsh, sodiumLookup) && LightPackShaderPatch.expandedFree(fsh, sodiumLookup));
                     check(tag + " a mod include declaring location 7 is detected", !LightPackShaderPatch.expandedFree(fsh, n -> n.equals("sodium:fog.glsl") ? "layout(location = 7) in float modVarying;\n" : sodiumLookup.apply(n)));
                     check(tag + " missing _vert_init refused", refused(() -> LightPackShaderPatch.patch(vsh.replace("_vert_init();", ""), true, true)));
+                    check(tag + " missing chunk_vertex include refused", refused(() -> LightPackShaderPatch.patch(vsh.replace("#include <sodium:chunk_vertex.glsl>", ""), true, true)));
                     check(tag + " changed include refused by the shape check", !LightPackShaderPatch.sodiumIncludeOk(cv.replace("/ vec2(256.0)", "/ vec2(128.0)")));
+                    // Issue #9 + full Sodium Extra support: Sodium Extra adds fog varyings at locations 4 and 5.
+                    // Dynamic varying allocation must accept BOTH LOD/RGSS (at 6, 8) and light packing (at 7), and compile with SpecId 78.
+                    String extraVsh = vsh.replace("void main() {",
+                        "layout(location = 4) out float v_PlanarDistance;\nlayout(location = 5) out vec2 v_SodiumExtraCylindricalDistance;\nvoid main() {");
+                    String extraFsh = fsh.replace("void main() {",
+                        "layout(location = 4) in float v_PlanarDistance;\nlayout(location = 5) in vec2 v_SodiumExtraCylindricalDistance;\nvoid main() {");
+                    String globals = read(sodium, base + "include/globals.glsl");
+                    check(tag + " Sodium Extra (loc 4/5) accepted by SodiumLodShape", SodiumLodShape.refusal(extraVsh, extraFsh, cv, globals) == null);
+                    int[] extraLodLocs = SodiumLodShape.freeLocations(extraVsh, extraFsh, sodiumLookup);
+                    check(tag + " Sodium Extra (loc 4/5) picks LOD locations 6 and 8", extraLodLocs != null && extraLodLocs[0] == 6 && extraLodLocs[1] == 8);
+                    int extraLightLoc = LightPackShaderPatch.pickLocation(extraVsh, extraFsh, sodiumLookup, (1 << extraLodLocs[0]) | (1 << extraLodLocs[1]));
+                    check(tag + " Sodium Extra (loc 4/5) picks light location 7", extraLightLoc == 7);
+                    String extraBothV = LightPackShaderPatch.patch(LodShaderPatch.patch(extraVsh, true, true, true, true, extraLodLocs[0], extraLodLocs[1]), true, true, extraLightLoc);
+                    String extraBothF = LightPackShaderPatch.patch(LodShaderPatch.patch(extraFsh, true, false, true, true, extraLodLocs[0], extraLodLocs[1]), true, false, extraLightLoc);
+                    for (var flags : new Set[] {Set.of("USE_FOG", "USE_VERTEX_COMPRESSION"), Set.of("USE_FOG", "USE_VERTEX_COMPRESSION", "ALPHA_CUTOUT")}) {
+                        @SuppressWarnings("unchecked") Set<String> f = flags;
+                        check(tag + " Sodium Extra " + f + " LOD + light vertex compiles with SpecId 78", compiles(extraBothV, "sodium:blocks/block_layer_opaque", false, f, includes, true));
+                        check(tag + " Sodium Extra " + f + " LOD + light fragment compiles with SpecId 78", compiles(extraBothF, "sodium:blocks/block_layer_opaque", true, f, includes, true));
+                    }
+                    // Future mod taking locations 4, 5, 6, 7: light packing falls back to next free location (8).
+                    String loc7Vsh = extraVsh.replace("void main() {", "layout(location = 6) out float v_m6;\nlayout(location = 7) out float v_m7;\nvoid main() {");
+                    String loc7Fsh = extraFsh.replace("void main() {", "layout(location = 6) in float v_m6;\nlayout(location = 7) in float v_m7;\nvoid main() {");
+                    int fallbackLightLoc = LightPackShaderPatch.pickLocation(loc7Vsh, loc7Fsh, sodiumLookup, 0);
+                    check(tag + " loc 4..7 taken picks fallback light location 8", fallbackLightLoc == 8);
+                    check(tag + " loc 4..7 taken light-packed vertex compiles with SpecId 78",
+                        compiles(LightPackShaderPatch.patch(loc7Vsh, true, true, fallbackLightLoc), "sodium:blocks/block_layer_opaque", false, Set.of("USE_FOG", "USE_VERTEX_COMPRESSION"), includes, true));
+                    check(tag + " loc 4..7 taken light-packed fragment compiles with SpecId 78",
+                        compiles(LightPackShaderPatch.patch(loc7Fsh, true, false, fallbackLightLoc), "sodium:blocks/block_layer_opaque", true, Set.of("USE_FOG", "USE_VERTEX_COMPRESSION"), includes, true));
                 }
             }
         }
