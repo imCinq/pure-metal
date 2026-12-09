@@ -56,10 +56,16 @@ public final class WaveWind {
      * mod 256 and 0.
      */
     public static void fill(final float[] out, final double seconds, final double camX, final double camZ, final float rain, final float thunder, final boolean plants) {
+        fill(out, seconds, camX, camZ, rain, thunder, plants, 1.0F);
+    }
+
+    /** Same as {@link #fill(float[], double, double, double, float, float, boolean)} with a user wind-strength multiplier ({@code userScale}, 1.0 = default). */
+    public static void fill(final float[] out, final double seconds, final double camX, final double camZ, final float rain, final float thunder, final boolean plants,
+                            final float userScale) {
         for (int i = 0; i < 4; i++) {
             out[i] = phase(i, seconds);
         }
-        out[4] = strength(rain, thunder);
+        out[4] = strength(rain, thunder) * Math.max(userScale, 0.0F);
         out[5] = plants ? 1.0F : 0.0F;
         out[6] = 0.0F;
         out[7] = 0.0F;

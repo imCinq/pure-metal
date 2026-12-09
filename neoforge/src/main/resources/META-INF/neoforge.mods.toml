@@ -9,8 +9,10 @@ version = "${version}"
 displayName = "Pure Metal"
 displayURL = "https://github.com/imCinq/pure-metal"
 iconFile = "assets/puremetal/icon.png"
+# Prism reads only logoFile. NeoForge warns about logoFile only when iconFile and bannerFile are both missing.
+logoFile = "assets/puremetal/icon.png"
 authors = "imCinq"
-description = '''A native Metal renderer for Minecraft on Apple Silicon Macs. Same visuals as vanilla, rendered through Metal instead of OpenGL. Works with Sodium. Terrain LOD for extra FPS at long render distances, plus optional Render Scale.'''
+description = '''Native Apple Metal renderer for Minecraft Java on Apple Silicon Macs: higher FPS and steadier frame times than OpenGL, works with Sodium & Distant Horizons, with optional render scaling, MetalFX and built-in shaders.'''
 
 [[mixins]]
 config = "puremetal.mixins.json"

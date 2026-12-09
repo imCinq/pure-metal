@@ -119,6 +119,7 @@ public final class TestLightPackShaders {
                     });
                     check(tag + " chunk_vertex include has the light coordinate", LightPackShaderPatch.sodiumIncludeOk(cv));
                     String pv = LightPackShaderPatch.patch(vsh, true, true), pf = LightPackShaderPatch.patch(fsh, true, false);
+                    check(tag + " removes the lightmap texel-center offset", pv.contains("_vert_tex_light_coord * 16.0 - vec2(0.5)"));
                     check(tag + " idempotent", LightPackShaderPatch.patch(pv, true, true).equals(pv) && LightPackShaderPatch.patch(pf, true, false).equals(pf));
                     // The game applies the LOD patch first, then the light patch.
                     String lodV = LodShaderPatch.patch(vsh, true, true, true, true), lodF = LodShaderPatch.patch(fsh, true, false, true, true);

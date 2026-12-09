@@ -1652,6 +1652,91 @@ static void test_cloud_shadow(PMDevice *d, uint64_t *seq, Scene *scene) {
 }
 #endif
 
+// Translate the rendered leaf cube relative to its unchanged voxel. Its three visible faces
+// keep their original orientation throughout the sway, including the pixels along the creases.
+static void test_waving_leaf_edges(PMDevice *d, uint64_t *seq) {
+    memset(g_vox, 0, VOL_BYTES);
+    put(0, 65, 0, 2);
+    finish_scene();
+    Scene scene = upload_scene(d, seq);
+    Cam cam = { { 1.7, 66.7, 3.2 }, -28, -24, 38 };
+    Frame f;
+    make_frame(&f, 256, 200, &cam, 0, 0);
+    SunCfg c = default_cfg();
+    c.div = 2;
+    c.debug = 2;
+    c.flags |= 16;
+    for (int phase = -1; phase <= 1; phase++) {
+        f.cam = cam;
+        f.cam.pos[0] += phase * 0.045;
+        f.cam.pos[1] += phase * 0.012;
+        f.cam.pos[2] += phase * 0.022;
+        int res = 0, wrong = 0, count = 0;
+        Out out = run_sun(d, seq, &scene, &f, &c, NULL, &res, NULL);
+        for (int i = 0; i < f.W * f.H; i++) {
+            if (!f.depth[i]) continue;
+            count++;
+            for (int k = 0; k < 3; k++) {
+                if (fabs(out.rgba[i * 4 + k] - (0.5 + 0.5 * f.nrm[i * 3 + k])) > 0.1) { wrong++; break; }
+            }
+        }
+        printf("  %s waving leaf shift %d: %d wrong-face pixels of %d\n", mode_name(d), phase, wrong, count);
+        CHECK(res == 1 && count > 10000 && wrong <= (phase ? count / 1000 : 0), "waving leaf edge picked the wrong face");
+        free_out(&out);
+    }
+    free_frame(&f);
+    free_scene(&scene);
+}
+
+// Look through cutout holes at the shared face of two leaf blocks. Move the depth
+// surface across the shared voxel plane while tracking the same pixels on screen.
+static void test_waving_leaf_layers(PMDevice *d, uint64_t *seq) {
+    memset(g_vox, 0, VOL_BYTES);
+    put(0, 65, 0, 2);
+    put(0, 65, 1, 2);
+    finish_scene();
+    uint32_t mask[256];
+    build_masks(mask);
+    g_leafCutMask = mask;
+    g_plantQuads = 1;
+    Cam cam = { { 1.15, 65.7, 3.8 }, -13, -4, 37 };
+    Frame f;
+    make_frame(&f, 320, 240, &cam, 0, 0);
+    g_leafCutMask = NULL;
+    g_plantQuads = 0;
+    Scene scene = upload_scene(d, seq);
+    SunCfg c = default_cfg();
+    c.flags |= 16;
+    c.debug = 1;
+    int res = 0;
+    Out rest = run_sun(d, seq, &scene, &f, &c, NULL, &res, NULL);
+    CHECK(res == 1, "leaf layer baseline did not render");
+    for (int phase = -1; phase <= 1; phase += 2) {
+        f.cam.pos[2] = cam.pos[2] + phase * 0.025;
+        Out moved = run_sun(d, seq, &scene, &f, &c, NULL, &res, NULL);
+        int count = 0, changed = 0, interior = 0, interiorChanged = 0;
+        for (int i = 0; i < f.W * f.H; i++) {
+            const double *hit = f.hit + 3 * i;
+            if (!f.depth[i] || fabs(hit[2] + g_win[2] - 1.0) > 1e-6) continue;
+            bool pop = fabs(rest.rgba[4 * i] - moved.rgba[4 * i]) > 0.10;
+            count++;
+            changed += pop;
+            // Keep the shared-plane result separate from the independent face-orientation ambiguity at corners.
+            if (fabs(hit[0] - round(hit[0])) > 0.10 && fabs(hit[1] - round(hit[1])) > 0.10) {
+                interior++;
+                interiorChanged += pop;
+            }
+        }
+        printf("  %s waving inner leaf face shift %d: %d / %d pixels changed visibility by >0.10 (%d / %d in the interior)\n",
+               mode_name(d), phase, changed, count, interiorChanged, interior);
+        CHECK(res == 1 && interior > 100 && interiorChanged == 0, "waving inner leaf face lost its blocker");
+        free_out(&moved);
+    }
+    free_out(&rest);
+    free_scene(&scene);
+    free_frame(&f);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
@@ -1665,6 +1750,8 @@ int main(void) {
             if (m4 && !d->m4) { printf("SKIP Metal 4 (%s)\n", d->m4Reason); pm_device_destroy(d); continue; }
             uint64_t seq = 0;
             if (getenv("PM_SUN_PERF_ONLY")) { test_perf(d, &seq); pm_device_destroy(d); continue; }
+            test_waving_leaf_edges(d, &seq);
+            test_waving_leaf_layers(d, &seq);
             build_stage();
             Scene scene = upload_scene(d, &seq);
             test_shadow_vs_reference(d, &seq, &scene);

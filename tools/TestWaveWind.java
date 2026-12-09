@@ -53,6 +53,11 @@ public final class TestWaveWind {
         check(a[4] == 1.0F && Math.abs(b[4] - 1.8F) < 1e-6 && a[5] == 1.0F, "block layout");
         WaveWind.fill(b, 500.25, 1234.5, -987.25, 0.0F, 0.0F, false);
         check(b[5] == 0.0F, "plants off");
+        WaveWind.fill(b, 500.25, 1234.5, -987.25, 1.0F, 1.0F, true, 1.5F);
+        check(Math.abs(b[4] - 1.8F * 1.5F) < 1e-6, "user wind strength scale");
+        for (int i = 0; i < 4; i++) {
+            check(a[i] == b[i], "user wind strength retimes phase " + i);
+        }
         // the camera mod 256, exactly (double precision, far from the origin)
         WaveWind.fill(a, 0.0, 29999999.5, -29999999.75, 0.0F, 0.0F, true);
         check(a[8] == (float) (29999999.5 % 256.0) && a[10] == (float) (256.0 - (29999999.75 % 256.0)), "camera wrap " + a[8] + " " + a[10]);

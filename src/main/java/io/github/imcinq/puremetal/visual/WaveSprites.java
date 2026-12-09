@@ -16,6 +16,7 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.DoublePlantBlock;
 import net.minecraft.world.level.block.VegetationBlock;
+import net.minecraft.world.level.block.VineBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import org.slf4j.Logger;
@@ -81,7 +82,7 @@ public final class WaveSprites {
             ready = false;
             return;
         }
-        WaveWind.fill(BLOCK, seconds, camX, camZ, rain, thunder, mode == Shaders.Wave.PLANTS);
+        WaveWind.fill(BLOCK, seconds, camX, camZ, rain, thunder, mode == Shaders.Wave.PLANTS, Shaders.waveStrengthScale());
         if (blockBuffer == null) {
             blockBuffer = ByteBuffer.allocateDirect(WaveWind.FLOATS * 4).order(ByteOrder.nativeOrder());
         }
@@ -114,9 +115,10 @@ public final class WaveSprites {
             int leaves = 0, plants = 0;
             for (Block block : BuiltInRegistries.BLOCK) {
                 String path = BuiltInRegistries.BLOCK.getKey(block).getPath();
+                boolean vine = block instanceof VineBlock || (!excluded(path) && (path.contains("vine") || path.contains("hanging_moss") || path.contains("mangrove_propagule")));
                 boolean plant = block instanceof VegetationBlock && !excluded(path);
                 for (BlockState state : block.getStateDefinition().getPossibleStates()) {
-                    boolean leaf = state.is(BlockTags.LEAVES);
+                    boolean leaf = state.is(BlockTags.LEAVES) || vine;
                     if (!leaf && !plant) {
                         continue;
                     }

@@ -5,6 +5,7 @@ import io.github.imcinq.puremetal.Lang;
 import java.util.List;
 import java.util.Locale;
 import net.minecraft.client.OptionInstance;
+import net.minecraft.client.Options;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
@@ -86,7 +87,7 @@ public final class ShadersOptions {
     }
 
     /** Built on each call so the initial value is read from the live setting. */
-    public static OptionInstance<Shaders.Wave> waveVanilla() {
+    public static OptionInstance<Shaders.Wave> waveVanilla(final Runnable afterChange) {
         return Lang.withCaption(new OptionInstance<>(
             "puremetal.options.shaders.waving",
             value -> Tooltip.create(waveTooltipWithReason()),
@@ -96,8 +97,49 @@ public final class ShadersOptions {
                 Codec.STRING.xmap(name -> Shaders.Wave.valueOf(name), Shaders.Wave::name)
             ),
             Shaders.wave(),
-            Shaders::setWave
+            value -> {
+                Shaders.setWave(value);
+                afterChange.run();
+            }
         ), waveName());
+    }
+
+    public static Component windStrengthName() {
+        return Lang.text("puremetal.options.shaders.windStrength");
+    }
+
+    public static Component windStrengthTooltip() {
+        return Lang.text("puremetal.options.shaders.windStrength.tooltip");
+    }
+
+    public static Component windStrengthLabel(final int percent) {
+        return Component.literal(percent + "%");
+    }
+
+    /** The one-line tooltip, plus the reason when Wind Strength is greyed out, for the live preset/wave mode (vanilla screen). */
+    public static Component windStrengthTooltipWithReason() {
+        Component base = windStrengthTooltip();
+        Shaders.Blocked reason = Shaders.waveBlocked();
+        if (reason != Shaders.Blocked.NONE) {
+            String key = reason == Shaders.Blocked.PRESET ? "wave" : reason.name().toLowerCase(Locale.ROOT);
+            return Component.empty().append(base).append("\n").append(Lang.text("puremetal.options.shaders.blocked." + key));
+        }
+        if (Shaders.wave() == Shaders.Wave.OFF) {
+            return Component.empty().append(base).append("\n").append(Lang.text("puremetal.options.shaders.blocked.windStrength"));
+        }
+        return base;
+    }
+
+    /** Built on each call so the initial value is read from the live setting. */
+    public static OptionInstance<Integer> windStrengthVanilla() {
+        return new OptionInstance<>(
+            "puremetal.options.shaders.windStrength",
+            value -> Tooltip.create(windStrengthTooltipWithReason()),
+            (caption, value) -> Options.genericValueLabel(windStrengthName(), windStrengthLabel(value)),
+            new OptionInstance.IntRange(Shaders.MIN_WAVE_STRENGTH, Shaders.MAX_WAVE_STRENGTH, false),
+            Shaders.waveStrengthPercent(),
+            Shaders::setWaveStrengthPercent
+        );
     }
 
     /** Built on each call so the initial value is read from the live setting. {@code afterChange} runs after a preset change (the toggles refresh). */

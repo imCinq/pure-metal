@@ -3,7 +3,7 @@
   "id": "puremetal",
   "version": "${version}",
   "name": "Pure Metal",
-  "description": "A native Metal renderer for Minecraft on Apple Silicon Macs. Same visuals as vanilla, rendered through Metal instead of OpenGL. Works with Sodium. Terrain LOD for extra FPS at long render distances, plus optional Render Scale.",
+  "description": "Native Apple Metal renderer for Minecraft Java on Apple Silicon Macs: higher FPS and steadier frame times than OpenGL, works with Sodium & Distant Horizons, with optional render scaling, MetalFX and built-in shaders.",
   "authors": ["imCinq"],
   "license": "Apache-2.0",
   "contact": {

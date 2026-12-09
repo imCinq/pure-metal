@@ -38,12 +38,17 @@ public final class Shaders {
     }
 
     /**
-     * Waving Leaves (Shaders 1.0.0): Off, Leaves (leaf blocks sway) or Leaves + Plants (also grass, flowers, crops, saplings, ferns and tall plants, tops
-     * only). One well tuned strength, no strength option. Persisted as {@code shadersWaving=off|leaves|plants}. Needs Shaders Low or higher.
+     * Waving Leaves (Shaders 1.0.0): Off, Leaves (leaf blocks and vines sway) or Leaves + Plants (also grass, flowers, crops, saplings, ferns and tall plants, tops
+     * only). Persisted as {@code shadersWaving=off|leaves|plants} and {@code shadersWindStrength=25..200}. Needs Shaders Low or higher.
      */
     public enum Wave {
         OFF, LEAVES, PLANTS
     }
+
+    public static final int MIN_WAVE_STRENGTH = 25;
+    public static final int MAX_WAVE_STRENGTH = 200;
+    public static final int DEFAULT_WAVE_STRENGTH = 100;
+    public static final int WAVE_STRENGTH_STEP = 5;
 
     /** Why a toggle is greyed out: the preset is Off or Low, a -Dpuremetal.shaders* flag forces it off, or water needs the Metal renderer. */
     public enum Blocked {
@@ -53,6 +58,7 @@ public final class Shaders {
     private static volatile Preset preset = readPreset();
     private static volatile int toggleBits = bitsFrom(ScaleConfig.readProperties(), preset);
     private static volatile Wave wave = waveFrom(ScaleConfig.readProperties(), preset);
+    private static volatile int waveStrength = waveStrengthFrom(ScaleConfig.readProperties());
     private static volatile long generation;
 
     /** The runtime water gate (ShaderPasses): MetalUpscaler.active(). A seam so the offline test can stub it. */
@@ -135,9 +141,29 @@ public final class Shaders {
     }
 
     static final String WAVE_KEY = "shadersWaving";
+    static final String WAVE_STRENGTH_KEY = "shadersWindStrength";
 
     static void storeWave(final Properties p, final Wave value) {
         p.setProperty(WAVE_KEY, value.name().toLowerCase(Locale.ROOT));
+    }
+
+    static int clampWaveStrength(final int percent) {
+        return Math.min(Math.max(percent, MIN_WAVE_STRENGTH), MAX_WAVE_STRENGTH);
+    }
+
+    static int waveStrengthFrom(final Properties p) {
+        String saved = p == null ? null : p.getProperty(WAVE_STRENGTH_KEY);
+        if (saved != null) {
+            try {
+                return clampWaveStrength(Integer.parseInt(saved.trim()));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return DEFAULT_WAVE_STRENGTH;
+    }
+
+    static void storeWaveStrength(final Properties p, final int percent) {
+        p.setProperty(WAVE_STRENGTH_KEY, Integer.toString(percent));
     }
 
     /** Writes the preset and the four toggles into {@code p}, the way the settings file keeps them. */
@@ -164,6 +190,7 @@ public final class Shaders {
     private static Preset stagedPreset;
     private static final Boolean[] STAGED_TOGGLES = new Boolean[Toggle.values().length];
     private static Wave stagedWave;
+    private static Integer stagedWaveStrength;
 
     /** Sodium's preset setter: staged until {@link #commitStaged()}. */
     public static void stagePreset(final Preset value) {
@@ -186,6 +213,13 @@ public final class Shaders {
         }
     }
 
+    /** Sodium's Wind Strength setter: staged until {@link #commitStaged()}. */
+    public static void stageWaveStrength(final int percent) {
+        synchronized (Shaders.class) {
+            stagedWaveStrength = percent;
+        }
+    }
+
     /**
      * Sodium calls this once per Apply, after all option setters (its storage handler's afterSave). The preset reset runs first, then the
      * explicit toggle edits, so one Apply saves exactly what the player chose, whatever order the setters ran in.
@@ -194,9 +228,12 @@ public final class Shaders {
         final Preset preset;
         final Boolean[] toggles;
         final Wave waving;
+        final Integer strength;
         synchronized (Shaders.class) {
             waving = stagedWave;
             stagedWave = null;
+            strength = stagedWaveStrength;
+            stagedWaveStrength = null;
             preset = stagedPreset;
             stagedPreset = null;
             toggles = STAGED_TOGGLES.clone();
@@ -213,6 +250,9 @@ public final class Shaders {
         }
         if (waving != null) {
             setWave(waving);
+        }
+        if (strength != null) {
+            setWaveStrengthPercent(strength);
         }
     }
 
@@ -322,6 +362,42 @@ public final class Shaders {
     /** The saved Waving Leaves value (what the option shows). The effect reads {@link #waveMode()}. */
     public static Wave wave() {
         return wave;
+    }
+
+    /** Saved wind strength percentage (25..200; 100 = default sway). */
+    public static int waveStrengthPercent() {
+        return waveStrength;
+    }
+
+    /** Wind strength multiplier applied to WaveWind (0.25..2.0; 1.0 = default). */
+    public static float waveStrengthScale() {
+        return waveStrength * 0.01F;
+    }
+
+    /** Sets Wind Strength percentage, saves it and bumps {@link #generation()}. */
+    public static void setWaveStrengthPercent(final int percent) {
+        if (ScaleConfig.benchLocked()) {
+            return;
+        }
+        int clamped = clampWaveStrength(percent);
+        synchronized (Shaders.class) {
+            if (clamped == waveStrength) {
+                return;
+            }
+            waveStrength = clamped;
+            generation++;
+        }
+        writer.accept(p -> storeWaveStrength(p, clamped));
+    }
+
+    /** True when the Wind Strength option is usable for {@code presetValue} and {@code waveValue}. */
+    public static boolean waveStrengthEnabled(final Preset presetValue, final Wave waveValue) {
+        return waveBlocked(presetValue) == Blocked.NONE && waveValue != Wave.OFF;
+    }
+
+    /** {@link #waveStrengthEnabled(Preset, Wave)} for the live preset and Waving Leaves mode. */
+    public static boolean waveStrengthEnabled() {
+        return waveStrengthEnabled(preset, wave);
     }
 
     /** Sets Waving Leaves, saves it and bumps {@link #generation()}. Ignored while Shaders is Off (the option is greyed out there). */

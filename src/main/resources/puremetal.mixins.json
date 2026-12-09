@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_25",
   "client": [
     "compat.DistantHorizonsApiMixin",
+    "compat.DistantHorizonsCloudMixin",
     "PreferredGraphicsApiMixin",
     "OptionsSaveMixin",
     "OptionInstanceAccessor",

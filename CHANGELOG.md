@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.1
+
+- Suppressed Distant Horizons’ blocky cloud layer while Pure Metal’s volumetric clouds are active.
+- Fixed flickering terrain shadows with Distant Horizons. Its fade pass erased Pure Metal’s terrain light data.
+- Tall structures overhead no longer fade out with Distant Horizons when their chunk is nearby.
+- Fixed thin structures flickering behind volumetric clouds.
+- The NeoForge build now shows its icon in launchers such as Prism.
+- Fixed missing terrain lighting with Sodium and Sodium Extra. Pure Metal now selects free shader varying locations for light packing and LOD texture rendering. [#9](https://github.com/imCinq/pure-metal/issues/9)
+- Corrected a half-level offset when reading block light and sky light from Sodium terrain.
+- Fixed dark patches and moving shadow outlines on swaying leaf blocks, most visible on close-up mangroves at high wind strength.
+- Stabilized shadows on upright plants such as grass, especially where thin blades meet the ground.
+- Added a Wind Strength slider to the vanilla and Sodium video settings. It ranges from 25% to 200% and defaults to 100%. Leaf sway reaches its cap at 150% in clear weather.
+- Extended Waving Leaves to vines, hanging moss, and mangrove propagules.
+
 ## 1.1.0
 
 ![Pure Metal 1.1.0 Shaders: water, volumetric clouds, and Distant Horizons Lite LODs](docs/gallery/5-shaders-1.1.0.webp)
@@ -20,6 +34,7 @@
 
 **Fixes**
 - Fixed the vanilla Pure Metal settings screen stacking duplicate option lists when clicking the Shaders preset button.
+- Attempted fix for Ultra shadow flicker ([#9](https://github.com/imCinq/pure-metal/issues/9)): switched cloud shadows to a fixed per-preset step count so sample positions no longer jump as sun elevation changes, alongside cloud raymarch edge fixes.
 
 ## 1.0.0
 

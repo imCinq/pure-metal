@@ -57,7 +57,7 @@ public final class WavePatch {
             float a3 = sin(dot(q, float2(-3.0, 17.0)) * k + w.phase.z);
             float g = 0.62 + 0.38 * sin(dot(q, float2(2.0, 1.0)) * k + w.phase.w);
             float s = 0.55 * a1 + 0.30 * a2 + 0.15 * a3;
-            float amp = w.cfg.x * fade * weight * g;
+            float amp = (leaf ? min(w.cfg.x, 1.5) : w.cfg.x) * fade * weight * g;
             const float2 wind = float2(0.9063, 0.4226);
             float2 dir = wind * (leaf ? s : s + 0.25) + float2(-wind.y, wind.x) * (0.14 * a3);
             float2 d = dir * ((leaf ? 0.045 : 0.09) * amp);

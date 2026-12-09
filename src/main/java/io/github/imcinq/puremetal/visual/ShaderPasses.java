@@ -491,6 +491,9 @@ public final class ShaderPasses {
         p.flags = aoOnly ? SunPass.FLAG_RELIGHT : SunPass.FLAG_TRACE | SunPass.FLAG_CONTACT | SunPass.FLAG_RELIGHT;
         p.debugMode = SUN_DEBUG;
         ShadersIsolate.apply(p);
+        if (WaveSprites.ready()) {
+            p.flags |= SunPass.FLAG_WAVING;
+        }
         sunFrameReady = true;
     }
 

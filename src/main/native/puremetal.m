@@ -8653,19 +8653,27 @@ uint sun_leaf_face(constant VoxP &p, texture3d<uint, access::read> vol, float3 v
     float3 fr = abs(vb - round(vb));
     uint a0 = (fr.x <= fr.y && fr.x <= fr.z) ? 0u : ((fr.y <= fr.z) ? 1u : 2u);
     uint a1 = a0 == 0u ? (fr.y <= fr.z ? 1u : 2u) : (a0 == 1u ? (fr.x <= fr.z ? 0u : 2u) : (fr.x <= fr.y ? 0u : 1u));
-    float tol = 0.002 + 0.0005 * w;
+    float tight = 0.004 + 0.0005 * w;
+    float tol = 0.08 + 0.0005 * w;
     float e = 0.02 + 0.0006 * w;
-    bool edge = fr[a1] <= 0.001 + 0.0001 * w; // the position's own error is far below the plane tolerance
+    float eWave = 0.10 + 0.0006 * w;
+    // A solid non-leaf block sitting right on its own integer face (e.g. a log touching leaves) must never be claimed as a waving leaf.
+    if (fr[a0] <= tight) {
+        uint fe0 = a0 * 2u + (P[a0] < 0.0 ? 0u : 1u);
+        if (sun_probe(p, vol, vb - sun_face_n(fe0) * e) == 1u) return 8u;
+    }
+    bool edge = fr[a1] <= tol;
     uint best = 8u;
     for (uint i = 0u; i < 2u; i++) {
         uint ax = i == 0u ? a0 : a1;
         if (fr[ax] > tol) break;
         uint fe = ax * 2u + (P[ax] < 0.0 ? 0u : 1u);
         float3 n = sun_face_n(fe);
-        if (!sun_is_leaf(sun_probe(p, vol, vb - n * e))) continue;
+        uint bid = sun_probe(p, vol, vb - n * e);
+        if (!sun_is_leaf(bid) && !(bid == 0u && sun_is_leaf(sun_probe(p, vol, vb - n * eWave)))) continue;
         if (!edge) return fe;
         if (best == 8u) best = fe;
-        uint fid = sun_probe(p, vol, vb + n * e);
+        uint fid = sun_probe(p, vol, vb + n * eWave);
         if (!sun_is_leaf(fid) && fid != 1u) return fe;
     }
     return best;
@@ -8779,13 +8787,14 @@ float3 sun_far_anchor(constant VoxP &p, texture3d<uint, access::read> vol, int3 
     N[ba] = V[ba] < 0.0 ? 1.0 : -1.0;
     return c + N * 0.5;
 }
-// True when vb lies inside an upright plant voxel (id 26) and away from the solid floor/wall planes bordering that cell:
+// True when vb lies inside an upright plant voxel (id 26) and away from the solid floor/wall/ceiling planes bordering that cell:
 // keeps thin 1-pixel grass blades classified as plants (face 6) even when depth normals or half-res texels hit the ground behind them.
 bool sun_is_plant_pix(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float w) {
     if (sun_probe(p, vol, vb) != 26u) return false;
     float eps = 0.02 + 0.0008 * w;
     float3 fr = vb - floor(vb);
     if (fr.x < eps || fr.x > 1.0 - eps || fr.z < eps || fr.z > 1.0 - eps) return false;
+    if (fr.y > 1.0 - eps && sun_probe(p, vol, vb + float3(0.0, 0.04, 0.0)) != 26u) return false;
     return fr.y > eps || sun_probe(p, vol, vb - float3(0.0, 0.04, 0.0)) == 26u;
 }
 // The receiver class from the depth normal (after the exact leaf face test failed): axis face, then the voxel behind it decides (leaf, plant, ground cover). The trace
@@ -8800,6 +8809,11 @@ SunCls sun_classify_normal(constant VoxP &p, constant SunP &s, texture2d<float, 
     uint face = (a.x >= a.y && a.x >= a.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((a.y >= a.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
     float3 an = sun_face_n(face);
     uint id = sun_probe(p, vol, vb - an * (0.02 + 0.0006 * c0.w));
+    if (id == 0u && max(a.x, max(a.y, a.z)) >= 0.92) {
+        // Waving leaf face displaced outward into the adjacent air cell (especially at high Wind Strength): confirm the leaf voxel behind it.
+        uint id2 = sun_probe(p, vol, vb - an * (0.14 + 0.0006 * c0.w));
+        if (sun_is_leaf(id2)) id = id2;
+    }
     r.leaf = sun_is_leaf(id);
     // Empty at the surface: a plant. Except when the pixel's own normal is axis aligned (leaf litter, petals, flat cutouts lying on the ground, a vine on a wall): those are flat
     // surfaces and keep their face, so they take the visibility of the ground under them (a tuft's crossed quads never read as axis aligned).
@@ -8811,9 +8825,54 @@ SunCls sun_classify_normal(constant VoxP &p, constant SunP &s, texture2d<float, 
     r.face = face;
     return r;
 }
+// A displaced cube face can be closer to a perpendicular block plane than to its own. At a resolved
+// edge, use the rendered surface orientation to choose the plane. Keep the voxel test across cutout holes.
+uint sun_receiver_leaf_face(constant VoxP &p, constant SunP &s, texture2d<float, access::read> depth,
+                            texture3d<uint, access::read> vol, int2 f, Surf c0, float3 vb) {
+    uint face = sun_leaf_face(p, vol, vb, c0.p, c0.w);
+    if ((uint(s.cfg.x + 0.5) & 16u) == 0u || sun_far_t(s, c0.w) > 0.0) return face;
+    float3 dist = abs(vb - round(vb));
+    float tol = 0.08 + 0.0005 * c0.w;
+    bool3 near = dist <= tol;
+    if (!((near.x && near.y) || (near.x && near.z) || (near.y && near.z))) return face;
+    // At a crease the closest-depth horizontal and vertical neighbours can belong to
+    // different faces. Instead test whether each candidate axis coordinate continues
+    // on at least one side in each screen direction.
+    Surf l = sun_surf(s, depth, f - int2(1, 0)), r = sun_surf(s, depth, f + int2(1, 0));
+    Surf up = sun_surf(s, depth, f - int2(0, 1)), d = sun_surf(s, depth, f + int2(0, 1));
+    float3 dx = min(l.ok ? abs(l.p - c0.p) : float3(1e4), r.ok ? abs(r.p - c0.p) : float3(1e4));
+    float3 dy = min(up.ok ? abs(up.p - c0.p) : float3(1e4), d.ok ? abs(d.p - c0.p) : float3(1e4));
+    float3 err = select(float3(1e4), max(dx, dy), near);
+    uint ax = err.x <= err.y && err.x <= err.z ? 0u : (err.y <= err.z ? 1u : 2u);
+    if (err[ax] > 0.0002 + 0.1 * c0.w / max(s.pen.y * s.res.x, 1.0)) return face;
+    uint rendered = ax * 2u + (c0.p[ax] < 0.0 ? 0u : 1u);
+    if (rendered == face) return face;
+    float3 inside = vb;
+    inside[ax] = round(vb[ax]) - sun_face_n(rendered)[ax] * 0.02;
+    uint id = sun_probe(p, vol, inside);
+    if (sun_is_leaf(id)) return rendered;
+    if (id != 0u) return 8u;
+    // The displaced texel may also overhang the original cube tangentially. Check only the cells
+    // touching this face plane within the displacement band, including the diagonal at a corner.
+    uint u = (ax + 1u) % 3u, v = (ax + 2u) % 3u;
+    float3 q = inside;
+    if (near[u]) {
+        q[u] = 2.0 * round(vb[u]) - vb[u];
+        if (sun_is_leaf(sun_probe(p, vol, q))) return rendered;
+    }
+    if (near[v]) {
+        q[v] = 2.0 * round(vb[v]) - vb[v];
+        if (sun_is_leaf(sun_probe(p, vol, q))) return rendered;
+        if (near[u]) {
+            q[u] = vb[u];
+            if (sun_is_leaf(sun_probe(p, vol, q))) return rendered;
+        }
+    }
+    return face;
+}
 SunCls sun_classify(constant VoxP &p, constant SunP &s, texture2d<float, access::read> depth, texture3d<uint, access::read> vol, int2 f, Surf c0, bool has, float3 vb, bool exact) {
     if (has && exact) { // false only with flag 8 on the debug trace: the in-game isolation key's leaf face fixes off
-        uint lf = sun_leaf_face(p, vol, vb, c0.p, c0.w);
+        uint lf = sun_receiver_leaf_face(p, s, depth, vol, f, c0, vb);
         if (lf < 6u) { SunCls r; r.n = sun_face_n(lf); r.face = lf; r.leaf = true; return r; }
     }
     return sun_classify_normal(p, s, depth, vol, f, c0, has, vb);
@@ -8946,6 +9005,11 @@ float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::re
     float3 o0 = vb + N * (0.015 + 0.0006 * dist) + L * (0.005 + 0.0003 * dist);
     float tMin = 0.004;
     if (leaf) {
+        if (!sun_is_leaf(sun_probe(p, vol, inside))) {
+            // A waving leaf face displaced outward into the adjacent air cell: step back into the leaf voxel so tMin skips itself instead of self-shadowing.
+            float3 deep = vb - N * 0.14;
+            if (sun_is_leaf(sun_probe(p, vol, deep))) inside = deep;
+        }
         o0 = inside;
         float3 dd = select(L, float3(1.0e-8), abs(L) < 1.0e-8);
         float3 inv = 1.0 / dd;
@@ -9055,14 +9119,26 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
         // A plant (cross model, face 6) takes ONE visibility per block, traced from the block's base centre: all its pixels agree (no smudges, no shimmer).
         float3 vbS;
         float3 nS = cl.n;
+        // The voxel trace must skip the receiver's own block. The deformed surface can
+        // cross into an adjacent leaf, where testing only the material would skip the blocker.
+        float3 leafPos = vb;
+        if (cl.leaf && cl.face < 6u && exact && !farOnly && (flags & 16u) != 0u) {
+            uint axis = cl.face >> 1;
+            float plane = round(vb[axis]);
+            if (abs(plane - vb[axis]) <= 0.08 + 0.0005 * c0.w) {
+                float3 onPlane = vb;
+                onPlane[axis] = plane;
+                if (sun_is_leaf(sun_probe(p, vol, onPlane - cl.n * 0.02))) leafPos = onPlane;
+            }
+        }
         if (tFar > 0.0) {
             // Far foliage (cube leaf blocks only): the block's own world locked origin; in the fade the origin slides from the pixel's own (leaf face anchor) to it.
             float3 nF;
             float3 aF = sun_far_anchor(p, vol, fblk, vb - c0.p, nF);
-            vbS = farOnly ? aF : mix(cl.leaf ? sun_leaf_anchor(vb, cl.face, c0.w / max(s.pen.y, 1.0e-3)) : vb, aF, tFar);
+            vbS = farOnly ? aF : mix(cl.leaf ? sun_leaf_anchor(leafPos, cl.face, c0.w / max(s.pen.y, 1.0e-3)) : vb, aF, tFar);
             if (tFar >= 0.5) nS = nF;
         } else {
-            vbS = cl.face == 6u ? float3(floor(vb.x) + 0.5, floor(vb.y) + 0.08, floor(vb.z) + 0.5) : (cl.leaf && exact ? sun_leaf_anchor(vb, cl.face, c0.w / max(s.pen.y, 1.0e-3)) : vb);
+            vbS = cl.face == 6u ? float3(floor(vb.x) + 0.5, floor(vb.y) + 0.08, floor(vb.z) + 0.5) : (cl.leaf && exact ? sun_leaf_anchor(leafPos, cl.face, c0.w / max(s.pen.y, 1.0e-3)) : vb);
         }
         float2 sh = sun_shadow(p, s, vol, coarse, hmap, vbS, nS, L, c0.w, cl.leaf || tFar > 0.0);
         vis = sh.x;
@@ -9524,7 +9600,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         // Far foliage (beyond the fade): the visibility of the pixel's own leaf block (all texels of a block traced the same ray; td.x holds the block key), never
         // the face or the hole the pixel or a texel hits. Nearer: the texels of the pixel's exact leaf face on its own plane.
         bool farM = tFar >= 0.999;
-        if (!farM) lf = sun_leaf_face(p, vol, vb, c0.p, c0.w);
+        if (!farM) lf = sun_receiver_leaf_face(p, s, depth, vol, f, c0, vb);
         if (farM || lf < 6u) {
             uint ax = lf >> 1;
             uint want = farM ? 78u : (72u | lf);
@@ -9698,7 +9774,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                 vis = sw2 > 1.0e-3 ? sv / sw2 : sun_tv(s, bu);
                 face = bu.z & 7u;
                 leafPix = (bu.z & 8u) != 0u;
-                if (bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u && has && lf == 9u && (flags & 8u) == 0u) lf = sun_leaf_face(p, vol, vb, c0.p, c0.w); // a thin canopy edge between non-leaf texels
+                if (bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u && has && lf == 9u && (flags & 8u) == 0u) lf = sun_receiver_leaf_face(p, s, depth, vol, f, c0, vb); // a thin canopy edge between non-leaf texels
                 if ((bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u && lf >= 6u) || (wallPix && face == 6u)) { // plants and leaves keep the nearest texel's face (their depth normals are noise)
                     // No texel lies on this pixel's plane (a thin silhouette between texels, or ground seen through grass): keep the nearest texel's visibility and classify
                     // from the full resolution normal so thin grass blades stay face 6 and ground pixels never inherit plant face 6.
@@ -10129,7 +10205,7 @@ PM_EXPORT int pm_shaders_sun_pass(PMDevice *d, void *colorView, void *depthView,
         // Generic pipelines are required; the specialized ones (the game's settings: debug view 0, all flags) replace them when they build.
         int relightIdx = color.pixelFormat == MTLPixelFormatRGBA16Float ? 3 : 2;
         int tapsN = (int)(sp->pen[3] + 0.5f);
-        bool gameCfg = (int)(sp->cfg[3] + 0.5f) == 0 && (int)(sp->cfg[0] + 0.5f) == 7;
+        bool gameCfg = (int)(sp->cfg[3] + 0.5f) == 0 && ((int)(sp->cfg[0] + 0.5f) & ~16) == 7;
         int traceSpec = ((int)(sp->cfg[0] + 0.5f) & 8) != 0 ? 3 : 0; // flag 8 (debug only) needs the debug trace
         id<MTLRenderPipelineState> trace = ensure_sun_pipeline(d, 0, traceSpec);
         id<MTLRenderPipelineState> filter = ensure_sun_pipeline(d, 1, 0);
@@ -10983,9 +11059,11 @@ fragment ClHistOut pm_cl_temporal_fs(ClV in [[stage_in]], texture2d<float, acces
     bool traced = all(min(q * 2 + int2(fr.fr.xy), lim) == px);
     uint2 bestQ = uint2(q);
     float4 d0 = curD.read(bestQ);
+    float own = 0.0;
+    bool nbMiss = false;
     if (!traced) {
         // Without history this pixel takes the sample of a neighbouring block that saw the same surface (the closest march limit).
-        float own = cl_limit(c, k, depth, uint2(px));
+        own = cl_limit(c, k, depth, uint2(px));
         float lo = log2(max(own, 1.0));
         float best = abs(log2(max(d0.y, 1.0)) - lo);
         if (best > 0.01) {
@@ -10997,7 +11075,9 @@ fragment ClHistOut pm_cl_temporal_fs(ClV in [[stage_in]], texture2d<float, acces
                 if (e < best - 0.01) { best = e; d0 = dn; bestQ = qn; }
             }
         }
-        d0.y = own;
+        // Keep the march limit of the ray that produced this color. At a thin silhouette even
+        // the best neighbour may be sky; the composite uses its true limit to truncate the cloud.
+        nbMiss = best > 0.1375;
     }
     o.depth = d0;
     if (c.delta.w > 0.5) { o.color = cur.read(bestQ); return o; }
@@ -11011,6 +11091,23 @@ fragment ClHistOut pm_cl_temporal_fs(ClV in [[stage_in]], texture2d<float, acces
     float2 uv = clip.xy / clip.w * 0.5 + 0.5;
     if (any(uv < 0.0) || any(uv > 1.0)) { o.color = cur.read(bestQ); return o; }
     float4 hd = histD.sample(cl_clamp, uv);
+    if (nbMiss) {
+        // Thin geometry (a pillar a pixel or two wide) that no trace texel of this frame saw: the neighbours are sky, so their cloud would cover it and
+        // it would flicker with the 2x2 trace rotation. Keep this pixel's own history, reprojected through its own surface, when that history saw it.
+        float4 cp = c.prevVP * float4(C + dir * own + c.delta.xyz, 1.0);
+        if (cp.w > 1e-4) {
+            float2 ou = cp.xy / cp.w * 0.5 + 0.5;
+            if (all(ou >= 0.0) && all(ou <= 1.0)) {
+                uint2 ot = uint2(clamp(int2(ou * c.size.xy), int2(0), lim));
+                float4 od = histD.read(ot), oc = hist.read(ot);
+                if (abs(log2(max(own, 1.0) / max(od.y, 1.0))) <= 0.1375 && cl_fin4(oc) && cl_fin4(od)) {
+                    o.color = float4(max(oc.rgb, 0.0), saturate(oc.a));
+                    o.depth = float4(max(od.x, 0.0), od.y, max(od.z, 0.0), 0.0);
+                    return o;
+                }
+            }
+        }
+    }
     float lr = abs(log2(max(d0.y, 1.0) / max(hd.y, 1.0)));
     if (lr > 0.1375) { o.color = cur.read(bestQ); return o; }
     float4 h = cl_catrom(hist, uv, c.size.xy);

@@ -20,6 +20,9 @@ public final class SunPass {
     /** Debug only ({@link ShadersIsolate}): leaf pixels take their face from the depth normal again (no exact leaf face, no world locked leaf trace origin). */
     public static final int FLAG_NO_LEAF_FACE = 8;
 
+    /** Nearby leaf geometry can be displaced from its voxel face planes. */
+    public static final int FLAG_WAVING = 16;
+
     /** Debug views: 0 none, 1 shadow visibility, 2 normals, 3 relight factor, 4 ambient occlusion (white = unoccluded). */
     public static final int DEBUG_NONE = 0;
     public static final int DEBUG_SHADOW = 1;

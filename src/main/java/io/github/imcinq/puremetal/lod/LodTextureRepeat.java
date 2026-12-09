@@ -26,6 +26,7 @@ public final class LodTextureRepeat {
     private static final Identifier VANILLA = Identifier.fromNamespaceAndPath("minecraft", "core/terrain");
     private static final Identifier SODIUM = Identifier.fromNamespaceAndPath("sodium", "blocks/block_layer_opaque");
     private static final Identifier BLOCK = Identifier.fromNamespaceAndPath("minecraft", "core/block");
+    private static final Identifier DH_VANILLA_FADE = Identifier.fromNamespaceAndPath("distanthorizons", "fade/blaze/vanilla_fade");
     private static volatile Source current;
 
     private LodTextureRepeat() {}
@@ -227,6 +228,20 @@ public final class LodTextureRepeat {
         @Override public String getShader(Identifier id, ShaderType type) {
             String source = original.getShader(id, type);
             if (source == null) return null;
+            if (type == ShaderType.FRAGMENT && id.equals(DH_VANILLA_FADE)) {
+                // Loaded chunks span the full build height. A tower overhead can be hundreds of blocks away
+                // vertically while its chunk is still directly beside the player.
+                return source.replace("float mcFragmentDistance = length(mcVertexWorldPos.xzy);",
+                    "float mcFragmentDistance = length(mcVertexWorldPos.xz);")
+                    // The opaque DH fade copies its result back before the terrain light decode on OIT.
+                    // Preserve the original light byte for covered terrain, including the high-altitude branch.
+                    // Unfiltered read: a filtered alpha between two packed neighbours is a different light code.
+                    .replace("fragColor.a = 1.0;", "fragColor.a = pmPackedA;")
+                    .replace("if (dhVertexWorldPos.y > uMaxLevelHeight)",
+                        "float pmPackedA = texelFetch(uCombinedMcDhColorTexture, ivec2(texCoord * vec2(textureSize(uCombinedMcDhColorTexture, 0))), 0).a;\n"
+                        + "    if (isGround && dhVertexWorldPos.y > uMaxLevelHeight) { fragColor = vec4(combinedMcDhColor.rgb, pmPackedA); return; }\n"
+                        + "    if (dhVertexWorldPos.y > uMaxLevelHeight)");
+            }
             boolean isVanilla = id.equals(VANILLA), isSodium = id.equals(SODIUM), isBlock = id.equals(BLOCK);
             if (!isVanilla && !isSodium && !isBlock) return source;
             String patched = source;

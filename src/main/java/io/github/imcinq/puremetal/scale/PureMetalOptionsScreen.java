@@ -18,6 +18,7 @@ import net.minecraft.network.chat.Component;
 public final class PureMetalOptionsScreen extends OptionsSubScreen {
     private List<OptionInstance<Boolean>> shaderToggles = List.of();
     private OptionInstance<io.github.imcinq.puremetal.visual.Shaders.Wave> wavingOption;
+    private OptionInstance<Integer> windStrengthOption;
 
     public PureMetalOptionsScreen(final Screen lastScreen, final Options options) {
         super(lastScreen, options, Component.literal("Pure Metal"));
@@ -38,6 +39,13 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
                 }
                 w.active = io.github.imcinq.puremetal.visual.Shaders.waveBlocked() == io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE;
                 w.setTooltip(Tooltip.create(io.github.imcinq.puremetal.visual.ShadersOptions.waveTooltipWithReason()));
+            }
+        }
+        if (this.windStrengthOption != null) {
+            var w = this.list.findOption(this.windStrengthOption);
+            if (w != null) {
+                w.active = io.github.imcinq.puremetal.visual.Shaders.waveStrengthEnabled();
+                w.setTooltip(Tooltip.create(io.github.imcinq.puremetal.visual.ShadersOptions.windStrengthTooltipWithReason()));
             }
         }
         var all = io.github.imcinq.puremetal.visual.Shaders.Toggle.values();
@@ -86,9 +94,12 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         this.shaderToggles = toggles;
         this.list.addSmall(toggles.get(0), toggles.get(1));
         this.list.addSmall(toggles.get(2), toggles.get(3));
-        var waving = io.github.imcinq.puremetal.visual.ShadersOptions.waveVanilla();
+        var waving = io.github.imcinq.puremetal.visual.ShadersOptions.waveVanilla(this::refreshShaderControls);
         this.wavingOption = waving;
         this.list.addSmall(waving);
+        var windStrength = io.github.imcinq.puremetal.visual.ShadersOptions.windStrengthVanilla();
+        this.windStrengthOption = windStrength;
+        this.list.addSmall(windStrength);
         this.refreshShaderControls();
         this.list.addHeader(Lang.text("puremetal.options.section.misc"));
         this.list.addSmall(GenerationCapOptions.vanilla(), io.github.imcinq.puremetal.perf.BatterySaverOptions.vanilla());

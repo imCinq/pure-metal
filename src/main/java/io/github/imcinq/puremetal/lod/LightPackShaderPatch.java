@@ -42,7 +42,7 @@ public final class LightPackShaderPatch {
 
     /**
      * True when Sodium's chunk_vertex include has the light coordinate the vertex patch reads: the global and its unchanged derivation from the
-     * vertex's light bytes (x = block, y = sky, 0..240 in steps of 16, divided by 256).
+     * vertex's light bytes (x = block, y = sky, texel centers 8..248 in steps of 16, divided by 256).
      */
     public static boolean sodiumIncludeOk(final String chunkVertex) {
         return chunkVertex != null && chunkVertex.contains("vec2 _vert_tex_light_coord;")
@@ -150,7 +150,7 @@ public final class LightPackShaderPatch {
             if (!sodium && !source.contains("layout(location = 3) in ivec2 UV2;")) {
                 throw new IllegalArgumentException("Unsupported vanilla light input");
             }
-            String write = sodium ? "pmLightCoord = " + MARKER + " ? _vert_tex_light_coord * 16.0 : vec2(0.0);"
+            String write = sodium ? "pmLightCoord = " + MARKER + " ? _vert_tex_light_coord * 16.0 - vec2(0.5) : vec2(0.0);"
                 : "pmLightCoord = " + MARKER + " ? vec2(UV2) * (1.0 / 16.0) : vec2(0.0);";
             String declarations = "\n" + constant + "layout(location = " + location + ") out vec2 pmLightCoord;\n";
             String patched = source.replace(MAIN, declarations + MAIN + (sodium ? "" : "\n    " + write));

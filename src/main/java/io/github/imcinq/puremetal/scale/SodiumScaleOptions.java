@@ -91,7 +91,8 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.CLOUDS, "shaders_clouds"))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.WATER, "shaders_water"))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.GLOW, "shaders_glow"))
-                    .addOption(wavingOption(builder)))
+                    .addOption(wavingOption(builder))
+                    .addOption(windStrengthOption(builder)))
                 .addOptionGroup(builder.createOptionGroup()
                     .setName(Lang.text("puremetal.options.section.misc"))
                     .addOption(builder.createBooleanOption(id("generation_fps_cap"))
@@ -181,6 +182,28 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                 presetId, ConfigState.UPDATE_ON_REBUILD)
             .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
             .setBinding(io.github.imcinq.puremetal.visual.Shaders::stageWave, io.github.imcinq.puremetal.visual.Shaders::wave);
+    }
+
+    /** Wind Strength for Waving Leaves (25%..200%, default 100%). Greyed out while Shaders or Waving Leaves is Off. */
+    private static net.caffeinemc.mods.sodium.api.config.structure.IntegerOptionBuilder windStrengthOption(final ConfigBuilder builder) {
+        final var presetId = id("shaders");
+        final var waveId = id(ShaderToggleLive.WAVE_PATH);
+        return builder.createIntegerOption(id("shaders_wind_strength"))
+            .setName(io.github.imcinq.puremetal.visual.ShadersOptions.windStrengthName())
+            .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.windStrengthTooltip())
+            .setImpact(OptionImpact.LOW)
+            .setRange(io.github.imcinq.puremetal.visual.Shaders.MIN_WAVE_STRENGTH,
+                io.github.imcinq.puremetal.visual.Shaders.MAX_WAVE_STRENGTH,
+                io.github.imcinq.puremetal.visual.Shaders.WAVE_STRENGTH_STEP)
+            .setValueFormatter(io.github.imcinq.puremetal.visual.ShadersOptions::windStrengthLabel)
+            .setDefaultValue(io.github.imcinq.puremetal.visual.Shaders.DEFAULT_WAVE_STRENGTH)
+            .setEnabledProvider(state -> io.github.imcinq.puremetal.visual.Shaders.waveStrengthEnabled(
+                state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class),
+                state.readEnumOption(waveId, io.github.imcinq.puremetal.visual.Shaders.Wave.class)),
+                presetId, waveId, ConfigState.UPDATE_ON_REBUILD)
+            .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
+            .setBinding(io.github.imcinq.puremetal.visual.Shaders::stageWaveStrength,
+                io.github.imcinq.puremetal.visual.Shaders::waveStrengthPercent);
     }
 
     /** The Metal 4 toggle: still bound to its saved value, but greyed out where Metal 4 cannot run. */
