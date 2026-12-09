@@ -103,12 +103,17 @@ public final class WaterMarkPatch {
         if (!pos.find()) {
             return null;
         }
-        String color = body.contains("_vert_color") ? "_vert_color" : inStruct.contains("float4 Color [[attribute(") ? "in.Color" : null;
+        boolean decoded = WavePatch.vanillaDecoded(body);
+        String color = body.contains("_vert_color") ? "_vert_color" : inStruct.contains("float4 Color [[attribute(") ? "in.Color"
+            // 26.4 vanilla: the decoded vertex color (tint times corner shade, before the lightmap) is what the Color attribute was.
+            : decoded ? "vertexData.color" : null;
         if (color == null) {
             return null;
         }
         String light = body.contains("_vert_tex_light_coord") ? "_vert_tex_light_coord"
-            : inStruct.contains(" UV2 [[attribute(") ? "float2(in.UV2) * (1.0 / 256.0)" : "float2(0.0)";
+            : inStruct.contains(" UV2 [[attribute(") ? "float2(in.UV2) * (1.0 / 256.0)"
+            // 26.4 vanilla stores the light coordinate as bytes over 255 (RG8 unorm); scale to the 26.3 value (coordinate over 256).
+            : decoded ? "vertexData.UV2 * (255.0 / 256.0)" : "float2(0.0)";
         int ret = msl.lastIndexOf("    return out;\n");
         if (ret < fn) {
             return null;
@@ -158,7 +163,7 @@ public final class WaterMarkPatch {
         Matcher w = Pattern.compile("\\b" + Pattern.quote(name) + "\\s*([-+*/%&|^]?=)(?!=)\\s*([^;]*);").matcher(msl);
         int writes = 0;
         while (w.find()) {
-            if (!w.group(1).equals("=") || !w.group(2).equals("gl_FragCoord.z")) {
+            if (!w.group(1).equals("=") || !(w.group(2).equals("gl_FragCoord.z") || passesFragCoordZ(msl, w.start(), w.group(2)))) {
                 return null;
             }
             writes++;
@@ -168,6 +173,116 @@ public final class WaterMarkPatch {
         }
         String out = msl.substring(0, start) + msl.substring(end);
         return out.replace("out." + name, "pmWaterDepthOut");
+    }
+
+    /**
+     * 26.4 OIT (oit_sample.glsl, oit_add_transmittance.glsl): the depth is written from a {@code const float&} parameter of a helper
+     * ({@code gl_FragDepth = deviceDepth;}) whose callers pass the fragment's own depth. True only when the write at {@code at} sits in a function that
+     * has {@code value} as a {@code thread const float&} parameter, and every call of that function with the same number of arguments passes, in that
+     * position, a local that its calling function defines exactly once and never assigns again, as {@code float local = gl_FragCoord.z;} or as a copy of
+     * such a parameter of the caller that is proven the same way (oit_add_transmittance: main, executeAlphaOnlyPhase, addTransmittance). At most four levels.
+     */
+    static boolean passesFragCoordZ(final String msl, final int at, final String value) {
+        return passesFragCoordZ(msl, at, value, 4);
+    }
+
+    private static boolean passesFragCoordZ(final String msl, final int at, final String value, final int levels) {
+        if (levels <= 0 || !value.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+            return false;
+        }
+        int open = msl.lastIndexOf("\n{\n", at);
+        if (open < 0) {
+            return false;
+        }
+        int headerStart = msl.lastIndexOf('\n', open - 1) + 1;
+        String header = msl.substring(headerStart, open);
+        int paren = header.indexOf('(');
+        if (paren < 0 || !header.endsWith(")")) {
+            return false;
+        }
+        String[] head = header.substring(0, paren).trim().split("\\s+");
+        String function = head[head.length - 1];
+        java.util.List<String> params = splitTopLevel(header.substring(paren + 1, header.length() - 1));
+        int index = params.indexOf("thread const float& " + value);
+        if (index < 0) {
+            return false;
+        }
+        Matcher call = Pattern.compile("(?<![A-Za-z0-9_])" + Pattern.quote(function) + "\\(").matcher(msl);
+        int calls = 0;
+        while (call.find()) {
+            int argsEnd = closingParen(msl, call.end() - 1);
+            if (argsEnd < 0) {
+                return false;
+            }
+            if (msl.startsWith("\n{\n", argsEnd + 1)) {
+                continue; // a definition (the function itself or an overload), not a call
+            }
+            java.util.List<String> args = splitTopLevel(msl.substring(call.end(), argsEnd));
+            if (args.size() != params.size()) {
+                continue; // another overload
+            }
+            String local = args.get(index);
+            if (!local.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+                return false;
+            }
+            int bodyOpen = msl.lastIndexOf("\n{\n", call.start());
+            int bodyClose = msl.indexOf("\n}\n", call.start());
+            if (bodyOpen < 0 || bodyClose < 0) {
+                return false;
+            }
+            String body = msl.substring(bodyOpen, bodyClose);
+            Matcher assign = Pattern.compile("(?<![A-Za-z0-9_.])" + Pattern.quote(local) + "\\s*[-+*/%&|^]?=(?!=)").matcher(body);
+            int assigns = 0;
+            while (assign.find()) {
+                assigns++;
+            }
+            if (assigns != 1) {
+                return false;
+            }
+            Matcher definition = Pattern.compile("\\n\\s*float " + Pattern.quote(local) + " = ([A-Za-z_][A-Za-z0-9_.]*);").matcher(body);
+            if (!definition.find()) {
+                return false;
+            }
+            String source = definition.group(1);
+            if (!source.equals("gl_FragCoord.z") && !passesFragCoordZ(msl, bodyOpen + definition.start(), source, levels - 1)) {
+                return false;
+            }
+            calls++;
+        }
+        return calls > 0;
+    }
+
+    private static java.util.List<String> splitTopLevel(final String text) {
+        java.util.List<String> parts = new java.util.ArrayList<>();
+        int depth = 0, from = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '(' || c == '<' || c == '[') {
+                depth++;
+            } else if (c == ')' || c == '>' || c == ']') {
+                depth--;
+            } else if (c == ',' && depth == 0) {
+                parts.add(text.substring(from, i).trim());
+                from = i + 1;
+            }
+        }
+        if (!text.isBlank()) {
+            parts.add(text.substring(from).trim());
+        }
+        return parts;
+    }
+
+    private static int closingParen(final String text, final int open) {
+        int depth = 0;
+        for (int i = open; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '(') {
+                depth++;
+            } else if (c == ')' && --depth == 0) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private static @Nullable String patchFragment(final String msl, final boolean discard, final boolean earlyTests) {

@@ -25,7 +25,7 @@ public class TestFluidCarrierCost {
    catch(Exception e){throw new AssertionError(e);}
   }
   static final FluidRenderHandler HANDLER=new FluidRenderHandler(){
-   @Override public void renderFluid(FluidRenderer renderer,BlockPos pos,BlockAndTintGetter world,FluidRenderer.Output output,BlockState state,FluidState fluid){output.getBuilder(null);}
+   @Override public void renderFluid(FluidRenderer renderer,BlockPos pos,BlockAndTintGetter world,FluidRenderer.Output output,BlockState state,FluidState fluid){output.put(null,0,0,0,null,0,0,0);}
   };
   static final RuntimeException FAILURE=new RuntimeException("expected vanilla failure");
   static class Recorder extends FluidRenderer {
@@ -38,12 +38,12 @@ public class TestFluidCarrierCost {
     if(fail)throw FAILURE;
     if(depth++<2)FluidRenderingImpl.renderVanillaDefault(this,world,pos,output,state,fluid);
     depth--;
-    output.getBuilder(null);
+    output.put(null,0,0,0,null,0,0,0);
    }
   }
   static void checkVanilla(){
    var renderer=new Recorder();
-   FluidRenderer.Output output=layer->{sink=BUILDER;return null;};
+   FluidRenderer.Output output=(layer,x,y,z,quad,tint,brightness,light)->{sink=BUILDER;};
    FluidRenderingImpl.renderVanillaDefault(renderer,null,null,output,null,null);
    if(FluidRenderingImpl.IS_RENDERING_VANILLA_DEFAULT.isBound())throw new AssertionError("Vanilla nested scope escaped");
    renderer.fail=true;
@@ -53,7 +53,7 @@ public class TestFluidCarrierCost {
    System.out.println("PASS: actual vanilla-default cached scope, recursive calls and exception cleanup");
   }
   static void one(Object builder,Object collector){
-   FluidRenderer.Output output=layer->{sink=pick==0?builder:collector;return null;};
+   FluidRenderer.Output output=(layer,x,y,z,quad,tint,brightness,light)->{sink=pick==0?builder:collector;};
    FluidRenderingImpl.render(null,HANDLER,null,null,output,null,null,DEFAULT);
   }
   public static void run()throws Exception {

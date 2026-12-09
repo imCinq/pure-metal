@@ -63,7 +63,9 @@ public final class TestWavePatch {
         check(WavePatch.vertex("") == null, "empty text");
         String stock = Files.readString(dir.resolve("v").resolve("vsolid-vertex.metal"));
         check(WavePatch.vertex(stock.replace("float4(pos, 1.0)", "float4(pos, 2.0)")) == null, "unknown position statement");
-        check(WavePatch.vertex(stock.replace("float2 UV0 [[attribute(2)]]", "float2 UVX [[attribute(2)]]")) == null, "no atlas coordinate");
+        // 26.4 vanilla terrain pulls its vertices (vertexData.UV0 from decodeVertex), 26.3 had a UV0 attribute
+        check(WavePatch.vertex(stock.replace("out.texCoord0 = vertexData.UV0;", "out.texCoord0 = float2(0.0);").replace("float2 UV0 [[attribute(2)]]", "float2 UVX [[attribute(2)]]"))
+            == null, "no atlas coordinate");
         check(WavePatch.vertex(stock + "\nvertex main0_out main0(") == null, "two entry points");
         System.out.println("Wave patch: " + patched + " vertex stages patched, " + checks + " checks passed");
     }

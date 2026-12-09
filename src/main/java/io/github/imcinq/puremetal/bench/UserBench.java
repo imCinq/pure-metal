@@ -115,7 +115,9 @@ public final class UserBench {
                 .withPermission(net.minecraft.server.permissions.LevelBasedPermissionSet.OWNER);
             for (String command : commands.split(";")) {
                 try {
-                    server.getCommands().getDispatcher().execute(command.trim(), source);
+                    // 26.4: parse through the command ParseBox, then run the chain directly so a rejection still throws (as dispatcher.execute did in 26.3).
+                    server.getCommands().parseBox().parse(command.trim(), net.minecraft.commands.ParseContext.of(source)).unpack()
+                        .executeAll(source, (context, success, result) -> { });
                 } catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
                     if (isAlreadyReached(e)) {
                         continue; // the state is already what the setup wants (a reused world), not a failure
@@ -135,7 +137,7 @@ public final class UserBench {
 
     /**
      * 26.x commands throw when the target state is already reached. That is what the setup wants, so it is not a failure.
-     * Keys seen in 26.3: /gamerule commands.gamerule.not_set, /time commands.time.set.already_at_time(_marker),
+     * Keys seen in 26.3 (26.4 unchanged unless a key moves): /gamerule commands.gamerule.not_set, /time commands.time.set.already_at_time(_marker),
      * commands.time.pause.already_*, commands.time.rate.already_same. /gamemode, /weather and /tp have none.
      */
     private static boolean isAlreadyReached(final com.mojang.brigadier.exceptions.CommandSyntaxException e) {

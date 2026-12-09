@@ -189,9 +189,9 @@ final class MetalDevice implements GpuDeviceBackend {
             "Metal",
             1.0F,
             new DeviceLimits(16, 256, 16384, maxBuffer, Integer.MAX_VALUE, 8, Integer.MAX_VALUE),
-            // wireframe, shaderDrawParameters, multiDrawDirectInterleaved, multiDrawDirectSeparate,
+            // dxgiSurface, wireframe, shaderDrawParameters, multiDrawDirectInterleaved, multiDrawDirectSeparate,
             // multiDrawIndirect, drawIndirect, nonZeroFirstInstance, persistentMapping
-            new DeviceFeatures(true, true, true, true, true, true, true, true),
+            new DeviceFeatures(false, true, true, true, true, true, true, true, true),
             Set.of(),
             // writeToBufferIsSlow, anisotropyHasKnownIssues, isExplicitDepthRequired, multiDrawIndirectHasKnownIssues
             new HintsAndWorkarounds(false, false, true, false),
@@ -396,7 +396,7 @@ final class MetalDevice implements GpuDeviceBackend {
     }
 
     @Override
-    public GpuSurfaceBackend createSurface(final long windowHandle, final BooleanSupplier isIconified) {
+    public GpuSurfaceBackend createSurface(final long windowHandle, final BooleanSupplier isIconified, final boolean dxgi) {
         return new MetalSurface(this, windowHandle);
     }
 
@@ -711,7 +711,7 @@ final class MetalDevice implements GpuDeviceBackend {
     }
 
     @Override
-    public BackendRenderPipeline.Pending compilePipeline(final BackendRenderPipeline.CreateInfo createInfo) {
+    public BackendRenderPipeline.Pending compilePipeline(final com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline.CreateInfo createInfo) {
         synchronized (this.compilationLock) {
             if (this.shuttingDown) throw new IllegalStateException("Metal device is closing");
             this.activeCompilations++;

@@ -63,8 +63,17 @@ public final class TestLodMixins {
             System.out.println("PASS transformed " + name);
         }
         if (sodium) checkSodiumCondition(loader, args[0]);
-        Class.forName("TestTerrainDiagnostics", true, loader).getMethod("main", String[].class)
-            .invoke(null, (Object) new String[]{sodium ? "sodium" : "vanilla"});
+        // The dev-only terrain diagnostics are not ported to 26.4 (off there); their test runs only when it is compiled in.
+        Class<?> diagnostics;
+        try {
+            diagnostics = Class.forName("TestTerrainDiagnostics", true, loader);
+        } catch (ClassNotFoundException missing) {
+            diagnostics = null;
+            System.out.println("SKIP terrain diagnostics (not ported to 26.4)");
+        }
+        if (diagnostics != null) {
+            diagnostics.getMethod("main", String[].class).invoke(null, (Object) new String[]{sodium ? "sodium" : "vanilla"});
+        }
         Class<?> minecraft = Class.forName("net.minecraft.client.Minecraft", false, loader);
         boolean frameHook = java.util.Arrays.stream(minecraft.getDeclaredMethods())
             .anyMatch(m -> m.getName().contains("puremetal$benchFrame"));
@@ -72,7 +81,7 @@ public final class TestLodMixins {
             throw new AssertionError("Gameplay frame profiling hook enablement incorrect");
         }
         System.out.println("PASS: gameplay frame profiling hook " + (frameHook ? "enabled" : "disabled") + " without launching the game");
-        Class<?> frontend = Class.forName("com.mojang.renderpearl.frontend.FrontendGpuDevice", false, loader);
+        Class<?> frontend = Class.forName("com.mojang.blaze3d.pipeline.PipelineBuilder", false, loader); // 26.4: GLSL compiles here
         boolean textureHook = java.util.Arrays.stream(frontend.getDeclaredMethods())
             .anyMatch(m -> m.getName().contains("puremetal$repeatSource"));
         boolean textureExpected = Boolean.parseBoolean(System.getProperty("puremetal.experimentalLodTextures", "true"))

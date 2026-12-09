@@ -33,7 +33,7 @@ public final class DhShaderPatch {
         static inline float3 pm_dh_knee(float3 xs) {
             return select(xs, 1.0 + (xs - 1.0) / (1.0 + (xs - 1.0)), xs > 1.0);
         }
-        static inline float4 pm_dh_shade(float4 frag, float3 wpos, uint nIdx, constant PmDhParams& p) {
+        static inline float4 pm_dh_shade(float4 frag, float3 wpos, uint nIdx, int water, constant PmDhParams& p) {
             float3 col = frag.rgb;
             float alpha = frag.a;
             // EDhDirection: 0 down, 1 up, 2 north (-z), 3 south (+z), 4 west (-x), 5 east (+x)
@@ -47,11 +47,13 @@ public final class DhShaderPatch {
             float day = p.sunDir.w;
             float dist = length(wpos);
             float3 dir = wpos * rsqrt(max(dist * dist, 1e-6));
-            if (p.skyCol.w > 0.5 && alpha < 0.98 && nIdx == 1u && col.b > col.r * 1.05) {
+            // water: 1 or 0 from DH's block material (WATER) when the vertex patch carries it, -1 unknown (translucent blue top faces).
+            bool isWater = water > 0 || (water < 0 && alpha < 0.98 && col.b > col.r * 1.05);
+            if (p.skyCol.w > 0.5 && nIdx == 1u && isWater) {
                 // Lightweight far-LOD version of Pure Metal water: 3 animated wave octaves + Schlick Fresnel + sky reflection + sun sparkle.
                 float2 wxz = wpos.xz + p.cam.xy;
                 float t = p.cam.z;
-                float waveFade = saturate(1.0 - (dist - 120.0) / 420.0) * 0.075;
+                float waveFade = saturate(1.0 - (dist - 120.0) / 300.0) * 0.045;
                 float2 grad = float2(0.0);
                 if (waveFade > 0.001) {
                     float ph1 = dot(wxz, float2(0.85, 0.35)) + t * 1.45;
@@ -68,8 +70,10 @@ public final class DhShaderPatch {
                 float F = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
                 float3 R = reflect(dir, Nw);
                 float3 reflSky = mix(p.hazeCol.rgb, p.skyCol.rgb, saturate(max(R.y, 0.0) * 1.45));
-                // Deep teal water body matching WaterModel absorption at steeper viewing angles.
-                float3 body = col * float3(0.32, 0.64, 0.74) + float3(0.01, 0.05, 0.08) * day;
+                // Deep water body like near Pure Metal water (WaterModel scatter: pow(tint, (0.80, 0.48, 0.45)) hue at 0.48 albedo): a dark navy-teal, not DH's bright biome blue.
+                float3 wt = max(col, float3(1e-3));
+                float wm = max(wt.b, max(wt.r, wt.g));
+                float3 body = pow(wt / wm, float3(0.80, 0.48, 0.45)) * (wm * 0.42);
                 col = mix(body, reflSky, F * 0.88);
                 float3 hv = p.sunDir.xyz - dir;
                 float3 H = hv * rsqrt(max(dot(hv, hv), 1e-6));
@@ -107,8 +111,35 @@ public final class DhShaderPatch {
     private DhShaderPatch() {
     }
 
-    /** Patches DH's terrain fragment MSL, or returns null if the shader doesn't match the expected DH terrain structure. */
-    public static @Nullable String fragment(final String msl) {
+    /** DH's EDhApiBlockMaterial.WATER index, carried in materialNormalTile.x. */
+    private static final int DH_WATER_MATERIAL = 12;
+    private static final Pattern NORMAL_ASSIGN = Pattern.compile("(\\bout\\.vNormalIndex\\s*=\\s*)(in\\.materialNormalTile\\.y)(\\s*;)");
+
+    /**
+     * Patches DH's terrain vertex MSL so the flat normal index also carries "this face is water" (bit 3, from DH's block material), or returns null when the
+     * stock assignment is not found exactly once. Only ever used together with {@code fragment(msl, true)}, which strips the bit again.
+     */
+    public static @Nullable String vertex(final String msl) {
+        if (msl == null || msl.contains("pmDhWater")) {
+            return null;
+        }
+        Matcher m = NORMAL_ASSIGN.matcher(msl);
+        if (!m.find()) {
+            return null;
+        }
+        int start = m.start(), end = m.end();
+        String replaced = m.group(1) + "(" + m.group(2) + " | (in.materialNormalTile.x == " + DH_WATER_MATERIAL + "u ? 8u : 0u))" + m.group(3) + " // pmDhWater";
+        if (m.find()) {
+            return null;
+        }
+        return msl.substring(0, start) + replaced + msl.substring(end);
+    }
+
+    /**
+     * Patches DH's terrain fragment MSL, or returns null if the shader doesn't match the expected DH terrain structure. With {@code waterBit} the vertex stage
+     * was patched by {@link #vertex}: water is told by DH's block material (works with LOD transparency off too); without it, by the translucent blue heuristic.
+     */
+    public static @Nullable String fragment(final String msl, final boolean waterBit) {
         if (msl == null || msl.contains("pm_dh_shade") || msl.contains("[[buffer(" + PARAM_INDEX + ")]]")) {
             return null;
         }
@@ -154,13 +185,29 @@ public final class DhShaderPatch {
         }
         String param = ", constant PmDhParams& pmDh [[buffer(" + PARAM_INDEX + ")]]";
         String call = "\n    " + outVar + "." + colField + " = pm_dh_shade(" + outVar + "." + colField
-            + ", in.vertexWorldPos, in.vNormalIndex, pmDh);";
-        StringBuilder out = new StringBuilder(msl.length() + HELPER.length() + param.length() + call.length() + 16);
+            + ", in.vertexWorldPos, in.vNormalIndex, " + (waterBit ? "int(pmDhWater)" : "-1") + ", pmDh);";
+        String decode = "";
+        int body = -1;
+        if (waterBit) {
+            // The patched vertex stage carries the water material in bit 3 of the flat normal index; strip it before DH's own code reads the index.
+            body = msl.indexOf('{', parenClose);
+            if (body < 0 || body > retPos || !msl.contains("in.vNormalIndex")) {
+                return null;
+            }
+            decode = "\n    uint pmDhWater = (in.vNormalIndex >> 3u) & 1u;\n    in.vNormalIndex &= 7u;";
+        }
+        StringBuilder out = new StringBuilder(msl.length() + HELPER.length() + param.length() + call.length() + decode.length() + 16);
         out.append(msl, 0, sigStart);
         out.append(HELPER);
         out.append(msl, sigStart, parenClose);
         out.append(param);
-        out.append(msl, parenClose, retPos);
+        if (waterBit) {
+            out.append(msl, parenClose, body + 1);
+            out.append(decode);
+            out.append(msl, body + 1, retPos);
+        } else {
+            out.append(msl, parenClose, retPos);
+        }
         out.append(call);
         out.append(msl, retPos, msl.length());
         return out.toString();

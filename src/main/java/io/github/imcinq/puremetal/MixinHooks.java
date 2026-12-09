@@ -13,8 +13,10 @@ public final class MixinHooks {
     public static final int VLOD_RESULTS = 1 << 3;
     public static final int VLOD_MESH = 1 << 4;
     public static final int VLOD_EXTRACTOR = 1 << 5;
+    /** 26.4: the SectionBufferBuilder hook that keeps per-corner light on the merged water top (FluidCornerLight). */
+    public static final int VLOD_WATER_CORNERS = 1 << 16;
     private static final int VLOD_CORE = VLOD_COMPILER | VLOD_RESULTS | VLOD_MESH | VLOD_EXTRACTOR;
-    private static final int VLOD_WATER = VLOD_CORE | VLOD_WATER_EMIT | VLOD_WATER_SKIP;
+    private static final int VLOD_WATER = VLOD_CORE | VLOD_WATER_EMIT | VLOD_WATER_SKIP | VLOD_WATER_CORNERS;
 
     public static final int SLOD_TASK = 1 << 6;
     public static final int SLOD_WATER_EMIT = 1 << 7;

@@ -19,14 +19,9 @@ public abstract class CompiledMeshBoundsMixin implements LayerBounds {
     @Unique private Map<Object, MeshBounds> puremetal$meshBounds;
     @Inject(method = "<init>", at = @At("RETURN"))
     private void puremetal$measureBounds(CallbackInfo ci, @com.llamalad7.mixinextras.sugar.Local(argsOnly = true) SectionCompiler.Results results) {
+        // 26.4 vanilla sections are vertex-pulled (packed per-face data plus a baked quad table): there is no Position attribute to scan,
+        // so the dev-only terrain diagnostics see no vanilla mesh bounds (Sodium meshes are still measured by the sodium mixins).
         var measured = new HashMap<Object, MeshBounds>();
-        results.renderedLayers.forEach((layer, mesh) -> {
-            var state = mesh.drawState(); var format = state.format();
-            var position = format.getElement("Position");
-            if (position == null || position.format() != GpuFormat.RGB32_FLOAT || format.getStepRate() != 0) return;
-            var bounds = MeshBounds.scan(mesh.vertexBuffer(), state.vertexCount(), format.getVertexSize(), position.offset(), false);
-            if (bounds != null) measured.put(layer, bounds);
-        });
         this.puremetal$meshBounds = Map.copyOf(measured);
     }
     @Override public @Nullable MeshBounds puremetal$bounds(Object layer) {

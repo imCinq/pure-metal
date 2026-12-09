@@ -39,15 +39,18 @@ public final class DumpTerrainMsl {
 
     /** Vanilla core/terrain with MULTIDRAW_TERRAIN (chunk position and visibility are vertex attributes), plain and with the RGSS early-out. */
     private static void mainVanilla(final Path shaders, final Path include, final Path out) throws Exception {
-        String flags = "MULTIDRAW_TERRAIN,USE_FOG";
+        // 26.4: terrain is vertex-pulled from TerrainVertexBuffer; the per-face sizes come from TerrainRenderPipelineVariant at run time
+        // (2 texels per face, 2 per baked vertex for the default variant), the OIT defines from LevelRenderer.
+        String flags = "MULTIDRAW_TERRAIN,USE_FOG,PER_FACE_INCREMENT=2,PER_BAKED_FACE_INCREMENT=8,PER_BAKED_FACE_VERTEX_INCREMENT=2";
+        String oit = ",OIT,OIT_NUMBER_OF_DEPTH_BINS=8,OIT_TRANSMITTANCE_TARGET_COUNT=2";
         List<Variant> variants = List.of(
             new Variant("vsolid", def(flags), false), new Variant("vsolid-eo", def(flags), true),
             new Variant("vcutout", def(flags + ",ALPHA_CUTOUT=0.5"), false), new Variant("vcutout-eo", def(flags + ",ALPHA_CUTOUT=0.5"), true),
             // the translucent shapes that draw water: classic, and the three OIT stages (RenderPipelines.OIT_*_SNIPPET defines)
             new Variant("vtrans", def(flags + ",ALPHA_CUTOUT=0.1"), false),
-            new Variant("voit-bounds", def(flags + ",ALPHA_CUTOUT=0.1,OIT,OIT_WAVELET_RANK=2,OIT_COEFF_COUNT=8,OIT_COEFF_ATTACHMENT_COUNT=2,OIT_ALPHA_ONLY,OIT_DEPTH_BOUNDS"), false),
-            new Variant("voit-trans", def(flags + ",ALPHA_CUTOUT=0.1,OIT,OIT_WAVELET_RANK=2,OIT_COEFF_COUNT=8,OIT_COEFF_ATTACHMENT_COUNT=2,OIT_ALPHA_ONLY,OIT_TRANSMITTANCE"), false),
-            new Variant("voit-acc", def(flags + ",ALPHA_CUTOUT=0.1,OIT,OIT_WAVELET_RANK=2,OIT_COEFF_COUNT=8,OIT_COEFF_ATTACHMENT_COUNT=2,OIT_ACCUMULATE"), false));
+            new Variant("voit-bounds", def(flags + ",ALPHA_CUTOUT=0.1" + oit + ",OIT_ALPHA_ONLY,OIT_DEPTH_BOUNDS"), false),
+            new Variant("voit-trans", def(flags + ",ALPHA_CUTOUT=0.1" + oit + ",OIT_ALPHA_ONLY,OIT_TRANSMITTANCE"), false),
+            new Variant("voit-acc", def(flags + ",ALPHA_CUTOUT=0.1" + oit + ",OIT_ACCUMULATE"), false));
         for (Variant v : variants) {
             for (boolean fragment : new boolean[] {false, true}) {
                 String source = inline(Files.readString(shaders.resolve("core/terrain." + (fragment ? "fsh" : "vsh"))), shaders, include);
@@ -86,9 +89,9 @@ public final class DumpTerrainMsl {
             new Variant("cutout-fog-eo", def(flags + ",USE_FOG,ALPHA_CUTOUT=0.5"), true),
             new Variant("cutout01-fog", def(flags + ",USE_FOG,ALPHA_CUTOUT=0.1"), false),
             new Variant("trans-fog", def(flags + ",USE_FOG"), false),
-            new Variant("oit-bounds", def(flags + ",USE_FOG,OIT,OIT_WAVELET_RANK=2,OIT_COEFF_COUNT=8,OIT_COEFF_ATTACHMENT_COUNT=2,OIT_ALPHA_ONLY,OIT_DEPTH_BOUNDS"), false),
-            new Variant("oit-trans", def(flags + ",USE_FOG,OIT,OIT_WAVELET_RANK=2,OIT_COEFF_COUNT=8,OIT_COEFF_ATTACHMENT_COUNT=2,OIT_ALPHA_ONLY,OIT_TRANSMITTANCE"), false),
-            new Variant("oit-acc", def(flags + ",USE_FOG,OIT,OIT_WAVELET_RANK=2,OIT_COEFF_COUNT=8,OIT_COEFF_ATTACHMENT_COUNT=2,OIT_ACCUMULATE"), false));
+            new Variant("oit-bounds", def(flags + ",USE_FOG,OIT,OIT_NUMBER_OF_DEPTH_BINS=8,OIT_TRANSMITTANCE_TARGET_COUNT=2,OIT_ALPHA_ONLY,OIT_DEPTH_BOUNDS"), false),
+            new Variant("oit-trans", def(flags + ",USE_FOG,OIT,OIT_NUMBER_OF_DEPTH_BINS=8,OIT_TRANSMITTANCE_TARGET_COUNT=2,OIT_ALPHA_ONLY,OIT_TRANSMITTANCE"), false),
+            new Variant("oit-acc", def(flags + ",USE_FOG,OIT,OIT_NUMBER_OF_DEPTH_BINS=8,OIT_TRANSMITTANCE_TARGET_COUNT=2,OIT_ACCUMULATE"), false));
         for (Variant v : variants) {
             for (boolean fragment : new boolean[] {false, true}) {
                 String path = "blocks/block_layer_opaque." + (fragment ? "fsh" : "vsh");
@@ -244,6 +247,7 @@ public final class DumpTerrainMsl {
         return switch (name) {
             case "Sampler0" -> 0;
             case "Sampler2" -> 1;
+            case "TerrainVertexBuffer" -> 3;
             default -> 2; // the OIT stages' depth bounds and coefficient samplers
         };
     }

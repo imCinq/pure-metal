@@ -37,7 +37,7 @@ public final class TestTerrainDiagnostics {
         }
         if(!enabled) {System.out.println("PASS terrain diagnostics absent when disabled");return;}
         if(io.github.imcinq.puremetal.perf.TerrainProbeScope.ENABLED) {
-            var builder=Class.forName("com.mojang.renderpearl.frontend.shaders.PipelineBuilder",false,TestTerrainDiagnostics.class.getClassLoader());
+            var builder=Class.forName("com.mojang.blaze3d.pipeline.PipelineBuilder",false,TestTerrainDiagnostics.class.getClassLoader());
             hook(builder,"puremetal$shaderProof");
         }
         // Identity matching must not combine distinct record-like owners that compare equal.

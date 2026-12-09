@@ -1,6 +1,6 @@
 package io.github.imcinq.puremetal.lod;
 
-import com.mojang.renderpearl.api.pipeline.ShaderSource;
+import com.mojang.blaze3d.pipeline.ShaderSource;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -27,6 +27,7 @@ public final class LodTextureRepeat {
     private static final Identifier SODIUM = Identifier.fromNamespaceAndPath("sodium", "blocks/block_layer_opaque");
     private static final Identifier BLOCK = Identifier.fromNamespaceAndPath("minecraft", "core/block");
     private static final Identifier DH_VANILLA_FADE = Identifier.fromNamespaceAndPath("distanthorizons", "fade/blaze/vanilla_fade");
+    private static volatile boolean DH_FADE_LOGGED;
     private static volatile Source current;
 
     private LodTextureRepeat() {}
@@ -90,7 +91,8 @@ public final class LodTextureRepeat {
 
     /** Vanilla UV0 is RG32_FLOAT. Values in [2,3] identify only our marked atlas UVs. */
     public static long mark(long uv) {
-        return ((long)Float.floatToRawIntBits(UVPair.unpackU(uv) + 2.0f) << 32) | (uv & 0xffffffffL);
+        // Through UVPair, not by bit position: 26.4 swapped the halves (V high, U low; 26.3 had U high).
+        return UVPair.pack(UVPair.unpackU(uv) + 2.0f, UVPair.unpackV(uv));
     }
 
     private static boolean stock(String source, String hash) {
@@ -152,12 +154,15 @@ public final class LodTextureRepeat {
         private final java.util.Map<Identifier, Integer> lightLocations = new java.util.HashMap<>();
         Source(ShaderSource original) {
             this.original = original;
-            vanilla = stock(original.getShader(VANILLA, ShaderType.VERTEX), "001120e03dd7b9d690d3c98a1563334497c465f79ce14dc557d3d4caa02299a0")
-                && stock(original.getShader(VANILLA, ShaderType.FRAGMENT), "e440d13f0c3c3aa0ae584a7e006410e4318922c5bc3c94a7a1be28b89b221bf9");
+            String vanillaVertex = original.getShader(VANILLA, ShaderType.VERTEX);
+            // Second hash: NeoForge 26.4's terrain.vsh (baked vertex color multiply in decodeVertex; main(), where the patches anchor, is identical).
+            vanilla = (stock(vanillaVertex, "ed7a8fc19bf72cb672eac4a1c0c8ab54a15261045e385e73758fc14ab69f6ed4")
+                    || stock(vanillaVertex, "4dff85f9c8a41a6446a9e121badccb0303ceb7fc43970ae758c462ff41a85fe1"))
+                && stock(original.getShader(VANILLA, ShaderType.FRAGMENT), "30f40044910a77cbe364db9c46dd8660ecfbc1a7cbbceddb7308fbec014bf82e");
             vanillaEarlyOut = EARLY_OUT && vanilla && stockSamplingInclude(original);
             // minecraft:core/block (moving blocks and other block models drawn in the opaque stage): only the light packing patch applies to it.
             blockStock = stock(original.getShader(BLOCK, ShaderType.VERTEX), "3c2508a469916fa10c37d1e368b7de8e7505e289bb87c2134aaaf5fed992a9ea")
-                && stock(original.getShader(BLOCK, ShaderType.FRAGMENT), "bb8c8bbbae9227219e68ea3f0dab4ef6586c1dd4f745cab16c635c1553ed2ca9");
+                && stock(original.getShader(BLOCK, ShaderType.FRAGMENT), "56f546f1f37ba25e8b8eed97e751c139e400b28db9d1800bb6ded8f17d2283ea");
         }
         private String safeInclude(String name) {
             try { return includeText(original, name); } catch (RuntimeException e) { return null; }
@@ -238,6 +243,7 @@ public final class LodTextureRepeat {
                 && once(source, "float mcFragmentDistance = length(mcVertexWorldPos.xzy);")
                 && once(source, "fragColor.a = 1.0;") && once(source, "if (dhVertexWorldPos.y > uMaxLevelHeight)")) {
                 // All three anchors or none: a partial patch would use pmPackedA without declaring it.
+                if (!DH_FADE_LOGGED) { DH_FADE_LOGGED = true; LOGGER.info("Pure Metal: Distant Horizons fade shader patch applied (terrain light data kept)"); }
                 // Loaded chunks span the full build height. A tower overhead can be hundreds of blocks away
                 // vertically while its chunk is still directly beside the player.
                 return source.replace("float mcFragmentDistance = length(mcVertexWorldPos.xzy);",

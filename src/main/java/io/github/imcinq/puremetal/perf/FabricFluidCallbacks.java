@@ -18,8 +18,9 @@ public final class FabricFluidCallbacks {
 
     private FabricFluidCallbacks() {}
 
+    /** Fabric API fluid module shipped for 26.4 (fabric-api 0.169.x); 26.3 used 6.0.6. The bytecode shape check still decides. */
     public static boolean supportsVersion(String version) {
-        return version.equals("6.0.6") || version.startsWith("6.0.6+");
+        return version.equals("7.0.2") || version.startsWith("7.0.2+");
     }
 
     private static AbstractInsnNode previousCode(AbstractInsnNode insn) {

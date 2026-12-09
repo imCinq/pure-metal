@@ -98,8 +98,8 @@ public final class TestFluidCallbacks {
             check(FabricFluidCallbacks.apply(node), "Real Fabric transformation rejected");
             check(factories.equals(factories(node)), "Original Runnable factories changed");
             check(!FabricFluidCallbacks.apply(node), "Duplicate transformation accepted");
-            check(FabricFluidCallbacks.supportsVersion("6.0.6+3434d6d902")
-                && !FabricFluidCallbacks.supportsVersion("6.0.60+other") && !FabricFluidCallbacks.supportsVersion("6.0.7"), "Version gate incorrect");
+            check(FabricFluidCallbacks.supportsVersion("7.0.2+97453797a2")
+                && !FabricFluidCallbacks.supportsVersion("7.0.20+other") && !FabricFluidCallbacks.supportsVersion("7.0.3") && !FabricFluidCallbacks.supportsVersion("6.0.6"), "Version gate incorrect");
             Class<?> impl = Class.forName(name, true, loader);
             boolean disabled = Boolean.getBoolean("puremetal.disableFluidCallbacks");
             long bridges = Arrays.stream(impl.getDeclaredFields()).filter(m -> m.getName().startsWith("puremetal$fluidCallback")).count();

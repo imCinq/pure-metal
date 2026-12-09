@@ -31,11 +31,13 @@ import java.util.Random;
  *   java --enable-native-access=ALL-UNNAMED -cp build/classes/java/main:build/resources/main:MC_JAR:LIB_JARS tools/TestVoxelVolume.java
  */
 public final class TestVoxelVolume {
+    /** Minecraft bootstrap redirects System.out to its logger; keep the real stdout. */
+    static final java.io.PrintStream OUT = System.out;
     static int passed, failed;
 
     static void check(String name, boolean ok) {
         if (ok) passed++; else failed++;
-        System.out.println((ok ? "PASS " : "FAIL ") + name);
+        OUT.println((ok ? "PASS " : "FAIL ") + name);
     }
 
     static int id(BlockState s) {
@@ -96,7 +98,7 @@ public final class TestVoxelVolume {
         boolean slabBox = table[(6 * 3) * 6 + 4] == 8 && table[(11 * 3) * 6 + 1] == 8 && table[(11 * 3) * 6 + 4] == 16;
         check("shape 6 is a half slab, 11 the top slab", slabBox);
         // Every block state of the registry: id in range, no exception, nothing classified as an unused id; print the histogram.
-        int[] hist = new int[64];
+        int[] hist = new int[95]; // ids 0..62 shapes, 64..94 leaf variants (VoxelShapes)
         int states = 0, exceptions = 0;
         VoxelShapes cache = new VoxelShapes();
         for (Block b : BuiltInRegistries.BLOCK) {
@@ -104,7 +106,7 @@ public final class TestVoxelVolume {
                 states++;
                 try {
                     int v = cache.idOf(s);
-                    if (v < 0 || v > 62) { exceptions++; continue; }
+                    if (v < 0 || v > 94 || v == 63) { exceptions++; continue; }
                     hist[v]++;
                     if (v != VoxelShapes.classify(s)) exceptions++;
                 } catch (Throwable t) {
@@ -115,8 +117,8 @@ public final class TestVoxelVolume {
         check("registry: " + states + " states classified, " + exceptions + " out of range or inconsistent", exceptions == 0 && states > 20000);
         check("registry: id 63 never produced, plants (26) and flat cover (27) are", hist[63] == 0 && hist[26] > 0 && hist[27] > 0);
         StringBuilder sb = new StringBuilder("histogram:");
-        for (int i = 0; i < 64; i++) if (hist[i] > 0) sb.append(' ').append(i).append('=').append(hist[i]);
-        System.out.println(sb);
+        for (int i = 0; i < hist.length; i++) if (hist[i] > 0) sb.append(' ').append(i).append('=').append(hist[i]);
+        OUT.println(sb);
     }
 
     static void toroidal() {
@@ -350,7 +352,7 @@ public final class TestVoxelVolume {
         coarse();
         debugParams();
         offLow();
-        System.out.println(passed + " passed, " + failed + " failed");
+        OUT.println(passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);
     }
 }

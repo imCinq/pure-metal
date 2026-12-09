@@ -52,7 +52,7 @@ public final class SodiumEmitter implements CoarseMesher.Emitter, CoarseMesher.W
     }
 
     @Override
-    public void quad(final BakedQuad q, final int cellX, final int cellY, final int cellZ, final int[] colors, final int[] lights) {
+    public void quad(final BakedQuad q, final int cellX, final int cellY, final int cellZ, final int[] colors, final int[] lights, final int tint, final short[] brightness) {
         int emission = q.materialInfo().lightEmission();
         for (int v = 0; v < 4; v++) {
             Vector3fc p = q.position(v);
@@ -78,7 +78,7 @@ public final class SodiumEmitter implements CoarseMesher.Emitter, CoarseMesher.W
     }
 
     @Override
-    public void waterTop(final FluidModel model, final int x, final int y, final int z, final float height, final int[] colors, final int[] lights) {
+    public void waterTop(final FluidModel model, final int x, final int y, final int z, final float height, final int[] colors, final int[] lights, final int tint, final short brightness) {
         TextureAtlasSprite sprite = model.stillMaterial().sprite();
         Material material = DefaultMaterials.forChunkLayer(model.layer());
         if (LodTextureRepeat.ready(true)) {

@@ -16,6 +16,11 @@ import org.lwjgl.system.MemoryUtil;
 
 /** The window's CAMetalLayer (via SDL's Metal view). Present is scheduled on the frame's command buffer. */
 final class MetalSurface implements GpuSurfaceBackend {
+    @Override
+    public boolean isDXGI() {
+        return false;
+    }
+
     private final MetalDevice device;
     private final long view;
     private final long surface;

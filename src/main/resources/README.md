@@ -19,7 +19,7 @@ New in 1.0.0. Video Settings → **Shaders**. Built into Pure Metal, no shader p
 | <strong>Ultra</strong>  | Max quality everywhere                                                     | Highest  |
 
 *   **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
-*   **Waving Leaves:** leaves, or leaves and plants, sway gently in the wind (any preset from Low).
+*   **Waving Leaves:** leaves, or leaves and plants, sway gently in the wind (any preset from Low). Snow lying on leaves sways with them.
 *   Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
 
 **[Pure Metal](https://github.com/imCinq/Pure-Metal) vs [Metal Shaders](https://github.com/GaelQuinta/minecraft-metal-shaders) (M5 Air, 2940x1846)**
@@ -140,7 +140,7 @@ On by default. Keeps FPS steady while flying or exploring without Sodium, especi
 
 ## Distant Horizons 🌄
 
-**Distant Horizons** runs on Metal on **Fabric** and **NeoForge**, on by default. DH **3.3.4** has been visually tested. Other DH versions run too as long as they keep the parts Pure Metal relies on; F3 then shows an "untested version" note.
+**Distant Horizons** runs on Metal on **Fabric** and **NeoForge**, on by default. DH **3.4.1** has been visually tested. Other DH versions run too as long as they keep the parts Pure Metal relies on; F3 then shows an "untested version" note.
 
 *   Keep DH's rendering engine on **AUTO**.
 *   Distant terrain may take time to generate.
@@ -151,7 +151,7 @@ On by default. Keeps FPS steady while flying or exploring without Sodium, especi
 ## Requirements
 
 *   Apple Silicon Mac (M1 or newer), macOS 14 or newer (macOS 15+ for Fast Terrain)
-*   Minecraft 26.3, Fabric or NeoForge, Java 25 (ARM64 / Apple Silicon build, not Intel/Rosetta)
-*   Sodium is optional but recommended
+*   Minecraft 26.4, Fabric or NeoForge (NeoForge 26.4 is still in beta), Java 25 (ARM64 / Apple Silicon build, not Intel/Rosetta)
+*   Sodium is optional but recommended, Sodium Extra works with it
 
 Iris and shader packs aren't supported. Use the built-in Shaders instead.

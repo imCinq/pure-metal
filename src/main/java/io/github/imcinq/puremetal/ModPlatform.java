@@ -13,7 +13,7 @@ public interface ModPlatform {
     record ModMeta(String id, String name, String version) {
     }
 
-    /** Optional stencil test configuration (used by NeoForge's RenderPearl stencil extension; null on Fabric). */
+    /** Optional stencil test configuration (vanilla since 26.4 on both loaders; null when a pipeline has no stencil test). */
     record StencilState(
         int frontFail, int frontDepthFail, int frontPass, int frontCompare,
         int backFail, int backDepthFail, int backPass, int backCompare,
@@ -48,9 +48,47 @@ public interface ModPlatform {
     /** Raw game launch arguments (used to detect {@code --graphicsBackend} overrides). */
     List<String> launchArguments();
 
-    /** Extracts loader-specific stencil state from a {@code DepthStencilState}, or {@code null} when unused. */
+    /**
+     * The stencil state of a {@code DepthStencilState}, or {@code null} when unused. 26.4 made stencil vanilla (StencilTest, per-face masks and
+     * reference); Metal takes one reference value per encoder, so the front face's masks and reference are used (vanilla backends never set them apart).
+     */
     default StencilState stencilState(final Object depthStencilState) {
-        return null;
+        if (!(depthStencilState instanceof com.mojang.renderpearl.api.pipeline.DepthStencilState state) || state.stencilTest() == null) {
+            return null;
+        }
+        com.mojang.renderpearl.api.pipeline.StencilTest.PerFace front = state.stencilTest().front();
+        com.mojang.renderpearl.api.pipeline.StencilTest.PerFace back = state.stencilTest().back();
+        return new StencilState(
+            stencilOp(front.fail()), stencilOp(front.depthFail()), stencilOp(front.pass()), compareOp(front.compare()),
+            stencilOp(back.fail()), stencilOp(back.depthFail()), stencilOp(back.pass()), compareOp(back.compare()),
+            front.compareMask() & 0xFF, front.writeMask() & 0xFF, front.reference() & 0xFF
+        );
+    }
+
+    private static int stencilOp(final com.mojang.renderpearl.api.pipeline.StencilTest.Op op) {
+        return switch (op) {
+            case KEEP -> 0;
+            case ZERO -> 1;
+            case REPLACE -> 2;
+            case INCREMENT_CLAMP -> 3;
+            case DECREEMENT_CLAMP -> 4;
+            case INVERT -> 5;
+            case INCREMENT_WRAP -> 6;
+            case DECREMENT_WRAP -> 7;
+        };
+    }
+
+    private static int compareOp(final com.mojang.renderpearl.api.pipeline.CompareOp op) {
+        return switch (op) {
+            case ALWAYS_PASS -> 0;
+            case LESS_THAN -> 1;
+            case LESS_THAN_OR_EQUAL -> 2;
+            case EQUAL -> 3;
+            case NOT_EQUAL -> 4;
+            case GREATER_THAN_OR_EQUAL -> 5;
+            case GREATER_THAN -> 6;
+            case NEVER_PASS -> 7;
+        };
     }
 
     static ModPlatform get() {

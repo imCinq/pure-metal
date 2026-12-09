@@ -69,6 +69,13 @@ public final class WavePatch {
     private WavePatch() {
     }
 
+    /** 26.4 vanilla terrain: the vertex function decodes its vertex once, as {@code vertexData}, before anything else reads it. */
+    static boolean vanillaDecoded(final String body) {
+        String decode = "VertexData vertexData = decodeVertex(";
+        int at = body.indexOf(decode);
+        return at >= 0 && body.indexOf(decode, at + 1) < 0;
+    }
+
     /**
      * Paints one sprite rectangle (atlas coordinates u0, v0 to u1, v1) into {@code grid} (width x height bytes), inclusive of the far edge texel, because a
      * quad's far corner vertex lies exactly on it (the atlas padding keeps that texel free of any other sprite). {@code leaf}: every texel is {@link #CLASS_LEAF};
@@ -123,7 +130,10 @@ public final class WavePatch {
         }
         String body = msl.substring(open);
         String uv = body.contains("float2 _vert_tex_diffuse_coord;") && body.contains("_vert_init(") ? "_vert_tex_diffuse_coord"
-            : inStruct.contains("float2 UV0 [[attribute(") ? "in.UV0" : null;
+            : inStruct.contains("float2 UV0 [[attribute(") ? "in.UV0"
+            // 26.4 vanilla terrain pulls its vertices from TerrainVertexBuffer: the atlas coordinate is the decoded vertex's UV0. With LOD
+            // textures on, texCoord0 subtracts the repeat marker after it (the wave grid sees the marked UV, as the 26.3 attribute did).
+            : vanillaDecoded(body) && body.contains("out.texCoord0 = vertexData.UV0") ? "vertexData.UV0" : null;
         if (uv == null) {
             return null;
         }

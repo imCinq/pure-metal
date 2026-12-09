@@ -63,7 +63,11 @@ import org.jspecify.annotations.Nullable;
 public final class CoarseMesher {
     /** Receives a merged face: the source quad, the cell origin (section-relative) and per-vertex color/light. */
     public interface Emitter {
-        void quad(BakedQuad quad, int cellX, int cellY, int cellZ, int[] colors, int[] lights);
+        /**
+         * {@code colors} are the final per-vertex colors (AO shade times tint, as 26.3 wrote them); {@code tint} (-1 for none) and
+         * {@code brightness} (per-vertex 0..255 shade) are the same values split the way 26.4's section format stores them.
+         */
+        void quad(BakedQuad quad, int cellX, int cellY, int cellZ, int[] colors, int[] lights, int tint, short[] brightness);
     }
 
     /**
@@ -71,7 +75,7 @@ public final class CoarseMesher {
      * per-corner color and light indexed (a, b) = (east, south) as 2a + b.
      */
     public interface WaterEmitter {
-        void waterTop(FluidModel model, int x, int y, int z, float height, int[] colors, int[] lights);
+        void waterTop(FluidModel model, int x, int y, int z, float height, int[] colors, int[] lights, int tint, short brightness);
     }
 
     private static final ThreadLocal<CoarseMesher> LOCAL = ThreadLocal.withInitial(CoarseMesher::new);
@@ -102,6 +106,8 @@ public final class CoarseMesher {
     private final Reference2BooleanOpenHashMap<BlockState> modelEligible = new Reference2BooleanOpenHashMap<>();
     private final IdentityHashMap<BakedQuad, BakedQuad> opaqueQuads = new IdentityHashMap<>();
     private final int[] cornerColor = new int[4];
+    private final short[] cornerBrightness = new short[4];
+    private final short[] vertexBrightness = new short[4];
     private final int[] cornerLight = new int[4];
     private final boolean[] cornerSet = new boolean[4];
     private final int[] vertexColor = new int[4];
@@ -542,6 +548,7 @@ public final class CoarseMesher {
             if (!this.cornerSet[k]) {
                 int from = this.cornerSet[k ^ 2] ? k ^ 2 : this.cornerSet[k ^ 1] ? k ^ 1 : k ^ 3;
                 this.cornerColor[k] = this.cornerColor[from];
+                this.cornerBrightness[k] = this.cornerBrightness[from];
                 this.cornerLight[k] = this.cornerLight[from];
             }
         }
@@ -595,8 +602,9 @@ public final class CoarseMesher {
                         int corner = (p.get(t1) > 0.5F ? 2 : 0) | (p.get(t2) > 0.5F ? 1 : 0);
                         this.vertexColor[v] = tint != -1 ? ARGB.multiply(this.cornerColor[corner], tint) : this.cornerColor[corner];
                         this.vertexLight[v] = this.cornerLight[corner];
+                        this.vertexBrightness[v] = this.cornerBrightness[corner];
                     }
-                    out.quad(leaf ? this.opaque(q) : q, cx, cy, cz, this.vertexColor, this.vertexLight);
+                    out.quad(leaf ? this.opaque(q) : q, cx, cy, cz, this.vertexColor, this.vertexLight, tint, this.vertexBrightness);
                 }
             }
         } finally {
@@ -709,8 +717,8 @@ public final class CoarseMesher {
     private boolean isFlatWaterRing(final int x, final int y, final int z) {
         BlockState s = this.stateAt(x, y, z);
         FluidState fluid = s.getFluidState();
-        if (fluid.getType().isSame(Fluids.WATER)) {
-            return fluid.isSource() && !this.stateAt(x, y + 1, z).getFluidState().getType().isSame(Fluids.WATER);
+        if (fluid.getType() == Fluids.WATER) { // 26.4 has one water fluid for source and flowing (26.3 isSame covered both)
+            return fluid.isSource() && this.stateAt(x, y + 1, z).getFluidState().getType() != Fluids.WATER;
         }
         return s.isSolid();
     }
@@ -721,7 +729,8 @@ public final class CoarseMesher {
         FluidModel model = this.fluidModels.get(state.getFluidState());
         BlockTintSource tint = model.tintSource();
         int base = tint != null ? tint.colorInWorld(state, this.level, new BlockPos(this.ox + x, this.oy + y, this.oz + z)) : -1;
-        int color = ARGB.scaleRGB(base, this.level.cardinalLighting().up());
+        float up = this.level.cardinalLighting().up();
+        int color = ARGB.scaleRGB(base, up);
         for (int k = 0; k < 4; k++) {
             BlockPos pos = this.scratch.set(this.ox + x + (k >> 1), this.oy + y, this.oz + z + (k & 1));
             this.vertexColor[k] = color;
@@ -730,7 +739,7 @@ public final class CoarseMesher {
                 LightCoordsUtil.getLightCoords(this.level, this.scratch2.setWithOffset(pos, Direction.UP))
             );
         }
-        out.waterTop(model, x, y, z, state.getFluidState().getOwnHeight() - WATER_TOP_INSET, this.vertexColor, this.vertexLight);
+        out.waterTop(model, x, y, z, state.getFluidState().getOwnHeight() - WATER_TOP_INSET, this.vertexColor, this.vertexLight, base, (short)ARGB.as8BitChannel(up));
     }
 
     private void lightCorner(final int k, final Direction d, final int t1, final int t2) {
@@ -766,7 +775,10 @@ public final class CoarseMesher {
                     break;
                 }
             }
-            this.cornerColor[k] = this.lightOut.getColor(vertex);
+            // 26.4's lighter writes the AO shade as a 0..255 brightness (26.3 wrote ARGB.gray of the same value as the vertex color).
+            short brightness = this.lightOut.getBrightness(vertex);
+            this.cornerBrightness[k] = brightness;
+            this.cornerColor[k] = 0xFF000000 | (brightness & 0xFF) * 0x010101;
             this.cornerLight[k] = this.lightOut.getLightCoords(vertex);
             this.cornerSet[k] = true;
         } finally {

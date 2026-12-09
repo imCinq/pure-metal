@@ -40,13 +40,18 @@ final class MetalRenderPass implements RenderPassBackend {
     private final MetalCommandEncoder encoder;
     private final long device;
     private final RenderPass.RenderArea renderArea;
-    private final int width;
-    private final int height;
-    private final int depthFormat;
+    /** 26.4: the descriptor (layout and every attachment), the open subpass and which attachments a subpass already started (cleared or loaded). */
+    private final com.mojang.renderpearl.api.commands.RenderPassDescriptor descriptor;
+    private final boolean[] startedAttachments;
+    private int subpassIndex;
+    // Per subpass (a subpass opens its own Metal encoder with its own attachments).
+    private int width;
+    private int height;
+    private int depthFormat;
     /** The first color attachment is RGBA16F (the Shaders HDR world target): pipelines draw through their RGBA16F state variant. */
-    private final boolean colorHdr;
+    private boolean colorHdr;
     /** The first color attachment's texture (null without color): only the world color texture takes the Shaders light packing variants, see {@link #applyPipeline}. */
-    private final @Nullable Object colorTexture;
+    private @Nullable Object colorTexture;
     private @Nullable MetalPipeline pipeline;
     private final List<@Nullable Object> uniforms = new ArrayList<>();
     private boolean bindingsDirty;
@@ -69,7 +74,7 @@ final class MetalRenderPass implements RenderPassBackend {
     private int viewportX, viewportY, viewportWidth, viewportHeight;
     private boolean scissorSet;
     private int scissorX, scissorY, scissorWidth, scissorHeight;
-    private final @Nullable MetalBuffer[] vertexBuffers;
+    private final @Nullable MetalBuffer[] vertexBuffers; // always tracked: inPass water replays them, including on the 26.4 OIT pass (no segment targets)
     private final long[] vertexOffsets;
     private byte @Nullable [] pushBytes;
     private int pushLength = -1;
@@ -92,21 +97,89 @@ final class MetalRenderPass implements RenderPassBackend {
     private final long offsets = this.objects + MAX_BINDINGS * 8L;
 
     MetalRenderPass(
-        final MetalCommandEncoder encoder, final RenderPass.RenderArea renderArea, final int width, final int height, final int depthFormat,
-        final boolean colorHdr, final @Nullable SegmentTargets segmentTargets, final @Nullable Object colorTexture
+        final MetalCommandEncoder encoder, final com.mojang.renderpearl.api.commands.RenderPassDescriptor descriptor, final boolean[] startedAttachments,
+        final MetalCommandEncoder.Subpass first, final @Nullable SegmentTargets segmentTargets
     ) {
         this.segmentTargets = segmentTargets;
-        this.colorTexture = colorTexture;
-        this.vertexBuffers = segmentTargets == null ? null : new MetalBuffer[MAX_VERTEX_SLOTS];
-        this.vertexOffsets = segmentTargets == null ? null : new long[MAX_VERTEX_SLOTS];
-        this.groupLabels = segmentTargets == null || !encoder.device().debugLabels() ? null : new ArrayList<>();
+        this.vertexBuffers = new MetalBuffer[MAX_VERTEX_SLOTS];
+        this.vertexOffsets = new long[MAX_VERTEX_SLOTS];
+        this.groupLabels = !encoder.device().debugLabels() ? null : new ArrayList<>();
         this.encoder = encoder;
         this.device = encoder.handle();
-        this.renderArea = renderArea;
-        this.width = width;
-        this.height = height;
-        this.depthFormat = depthFormat;
-        this.colorHdr = colorHdr;
+        this.descriptor = descriptor;
+        this.startedAttachments = startedAttachments;
+        this.renderArea = descriptor.renderArea();
+        this.applySubpass(first);
+    }
+
+    private void applySubpass(final MetalCommandEncoder.Subpass subpass) {
+        this.colorTexture = subpass.color0() != null ? subpass.color0().texture() : null;
+        this.width = subpass.width();
+        this.height = subpass.height();
+        this.depthFormat = subpass.depthFormat();
+        this.colorHdr = subpass.colorHdr();
+    }
+
+    /**
+     * 26.4 subpasses (vanilla OIT): ends this subpass's Metal encoder and opens the next one with its own attachments. Input attachments
+     * are then read as plain textures at the fragment's pixel (see {@link #prepareDraw}), which is valid because they are never color
+     * targets of the subpass that reads them. The frontend sets the next subpass's pipeline; viewport, scissor and debug groups carry over.
+     */
+    @Override
+    public void nextSubpass() {
+        if (this.closed || this.inSegment) {
+            throw new IllegalStateException("Cannot start the next subpass of a closed render pass");
+        }
+        int next = this.subpassIndex + 1;
+        if (next >= this.descriptor.layout().subpasses().size()) {
+            throw new IllegalStateException("Render pass " + this.descriptor.layout().name() + " has no subpass " + next);
+        }
+        boolean labels = this.encoder.device().debugLabels();
+        if (labels) {
+            for (int i = 0; i < this.debugGroups; i++) {
+                MetalNative.popDebugGroup(this.device);
+            }
+        }
+        MetalNative.passEnd(this.device);
+        this.subpassIndex = next;
+        this.applySubpass(this.encoder.beginSubpass(this.descriptor, next, this.startedAttachments));
+        if (labels && this.groupLabels != null) {
+            for (String text : this.groupLabels) {
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    MetalNative.pushDebugGroup(this.device, MemoryUtil.memAddress(stack.UTF8Safe(text)));
+                }
+            }
+        }
+        this.pipeline = null;
+        this.uniforms.clear();
+        if (this.viewportSet) {
+            MetalNative.passSetViewport(this.device, this.viewportX, this.viewportY, this.viewportWidth, this.viewportHeight);
+        }
+        if (this.scissorSet) {
+            MetalNative.passSetScissor(this.device, this.scissorX, this.scissorY, this.scissorWidth, this.scissorHeight);
+        }
+        if (this.indexBuffer != null && !this.indexBuffer.isClosed()) {
+            MetalNative.passSetIndexBuffer(this.device, this.indexBuffer.use().handle(), this.indexType == IndexType.INT ? 1 : 0);
+        }
+        // A new subpass is a new Metal encoder: vertex buffers bound in an earlier subpass stay bound for the caller, so bind them again.
+        for (int slot = 0; slot < MAX_VERTEX_SLOTS; slot++) {
+            MetalBuffer buffer = this.vertexBuffers[slot];
+            if (buffer != null && !buffer.isClosed()) {
+                MetalNative.passSetVertexBuffer(this.device, slot, buffer.use().handle(), this.vertexOffsets[slot]);
+            }
+        }
+        this.bindingsDirty = true;
+    }
+
+    /** The texture an input attachment of the open subpass reads (its index in the subpass's input list), or null if unused. */
+    private @Nullable MetalTextureView inputAttachment(final int inputIndex) {
+        var inputs = this.descriptor.layout().subpass(this.subpassIndex).inputAttachments();
+        if (inputIndex < 0 || inputIndex >= inputs.size()) {
+            return null;
+        }
+        int index = inputs.getByte(inputIndex) & 0xFF;
+        var attachments = this.descriptor.attachments();
+        return index < attachments.size() && attachments.get(index) != null ? (MetalTextureView)attachments.get(index).textureView() : null;
     }
 
     int passWidth() {
@@ -461,7 +534,7 @@ final class MetalRenderPass implements RenderPassBackend {
         int x1 = Math.clamp((long)x + width, x0, this.width);
         int y1 = Math.clamp((long)y + height, y0, this.height);
         MetalNative.passSetScissor(this.device, x0, y0, x1 - x0, y1 - y0);
-        if (this.segmentTargets != null) {
+        {
             this.scissorSet = true;
             this.scissorX = x0;
             this.scissorY = y0;
@@ -475,13 +548,13 @@ final class MetalRenderPass implements RenderPassBackend {
         this.enableScissor(this.renderArea.x(), this.renderArea.y(), this.renderArea.width(), this.renderArea.height());
     }
 
-    /** NeoForge RenderPearl extension: overrides the active render pass viewport. */
+    @Override
     public void setViewport(final int x, final int y, final int width, final int height) {
         if (this.closed) {
             throw new IllegalStateException("Cannot setViewport on a closed render pass");
         }
         MetalNative.passSetViewport(this.device, x, y, width, height);
-        if (this.segmentTargets != null && width > 0 && height > 0) {
+        if (width > 0 && height > 0) {
             // The native call ignores an empty viewport, so it is not part of the state to replay either.
             this.viewportSet = true;
             this.viewportX = x;
@@ -496,7 +569,7 @@ final class MetalRenderPass implements RenderPassBackend {
         if (vertexBuffer != null) {
             MetalBuffer buffer = ((MetalBuffer)vertexBuffer.buffer()).use();
             MetalNative.passSetVertexBuffer(this.device, slot, buffer.handle(), vertexBuffer.offset());
-            if (this.segmentTargets != null && slot >= 0 && slot < MAX_VERTEX_SLOTS) {
+            if (slot >= 0 && slot < MAX_VERTEX_SLOTS) {
                 this.vertexBuffers[slot] = buffer;
                 this.vertexOffsets[slot] = vertexBuffer.offset();
             }
@@ -525,11 +598,19 @@ final class MetalRenderPass implements RenderPassBackend {
         MetalPipeline.Bindings b = p.bindings();
         int count = 0;
         for (int i = 0; i < b.count(); i++) {
+            UniformType type = b.types()[i];
+            if (type == UniformType.INPUT_ATTACHMENT) {
+                MetalTextureView input = this.inputAttachment(p.uniforms().get(i).inputAttachmentIndex());
+                if (input == null) {
+                    throw new IllegalStateException("Missing input attachment " + p.uniforms().get(i).name() + " for pipeline " + p.name());
+                }
+                count = this.put(count, 1, b.textureIndex(i), input.handle(), 0L);
+                continue;
+            }
             Object value = this.uniforms.get(i);
             if (value == null) {
                 throw new IllegalStateException("Missing uniform " + p.uniforms().get(i).name() + " for pipeline " + p.name());
             }
-            UniformType type = b.types()[i];
             switch (type) {
                 case UNIFORM_BUFFER -> {
                     GpuBufferSlice slice = (GpuBufferSlice)value;

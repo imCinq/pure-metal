@@ -7,4 +7,5 @@ pluginManagement {
 	}
 }
 rootProject.name = 'pure-metal'
+// NeoForge 26.4 (beta)
 include 'neoforge'

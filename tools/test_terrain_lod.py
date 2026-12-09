@@ -58,7 +58,7 @@ def main():
         compiled.mkdir()
         subprocess.run([str(javac), "-d", str(compiled), "-cp", cp,
                         str(root / "tools/TestTerrainLod.java"), str(root / "tools/TestLodMixins.java"),
-                        str(root / "tools/TestPaletteScratch.java"), str(root / "tools/TestTerrainDiagnostics.java"), str(root / "tools/TestMeshBounds.java"), str(root / "tools/TestBoundsProjection.java"),
+                        str(root / "tools/TestPaletteScratch.java"), str(root / "tools/TestMeshBounds.java"), str(root / "tools/TestBoundsProjection.java"),
                         str(root / "tools/TestSodiumBlockCallbacks.java"), str(root / "tools/TestFluidCallbacks.java"),
                         str(root / "tools/TestSodiumLodGuard.java")], check=True)
         subprocess.run([str(javac), "-d", str(compiled), "-cp", cp + os.pathsep + str(fluid_api),

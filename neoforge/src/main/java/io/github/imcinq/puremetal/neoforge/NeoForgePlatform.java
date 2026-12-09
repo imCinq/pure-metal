@@ -1,7 +1,5 @@
 package io.github.imcinq.puremetal.neoforge;
 
-import com.mojang.renderpearl.api.pipeline.CompareOp;
-import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import io.github.imcinq.puremetal.ModPlatform;
 import java.io.IOException;
 import java.io.InputStream;
@@ -15,9 +13,6 @@ import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.fml.loading.LoadingModList;
 import net.neoforged.fml.loading.ProgramArgs;
 import net.neoforged.fml.loading.moddiscovery.ModFileInfo;
-import net.neoforged.neoforge.client.stencil.StencilOperation;
-import net.neoforged.neoforge.client.stencil.StencilPerFaceTest;
-import net.neoforged.neoforge.client.stencil.StencilTest;
 import net.neoforged.neoforgespi.language.IModInfo;
 
 /**
@@ -164,50 +159,6 @@ public final class NeoForgePlatform implements ModPlatform {
         ProgramArgs args = loader != null ? loader.getProgramArgs() : null;
         String[] raw = args != null ? args.getArguments() : null;
         return raw != null && raw.length > 0 ? List.of(raw) : List.of();
-    }
-
-    @Override
-    public StencilState stencilState(final Object depthStencilState) {
-        if (!(depthStencilState instanceof DepthStencilState state)) {
-            return null;
-        }
-        StencilTest test = state.stencilTest();
-        if (test == null) {
-            return null;
-        }
-        StencilPerFaceTest front = test.front();
-        StencilPerFaceTest back = test.back();
-        return new StencilState(
-            stencilOp(front.fail()), stencilOp(front.depthFail()), stencilOp(front.pass()), compareOp(front.compare()),
-            stencilOp(back.fail()), stencilOp(back.depthFail()), stencilOp(back.pass()), compareOp(back.compare()),
-            test.readMask() & 0xFF, test.writeMask() & 0xFF, test.referenceValue() & 0xFF
-        );
-    }
-
-    private static int stencilOp(final StencilOperation op) {
-        return switch (op) {
-            case KEEP -> 0;
-            case ZERO -> 1;
-            case REPLACE -> 2;
-            case INCR -> 3;
-            case DECR -> 4;
-            case INVERT -> 5;
-            case INCR_WRAP -> 6;
-            case DECR_WRAP -> 7;
-        };
-    }
-
-    private static int compareOp(final CompareOp op) {
-        return switch (op) {
-            case ALWAYS_PASS -> 0;
-            case LESS_THAN -> 1;
-            case LESS_THAN_OR_EQUAL -> 2;
-            case EQUAL -> 3;
-            case NOT_EQUAL -> 4;
-            case GREATER_THAN_OR_EQUAL -> 5;
-            case GREATER_THAN -> 6;
-            case NEVER_PASS -> 7;
-        };
     }
 
     private static ModMeta meta(final IModInfo info) {

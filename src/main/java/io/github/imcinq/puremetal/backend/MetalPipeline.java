@@ -2,7 +2,6 @@ package io.github.imcinq.puremetal.backend;
 
 import io.github.imcinq.puremetal.Redact;
 import com.mojang.logging.LogUtils;
-import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.PolygonMode;
@@ -10,6 +9,8 @@ import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.api.pipeline.UniformType;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline.CreateInfo;
+import com.mojang.renderpearl.api.pipeline.SpvModule;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.util.List;
@@ -34,7 +35,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 
     private final MetalDevice device;
     private final String name;
-    private final List<BindGroupLayout.UniformDescription> uniforms;
+    private final List<CreateInfo.Uniform> uniforms;
     private final Bindings bindings;
     private final long vertexFunction;
     /** Vertex variant with relaxed math, only built for the diagnostic fastMath A/B (see {@link MathGroups}); 0 otherwise. */
@@ -153,6 +154,9 @@ final class MetalPipeline implements BackendRenderPipeline {
     private volatile @Nullable StageSource dhFragment;
     private final Object dhLock = new Object();
     private long fragmentFunctionDh;
+    /** DH terrain vertex stage with the water material bit (DhShaderPatch.vertex), compiled with fragmentFunctionDh; 0 when that patch did not fit. */
+    private long vertexFunctionDh;
+    private volatile @Nullable StageSource dhVertex;
     private boolean dhFailed;
     private volatile java.util.concurrent.atomic.@Nullable AtomicLongArray dhStates;
     private boolean[] dhStateQueued;
@@ -170,7 +174,7 @@ final class MetalPipeline implements BackendRenderPipeline {
     private volatile boolean closed;
 
     /** Where each frontend uniform index lands in Metal's argument tables. */
-    record Bindings(UniformType[] types, int[] buffers, int[] textures, int[] samplers) {
+    record Bindings(UniformType[] types, int[] buffers, int[] textures, int[] samplers, int[] spvBindings) {
         int count() {
             return this.types.length;
         }
@@ -187,12 +191,13 @@ final class MetalPipeline implements BackendRenderPipeline {
             return Math.max(this.samplers[i], 0);
         }
 
-        static Bindings of(final List<BindGroupLayout.UniformDescription> uniforms) {
+        static Bindings of(final List<CreateInfo.Uniform> uniforms) {
             int n = uniforms.size();
             UniformType[] types = new UniformType[n];
             int[] buffers = new int[n];
             int[] textures = new int[n];
             int[] samplers = new int[n];
+            int[] spvBindings = new int[n];
             int b = 0, t = 0, s = 0;
             for (int i = 0; i < n; i++) {
                 types[i] = uniforms.get(i).type();
@@ -203,13 +208,14 @@ final class MetalPipeline implements BackendRenderPipeline {
                         textures[i] = t++;
                         samplers[i] = s++;
                     }
-                    case TEXEL_BUFFER -> textures[i] = t++;
+                    case TEXEL_BUFFER, INPUT_ATTACHMENT -> textures[i] = t++;
                 }
+                spvBindings[i] = uniforms.get(i).binding();
             }
             if (b > MAX_UNIFORM_BUFFERS || t > MAX_TEXTURES || s > MAX_SAMPLERS) {
                 throw new IllegalStateException("Too many bindings for Metal: " + b + " buffers, " + t + " textures, " + s + " samplers");
             }
-            return new Bindings(types, buffers, textures, samplers);
+            return new Bindings(types, buffers, textures, samplers, spvBindings);
         }
     }
 
@@ -291,6 +297,7 @@ final class MetalPipeline implements BackendRenderPipeline {
         List<StageSource> waterList = new java.util.ArrayList<>(2);
         StageSource waveVertex = null;
         StageSource dhFragment = null;
+        StageSource dhVertex = null;
         boolean waveCandidate = waveCandidate(info);
         boolean waterCandidate = waterCandidate(info);
         boolean dhTerrainCandidate = dhPipeline && dhTerrainCandidate(info);
@@ -300,13 +307,13 @@ final class MetalPipeline implements BackendRenderPipeline {
         try {
             Bindings bindings = Bindings.of(info.uniforms());
             boolean points = info.primitiveTopology() == PrimitiveTopology.POINTS;
-            for (CreateInfo.Shader shader : info.shaders()) {
-                MetalShaderTranslator.Result msl = MetalShaderTranslator.translate(shader, bindings, points && shader.module().type() == ShaderType.VERTEX);
-                String label = info.name() + " (" + shader.name() + ") " + shader.module().type();
-                int constant = shader.module().type() != ShaderType.VERTEX
+            for (SpvModule shader : info.shaders()) {
+                MetalShaderTranslator.Result msl = MetalShaderTranslator.translate(shader, bindings, points && shader.type() == ShaderType.VERTEX);
+                String label = info.name() + " (" + shader.name() + ") " + shader.type();
+                int constant = shader.type() != ShaderType.VERTEX
                     && msl.source().contains("function_constant(" + io.github.imcinq.puremetal.lod.LodTextureRepeat.EARLY_OUT_CONSTANT_ID + ")")
                     ? io.github.imcinq.puremetal.lod.LodTextureRepeat.EARLY_OUT_CONSTANT_ID : -1;
-                boolean fragment = shader.module().type() != ShaderType.VERTEX;
+                boolean fragment = shader.type() != ShaderType.VERTEX;
                 if (strictSources != null) {
                     strictSources.add(new StageSource(msl, label, constant, fragment));
                 }
@@ -319,13 +326,16 @@ final class MetalPipeline implements BackendRenderPipeline {
                 if (dhTerrainCandidate && fragment) {
                     dhFragment = new StageSource(msl, label, constant, true);
                 }
+                if (dhTerrainCandidate && !fragment) {
+                    dhVertex = new StageSource(msl, label, constant, false);
+                }
                 if (msl.source().contains("function_constant(" + io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID + ")")) {
                     packList.add(new StageSource(msl, label, io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID, fragment));
                 }
                 long function = constant >= 0
                     ? device.compileFunction(msl, label, constant, 1, relaxedBase)
                     : device.compileFunction(msl, label, -1, 0, relaxedBase);
-                if (shader.module().type() == ShaderType.VERTEX) {
+                if (shader.type() == ShaderType.VERTEX) {
                     device.releaseFunction(vertexFunction);
                     vertexFunction = function;
                 } else {
@@ -362,6 +372,7 @@ final class MetalPipeline implements BackendRenderPipeline {
                 pipeline.waveVertex = waveVertex;
             }
             if (dhFragment != null) {
+                pipeline.dhVertex = dhVertex;
                 pipeline.dhFragment = dhFragment;
             }
             if (waterCandidate && waterList.size() == 2 && waterList.get(0).fragment() != waterList.get(1).fragment()
@@ -384,9 +395,11 @@ final class MetalPipeline implements BackendRenderPipeline {
                 if ((variant == 1 && fragmentFunctionOff == 0L) || (variant == 2 && fragmentFunctionFast == 0L)) {
                     continue;
                 }
-                pipeline.state(info.depthStencilState() != null ? d32 : NO_DEPTH, variant);
+                // D32 first: a failed no-depth build of a depth-writing shader (26.4 blit_clouds) makes Metal reject every later
+                // build from the same library, the valid D32 one included; built after D32, the no-depth state succeeds too.
+                pipeline.state(d32, variant);
                 if (info.depthStencilState() == null) {
-                    pipeline.state(d32, variant);
+                    pipeline.state(NO_DEPTH, variant);
                 }
             }
             return pipeline;
@@ -412,13 +425,24 @@ final class MetalPipeline implements BackendRenderPipeline {
             return false;
         }
         ColorTargetState color = colors.get(0);
-        return color.blendFunction().isEmpty() && color.writeMask() == ColorTargetState.WRITE_ALL && color.format() == com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM;
+        return color.blendFunction().isEmpty() && color.writeMask() == ColorTargetState.WRITE_ALL && colorFormat(info, 0) == com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM;
+    }
+
+    /** 26.4: a color target's format comes from the pipeline's render pass layout (its subpass's i-th color attachment), not from the target state. */
+    static com.mojang.renderpearl.api.@Nullable GpuFormat colorFormat(final CreateInfo info, final int i) {
+        var subpass = info.subpass();
+        if (subpass == null || i < 0 || i >= subpass.colorAttachments().size()) {
+            return null;
+        }
+        int index = subpass.colorAttachments().getByte(i) & 0xFF;
+        List<com.mojang.renderpearl.api.GpuFormat> formats = subpass.renderPassLayout().attachmentFormats();
+        return index < formats.size() ? formats.get(index) : null;
     }
 
     /** Waving Leaves: vanilla or Sodium terrain programs in the plain no-blend shape (solid, cutout): the pipelines that draw leaves and plants. */
     private static boolean waveCandidate(final CreateInfo info) {
         boolean terrain = false;
-        for (CreateInfo.Shader shader : info.shaders()) {
+        for (SpvModule shader : info.shaders()) {
             String name = String.valueOf(shader.name());
             terrain |= name.contains("core/terrain") || name.contains("blocks/block_layer_opaque");
         }
@@ -575,7 +599,11 @@ final class MetalPipeline implements BackendRenderPipeline {
                 states.set(slot, STATE_FAILED);
                 return;
             }
-            long state = this.createState(key, this.vertexFunction, fragment);
+            long vertex;
+            synchronized (this.dhLock) {
+                vertex = this.vertexFunctionDh != 0L ? this.vertexFunctionDh : this.vertexFunction;
+            }
+            long state = this.createState(key, vertex, fragment);
             states.set(slot, state == 0L ? STATE_FAILED : state);
             if (state != 0L) {
                 LOGGER.info("Pure Metal: Distant Horizons LOD shader variant ready for {} (state key {})", this.name, key);
@@ -597,17 +625,49 @@ final class MetalPipeline implements BackendRenderPipeline {
                 return this.fragmentFunctionDh;
             }
             StageSource stage = this.dhFragment;
+            StageSource vertexStage = this.dhVertex;
+            long vertexFn = 0L;
             try {
-                String text = stage == null ? null : io.github.imcinq.puremetal.visual.DhShaderPatch.fragment(stage.msl().source());
-                if (text != null) {
-                    MetalShaderTranslator.Result patched = new MetalShaderTranslator.Result(text, stage.msl().entryPoint());
-                    long fn = this.device.compileFunction(patched, stage.label() + " dh-shaders", -1, 0, this.relaxedBase);
+                // Water by DH's block material needs both stages patched together; if the vertex patch or its compile fails, the fragment falls back
+                // to the translucent-blue heuristic with the stock vertex stage (never a patched fragment with an unpatched vertex, or the reverse).
+                String vertexText = vertexStage == null ? null : io.github.imcinq.puremetal.visual.DhShaderPatch.vertex(vertexStage.msl().source());
+                if (vertexText != null) {
+                    try {
+                        vertexFn = this.device.compileFunction(new MetalShaderTranslator.Result(vertexText, vertexStage.msl().entryPoint()),
+                            vertexStage.label() + " dh-water", -1, 0, this.relaxedBase);
+                    } catch (RuntimeException e) {
+                        LOGGER.warn("Pure Metal: Distant Horizons water material patch did not compile for {}: {}", this.name, Redact.home(e.getMessage()));
+                        vertexFn = 0L;
+                    }
+                }
+                // First the material fragment (with the patched vertex), then, if that does not fit or compile, the translucency-only fragment with the stock
+                // vertex stage, so a failed water patch never costs DH the rest of its shading.
+                for (int attempt = vertexFn != 0L ? 0 : 1; attempt < 2; attempt++) {
+                    boolean waterBit = attempt == 0;
+                    String text = stage == null ? null : io.github.imcinq.puremetal.visual.DhShaderPatch.fragment(stage.msl().source(), waterBit);
+                    long fn = 0L;
+                    if (text != null) {
+                        try {
+                            fn = this.device.compileFunction(new MetalShaderTranslator.Result(text, stage.msl().entryPoint()), stage.label() + " dh-shaders", -1, 0, this.relaxedBase);
+                        } catch (RuntimeException e) {
+                            LOGGER.warn("Pure Metal: Distant Horizons LOD shader patch did not compile for {}{}: {}", this.name, waterBit ? " (water material)" : "", Redact.home(e.getMessage()));
+                        }
+                    }
                     if (fn != 0L) {
+                        if (!waterBit) {
+                            this.device.releaseFunction(vertexFn);
+                            vertexFn = 0L;
+                        }
                         this.fragmentFunctionDh = fn;
+                        this.vertexFunctionDh = vertexFn;
+                        LOGGER.info("Pure Metal: Distant Horizons LOD water {} for {}", waterBit ? "by block material" : "by translucency only", this.name);
                         return fn;
                     }
                 }
+                this.device.releaseFunction(vertexFn);
+                vertexFn = 0L;
             } catch (RuntimeException e) {
+                this.device.releaseFunction(vertexFn);
                 LOGGER.error("Pure Metal couldn't compile the Distant Horizons LOD shader function for {}: {}", this.name, Redact.home(e.getMessage()));
             }
             this.dhFailed = true;
@@ -620,7 +680,7 @@ final class MetalPipeline implements BackendRenderPipeline {
         if (pName.contains("distanthorizons")) {
             return true;
         }
-        for (CreateInfo.Shader shader : info.shaders()) {
+        for (SpvModule shader : info.shaders()) {
             if (String.valueOf(shader.name()).toLowerCase(java.util.Locale.ROOT).contains("distanthorizons")) {
                 return true;
             }
@@ -633,7 +693,7 @@ final class MetalPipeline implements BackendRenderPipeline {
         if (pName.contains("terrain")) {
             return true;
         }
-        for (CreateInfo.Shader shader : info.shaders()) {
+        for (SpvModule shader : info.shaders()) {
             if (String.valueOf(shader.name()).toLowerCase(java.util.Locale.ROOT).contains("terrain")) {
                 return true;
             }
@@ -644,7 +704,7 @@ final class MetalPipeline implements BackendRenderPipeline {
     /** Phase 8: vanilla or Sodium terrain programs in any shape but the opaque one (translucent, the OIT stages): the pipelines that may draw water. */
     private static boolean waterCandidate(final CreateInfo info) {
         boolean terrain = false;
-        for (CreateInfo.Shader shader : info.shaders()) {
+        for (SpvModule shader : info.shaders()) {
             String name = String.valueOf(shader.name());
             terrain |= name.contains("core/terrain") || name.contains("blocks/block_layer_opaque");
         }
@@ -655,7 +715,7 @@ final class MetalPipeline implements BackendRenderPipeline {
     private static boolean waterDiscards(final CreateInfo info) {
         List<@Nullable ColorTargetState> colors = info.colorTargetStates();
         return !(colors.size() == 1 && colors.get(0) != null && colors.get(0).blendFunction().isPresent()
-            && colors.get(0).format() == com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM);
+            && colorFormat(info, 0) == com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM);
     }
 
     /** Phase 8: this pipeline has a water mark variant (its draws in the water window ask {@link #waterState}). */
@@ -892,13 +952,15 @@ final class MetalPipeline implements BackendRenderPipeline {
             d[c++] = attribute.offset();
             d[c++] = MetalConst.format(attribute.format());
         }
-        for (ColorTargetState color : colors) {
-            if (color == null) {
+        for (int ci = 0; ci < colors.size(); ci++) {
+            ColorTargetState color = colors.get(ci);
+            com.mojang.renderpearl.api.GpuFormat format = colorFormat(info, ci);
+            if (color == null || format == null) {
                 d[c] = -1;
                 c += 9;
                 continue;
             }
-            d[c++] = MetalConst.format(color.format());
+            d[c++] = MetalConst.format(format);
             d[c++] = color.writeMask();
             if (color.blendFunction().isPresent()) {
                 var blend = color.blendFunction().get();
@@ -991,15 +1053,16 @@ final class MetalPipeline implements BackendRenderPipeline {
             // Same depth formats the compile step prebuilds, so the render thread normally only reads them.
             int d32 = MetalConst.format(com.mojang.renderpearl.api.GpuFormat.D32_FLOAT);
             boolean noDepth = this.descriptorHasNoDepthState;
-            if (!this.buildStrictStateNow(noDepth ? NO_DEPTH : d32) || noDepth && !this.buildStrictStateNow(d32)) {
+            // D32 first, as in the compile step (a failed no-depth build would poison the library for the D32 one).
+            if (!this.buildStrictStateNow(d32) || noDepth && !this.buildStrictStateNow(NO_DEPTH)) {
                 throw new IllegalStateException("strict pipeline state could not be built");
             }
             if (io.github.imcinq.puremetal.visual.ShaderPasses.enabled()) {
                 // The Shaders HDR world target draws through RGBA16F states: build them before the family switch publishes, or its first
                 // HDR draws would be skipped while a worker builds them. Best effort: a pipeline that cannot draw there stays skipped (logged).
-                this.buildStrictStateNow((noDepth ? NO_DEPTH : d32) + HDR_KEY);
+                this.buildStrictStateNow(d32 + HDR_KEY);
                 if (noDepth) {
-                    this.buildStrictStateNow(d32 + HDR_KEY);
+                    this.buildStrictStateNow(NO_DEPTH + HDR_KEY);
                 }
             }
             this.strictReady = true;
@@ -1139,7 +1202,7 @@ final class MetalPipeline implements BackendRenderPipeline {
         return this.name;
     }
 
-    List<BindGroupLayout.UniformDescription> uniforms() {
+    List<CreateInfo.Uniform> uniforms() {
         return this.uniforms;
     }
 
@@ -1232,6 +1295,7 @@ final class MetalPipeline implements BackendRenderPipeline {
         }
         synchronized (this.dhLock) {
             this.device.releaseFunction(this.fragmentFunctionDh);
+            this.device.releaseFunction(this.vertexFunctionDh);
         }
     }
 }

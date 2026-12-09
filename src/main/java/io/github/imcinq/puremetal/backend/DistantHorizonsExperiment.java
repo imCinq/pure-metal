@@ -12,10 +12,10 @@ import io.github.imcinq.puremetal.ModPlatform;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Compatibility with DH 3.3.x for Minecraft 26.3 (tested on 3.3.4). On by default; -Dpuremetal.experimentalDistantHorizons=false turns it off. */
+/** Compatibility with DH 3.4.x for Minecraft 26.4 (tested on 3.4.1). On by default; -Dpuremetal.experimentalDistantHorizons=false turns it off. */
 public final class DistantHorizonsExperiment {
     public static final String PROPERTY = "puremetal.experimentalDistantHorizons";
-    private static final String TESTED_VERSION = "3.3.4";
+    private static final String TESTED_VERSION = "3.4.1";
     private static final Logger LOGGER = LoggerFactory.getLogger("Pure Metal");
     private static final int MAX_CLASS_BYTES = 2 * 1024 * 1024;
     private static final int MAX_CONFIG_BYTES = 4 * 1024 * 1024;
@@ -114,7 +114,7 @@ public final class DistantHorizonsExperiment {
                 LOGGER.warn("Pure Metal: Distant Horizons {} found; it keeps everything Pure Metal's DH support relies on, but the tested version is {}. The DH path is on.", version, TESTED_VERSION);
                 return Status.ACTIVE_UNTESTED;
             }
-            LOGGER.info("Pure Metal: Distant Horizons path is on (DH 3.3.4 is the tested version). If Metal is selected, DH sees the Vulkan API label while rendering through Metal.");
+            LOGGER.info("Pure Metal: Distant Horizons path is on (DH 3.4.1 is the tested version). If Metal is selected, DH sees the Vulkan API label while rendering through Metal.");
             return Status.ACTIVE;
         } catch (Exception | LinkageError error) {
             LOGGER.warn("Pure Metal: DH preflight failed; using the normal backend fallback ({})", error.getClass().getSimpleName());
