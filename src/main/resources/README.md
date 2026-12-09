@@ -22,61 +22,7 @@ New in 1.0.0. Video Settings → **Shaders**. Built into Pure Metal, no shader p
 *   **Waving Leaves:** leaves, or leaves and plants, sway gently in the wind (any preset from Low). Snow lying on leaves sways with them.
 *   Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
 
-**[Pure Metal](https://github.com/imCinq/Pure-Metal) vs [Metal Shaders](https://github.com/GaelQuinta/minecraft-metal-shaders) (M5 Air, 2940x1846)**
-
-| Renderer                  | Avg FPS               | 1% low                |
-| ------------------------- | --------------------- | --------------------- |
-| Pure Metal 1.0.0 + Sodium | <strong>54.9</strong> | <strong>50.1</strong> |
-| Pure Metal 1.0.0          | 48.0                  | 42.5                  |
-| Metal Shaders 2.0.1-alpha | 41.6                  | 35.3                  |
-
-*Ultra in both, native resolution (no dynamic resolution), VSync off, Improved Transparency on, render distance 16. Same world, same 20 second spectator flight and time of day, one run each. Metal Shaders runs without Sodium, since the two are incompatible.*
-
 ![](https://media.forgecdn.net/attachments/description/1732201/description_a075e1a4-6360-4e5d-a779-a00624562d81.png)
-
-## Performance 📊
-
-Default settings, render distance 16, VSync off, no FPS cap. Every run starts at the same spot and view: 8 seconds of warm-up, then 20 seconds measured. Medians of 3 runs in alternating order.
-
-**With Sodium (v0.6.0, M5 Air, 2940x1846)**
-
-| Renderer   | Avg FPS              | 1-in-50 slowest frame (p98) | 1-in-200 slowest frame (p99.5) |
-| ---------- | -------------------- | --------------------------- | ------------------------------ |
-| Pure Metal | <strong>315</strong> | <strong>5.2 ms</strong>     | <strong>6.4 ms</strong>        |
-| OpenGL     | 117                  | 11.0 ms                     | 11.9 ms                        |
-
-**Without Sodium (v0.4.5, M2 Air, 3420x2148)**
-
-| Renderer   | Avg FPS              | 1-in-50 slowest frame (p98) |
-| ---------- | -------------------- | --------------------------- |
-| Pure Metal | <strong>147</strong> | <strong>7.1 ms</strong>     |
-| OpenGL     | 58                   | 25.0 ms                     |
-
-**Pure Metal vs mcopt (v0.4.5, M2 Air, 1920x1080)**
-
-| Renderer                       | Avg FPS              | 1-in-200 slowest frame (p99.5) |
-| ------------------------------ | -------------------- | ------------------------------ |
-| Pure Metal + Sodium, 50% scale | <strong>453</strong> | <strong>3.0 ms</strong>        |
-| mcopt                          | 438                  | 3.2 ms                         |
-| Pure Metal + Sodium            | 352                  | 3.3 ms                         |
-| Pure Metal                     | 216                  | 5.0 ms                         |
-| OpenGL (no Sodium)             | 60                   | 23.7 ms                        |
-
-*mcopt runs without Sodium, since the two are incompatible.*
-
-**Pure Metal on different Macs (more coming soon)**
-
-| Mac           | Pure Metal | Avg FPS                 | 1-in-100 slowest frame (p99) | 1-in-1000 slowest frame (p99.9) |
-| ------------- | ---------- | ----------------------- | ---------------------------- | ------------------------------- |
-| M5 Max, 48 GB | 0.4.5      | <strong>1043.4</strong> | <strong>1.4 ms</strong>      | <strong>3.2 ms</strong>         |
-| M3 Max, 36 GB | 0.4.5      | 669.3                   | 2.7 ms                       | 5.6 ms                          |
-| M5 Air, 24 GB | 0.5.3      | 337.9                   | 5.2 ms                       | 9.7 ms                          |
-| M2 Air, 16 GB | 0.4.5      | 200.7                   | 8.9 ms                       | 15.0 ms                         |
-| M1 Air, 8 GB  | 0.4.5      | 182.2                   | 10.1 ms                      | 22.4 ms                         |
-
-*Minecraft 26.3, no Sodium, render distance 16, fullscreen at each Mac's native resolution, VSync off, no FPS cap. M2 ran at 50% LOD, others at the default. Same seed and flight route for all: a warm-up lap, then 30 seconds measured. Results other than M2 Air and M5 Air were provided by third-party testers.*
-
-[Benchmark your Mac](https://github.com/imCinq/Pure-Metal/blob/main/docs/BENCHMARKING.md#benchmark-your-mac)
 
 ## Render Scale 🎚️
 
@@ -151,7 +97,9 @@ On by default. Keeps FPS steady while flying or exploring without Sodium, especi
 ## Requirements
 
 *   Apple Silicon Mac (M1 or newer), macOS 14 or newer (macOS 15+ for Fast Terrain)
-*   Minecraft 26.4, Fabric or NeoForge (NeoForge 26.4 is still in beta), Java 25 (ARM64 / Apple Silicon build, not Intel/Rosetta)
+*   Minecraft 26.4, Fabric or NeoForge (NeoForge 26.4.0.2-beta or newer; NeoForge 26.4 is still in beta), Java 25 (ARM64 / Apple Silicon build, not Intel/Rosetta)
 *   Sodium is optional but recommended, Sodium Extra works with it
+
+Still on Minecraft 26.3? Use [Pure Metal 1.1.1](https://github.com/imCinq/pure-metal/releases/tag/v1.1.1).
 
 Iris and shader packs aren't supported. Use the built-in Shaders instead.
