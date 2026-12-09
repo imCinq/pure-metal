@@ -181,6 +181,8 @@ public final class LodTextureRepeat {
                         if (isSodium && sodium() && sodiumLodLocs != null) {
                             reserved = (1 << sodiumLodLocs[0]) | (1 << sodiumLodLocs[1]);
                         }
+                        // The vanilla LOD patch always takes 5 and 6.
+                        if (!isSodium && id.equals(VANILLA) && vanilla) reserved = (1 << 5) | (1 << 6);
                         if (vertex != null && fragment != null) {
                             loc = LightPackShaderPatch.pickLocation(vertex, fragment, this::safeInclude, reserved);
                         }
@@ -225,10 +227,17 @@ public final class LodTextureRepeat {
             }
             return sodiumStock;
         }
+        private static boolean once(String text, String anchor) {
+            int at = text.indexOf(anchor);
+            return at >= 0 && at == text.lastIndexOf(anchor);
+        }
         @Override public String getShader(Identifier id, ShaderType type) {
             String source = original.getShader(id, type);
             if (source == null) return null;
-            if (type == ShaderType.FRAGMENT && id.equals(DH_VANILLA_FADE)) {
+            if (type == ShaderType.FRAGMENT && id.equals(DH_VANILLA_FADE)
+                && once(source, "float mcFragmentDistance = length(mcVertexWorldPos.xzy);")
+                && once(source, "fragColor.a = 1.0;") && once(source, "if (dhVertexWorldPos.y > uMaxLevelHeight)")) {
+                // All three anchors or none: a partial patch would use pmPackedA without declaring it.
                 // Loaded chunks span the full build height. A tower overhead can be hundreds of blocks away
                 // vertically while its chunk is still directly beside the player.
                 return source.replace("float mcFragmentDistance = length(mcVertexWorldPos.xzy);",
