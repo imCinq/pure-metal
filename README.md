@@ -23,11 +23,11 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 
 | Preset | What you get | FPS cost |
 | --- | --- | --- |
-| **Off** | The vanilla look | None |
-| **Low** | A real sky with sunrise and sunset glow, and color grading | Tiny |
+| **Off** | Vanilla | None |
+| **Low** | A real sky with sunrise, sunset glow, and color grading | Tiny |
 | **Medium** | + sun shadows and AO, volumetric clouds with cloud shadows, shaded water | Moderate |
 | **High** | + sharper shadows, glow, haze and light shafts, the land reflects in water | Bigger |
-| **Ultra** | Max quality everywhere | Highest |
+| **Ultra** | Maximum quality everywhere | Highest |
 
 - **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
 - **Waving Leaves:** leaves, or leaves and plants, sway gently in the wind (any preset from Low).
