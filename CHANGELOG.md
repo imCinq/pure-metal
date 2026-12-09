@@ -7,7 +7,7 @@
 > Still on Minecraft 26.3? Use [Pure Metal 1.1.1](https://github.com/imCinq/pure-metal/releases/tag/v1.1.1), the final 26.3 release.
 
 - Everything from 1.1.1, ported to Minecraft 26.4, plus the changes below.
-- Supports Sodium mc26.4-0.9.4, Sodium Extra mc26.4-0.9.9 and Distant Horizons 3.4.1 for 26.4.
+- Works with Sodium, Sodium Extra and Distant Horizons for 26.4 (tested with Sodium 0.9.4, Sodium Extra 0.9.9 and Distant Horizons 3.4.1). Other versions work too: if a Sodium or Sodium Extra update changes the terrain shader, only Fast Terrain turns itself off, and other Distant Horizons versions show "untested version" in F3.
 - Supports the new 26.4 renderer: render pass subpasses with input attachments (used by the new transparency pass) and terrain vertex pulling.
 - Fast terrain math recognizes the new 26.4 terrain shaders, including improved fog and the boat water mask.
 - Stencil (used by some mods) now works on Fabric too: 26.4 moved it from NeoForge into the game, and Pure Metal reads it for both loaders. Fast terrain math also recognizes NeoForge's own 26.4 terrain shader.
