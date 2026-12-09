@@ -13,13 +13,20 @@ import org.slf4j.LoggerFactory;
 /**
  * The Shaders preset: how much extra depth the world gets on top of the vanilla look (Off costs nothing). Settings only here;
  * renderers read {@link #preset()} or the convenience flags and watch {@link #generation()} to reset any history on a change.
- * Persisted as {@code shaders=off|low|medium|high} and the toggles {@code shadersShadows|shadersClouds|shadersWater|shadersGlow=on|off} in
- * config/puremetal.properties, forced with
+ * Persisted as {@code shaders=off|low|medium|high}, the Shader Style {@code shadersStyle=pure_metal|vibrant_visuals} and the toggles
+ * {@code shadersShadows|shadersClouds|shadersWater|shadersGlow=on|off} in config/puremetal.properties, forced with
  * -Dpuremetal.shaders=off|low|medium|high (then the option is shown but greyed out). Changes apply live.
  */
 public final class Shaders {
     public enum Preset {
         OFF, LOW, MEDIUM, HIGH, ULTRA
+    }
+
+    /** Shader Style: Pure Metal's own shaders at the preset's level, or Vibrant Visuals (whatever the preset; the menus hide the preset then). */
+    public enum Style {
+        PURE_METAL,
+        /** Vibrant Visuals (docs/VIBRANT_VISUALS.md): Pure Metal's own effects are off at every preset, Vibrant Visuals draws the world. */
+        VIBRANT_VISUALS
     }
 
     private static final Logger LOGGER = LoggerFactory.getLogger("Pure Metal");
@@ -45,14 +52,15 @@ public final class Shaders {
         OFF, LEAVES, PLANTS
     }
 
-    /** Why a toggle is greyed out: the preset is Off or Low, a -Dpuremetal.shaders* flag forces it off, or water needs the Metal renderer. */
+    /** Why a toggle is greyed out: the preset is Off or Low, the Shader Style is Vibrant Visuals, a -Dpuremetal.shaders* flag forces it off, or water needs the Metal renderer. */
     public enum Blocked {
-        NONE, PRESET, DEBUG, METAL
+        NONE, PRESET, STYLE, DEBUG, METAL
     }
 
     private static volatile Preset preset = readPreset();
     private static volatile int toggleBits = bitsFrom(ScaleConfig.readProperties(), preset);
     private static volatile Wave wave = waveFrom(ScaleConfig.readProperties(), preset);
+    private static volatile Style style = styleFrom(ScaleConfig.readProperties());
     private static volatile long generation;
 
     /** The runtime water gate (ShaderPasses): MetalUpscaler.active(). A seam so the offline test can stub it. */
@@ -160,8 +168,17 @@ public final class Shaders {
         });
     }
 
+    static final String STYLE_KEY = "shadersStyle";
+
+    /** The Shader Style saved in {@code p}; a missing or bad key is Pure Metal. */
+    static Style styleFrom(final Properties p) {
+        String saved = p == null ? null : p.getProperty(STYLE_KEY);
+        return saved != null && saved.trim().equalsIgnoreCase("vibrant_visuals") ? Style.VIBRANT_VISUALS : Style.PURE_METAL;
+    }
+
     /** Sodium Apply: the preset and toggle edits of one Apply, saved together by {@link #commitStaged()} after every setter has run. */
     private static Preset stagedPreset;
+    private static Style stagedStyle;
     private static final Boolean[] STAGED_TOGGLES = new Boolean[Toggle.values().length];
     private static Wave stagedWave;
 
@@ -169,6 +186,13 @@ public final class Shaders {
     public static void stagePreset(final Preset value) {
         synchronized (Shaders.class) {
             stagedPreset = value;
+        }
+    }
+
+    /** Sodium's Shader Style setter: staged until {@link #commitStaged()}. */
+    public static void stageStyle(final Style value) {
+        synchronized (Shaders.class) {
+            stagedStyle = value;
         }
     }
 
@@ -192,9 +216,12 @@ public final class Shaders {
      */
     public static void commitStaged() {
         final Preset preset;
+        final Style style;
         final Boolean[] toggles;
         final Wave waving;
         synchronized (Shaders.class) {
+            style = stagedStyle;
+            stagedStyle = null;
             waving = stagedWave;
             stagedWave = null;
             preset = stagedPreset;
@@ -204,6 +231,9 @@ public final class Shaders {
         }
         if (preset != null) {
             setPreset(preset);
+        }
+        if (style != null) {
+            setStyle(style);
         }
         for (Toggle toggle : Toggle.values()) {
             Boolean on = toggles[toggle.ordinal()];
@@ -238,6 +268,30 @@ public final class Shaders {
 
     public static Preset preset() {
         return preset;
+    }
+
+    public static Style style() {
+        return style;
+    }
+
+    /** Sets the Shader Style, saves it and bumps {@link #generation()}. The preset and the toggles keep their values. */
+    public static void setStyle(final Style value) {
+        if (value == null || ScaleConfig.benchLocked()) {
+            return;
+        }
+        synchronized (Shaders.class) {
+            if (value == style) {
+                return;
+            }
+            style = value;
+            generation++;
+        }
+        writer.accept(p -> p.setProperty(STYLE_KEY, value.name().toLowerCase(Locale.ROOT)));
+    }
+
+    /** The preset Pure Metal's own effects run at: Off while Vibrant Visuals draws the world. */
+    private static Preset effects() {
+        return style == Style.VIBRANT_VISUALS ? Preset.OFF : preset;
     }
 
     /** Choosing a different preset also sets the four toggles to that preset's defaults. Choosing the same preset changes nothing. */
@@ -284,7 +338,7 @@ public final class Shaders {
 
     /** The shader quality tier: 0 for Off and Low, 1 Medium, 2 High, 3 Ultra. */
     public static int quality() {
-        return switch (preset) {
+        return switch (effects()) {
             case OFF, LOW -> 0;
             case MEDIUM -> 1;
             case HIGH -> 2;
@@ -352,9 +406,14 @@ public final class Shaders {
         return metalActive.getAsBoolean() ? Blocked.NONE : Blocked.METAL;
     }
 
-    /** {@link #waveBlocked(Preset)} for the live preset. */
+    /** {@link #waveBlocked(Preset)}, or STYLE while the Shader Style is Vibrant Visuals. */
+    public static Blocked waveBlocked(final Style style, final Preset value) {
+        return style == Style.VIBRANT_VISUALS ? Blocked.STYLE : waveBlocked(value);
+    }
+
+    /** {@link #waveBlocked(Style, Preset)} for the live style and preset. */
     public static Blocked waveBlocked() {
-        return waveBlocked(preset);
+        return waveBlocked(style, preset);
     }
 
     /**
@@ -362,7 +421,7 @@ public final class Shaders {
      * chose Off. Two volatile reads.
      */
     public static Wave waveMode() {
-        return preset == Preset.OFF || WAVE_FORCED_OFF ? Wave.OFF : wave;
+        return effects() == Preset.OFF || WAVE_FORCED_OFF ? Wave.OFF : wave;
     }
 
     /** The label of one Waving Leaves value (Sodium page and vanilla screen). */
@@ -394,9 +453,19 @@ public final class Shaders {
         return Blocked.NONE;
     }
 
-    /** {@link #blocked(Toggle, Preset)} for the live preset. */
+    /** {@link #blocked(Toggle, Preset)}, or STYLE while the Shader Style is Vibrant Visuals. */
+    public static Blocked blocked(final Toggle toggle, final Style style, final Preset value) {
+        return style == Style.VIBRANT_VISUALS ? Blocked.STYLE : blocked(toggle, value);
+    }
+
+    /** {@link #blocked(Toggle, Style, Preset)} for the live style and preset. */
     public static Blocked blocked(final Toggle toggle) {
-        return blocked(toggle, preset);
+        return blocked(toggle, style, preset);
+    }
+
+    /** The Vibrant Visuals shader runs instead of Pure Metal's own effects (Shader Style Vibrant Visuals). One volatile read. */
+    public static boolean vibrantVisuals() {
+        return style == Style.VIBRANT_VISUALS;
     }
 
     /** Increments on every change so renderers can reset their history. */
@@ -406,7 +475,7 @@ public final class Shaders {
 
     /** Corner shadows (ambient occlusion). Low always; Medium and High follow the Shader Shadows toggle. */
     public static boolean ao() {
-        Preset p = preset;
+        Preset p = effects();
         return p == Preset.LOW || (p != Preset.OFF && isOn(Toggle.SHADOWS));
     }
 
@@ -418,7 +487,7 @@ public final class Shaders {
      * Phase 9 bloom (P2a): Medium and High, unless -Dpuremetal.shadersBloom=false or the F3+K "bloom off" mode (A/B). Off and Low: false (nothing is allocated).
      */
     public static boolean bloom() {
-        Preset p = preset;
+        Preset p = effects();
         return !BLOOM_FORCED_OFF && atLeastMedium(p) && isOn(Toggle.GLOW) && !ShadersIsolate.bloomOff();
     }
 
@@ -427,7 +496,7 @@ public final class Shaders {
      * F3+K "haze off" mode. Off and Low: false.
      */
     public static boolean haze() {
-        Preset p = preset;
+        Preset p = effects();
         return !HAZE_FORCED_OFF && atLeastMedium(p) && isOn(Toggle.GLOW) && !ShadersIsolate.hazeOff();
     }
 
@@ -438,7 +507,7 @@ public final class Shaders {
      * caller is one volatile read.
      */
     public static boolean shadows() {
-        Preset p = preset;
+        Preset p = effects();
         return !SHADOWS_FORCED_OFF && atLeastMedium(p) && isOn(Toggle.SHADOWS);
     }
 
@@ -457,7 +526,7 @@ public final class Shaders {
 
     /** The analytic sky of phase 6 (P1, folded into the light pass): Low, Medium and High, unless -Dpuremetal.shadersSky=false (A/B). Off: false. */
     public static boolean sky() {
-        return !SKY_FORCED_OFF && preset != Preset.OFF;
+        return !SKY_FORCED_OFF && effects() != Preset.OFF;
     }
 
     /**
@@ -465,7 +534,7 @@ public final class Shaders {
      * F3+K "grading off" mode (A/B). Off: false (and the resolve does not run at all).
      */
     public static boolean grading() {
-        return !GRADING_FORCED_OFF && preset != Preset.OFF && !ShadersIsolate.gradingOff();
+        return !GRADING_FORCED_OFF && effects() != Preset.OFF && !ShadersIsolate.gradingOff();
     }
 
     private static final boolean CLOUDS_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersClouds"));
@@ -475,7 +544,7 @@ public final class Shaders {
      * false (the vanilla clouds stay, nothing is allocated).
      */
     public static boolean clouds() {
-        return !CLOUDS_FORCED_OFF && atLeastMedium(preset) && isOn(Toggle.CLOUDS) && !ShadersIsolate.cloudsOff();
+        return !CLOUDS_FORCED_OFF && atLeastMedium(effects()) && isOn(Toggle.CLOUDS) && !ShadersIsolate.cloudsOff();
     }
 
     /** Phase 7 cloud shadows in the relight: with {@link #clouds()}, unless the F3+K "cloud shadows off" mode. */
@@ -490,7 +559,7 @@ public final class Shaders {
      * F3+K "water off" mode (A/B). Off and Low: false (vanilla water, nothing is allocated, no terrain variant is used).
      */
     public static boolean water() {
-        return !WATER_FORCED_OFF && atLeastMedium(preset) && isOn(Toggle.WATER) && !ShadersIsolate.waterOff();
+        return !WATER_FORCED_OFF && atLeastMedium(effects()) && isOn(Toggle.WATER) && !ShadersIsolate.waterOff();
     }
 
     /** Phase 8 screen space reflections on the water: High only. */
@@ -500,7 +569,7 @@ public final class Shaders {
 
     /** Phase 9 light shafts (P2a, overworld sun): Medium and High, unless -Dpuremetal.shadersShafts=false or the F3+K "shafts off" mode. */
     public static boolean shafts() {
-        Preset p = preset;
+        Preset p = effects();
         return !SHAFTS_FORCED_OFF && atLeastMedium(p) && isOn(Toggle.GLOW) && !ShadersIsolate.shaftsOff();
     }
 
@@ -517,7 +586,8 @@ public final class Shaders {
     /** The F3 line. */
     public static String debugLine() {
         String voxels = io.github.imcinq.puremetal.visual.voxel.VoxelFeed.debugText();
-        String line = voxels == null ? "Shaders: " + label(preset) : "Shaders: " + label(preset) + " | " + voxels;
+        String shaders = "Shaders: " + (style == Style.VIBRANT_VISUALS ? "Vibrant Visuals" : label(preset));
+        String line = voxels == null ? shaders : shaders + " | " + voxels;
         String isolate = ShadersIsolate.debugText();
         return isolate == null ? line : line + " | " + isolate;
     }

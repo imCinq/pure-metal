@@ -403,6 +403,26 @@ public final class TestShaderToggles {
             Shaders.metalActive = () -> false;
         }
 
+        // 9. Shader Style: Vibrant Visuals runs at every preset (the menus hide the preset), turns Pure Metal's own effects off and greys out the toggles.
+        Shaders.metalActive = () -> true;
+        setPreset(Shaders.Preset.HIGH);
+        Shaders.setStyle(Shaders.Style.VIBRANT_VISUALS);
+        check("style is saved", "vibrant_visuals".equals(store.getProperty("shadersStyle")));
+        check("Vibrant Visuals at High runs", Shaders.vibrantVisuals());
+        check("Vibrant Visuals: no own effects", !Shaders.shadows() && !Shaders.sky() && !Shaders.grading() && !Shaders.clouds() && !Shaders.water()
+            && !Shaders.ao() && !Shaders.bloom() && Shaders.quality() == 0 && Shaders.waveMode() == Shaders.Wave.OFF);
+        check("Vibrant Visuals: toggles and Waving Leaves greyed out (style)", Shaders.blocked(Shaders.Toggle.SHADOWS) == Shaders.Blocked.STYLE
+            && Shaders.waveBlocked() == Shaders.Blocked.STYLE);
+        setPreset(Shaders.Preset.OFF);
+        check("Vibrant Visuals runs with the preset Off too", Shaders.vibrantVisuals() && !Shaders.sky());
+        setPreset(Shaders.Preset.HIGH);
+        Shaders.stageStyle(Shaders.Style.PURE_METAL);
+        Shaders.commitStaged();
+        check("back to Pure Metal: own effects at High again", !Shaders.vibrantVisuals() && Shaders.sky() && Shaders.quality() == 2
+            && "pure_metal".equals(store.getProperty("shadersStyle")));
+        check("style read from the settings file", Shaders.styleFrom(store) == Shaders.Style.PURE_METAL && Shaders.styleFrom(null) == Shaders.Style.PURE_METAL);
+        Shaders.metalActive = () -> false;
+
         // 8. Sodium shape check for the optional page mixins, against the real Sodium jar (set -Dpuremetal.test.sodiumJar=PATH, with ASM on the classpath).
         String sodiumJar = System.getProperty("puremetal.test.sodiumJar");
         if (sodiumJar == null) {

@@ -1,0 +1,55 @@
+# Pure Metal Vibrant Visuals: the material class of each block (VibrantVisualsMaterials reads it, lib/material.glsl gives each class its surface).
+#
+# <id> <name>: <pattern> <pattern> ...
+# A pattern is a block id (namespace minecraft: when none is given) in which * stands for any run of characters, optionally followed by
+# [property=value,value;property=value] to match some states only. The first line with a matching pattern wins, so special cases come first.
+# Blocks no line names keep class 0 (plain, fairly rough). Classes 20 and up may glow: a sprite keeps such a class only when every block state
+# drawing it has one (a furnace's top is shared by the lit and the unlit furnace and must not glow).
+
+# ---- light sources and glowing parts (the texel colour picks the glowing part: flame, not stick) ----
+31 candle: *candle_cake[lit=true] *candle[lit=true]
+32 berries: cave_vines[berries=true] cave_vines_plant[berries=true]
+24 flame: fire soul_fire campfire[lit=true] soul_campfire[lit=true] furnace[lit=true] smoker[lit=true] blast_furnace[lit=true] redstone_ore[lit=true] deepslate_redstone_ore[lit=true] torch wall_torch soul_torch soul_wall_torch copper_torch copper_wall_torch redstone_torch[lit=true] redstone_wall_torch[lit=true]
+25 lantern: lantern soul_lantern *copper_lantern
+30 core_warm: *exposed_copper_bulb[lit=true] *weathered_copper_bulb[lit=true] *oxidized_copper_bulb[lit=true]
+26 core: jack_o_lantern end_rod respawn_anchor *copper_bulb[lit=true]
+22 lamp: glowstone sea_lantern redstone_lamp[lit=true]
+23 soft: shroomlight *_froglight magma_block glow_lichen crying_obsidian
+21 light: beacon sea_pickle light conduit creaking_heart[creaking_heart_state=awake,dormant]
+20 lava: lava
+27 detail: comparator[powered=true] repeater[powered=true] observer[powered=true] crafter[crafting=true] crafter[triggered=true] daylight_detector[inverted=true] *sculk_sensor sculk_shrieker sculk_catalyst trial_spawner vault dragon_egg
+28 eye: end_portal_frame[eye=true]
+29 spawner: spawner
+
+# ---- plants: light shines through them ----
+2 leaves: *_leaves
+16 litter: leaf_litter pink_petals wildflowers
+1 plant: short_grass tall_grass fern large_fern short_dry_grass tall_dry_grass dead_bush bush firefly_bush *_sapling dandelion golden_dandelion poppy blue_orchid allium azure_bluet *_tulip oxeye_daisy cornflower lily_of_the_valley wither_rose sunflower lilac rose_bush peony torchflower torchflower_crop pitcher_plant pitcher_crop open_eyeblossom closed_eyeblossom cactus_flower vine wheat carrots potatoes beetroots melon_stem pumpkin_stem attached_*_stem sweet_berry_bush sugar_cane bamboo kelp kelp_plant seagrass tall_seagrass hanging_roots crimson_roots warped_roots nether_sprouts twisting_vines* weeping_vines* cave_vines cave_vines_plant spore_blossom azalea flowering_azalea big_dripleaf* small_dripleaf lily_pad brown_mushroom red_mushroom crimson_fungus warped_fungus nether_wart moss_carpet pale_moss_carpet pale_hanging_moss cocoa mangrove_propagule red_shrub shelf_mushroom sculk_vein resin_clump
+
+# ---- snow, ice, glass ----
+3 snow: snow snow_block powder_snow
+4 ice: ice packed_ice blue_ice frosted_ice
+5 glassy: glass glass_pane tinted_glass *_stained_glass *_stained_glass_pane slime_block honey_block
+
+# ---- ground ----
+17 grass_block: grass_block
+9 soil: dirt coarse_dirt rooted_dirt podzol mycelium dirt_path farmland mud muddy_mangrove_roots mangrove_roots packed_mud clay gravel suspicious_gravel soul_sand soul_soil moss_block pale_moss_block *_nylium sculk
+10 sand: sand red_sand suspicious_sand *_concrete_powder
+
+# ---- minerals and metal (no metallic look: smooth, not mirror-like) ----
+12 gem: diamond_block emerald_block lapis_block amethyst_block budding_amethyst *_amethyst_bud amethyst_cluster redstone_block coal_block obsidian
+13 ore: iron_ore deepslate_iron_ore gold_ore deepslate_gold_ore nether_gold_ore copper_ore deepslate_copper_ore
+14 gem_ore: diamond_ore deepslate_diamond_ore emerald_ore deepslate_emerald_ore lapis_ore deepslate_lapis_ore redstone_ore deepslate_redstone_ore coal_ore deepslate_coal_ore nether_quartz_ore ancient_debris
+15 metal: iron_block gold_block netherite_block raw_*_block *copper *copper_block *cut_copper* *chiseled_copper *copper_grate *copper_bars *copper_chain *copper_door *copper_trapdoor *copper_golem_statue *copper_chest *lightning_rod iron_bars iron_chain iron_door iron_trapdoor anvil chipped_anvil damaged_anvil rail powered_rail detector_rail activator_rail hopper cauldron *_cauldron heavy_core bell heavy_weighted_pressure_plate light_weighted_pressure_plate lodestone
+
+# ---- wool and other cloth ----
+6 fabric: *_wool *_carpet *_wool_slab *_wool_stairs *_bed *_banner *_wall_banner hay_block
+
+# ---- wood ----
+11 wood: *_planks *_log *_wood *_stem *_hyphae stripped_* oak_* spruce_* birch_* jungle_* acacia_* dark_oak_* mangrove_* cherry_* pale_oak_* bamboo_* crimson_* warped_* poplar_* bookshelf chiseled_bookshelf crafting_table barrel composter lectern beehive bee_nest note_block jukebox loom cartography_table fletching_table smithing_table ladder scaffolding mushroom_stem brown_mushroom_block red_mushroom_block
+
+# ---- smooth stone (polished, glazed, quartz, concrete, prismarine, purpur) ----
+8 polished: polished_* smooth_* *_glazed_terracotta quartz_* chiseled_quartz_block *_concrete *_concrete_slab *_concrete_stairs prismarine* dark_prismarine* purpur_* resin_brick* chiseled_resin_bricks resin_block
+
+# ---- rough stone ----
+7 stone: stone cobblestone* mossy_cobblestone* *stone_brick* stone_slab stone_stairs *deepslate* andesite* diorite* granite* tuff* *_tuff* calcite basalt blackstone* gilded_blackstone bricks brick_* *nether_brick* netherrack end_stone* *sandstone* terracotta *_terracotta dripstone_block pointed_dripstone bedrock cinnabar* *_cinnabar* sulfur* *_sulfur* potent_sulfur infested_* chiseled_stone_bricks cracked_stone_bricks mud_brick* mud_bricks bone_block dried_kelp_block

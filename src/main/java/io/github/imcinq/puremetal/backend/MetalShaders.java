@@ -141,6 +141,15 @@ public final class MetalShaders {
         return MetalNative.waveGrid(device.handle(), grid != null && grid.isDirect() ? MemoryUtil.memAddress(grid) : 0L, width, height) == 1;
     }
 
+    /** Replaces Vibrant Visuals' block material grid (width x height bytes, direct buffer); a null grid drops it. True: a grid is held. */
+    public static boolean materialGrid(final java.nio.ByteBuffer grid, final int width, final int height) {
+        MetalDevice device = MetalDevice.current;
+        if (device == null) {
+            return false;
+        }
+        return MetalNative.vvMaterialGrid(device.handle(), grid != null && grid.isDirect() ? MemoryUtil.memAddress(grid) : 0L, width, height) == 1;
+    }
+
     /** Stages this frame's wind block (twelve floats in a direct buffer). True: accepted. */
     public static boolean waveParams(final java.nio.ByteBuffer block) {
         MetalDevice device = MetalDevice.current;

@@ -37,9 +37,20 @@ tasks.register('buildNative', Exec) {
 		"${nativeSrc}/puremetal.m"
 }
 
+// Vibrant Visuals: the translated MSL (vibrantvisuals/msl, made by vibrantvisuals/translate.sh) compiled into one metallib per dimension.
+def vibrantVisualsSrc = file("vibrantvisuals/msl")
+def vibrantVisualsOut = layout.buildDirectory.dir("vibrantvisuals")
+tasks.register('buildVibrantVisuals', Exec) {
+	inputs.dir vibrantVisualsSrc
+	outputs.dir vibrantVisualsOut
+	commandLine 'zsh', file("vibrantvisuals/build-metallib.sh").absolutePath, vibrantVisualsSrc.absolutePath, vibrantVisualsOut.get().asFile.absolutePath
+}
+
 processResources {
-	dependsOn 'buildNative'
+	dependsOn 'buildNative', 'buildVibrantVisuals'
 	from(nativeOut) { into 'natives' }
+	from(vibrantVisualsOut) { into 'assets/puremetal/vibrantvisuals' }
+	from(file("vibrantvisuals/shaders")) { include 'materials.txt'; into 'assets/puremetal/vibrantvisuals' }
 	def version = project.version
 	inputs.property "version", version
 	filesMatching("fabric.mod.json") { expand "version": version }

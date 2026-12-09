@@ -62,9 +62,12 @@ public final class VoxelFeed {
     private VoxelFeed() {
     }
 
-    /** True for the presets that build the volume (Medium, High) unless -Dpuremetal.shadersVoxels=false. */
+    /**
+     * True for the presets that build the volume (Medium, High, Ultra with shadows; Vibrant Visuals, whose shadow map is traced from it) unless
+     * -Dpuremetal.shadersVoxels=false.
+     */
     public static boolean wanted() {
-        return wantedFor(Shaders.preset(), FORCED_OFF) && Shaders.shadows();
+        return Shaders.vibrantVisuals() ? !FORCED_OFF : wantedFor(Shaders.preset(), FORCED_OFF) && Shaders.shadows();
     }
 
     static boolean wantedFor(final Shaders.Preset preset, final boolean forcedOff) {

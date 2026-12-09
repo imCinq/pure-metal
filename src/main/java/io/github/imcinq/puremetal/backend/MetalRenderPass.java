@@ -360,13 +360,26 @@ final class MetalRenderPass implements RenderPassBackend {
      */
     private void applyPipeline(final MetalPipeline metalPipeline, final boolean replay) {
         long state = 0L;
+        boolean vibrantVisualsState = false;
         // Shaders P0: in the opaque window of the world pass, terrain pipelines draw through their light packing variant once it is built
         // (until then, and always with Shaders off, the plain state: nothing is skipped or stalled). Off: one boolean read per pipeline change.
         if (io.github.imcinq.puremetal.visual.ShaderPasses.packWindowOpen() && this.colorTexture != null && metalPipeline.packable()
             && io.github.imcinq.puremetal.visual.ShaderPasses.packTarget(this.colorTexture)) {
-            state = metalPipeline.packState(this.depthFormat, this.colorHdr);
+            // Vibrant Visuals' G-buffer needs the RGBA16F world color (exact integers up to 2048 per channel); on an 8-bit one the terrain stays forward-lit
+            boolean vibrantVisuals = io.github.imcinq.puremetal.visual.ShaderPasses.packVibrantVisuals();
+            state = vibrantVisuals && !this.colorHdr ? 0L : metalPipeline.packState(this.depthFormat, this.colorHdr, vibrantVisuals);
             if (state != 0L) {
                 io.github.imcinq.puremetal.visual.ShaderPasses.notePackedPipeline();
+                vibrantVisualsState = vibrantVisuals;
+            }
+        }
+        // Vibrant Visuals: between its deferred step and its composite, translucent terrain draws through its water mark variant (the variant that does not
+        // discard: its water writes depth and color 0); the pack's water surface is made from the marks (MetalVibrantVisuals.resolveWater, water.fsh).
+        if (state == 0L && MetalVibrantVisuals.waterWindowOpen() && metalPipeline.waterCandidate() && !metalPipeline.waterDiscards() && this.colorTexture != null
+            && io.github.imcinq.puremetal.visual.ShaderPasses.worldTarget(this.colorTexture)) {
+            long water = metalPipeline.waterState(this.depthFormat, this.colorHdr);
+            if (water != 0L && MetalVibrantVisuals.bindWater(this.device)) {
+                state = water;
             }
         }
         // Shaders phase 8 (T): between the P1 water prep and the P1.5 water pass, terrain pipelines that may draw water draw through their water mark
@@ -384,10 +397,14 @@ final class MetalRenderPass implements RenderPassBackend {
         // Waving Leaves: while it is on (Low and up, wind block staged this frame), no-blend terrain pipelines draw through their wave variant once it is built
         // (built from the light packing functions in the packing window); until then, and always with it off, the state chosen above. Off: one volatile read.
         if (io.github.imcinq.puremetal.visual.WaveSprites.ready() && metalPipeline.waveCandidate()) {
-            long wave = metalPipeline.waveState(this.depthFormat, this.colorHdr, state != 0L);
+            long wave = metalPipeline.waveState(this.depthFormat, this.colorHdr, vibrantVisualsState ? 2 : state != 0L ? 1 : 0);
             if (wave != 0L && MetalNative.passBindWave(this.device) == 1) {
                 state = wave;
             }
+        }
+        // Vibrant Visuals: the G-buffer variants (packed or waving) read the block material grid; without the binding they must not draw
+        if (vibrantVisualsState && MetalNative.vvBindMaterials(this.device) != 1) {
+            state = 0L;
         }
         // When Pure Metal's volumetric clouds are active, suppress only Distant Horizons' cloud box group (leaving beacon beams and API generic objects intact).
         if (io.github.imcinq.puremetal.visual.ShaderPasses.dhHideClouds()

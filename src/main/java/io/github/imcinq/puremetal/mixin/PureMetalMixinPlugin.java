@@ -37,7 +37,7 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         if (mixinClassName.endsWith(".KeyboardShadersIsolateMixin")) {
             return System.getProperty("puremetal.shadersDebug") != null; // debug only (ShadersIsolate)
         }
-        if (mixinClassName.endsWith(".compat.DistantHorizonsApiMixin")) {
+        if (mixinClassName.endsWith(".compat.DistantHorizonsApiMixin") || mixinClassName.endsWith(".compat.DistantHorizonsCopyMixin")) {
             return io.github.imcinq.puremetal.backend.DistantHorizonsExperiment.enabled();
         }
         if (mixinClassName.endsWith(".perf.sodium.FluidDefaultContextMixin")) {
@@ -79,6 +79,9 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         }
         if (mixinClassName.contains(".ui.sodium.")) {
             return SODIUM && isSodiumOptionListSupported();
+        }
+        if (mixinClassName.contains(".ui.reese.")) {
+            return SODIUM && ModPlatform.get().isModLoaded("reeses-sodium-options") && isSodiumOptionListSupported();
         }
         if (mixinClassName.contains(".diagnostics.")) {
             return (Boolean.getBoolean("puremetal.terrainDiagnostics") || Boolean.getBoolean("puremetal.terrainOcclusionProbe"))

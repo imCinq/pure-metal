@@ -1,0 +1,47 @@
+# Pure Metal Vibrant Visuals: the buffers and the passes of one frame (tools/vibrantvisuals/TranslateVibrantVisuals.java turns this folder into
+# Metal; MetalVibrantVisuals runs it).
+#
+# buffer <index> <format> <clear|keep> <size: a scale of the screen, or W x H pixels>
+#   clear: cleared at the start of a frame where a pass reads it before any pass wrote it; keep: kept from frame to frame.
+# pass <name> <vertex> <fragment>, in frame order. pm_depth (first: the depth copy, run again before the composite step), pm_unpack and deferred
+# run after the opaque world; the game then draws its translucents; pm_water starts the composite step. deferred's target 0 is the game's world
+# colour, final's output too. A pass that reads the buffer it writes writes the other one of a pair (the runtime flips them).
+
+buffer 0 RGBA16F clear 1                  # the picture
+buffer 1 RGBA16F clear 1                  # G-buffer: albedo, kind (pm_unpack)
+buffer 2 RGBA16F clear 1                  # G-buffer: normal, block light, sky light
+buffer 3 RGBA32F clear 1                  # the water surface (pm_water)
+buffer 4 RGBA16F clear 1                  # sun, moon and stars as light (the End: its sky texture)
+buffer 5 R11F_G11F_B10F clear 1                 # the key light that reached each surface (caustics)
+buffer 6 RGBA16F clear 0.5                # what the water reflects on screen (reflect.fsh, half resolution)
+buffer 7 RGBA32F keep 2x2                 # the adapted scene luminance
+buffer 8 RGBA16F clear 0.5                # the air's volume
+buffer 9 RGBA16F clear 0.5                # bloom levels
+buffer 10 RGBA16F clear 0.25
+buffer 11 RGBA16F clear 0.125
+buffer 12 RGBA16F clear 0.0625
+buffer 13 RGBA16F clear 0.03125
+buffer 14 RGBA16F clear 0.015625
+buffer 15 RGBA8 clear 1                   # emission (the bloom of glowing surfaces)
+
+pass pm_depth passes/fullscreen.vsh passes/depth.fsh
+pass pm_unpack passes/fullscreen.vsh passes/unpack.fsh
+pass deferred passes/fullscreen.vsh passes/deferred.fsh
+pass pm_water passes/fullscreen.vsh passes/water.fsh
+pass pm_rescale passes/fullscreen.vsh passes/rescale.fsh
+pass vv_volume passes/fullscreen.vsh passes/volume.fsh
+pass vv_reflect passes/fullscreen.vsh passes/reflect.fsh
+pass vv_scene passes/fullscreen.vsh passes/scene.fsh
+pass vv_exposure passes/fullscreen.vsh passes/exposure.fsh
+pass vv_down1 passes/fullscreen.vsh passes/down1.fsh
+pass vv_down2 passes/fullscreen.vsh passes/down2.fsh
+pass vv_down3 passes/fullscreen.vsh passes/down3.fsh
+pass vv_down4 passes/fullscreen.vsh passes/down4.fsh
+pass vv_down5 passes/fullscreen.vsh passes/down5.fsh
+pass vv_down6 passes/fullscreen.vsh passes/down6.fsh
+pass vv_up5 passes/fullscreen.vsh passes/up5.fsh
+pass vv_up4 passes/fullscreen.vsh passes/up4.fsh
+pass vv_up3 passes/fullscreen.vsh passes/up3.fsh
+pass vv_up2 passes/fullscreen.vsh passes/up2.fsh
+pass vv_up1 passes/fullscreen.vsh passes/up1.fsh
+pass final passes/fullscreen.vsh passes/final.fsh

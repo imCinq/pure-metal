@@ -37,6 +37,18 @@ public final class DumpTerrainMsl {
 
     private static boolean vanilla;
 
+    /**
+     * With -Dpm.lightpack=true (build/classes/java/main and build/resources/main on the class path) the opaque and cutout variants get the light packing patch
+     * (lod/LightPackShaderPatch: light packing and Vibrant Visuals' G-buffer), as the game's opaque window draws them.
+     */
+    private static String lightPack(final String name, final String source, final boolean fragment) throws Exception {
+        if (!Boolean.getBoolean("pm.lightpack") || !(name.contains("solid") || name.contains("cutout"))) {
+            return source;
+        }
+        return (String) Class.forName("io.github.imcinq.puremetal.lod.LightPackShaderPatch").getMethod("patch", String.class, boolean.class, boolean.class)
+            .invoke(null, source, !vanilla, !fragment);
+    }
+
     /** Vanilla core/terrain with MULTIDRAW_TERRAIN (chunk position and visibility are vertex attributes), plain and with the RGSS early-out. */
     private static void mainVanilla(final Path shaders, final Path include, final Path out) throws Exception {
         String flags = "MULTIDRAW_TERRAIN,USE_FOG";
@@ -59,7 +71,7 @@ public final class DumpTerrainMsl {
                     }
                     source = source.replace("void main() {", early + "\nvoid main() {").replace(old, old.replace("sampleRGSS(", "pmSampleRGSS("));
                 }
-                byte[] spirv = compile(source, fragment, v.defines());
+                byte[] spirv = compile(lightPack(v.name(), source, fragment), fragment, v.defines());
                 Files.writeString(out.resolve(v.name() + (fragment ? "-fragment.metal" : "-vertex.metal")), translate(spirv, fragment));
             }
             System.out.println("dumped " + v.name());
@@ -98,7 +110,7 @@ public final class DumpTerrainMsl {
                     source = source.replace("void main() {", early + "\nvoid main() {");
                     source = source.replace("u_UseRGSS ? sampleRGSS(u_BlockTex", "u_UseRGSS ? pmSampleRGSS(u_BlockTex");
                 }
-                byte[] spirv = compile(source, fragment, v.defines());
+                byte[] spirv = compile(lightPack(v.name(), source, fragment), fragment, v.defines());
                 String msl = translate(spirv, fragment);
                 Files.writeString(out.resolve(v.name() + (fragment ? "-fragment.metal" : "-vertex.metal")), msl);
             }

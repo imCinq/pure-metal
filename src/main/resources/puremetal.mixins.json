@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_25",
   "client": [
     "compat.DistantHorizonsApiMixin",
+    "compat.DistantHorizonsCopyMixin",
     "PreferredGraphicsApiMixin",
     "OptionsSaveMixin",
     "OptionInstanceAccessor",
@@ -18,6 +19,7 @@
     "FrontendRenderPassAccessor",
     "FrontendRenderPassFormatMixin",
     "LevelRendererReactiveMixin",
+    "SubmitNodeCollectionBreakingMixin",
     "SkyRendererTiltMixin",
     "SkyRendererSkyMixin",
     "KeyboardShadersIsolateMixin"

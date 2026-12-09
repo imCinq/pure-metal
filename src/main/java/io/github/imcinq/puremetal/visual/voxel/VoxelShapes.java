@@ -33,8 +33,8 @@ import org.slf4j.LoggerFactory;
  *            glass blocks, ice, slime and honey (TransparentBlock except tinted glass), glass panes. They cast no sun shadow.
  *   1        full opaque cube: a full-cube collision shape that occludes or does not let skylight through (stone, spawner, tinted glass)
  *   2        leaves (tag minecraft:leaves): full cube geometry, the later trace applies a world-locked hash mask for dappled light
- *   3..10    bottom box, full width, height id - 2 eighths (3 = 1/8 ... 10 = 8/8, i.e. 15/16 and taller non-cube boxes), rounded UP:
- *            carpet (1/16 -> 3), snow layers, slabs, path and farmland (15/16 -> 10), chests (14/16 -> 9), cakes, beds, soul sand
+ *   3..10    bottom box, full width, height id - 2 eighths (3 = 1/8 ... 10 = 8/8, i.e. taller non-cube boxes), rounded UP:
+ *            carpet (1/16 -> 3), snow layers, slabs, chests (14/16 -> 9), cakes, beds, soul sand
  *   11       top slab (y 8..16, full width): top slabs, top trapdoors, anything wide that starts at y >= 8/16 and reaches the top
  *   12..25   stairs and other half-block plus quadrants shapes: bottom half full plus a nonempty, not full set q of the four upper quadrants
  *            (id = 11 + q, q = 1..14; quadrant bits: 1 = x half 0 z half 0, 2 = x half 1 z half 0, 4 = x half 0 z half 1, 8 = x half 1 z half 1):
@@ -47,7 +47,8 @@ import org.slf4j.LoggerFactory;
  *            and every narrow tall shape not matched earlier
  *   58..61   side panel 4/16 thick, full height: 58 = at -x, 59 = +x, 60 = -z, 61 = +z. Doors, open trapdoors, shelves against a wall
  *   62       small object: 8/16 x 8/16 wide, 8/16 high, centered (flower pots, candles, lanterns, narrow short things)
- *   63       unused
+ *   63       bottom box 15/16 high, full width: dirt path and farmland (exact, so their top is not 1/16 inside the traced box: shadow maps
+ *            compare against it with a bias that a full-block top barely covers)
  *   64..94   leaf variants (a leaf block with its own texture mask, see LeafMasks; 2 is the generic leaf of any other leaf block)
  * </pre>
  *
@@ -70,6 +71,7 @@ public final class VoxelShapes {
     public static final int UPRIGHT_PLANT = 26;
     public static final int FLAT_COVER = 27;
     public static final int SMALL = 62;
+    public static final int BOTTOM_15 = 63;
     public static final int COUNT = 64;
     public static final int MAX_BOXES = 3;
     /** Box table for the debug march and the later trace: shape id * 3 + box, each min xyz then max xyz in 1/16 block (min >= max: unused). */
@@ -133,6 +135,7 @@ public final class VoxelShapes {
         box(PANEL_BASE + 2, 0, 0, 0, 0, 16, 16, 4);
         box(PANEL_BASE + 3, 0, 0, 0, 12, 16, 16, 16);
         box(SMALL, 0, 4, 0, 4, 12, 8, 12);
+        box(BOTTOM_15, 0, 0, 0, 0, 16, 15, 16);
     }
 
     /** Covers the quadrant set q (bit 0: x half 0 z half 0, bit 1: x half 1 z half 0, bit 2: x half 0 z half 1, bit 3: x half 1 z half 1) with at most 2 boxes starting at {@code slot}. */
@@ -250,6 +253,9 @@ public final class VoxelShapes {
         boolean wide = width >= 0.75 && depth >= 0.75;
         if (used == 1 && wide) {
             if (minY <= 0.01) {
+                if (Math.abs(maxY - 15.0 / 16.0) < 1.0e-3) {
+                    return BOTTOM_15;
+                }
                 return BOTTOM_BASE + Math.max(1, Math.min(8, (int)Math.ceil(maxY * 8.0 - 1.0e-6)));
             }
             if (minY >= 0.49 && maxY >= 0.99) {

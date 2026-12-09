@@ -23,6 +23,23 @@ public final class LightPackShaderPatch {
     /** Varying location: free in vanilla terrain (0..4, LOD 5..6), vanilla block (0..3) and Sodium (0..3, LOD 4..5). */
     static final int LOCATION = 7;
     static final String MARKER = "PM_LIGHT_PACK";
+    /**
+     * Specialization constant id of PM_VIBRANT_VISUALS: the Vibrant Visuals variant (Shader Style Vibrant Visuals) writes the whole G-buffer of the fragment into the
+     * RGBA16F world color instead of its lit color (vibrantvisuals_pack.glsl). It needs the camera-relative position at {@link #VIBRANT_VISUALS_LOCATION} (its screen
+     * derivatives give the face) and the vertex color without the lightmap, which the vertex stage hands over in place of the lit one.
+     */
+    public static final int VIBRANT_VISUALS_CONSTANT_ID = 79;
+    static final int VIBRANT_VISUALS_LOCATION = 8;
+    /**
+     * Varying location of Vibrant Visuals' block material: the vertex stage writes 0 and the fragment stage hands {@code pmVvMat} to pmVibrantVisualsPack; the Vibrant Visuals
+     * fragment function reads the material from the atlas instead (VibrantVisualsMaterials.fragment replaces {@code in.pmVvMat} in its MSL).
+     */
+    static final int MATERIAL_LOCATION = 9;
+    static final String VIBRANT_VISUALS_MARKER = "PM_VIBRANT_VISUALS";
+    private static final String VANILLA_POSITION = "gl_Position = ProjMat * ModelViewMat * vec4(pos, 1.0);";
+    private static final String VANILLA_COLOR = "vertexColor = Color * sample_lightmap(Sampler2, UV2);";
+    private static final String SODIUM_POSITION = "gl_Position = u_ProjectionMatrix * u_ModelViewMatrix * vec4(position, 1.0);";
+    private static final String SODIUM_COLOR = "v_Color = _vert_color * texture(u_LightTex, _vert_tex_light_coord);";
     private static final String MAIN = "void main() {";
     private static final String FINAL_COLOR = "fragColor = calculateFinalColor(color);";
     private static volatile String helper;
@@ -34,7 +51,11 @@ public final class LightPackShaderPatch {
         if (text == null) {
             try (var in = LightPackShaderPatch.class.getResourceAsStream("/assets/puremetal/shaders/light_pack.glsl")) {
                 if (in == null) throw new IllegalStateException("Missing shader resource light_pack.glsl");
-                helper = text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            } catch (IOException e) { throw new IllegalStateException(e); }
+            try (var in = LightPackShaderPatch.class.getResourceAsStream("/assets/puremetal/shaders/vibrantvisuals_pack.glsl")) {
+                if (in == null) throw new IllegalStateException("Missing shader resource vibrantvisuals_pack.glsl");
+                helper = text = text + "\n" + new String(in.readAllBytes(), StandardCharsets.UTF_8);
             } catch (IOException e) { throw new IllegalStateException(e); }
         }
         return text;
@@ -50,7 +71,7 @@ public final class LightPackShaderPatch {
     }
 
     private static final java.util.regex.Pattern CONFLICT = java.util.regex.Pattern.compile(
-        "location\\s*=\\s*" + LOCATION + "\\b|pmLightCoord|pmPackLightAlpha|\\bPM_LIGHT_PACK\\b");
+        "location\\s*=\\s*(" + LOCATION + "|" + VIBRANT_VISUALS_LOCATION + "|" + MATERIAL_LOCATION + ")\\b|pmLightCoord|pmPackLightAlpha|\\bPM_LIGHT_PACK\\b|pmVv|pmVibrantVisuals|\\bPM_VIBRANT_VISUALS\\b");
     private static final java.util.regex.Pattern INCLUDE = java.util.regex.Pattern.compile(
         "^\\s*#\\s*include\\s*[<\"]([^>\"]+)[>\"]", java.util.regex.Pattern.MULTILINE);
 
@@ -84,6 +105,10 @@ public final class LightPackShaderPatch {
         return true;
     }
 
+    private static boolean once(final String text, final String anchor) {
+        return text.contains(anchor) && text.indexOf(anchor) == text.lastIndexOf(anchor);
+    }
+
     /**
      * Patches one stage. {@code sodium}: Sodium's block_layer_opaque (the light comes from {@code _vert_tex_light_coord}), otherwise a vanilla program
      * whose vertex stage has the {@code ivec2 UV2} light input. The source must be a proven stock text (optionally already LOD patched). Idempotent:
@@ -96,7 +121,8 @@ public final class LightPackShaderPatch {
         if (!source.contains(MAIN) || source.indexOf(MAIN) != source.lastIndexOf(MAIN) || conflicts(source)) {
             throw new IllegalArgumentException("Unsupported light packing shader shape");
         }
-        String constant = "layout(constant_id = " + CONSTANT_ID + ") const bool " + MARKER + " = false;\n";
+        String constant = "layout(constant_id = " + CONSTANT_ID + ") const bool " + MARKER + " = false;\n"
+            + "layout(constant_id = " + VIBRANT_VISUALS_CONSTANT_ID + ") const bool " + VIBRANT_VISUALS_MARKER + " = false;\n";
         if (vertex) {
             String init = sodium ? "_vert_init();" : null;
             if (sodium && (!source.contains(init) || source.indexOf(init) != source.lastIndexOf(init))) {
@@ -105,17 +131,31 @@ public final class LightPackShaderPatch {
             if (!sodium && !source.contains("layout(location = 3) in ivec2 UV2;")) {
                 throw new IllegalArgumentException("Unsupported vanilla light input");
             }
-            String write = sodium ? "pmLightCoord = " + MARKER + " ? _vert_tex_light_coord * 16.0 : vec2(0.0);"
-                : "pmLightCoord = " + MARKER + " ? vec2(UV2) * (1.0 / 16.0) : vec2(0.0);";
-            String declarations = "\n" + constant + "layout(location = " + LOCATION + ") out vec2 pmLightCoord;\n";
-            String patched = source.replace(MAIN, declarations + MAIN + (sodium ? "" : "\n    " + write));
+            String position = sodium ? SODIUM_POSITION : VANILLA_POSITION, color = sodium ? SODIUM_COLOR : VANILLA_COLOR;
+            if (!once(source, position) || !once(source, color)) {
+                throw new IllegalArgumentException("Unsupported Vibrant Visuals vertex anchors");
+            }
+            String either = "(" + MARKER + " || " + VIBRANT_VISUALS_MARKER + ")";
+            String write = sodium ? "pmLightCoord = " + either + " ? _vert_tex_light_coord * 16.0 : vec2(0.0);"
+                : "pmLightCoord = " + either + " ? vec2(UV2) * (1.0 / 16.0) : vec2(0.0);";
+            String declarations = "\n" + constant + "layout(location = " + LOCATION + ") out vec2 pmLightCoord;\n"
+                + "layout(location = " + VIBRANT_VISUALS_LOCATION + ") out vec3 pmVvPos;\n"
+                + "layout(location = " + MATERIAL_LOCATION + ") flat out uint pmVvMat;\n";
+            String patched = source.replace(MAIN, declarations + MAIN + "\n    pmVvMat = 0u;" + (sodium ? "" : "\n    " + write));
+            patched = patched.replace(position, position + "\n    pmVvPos = " + VIBRANT_VISUALS_MARKER + " ? " + (sodium ? "position" : "pos") + " : vec3(0.0);");
+            patched = patched.replace(color, color + "\n    if (" + VIBRANT_VISUALS_MARKER + ") " + (sodium ? "v_Color = _vert_color;" : "vertexColor = Color;"));
             return sodium ? patched.replace(init, init + "\n    " + write) : patched;
         }
         if (!source.contains(FINAL_COLOR) || source.indexOf(FINAL_COLOR) != source.lastIndexOf(FINAL_COLOR)) {
             throw new IllegalArgumentException("Unsupported fragment output");
         }
-        String declarations = "\n" + constant + "layout(location = " + LOCATION + ") in vec2 pmLightCoord;\n" + helper() + "\n";
-        String patched = source.replace(MAIN, declarations + MAIN);
-        return patched.replace(FINAL_COLOR, FINAL_COLOR + "\n    if (" + MARKER + ") {\n        fragColor.a = pmPackLightAlpha(fragColor.a, pmLightCoord);\n    }");
+        String declarations = "\n" + constant + "layout(location = " + LOCATION + ") in vec2 pmLightCoord;\n"
+            + "layout(location = " + VIBRANT_VISUALS_LOCATION + ") in vec3 pmVvPos;\n"
+            + "layout(location = " + MATERIAL_LOCATION + ") flat in uint pmVvMat;\n" + helper() + "\n";
+        // the face normal before the cutout discard: derivatives after it are undefined
+        String patched = source.replace(MAIN, declarations + MAIN + "\n    vec3 pmVvNormal = " + VIBRANT_VISUALS_MARKER
+            + " ? cross(dFdx(pmVvPos), dFdy(pmVvPos)) : vec3(0.0);");
+        return patched.replace(FINAL_COLOR, FINAL_COLOR + "\n    if (" + MARKER + ") {\n        fragColor.a = pmPackLightAlpha(fragColor.a, pmLightCoord);\n    }"
+            + "\n    if (" + VIBRANT_VISUALS_MARKER + ") {\n        fragColor = pmVibrantVisualsPack(color.rgb, pmLightCoord, pmVvNormal, pmVvPos, pmVvMat);\n    }");
     }
 }

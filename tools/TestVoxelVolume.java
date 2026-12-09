@@ -68,7 +68,7 @@ public final class TestVoxelVolume {
             snowOk &= v == (layers == 8 ? 1 : 2 + layers);
         }
         check("snow layers 1..8 follow the outline height (2 layers = 2/16 -> id 3, 8 layers = full block)", snowOk);
-        check("farmland and dirt path are 9 or 10", id(Blocks.FARMLAND.defaultBlockState()) >= 9 && id(Blocks.DIRT_PATH.defaultBlockState()) >= 9);
+        check("farmland and dirt path are the exact 15/16 box (63)", id(Blocks.FARMLAND.defaultBlockState()) == VoxelShapes.BOTTOM_15 && id(Blocks.DIRT_PATH.defaultBlockState()) == VoxelShapes.BOTTOM_15);
         boolean stairsOk = true;
         int stairStates = 0;
         for (Direction d : new Direction[] { Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST }) {

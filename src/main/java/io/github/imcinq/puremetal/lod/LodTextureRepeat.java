@@ -211,14 +211,16 @@ public final class LodTextureRepeat {
             String source = original.getShader(id, type);
             boolean isSodium = id.equals(SODIUM), isBlock = id.equals(BLOCK);
             boolean stock = (vanilla && id.equals(VANILLA)) || (isSodium && sodium()) || (isBlock && blockStock);
-            if (!stock) return source;
+            // The light packing patch checks its own anchors, so a Sodium text the LOD patch refuses (another Sodium version) may still pack.
+            boolean light = LIGHT_PACK && (stock || isSodium) && lightPackable(id, isSodium);
+            if (!stock && !light) return source;
             String patched = source;
-            if (!isBlock) {
+            if (stock && !isBlock) {
                 boolean lod = ENABLED, earlyOut = EARLY_OUT && (isSodium || vanillaEarlyOut);
                 if (lod || earlyOut) patched = patch(source, isSodium, type, lod, earlyOut);
             }
             // After the LOD patch: its anchors are not touched by this one and the other way round.
-            if (LIGHT_PACK && lightPackable(id, isSodium)) patched = LightPackShaderPatch.patch(patched, isSodium, type == ShaderType.VERTEX);
+            if (light) patched = LightPackShaderPatch.patch(patched, isSodium, type == ShaderType.VERTEX);
             return patched;
         }
         @Override public CachedIncludeSource getInclude(Identifier id) { return original.getInclude(id); }

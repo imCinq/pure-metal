@@ -26,6 +26,36 @@ public final class ShadersOptions {
         return Lang.text("puremetal.options.shaders." + value.name().toLowerCase(Locale.ROOT));
     }
 
+    public static Component styleName() {
+        return Lang.text("puremetal.options.shaders.style");
+    }
+
+    public static Component styleTooltip() {
+        return Lang.text("puremetal.options.shaders.style.tooltip");
+    }
+
+    public static Component styleLabel(final Shaders.Style value) {
+        return Lang.text("puremetal.options.shaders.style." + value.name().toLowerCase(Locale.ROOT));
+    }
+
+    /** Built on each call so the initial value is read from the live setting. {@code afterChange} runs after a change (the toggles refresh). */
+    public static OptionInstance<Shaders.Style> styleVanilla(final Runnable afterChange) {
+        return Lang.withCaption(new OptionInstance<>(
+            "puremetal.options.shaders.style",
+            value -> Tooltip.create(styleTooltip()),
+            (caption, value) -> styleLabel(value),
+            new OptionInstance.Enum<>(
+                List.of(Shaders.Style.PURE_METAL, Shaders.Style.VIBRANT_VISUALS),
+                Codec.STRING.xmap(name -> Shaders.Style.valueOf(name), Shaders.Style::name)
+            ),
+            Shaders.style(),
+            value -> {
+                Shaders.setStyle(value);
+                afterChange.run();
+            }
+        ), styleName());
+    }
+
     private static String key(final Shaders.Toggle toggle) {
         return toggle.name().toLowerCase(Locale.ROOT);
     }
