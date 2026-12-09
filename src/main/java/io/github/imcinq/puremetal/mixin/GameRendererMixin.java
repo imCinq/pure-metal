@@ -141,37 +141,8 @@ public abstract class GameRendererMixin {
         io.github.imcinq.puremetal.perf.HdrHighlights.endWorld(this.mainRenderTarget, this.gameRenderState.shouldRenderLevel);
     }
 
-    // MetalFX temporal: the world's projection is jittered by a sub-pixel amount each frame. These three injections are
-    // optional (require = 0); if one does not apply or does not run, Temporal turns itself off (TemporalUpscaler.hooksIntact).
-    // Only the level's own projection buffer is touched (renderLevel has a single such call in vanilla).
-    @WrapOperation(method = "renderLevel", require = 0, at = @At(value = "INVOKE", ordinal = 0, target = "Lnet/minecraft/client/renderer/ProjectionMatrixBuffer;getBuffer(Lorg/joml/Matrix4f;)Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"))
-    private GpuBufferSlice puremetal$jitterWorldProjection(final ProjectionMatrixBuffer buffer, final Matrix4f projection, final Operation<GpuBufferSlice> original) {
-        if (buffer != this.levelProjectionMatrixBuffer) {
-            return original.call(buffer, projection);
-        }
-        TemporalUpscaler.hookRan(TemporalUpscaler.HOOK_LEVEL);
-        if (ShaderPasses.enabled()) {
-            ShaderPasses.captureCamera(this.gameRenderState.levelRenderState.cameraRenderState);
-            ShaderPasses.captureFrame(this.gameRenderState);
-            ShaderPasses.captureBaseProjection(projection);
-        } else {
-            // Shaders turned Off: no wave variant may bind (captureFrame, which clears the flag, only runs while Shaders is on)
-            io.github.imcinq.puremetal.visual.WaveSprites.clear();
-        }
-        if (!RenderScale.temporalFrame()) {
-            if (ShaderPasses.enabled()) {
-                ShaderPasses.captureLevelProjection(projection);
-            }
-            return original.call(buffer, projection);
-        }
-        CameraRenderState camera = this.gameRenderState.levelRenderState.cameraRenderState;
-        Matrix4f uploaded = TemporalUpscaler.levelProjection(projection, camera);
-        if (ShaderPasses.enabled()) {
-            // The exact matrix that is uploaded: vanilla's projection plus this frame's jitter.
-            ShaderPasses.captureLevelProjection(uploaded);
-        }
-        return original.call(buffer, uploaded);
-    }
+    // MetalFX temporal: the world projection jitter lives in GameRendererJitterMixin (priority above Sodium). The two injections below are optional
+    // (require = 0); if one does not apply or does not run, Temporal turns itself off (TemporalUpscaler.hooksIntact).
 
     // The hand clears the depth, so the motion vectors are derived from it just before it is drawn.
     @Inject(method = "renderLevel", require = 0, at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GameRenderer;render3dHud(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/OptionsRenderState;Z)V"))

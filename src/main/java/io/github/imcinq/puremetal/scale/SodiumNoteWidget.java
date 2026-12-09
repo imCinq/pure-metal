@@ -43,7 +43,7 @@ public final class SodiumNoteWidget extends AbstractWidget {
     }
 
     @Override
-    public void extractRenderState(final GuiGraphicsExtractor graphics, final int mouseX, final int mouseY, final float delta) {
+    public void extractRenderState(final GuiGraphicsExtractor graphics) {
         io.github.imcinq.puremetal.backend.MetalOffNote.markShown();
         graphics.fill(getX(), getY(), getX() + getWidth(), getY() + getHeight(), BACKGROUND);
         int y = getY() + PADDING_Y;

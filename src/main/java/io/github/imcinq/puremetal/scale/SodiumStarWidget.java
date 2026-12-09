@@ -45,7 +45,8 @@ public final class SodiumStarWidget extends AbstractWidget {
 
     @Override public int getY() { return super.getY() - list.getScrollAmount(); }
 
-    @Override public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float delta) {
+    @Override public void extractRenderState(GuiGraphicsExtractor g) {
+        int mouseX = g.mouseX(), mouseY = g.mouseY();
         int x = getX(), y = getY(), w = getWidth(), h = getHeight();
         g.fill(x + 3, y, x + w, y + h, 0x70000000);
         if (isFocused()) {
@@ -143,7 +144,7 @@ public final class SodiumStarWidget extends AbstractWidget {
             list.children().stream().filter(ScrollbarWidget.class::isInstance).map(ScrollbarWidget.class::cast)
                 .findFirst().ifPresent(bar -> bar.scrollTo(scroll));
         }
-        @Override public void extractRenderState(GuiGraphicsExtractor g, int x, int y, float delta) { }
+        @Override public void extractRenderState(GuiGraphicsExtractor g) { }
         @Override public boolean shouldTakeFocusAfterInteraction() { return false; }
         @Override public void updateNarration(NarrationElementOutput output) {
             output.add(NarratedElementType.TITLE, Component.literal(label.equals("Are you sure?") ? "Confirm permanently hiding GitHub card" : "Hide GitHub card"));

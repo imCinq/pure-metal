@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.2
+
+**First release for Minecraft 26.4**, for Fabric and NeoForge (NeoForge 26.4.0.2-beta or newer; NeoForge 26.4 is still in beta).
+
+> Still on Minecraft 26.3? Use [Pure Metal 1.1.1](https://github.com/imCinq/pure-metal/releases/tag/v1.1.1), the final 26.3 release.
+
+- Everything from 1.1.1, ported to Minecraft 26.4, plus the changes below.
+- Supports Sodium mc26.4-0.9.4, Sodium Extra mc26.4-0.9.9 and Distant Horizons 3.4.1 for 26.4.
+- Supports the new 26.4 renderer: render pass subpasses with input attachments (used by the new transparency pass) and terrain vertex pulling.
+- Fast terrain math recognizes the new 26.4 terrain shaders, including improved fog and the boat water mask.
+- Stencil (used by some mods) now works on Fabric too: 26.4 moved it from NeoForge into the game, and Pure Metal reads it for both loaders. Fast terrain math also recognizes NeoForge's own 26.4 terrain shader.
+- New: snow lying on leaves now sways with the leaves when Waving Leaves is on.
+- Fast Terrain now stays on with Sodium Extra installed (its fog shape shader change is verified and accepted).
+- Distant Horizons LOD water now gets Pure Metal's water shading with Shaders on even when DH transparency is off (water is found by DH's block material).
+- Pure Metal Shaders: far grass and ground no longer flicker when seen from high above (most visible with MetalFX Temporal). Distant blocks now get the same steady lighting far leaves already had.
+- MetalFX Temporal with Sodium and Shaders: fixed large parts of the world flickering. Sodium's terrain now gets the same per-frame jitter as the rest of the world.
+- Vanilla clouds draw correctly with 26.4 Improved Fog (a depth-writing pipeline could fail to build on Metal).
+
 ## 1.1.1
 
 - Suppressed Distant Horizons’ blocky cloud layer while Pure Metal’s volumetric clouds are active.

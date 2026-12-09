@@ -12,7 +12,7 @@ A native Metal renderer for Minecraft on Apple Silicon Macs with built-in shader
 - **MetalFX:** Optional [Render Scale](#render-scale) with MetalFX Temporal upscaling, an Auto mode, and MetalFX anti-aliasing at 100%.
 - **HDR Highlights:** Makes the sun, bright sky, lava, and glowing blocks brighter on HDR Mac displays without boosting menus or the HUD (optional).
 - **Frame pacing & battery:** Tear-free uncapped FPS by default (macOS shows only completed frames on each refresh), optional **Smooth Frame Pacing** with VSync, and **Battery Saver** to keep your Mac cooler.
-- **Mod support:** Works on **Fabric** and **NeoForge** with **Sodium** and [Distant Horizons](#distant-horizons), including **Lite LOD Shaders** for distant terrain and water.
+- **Mod support:** Works on **Fabric** and **NeoForge** with **Sodium**, **Sodium Extra** and [Distant Horizons](#distant-horizons), including **Lite LOD Shaders** for distant terrain and water.
 - **Metal 4 & F3 info:** Experimental **Metal 4** mode (macOS 26+) and native GPU % timing on the F3 screen.
 
 ![Pure Metal vs OpenGL with Sodium: 315 vs 117 FPS](docs/gallery/1-sodium.webp)
@@ -30,7 +30,7 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 | **Ultra** | Maximum quality everywhere | Highest |
 
 - **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
-- **Waving Leaves:** leaves, or leaves and plants, sway gently in the wind (any preset from Low).
+- **Waving Leaves:** leaves, or leaves and plants, sway gently in the wind (any preset from Low). Snow lying on leaves sways with them.
 - **Lighting, clouds and water:** Soft lighting, natural colors and volumetric clouds that cast shadows. Water has ripples, reflections and lighting that responds to the surface, from calm pools to flowing streams and waterfalls.
 - Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
 
@@ -93,9 +93,9 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 ## Requirements
 
 - macOS 14 or newer on Apple Silicon (tested on M2). Fast Terrain needs macOS 15. The optional Metal 4 mode needs macOS 26.
-- Minecraft 26.3 with Fabric or NeoForge
+- Minecraft 26.4 with Fabric or NeoForge (NeoForge 26.4 is still in beta)
 - Java 25 (ARM64 / Apple Silicon build, not Intel/Rosetta)
-- Sodium (optional)
+- Sodium and Sodium Extra (optional)
 
 ## Install
 
@@ -146,7 +146,7 @@ Experimental:
 
 ## Distant Horizons
 
-**Distant Horizons** runs on Metal on **Fabric** and **NeoForge**, on by default. DH **3.3.4** has been visually tested. Other DH versions run too as long as they keep the parts Pure Metal relies on; F3 then shows an "untested version" note. Keep DH's rendering engine on **AUTO**. Distant terrain may take time to generate.
+**Distant Horizons** runs on Metal on **Fabric** and **NeoForge**, on by default. DH **3.4.1** has been visually tested. Other DH versions run too as long as they keep the parts Pure Metal relies on; F3 then shows an "untested version" note. Keep DH's rendering engine on **AUTO**. Distant terrain may take time to generate.
 
 **Lite LOD Shaders:** Pure Metal's built-in shaders light distant terrain with sun and sky light, and give distant water animated waves, sky reflections and sun glints. With volumetric clouds on, Pure Metal draws its own clouds instead of DH's blocky clouds.
 

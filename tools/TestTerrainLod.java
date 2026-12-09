@@ -64,10 +64,13 @@ public final class TestTerrainLod {
     static int failures;
     static int quadReads;
 
+    /** The real stdout, kept before Minecraft's bootstrap can route System.out into the logger. */
+    static final java.io.PrintStream OUT = System.out;
+
     static void check(boolean ok, String what) {
         if (!ok) {
             failures++;
-            System.out.println("FAIL " + what);
+            OUT.println("FAIL " + what);
         }
     }
 
@@ -244,7 +247,9 @@ public final class TestTerrainLod {
             int[] c = new int[4];
             int[] l = new int[4];
             for (int v = 0; v < 4; v++) {
-                c[v] = inst.getColor(v);
+                // 26.4 stores one tint per quad and a 0..255 shade per corner; rebuild the 26.3 per-vertex color (shade times tint) to compare
+                int shade = 0xFF000000 | (inst.getBrightness(v) & 0xFF) * 0x010101;
+                c[v] = inst.getColor() != -1 ? net.minecraft.util.ARGB.multiply(shade, inst.getColor()) : shade;
                 l[v] = inst.getLightCoords(v);
             }
             r.coarse.add(new Emitted((int) x, (int) y, (int) z, quad, c, l));
@@ -524,7 +529,7 @@ public final class TestTerrainLod {
         plantChecks(models, set, colors);
         waterChecks(set, colors);
 
-        System.out.println(failures == 0 ? "ALL TERRAIN LOD CHECKS PASSED" : failures + " FAILURES");
+        OUT.println(failures == 0 ? "ALL TERRAIN LOD CHECKS PASSED" : failures + " FAILURES");
         System.exit(failures == 0 ? 0 : 1);
     }
 
@@ -549,12 +554,14 @@ public final class TestTerrainLod {
             int[] c = new int[4];
             int[] l = new int[4];
             for (int v = 0; v < 4; v++) {
-                c[v] = inst.getColor(v);
+                // 26.4 stores one tint per quad and a 0..255 shade per corner; rebuild the 26.3 per-vertex color (shade times tint) to compare
+                int shade = 0xFF000000 | (inst.getBrightness(v) & 0xFF) * 0x010101;
+                c[v] = inst.getColor() != -1 ? net.minecraft.util.ARGB.multiply(shade, inst.getColor()) : shade;
                 l[v] = inst.getLightCoords(v);
             }
             r.quads.add(new Emitted((int) x, (int) y, (int) z, quad, c, l));
         });
-        CoarseMesher.WaterEmitter water = (model, x, y, z, height, c, l) -> r.tops.add(new WaterTop(x, y, z, height, c.clone(), l.clone()));
+        CoarseMesher.WaterEmitter water = (model, x, y, z, height, c, l, tint, brightness) -> r.tops.add(new WaterTop(x, y, z, height, c.clone(), l.clone()));
         for (int x = 0; x < 16; x++) {
             for (int y = 0; y < 16; y++) {
                 for (int z = 0; z < 16; z++) {
@@ -791,7 +798,7 @@ public final class TestTerrainLod {
     static void waterChecks(BlockStateModelSet set, BlockColors colors) {
         TerrainLod.setForTest(-14, 0, 13);
         FluidModel wm = new FluidModel(ChunkSectionLayer.TRANSLUCENT, null, null, null, null);
-        FluidStateModelSet fluids = new FluidStateModelSet(Map.of(Fluids.WATER, wm, Fluids.FLOWING_WATER, wm), wm);
+        FluidStateModelSet fluids = new FluidStateModelSet(Map.of(Fluids.WATER, wm), wm);
         BlockState water = Blocks.WATER.defaultBlockState();
         BlockState stone = Blocks.STONE.defaultBlockState();
         float height = water.getFluidState().getOwnHeight() - 0.001F;
@@ -957,12 +964,12 @@ public final class TestTerrainLod {
         List<BakedQuad> emitted = new ArrayList<>();
         var emitter = VanillaEmitter.of((x, y, z, q, inst) -> emitted.add(q));
         int[] values = {1, 2, 3, 4};
-        emitter.quad(source, 0, 0, 0, values, values);
-        emitter.quad(source, 2, 0, 0, values, values);
+        emitter.quad(source, 0, 0, 0, values, values, -1, new short[]{255, 255, 255, 255});
+        emitter.quad(source, 2, 0, 0, values, values, -1, new short[]{255, 255, 255, 255});
         check(emitted.get(0) == emitted.get(1), "same section reuses scaled quad");
         VanillaEmitter.end();
         emitter = VanillaEmitter.of((x, y, z, q, inst) -> emitted.add(q));
-        emitter.quad(source, 0, 0, 0, values, values);
+        emitter.quad(source, 0, 0, 0, values, values, -1, new short[]{255, 255, 255, 255});
         check(emitted.get(0) != emitted.get(2), "scaled cache is released between sections");
         VanillaEmitter.end();
     }

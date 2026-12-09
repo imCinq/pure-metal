@@ -1,7 +1,7 @@
 package io.github.imcinq.puremetal.backend;
 
 import com.mojang.renderpearl.api.pipeline.ShaderType;
-import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
+import com.mojang.renderpearl.api.pipeline.SpvModule;
 import java.nio.IntBuffer;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -21,9 +21,9 @@ final class MetalShaderTranslator {
     private MetalShaderTranslator() {
     }
 
-    static Result translate(final BackendRenderPipeline.CreateInfo.Shader shader, final MetalPipeline.Bindings bindings, final boolean points) {
-        int model = shader.module().type() == ShaderType.VERTEX ? EXECUTION_MODEL_VERTEX : EXECUTION_MODEL_FRAGMENT;
-        IntBuffer spirv = shader.module().spv().asIntBuffer();
+    static Result translate(final SpvModule shader, final MetalPipeline.Bindings bindings, final boolean points) {
+        int model = shader.type() == ShaderType.VERTEX ? EXECUTION_MODEL_VERTEX : EXECUTION_MODEL_FRAGMENT;
+        IntBuffer spirv = shader.spv().asIntBuffer();
         long context = 0L;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             PointerBuffer ptr = stack.callocPointer(1);
@@ -52,7 +52,7 @@ final class MetalShaderTranslator {
             SpvcMslResourceBinding binding = SpvcMslResourceBinding.calloc(stack);
             for (int i = 0; i < bindings.count(); i++) {
                 Spvc.spvc_msl_resource_binding_init(binding);
-                binding.stage(model).desc_set(0).binding(i)
+                binding.stage(model).desc_set(0).binding(bindings.spvBindings()[i])
                     .msl_buffer(bindings.bufferIndex(i))
                     .msl_texture(bindings.textureIndex(i))
                     .msl_sampler(bindings.samplerIndex(i));

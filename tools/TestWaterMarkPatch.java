@@ -68,6 +68,14 @@ public final class TestWaterMarkPatch {
             && !WaterMarkPatch.demoteDepthOutput(passThrough + "    h(out.gl_FragDepth, gl_FragCoord);\n").contains("[[depth("), "pass-through depth demoted");
         check(WaterMarkPatch.demoteDepthOutput(depthOut + "    out.gl_FragDepth = 0.5;\n") == null, "a real depth write refuses early tests");
         check(WaterMarkPatch.demoteDepthOutput(passThrough + "    out.gl_FragDepth += 0.1;\n") == null, "a compound depth write refuses early tests");
+        // 26.4 OIT: the depth is written from a helper parameter (gl_FragDepth = deviceDepth;) that the callers fill with gl_FragCoord.z
+        String helper = depthOut + "void h(thread const float& deviceDepth, thread float& gl_FragDepth)\n{\n    gl_FragDepth = deviceDepth;\n}\n\n"
+            + "void g(thread const float& d, thread float& gl_FragDepth)\n{\n    float param = d;\n    h(param, gl_FragDepth);\n}\n\n"
+            + "fragment main0_out main0(float4 gl_FragCoord [[position]])\n{\n    main0_out out = {};\n    float param_1 = %s;\n%s    g(param_1, out.gl_FragDepth);\n    return out;\n}\n";
+        check(WaterMarkPatch.demoteDepthOutput(String.format(helper, "gl_FragCoord.z", "")) != null, "parameter chain of gl_FragCoord.z demoted");
+        check(WaterMarkPatch.demoteDepthOutput(String.format(helper, "gl_FragCoord.z * 0.5", "")) == null, "parameter chain of another depth refuses early tests");
+        check(WaterMarkPatch.demoteDepthOutput(String.format(helper, "gl_FragCoord.z", "    param_1 = 0.5;\n")) == null, "a reassigned parameter local refuses early tests");
+        check(WaterMarkPatch.demoteDepthOutput(String.format(helper, "gl_FragCoord.w", "")) == null, "gl_FragCoord.w refuses early tests");
         check(WaterMarkPatch.fragment("struct main0_in\n{\n    float4 c [[user(locn0)]];\n};\nfragment main0_out main0(main0_in in [[stage_in]])\n{\n    return out;\n}\n",
             false) == null, "no texture coordinate");
         System.out.println("TestWaterMarkPatch: " + checks + " checks passed (" + vertex + " vertex, " + fragment + " fragment stages)");

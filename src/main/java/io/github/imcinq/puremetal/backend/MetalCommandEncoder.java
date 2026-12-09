@@ -252,33 +252,75 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
     @Override
     public RenderPassBackend createRenderPass(final RenderPassDescriptor descriptor) {
         this.checkNotInRenderPass("start a render pass");
-        List<RenderPassDescriptor.@Nullable Attachment<Optional<Vector4fc>>> colors = descriptor.colorAttachments();
-        RenderPassDescriptor.@Nullable Attachment<OptionalDouble> depth = descriptor.depthAttachment();
+        // 26.4: one descriptor holds every attachment of its layout; each subpass names the ones it draws to. A pass with more than
+        // one subpass (vanilla OIT) cannot be split by the Shaders segments, which assume one color and one depth attachment.
+        boolean[] started = new boolean[descriptor.attachments().size()];
+        Subpass first = this.beginSubpass(descriptor, 0, started);
+        MetalRenderPass.SegmentTargets segmentTargets = null;
+        if (io.github.imcinq.puremetal.visual.ShaderPasses.enabled() && descriptor.layout().subpasses().size() == 1) {
+            segmentTargets = MetalRenderPass.segmentTargets(
+                first.colorCount(), first.colorCount() == 1 ? first.color0() : null, first.depth(), descriptor.renderArea(), first.width(), first.height(), first.label()
+            );
+        }
+        this.currentRenderPass = new MetalRenderPass(this, descriptor, started, first, segmentTargets);
+        Debug.passes++;
+        return this.currentRenderPass;
+    }
+
+    /** What one opened subpass encoder draws to. */
+    record Subpass(int colorCount, @Nullable MetalTextureView color0, @Nullable MetalTextureView depth, int width, int height, int depthFormat,
+        boolean colorHdr, @Nullable String label) {}
+
+    private static int attachmentIndex(final int raw, final int count) {
+        int index = raw & 0xFF;
+        return index == (com.mojang.renderpearl.api.pipeline.RenderPassLayout.ATTACHMENT_UNUSED & 0xFF) || raw < 0 && raw == com.mojang.renderpearl.api.pipeline.RenderPassLayout.ATTACHMENT_UNUSED
+            || index >= count ? -1 : index;
+    }
+
+    /**
+     * Opens the Metal render encoder for one subpass of the descriptor's layout. An attachment's first use in the pass applies its clear
+     * value (or load / don't care); later subpasses load what the earlier ones stored, as Vulkan subpasses would see it.
+     */
+    Subpass beginSubpass(final RenderPassDescriptor descriptor, final int subpassIndex, final boolean[] started) {
+        List<RenderPassDescriptor.Attachment> attachments = descriptor.attachments();
+        com.mojang.renderpearl.api.pipeline.RenderPassLayout.Subpass subpass = descriptor.layout().subpass(subpassIndex);
+        it.unimi.dsi.fastutil.bytes.ByteList colorList = subpass.colorAttachments();
         int width = 0;
         int height = 0;
         RenderPass.RenderArea area = descriptor.renderArea();
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            int n = colors.size();
+            int n = colorList.size();
             LongBuffer textures = stack.callocLong(Math.max(n, 1));
             IntBuffer loads = stack.mallocInt(Math.max(n, 1));
             FloatBuffer clears = stack.callocFloat(Math.max(n, 1) * 4);
+            MetalTextureView color0 = null;
             for (int i = 0; i < n; i++) {
-                RenderPassDescriptor.Attachment<Optional<Vector4fc>> attachment = colors.get(i);
+                int index = attachmentIndex(colorList.getByte(i), attachments.size());
+                RenderPassDescriptor.Attachment attachment = index < 0 ? null : attachments.get(index);
                 if (attachment == null) {
                     loads.put(i, -1);
                     continue;
                 }
                 MetalTextureView view = (MetalTextureView)attachment.textureView();
+                if (i == 0) {
+                    color0 = view;
+                }
                 width = view.getWidth(0);
                 height = view.getHeight(0);
-                boolean fullOverwrite = attachment.clearValue().isPresent()
-                    && area.x() == 0 && area.y() == 0 && area.width() == width && area.height() == height;
+                boolean firstUse = !started[index];
+                started[index] = true;
+                RenderPassDescriptor.Attachment.ClearValue clear = firstUse ? attachment.clearValue() : null;
+                Vector4fc c = clear != null ? clear.color() : null;
+                boolean fullOverwrite = c != null && area.x() == 0 && area.y() == 0 && area.width() == width && area.height() == height;
                 view.metalTexture().beforeWrite(fullOverwrite);
                 textures.put(i, view.handle());
-                if (attachment.clearValue().isPresent()) {
-                    Vector4fc c = attachment.clearValue().get();
+                if (c != null) {
                     loads.put(i, 1);
                     clears.put(i * 4, c.x()).put(i * 4 + 1, c.y()).put(i * 4 + 2, c.z()).put(i * 4 + 3, c.w());
+                } else if (firstUse && !attachment.load() && area.x() == 0 && area.y() == 0 && area.width() == width && area.height() == height) {
+                    // 26.4 marks transient attachments (the OIT depth bounds target) as not loaded: their old contents are never read, so
+                    // Metal may skip the load (2 = DontCare). The store is kept: a later subpass, which is its own Metal encoder, samples it.
+                    loads.put(i, 2);
                 } else {
                     loads.put(i, 0);
                 }
@@ -287,43 +329,40 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
             int depthLoad = 0;
             double clearDepth = 0.0;
             int depthFormat = -1;
+            MetalTextureView depthView = null;
+            int depthIndex = attachmentIndex(subpass.depthStencilAttachment(), attachments.size());
+            RenderPassDescriptor.Attachment depth = depthIndex < 0 ? null : attachments.get(depthIndex);
             if (depth != null) {
                 MetalTextureView view = (MetalTextureView)depth.textureView();
+                depthView = view;
                 depthHandle = view.handle();
                 depthFormat = MetalConst.format(view.texture().getFormat());
                 if (width == 0 && height == 0) {
                     width = view.getWidth(0);
                     height = view.getHeight(0);
                 }
-                if (depth.clearValue().isPresent()) {
+                boolean firstUse = !started[depthIndex];
+                started[depthIndex] = true;
+                RenderPassDescriptor.Attachment.ClearValue clear = firstUse ? depth.clearValue() : null;
+                if (clear != null) {
                     depthLoad = 1;
-                    clearDepth = depth.clearValue().getAsDouble();
+                    clearDepth = clear.depth();
                 }
             }
-            String labelText = this.device.debugLabels() || io.github.imcinq.puremetal.bench.SubmissionProfile.ENABLED || io.github.imcinq.puremetal.bench.Bench.SECONDS > 0 ? descriptor.label().get() : null;
+            String labelText = this.device.debugLabels() || io.github.imcinq.puremetal.bench.SubmissionProfile.ENABLED || io.github.imcinq.puremetal.bench.Bench.SECONDS > 0
+                ? (subpassIndex == 0 ? descriptor.label().get() : descriptor.label().get() + " / " + subpass.name()) : null;
             long label = labelText != null ? MemoryUtil.memAddress(stack.UTF8Safe(labelText)) : 0L;
             int ok = MetalNative.passBegin(
                 this.handle(), n, MemoryUtil.memAddress(textures), MemoryUtil.memAddress(loads), MemoryUtil.memAddress(clears),
                 depthHandle, depthLoad, clearDepth, width, height, area.x(), area.y(), area.width(), area.height(), label
             );
             if (ok == 0) {
-                throw new IllegalStateException("Metal could not start render pass " + descriptor.label().get());
-            }
-            // Only when the Shaders switch is on: whether this pass can be split (see MetalRenderPass.segment) and what it needs to reopen.
-            MetalRenderPass.SegmentTargets segmentTargets = null;
-            if (io.github.imcinq.puremetal.visual.ShaderPasses.enabled()) {
-                segmentTargets = MetalRenderPass.segmentTargets(
-                    n, n == 1 && colors.get(0) != null ? (MetalTextureView)colors.get(0).textureView() : null,
-                    depth != null ? (MetalTextureView)depth.textureView() : null, area, width, height, labelText
-                );
+                throw new IllegalStateException("Metal could not start render pass " + descriptor.label().get() + " (subpass " + subpassIndex + ")");
             }
             // Only the Shaders HDR world target's texture (by identity, not format: Minecraft's own OIT targets are RGBA16F too) draws through RGBA16F variants of 8-bit pipelines.
-            boolean colorHdr = n > 0 && colors.get(0) != null && io.github.imcinq.puremetal.visual.WorldHdr.isHdrTexture(((MetalTextureView)colors.get(0).textureView()).texture());
-            this.currentRenderPass = new MetalRenderPass(this, area, width, height, depthFormat, colorHdr, segmentTargets,
-                n > 0 && colors.get(0) != null ? ((MetalTextureView)colors.get(0).textureView()).texture() : null);
-            Debug.passes++;
+            boolean colorHdr = color0 != null && io.github.imcinq.puremetal.visual.WorldHdr.isHdrTexture(color0.texture());
+            return new Subpass(n, color0, depthView, width, height, depthFormat, colorHdr, labelText);
         }
-        return this.currentRenderPass;
     }
 
     @Override
@@ -349,7 +388,6 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         this.clearDepthTexture(depthTexture, clearDepth);
     }
 
-    @Override
     public void clearColorAndDepthTextures(
         final GpuTexture colorTexture,
         final Vector4fc clearColor,
@@ -566,14 +604,19 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
         );
     }
 
-    @Override
-    public void copyTextureToBuffer(final GpuTexture source, final GpuBuffer destination, final long offset, final Runnable callback, final int mipLevel) {
+    void copyTextureToBuffer(final GpuTexture source, final GpuBuffer destination, final long offset, final Runnable callback, final int mipLevel) {
         this.copyTextureToBuffer(source, destination, offset, callback, mipLevel, 0, 0, source.getWidth(mipLevel), source.getHeight(mipLevel));
     }
 
     @Override
     public void copyTextureToBuffer(
-        final GpuTexture source, final GpuBuffer destination, final long offset, final Runnable callback, final int mipLevel,
+        final GpuTexture source, final GpuBuffer destination, final long offset, final int mipLevel, final int x, final int y, final int width, final int height
+    ) {
+        this.copyTextureToBuffer(source, destination, offset, null, mipLevel, x, y, width, height);
+    }
+
+    void copyTextureToBuffer(
+        final GpuTexture source, final GpuBuffer destination, final long offset, final @Nullable Runnable callback, final int mipLevel,
         final int x, final int y, final int width, final int height
     ) {
         this.checkNotInRenderPass("copy from a texture");
@@ -582,7 +625,9 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
             this.handle(), ((MetalTexture)source).handle(), mipLevel, 0, x, y, width, height, target.handle(), offset, width * source.getFormat().blockSize()
         );
         target.markGpuWritten();
-        this.runWhenSubmitDone(callback);
+        if (callback != null) {
+            this.runWhenSubmitDone(callback);
+        }
     }
 
     @Override
@@ -637,10 +682,10 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
     }
 
     /** NeoForge RenderPearl extension: clears the stencil aspect of a depth-stencil texture. */
-    public void clearStencilTexture(final GpuTexture texture, final int stencilValue) {
+    public void clearStencilTexture(final GpuTexture texture, final byte stencilValue) {
         this.checkNotInRenderPass("clear a stencil texture");
         ((MetalTexture)texture).beforeWrite(false);
-        MetalNative.clearStencil(this.handle(), ((MetalTexture)texture).handle(), stencilValue);
+        MetalNative.clearStencil(this.handle(), ((MetalTexture)texture).handle(), stencilValue & 0xFF);
     }
 
     @Override

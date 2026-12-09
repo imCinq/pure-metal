@@ -25,6 +25,8 @@ public final class LightPackShaderPatch {
     static final String MARKER = "PM_LIGHT_PACK";
     private static final String MAIN = "void main() {";
     private static final String FINAL_COLOR = "fragColor = calculateFinalColor(color);";
+    /** 26.4 vanilla terrain: the one statement that decodes the vertex (light coordinate included) from TerrainVertexBuffer. */
+    static final String VANILLA_DECODE = "VertexData vertexData = decodeVertex(TerrainVertexBuffer, BufferStartOffsets, gl_VertexIndex);";
     private static volatile String helper;
 
     private LightPackShaderPatch() {}
@@ -147,12 +149,22 @@ public final class LightPackShaderPatch {
                     throw new IllegalArgumentException("Unsupported Sodium vertex init");
                 }
             }
-            if (!sodium && !source.contains("layout(location = 3) in ivec2 UV2;")) {
+            boolean attribute = !sodium && source.contains("layout(location = 3) in ivec2 UV2;");
+            int decodeAt = source.indexOf(VANILLA_DECODE);
+            boolean decoded = !sodium && !attribute && decodeAt > mainAt && decodeAt == source.lastIndexOf(VANILLA_DECODE);
+            if (!sodium && !attribute && !decoded) {
                 throw new IllegalArgumentException("Unsupported vanilla light input");
             }
+            // 26.4 terrain decodes its light coordinate from the vertex buffer as bytes over 255 (RG8 unorm): times 255/16 is the 26.3 UV2 / 16.
             String write = sodium ? "pmLightCoord = " + MARKER + " ? _vert_tex_light_coord * 16.0 - vec2(0.5) : vec2(0.0);"
+                : decoded ? "pmLightCoord = " + MARKER + " ? vertexData.UV2 * (255.0 / 16.0) : vec2(0.0);"
                 : "pmLightCoord = " + MARKER + " ? vec2(UV2) * (1.0 / 16.0) : vec2(0.0);";
             String declarations = "\n" + constant + "layout(location = " + location + ") out vec2 pmLightCoord;\n";
+            if (decoded) {
+                int lineEnd = source.indexOf(';', decodeAt) + 1;
+                String withWrite = source.substring(0, lineEnd) + "\n    " + write + source.substring(lineEnd);
+                return withWrite.replace(MAIN, declarations + MAIN);
+            }
             String patched = source.replace(MAIN, declarations + MAIN + (sodium ? "" : "\n    " + write));
             return sodium ? patched.replace(init, init + "\n    " + write) : patched;
         }

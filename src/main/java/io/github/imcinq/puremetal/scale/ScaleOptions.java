@@ -185,13 +185,10 @@ public final class ScaleOptions {
         }
 
         @Override
-        public Function<OptionInstance<Boolean>, AbstractWidget> createButton(
-            final OptionInstance.TooltipSupplier<Boolean> tooltip, final Options options, final int x, final int y, final int width,
-            final OptionInstance.ValueUpdateListener<? super Boolean> onValueUpdate
-        ) {
-            final Function<OptionInstance<Boolean>, AbstractWidget> create = values.createButton(tooltip, options, x, y, width, onValueUpdate);
-            return option -> {
-                AbstractWidget widget = create.apply(option);
+        public OptionInstance.ButtonFactory<Boolean> buttonFactory() {
+            final OptionInstance.ButtonFactory<Boolean> create = values.buttonFactory();
+            return (option, tooltip, options, x, y, width, onValueUpdate) -> {
+                AbstractWidget widget = create.createButton(option, tooltip, options, x, y, width, onValueUpdate);
                 widget.active = false;
                 return widget;
             };
@@ -220,13 +217,10 @@ public final class ScaleOptions {
         }
 
         @Override
-        public Function<OptionInstance<T>, AbstractWidget> createButton(
-            final OptionInstance.TooltipSupplier<T> tooltip, final Options options, final int x, final int y, final int width,
-            final OptionInstance.ValueUpdateListener<? super T> onValueUpdate
-        ) {
-            final Function<OptionInstance<T>, AbstractWidget> create = values.createButton(tooltip, options, x, y, width, onValueUpdate);
-            return option -> {
-                AbstractWidget widget = create.apply(option);
+        public OptionInstance.ButtonFactory<T> buttonFactory() {
+            final OptionInstance.ButtonFactory<T> create = values.buttonFactory();
+            return (option, tooltip, options, x, y, width, onValueUpdate) -> {
+                AbstractWidget widget = create.createButton(option, tooltip, options, x, y, width, onValueUpdate);
                 slider = new WeakReference<>(widget);
                 refresh();
                 return widget;

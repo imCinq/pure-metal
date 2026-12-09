@@ -53,7 +53,9 @@ public final class TestLightPackShaders {
     static Map<String, String> values(Set<String> flags) {
         var m = new java.util.HashMap<String, String>();
         if (flags.contains("ALPHA_CUTOUT")) m.put("ALPHA_CUTOUT", "0.1");
-        if (flags.contains("OIT")) {m.put("OIT_COEFF_COUNT", "4"); m.put("OIT_WAVELET_RANK", "2");}
+        if (flags.contains("OIT")) {m.put("OIT_NUMBER_OF_DEPTH_BINS", "8"); m.put("OIT_TRANSMITTANCE_TARGET_COUNT", "2");}
+        // 26.4 vanilla terrain vertex pulling strides (RenderPipelines.terrain); unused by the other shaders
+        m.put("PER_FACE_INCREMENT", "2"); m.put("PER_BAKED_FACE_INCREMENT", "8"); m.put("PER_BAKED_FACE_VERTEX_INCREMENT", "2");
         return m;
     }
 
@@ -88,7 +90,9 @@ public final class TestLightPackShaders {
                 check("vanilla " + id + " patch changes both stages", !pv.equals(vsh) && !pf.equals(fsh));
                 check("vanilla " + id + " idempotent", LightPackShaderPatch.patch(pv, false, true).equals(pv) && LightPackShaderPatch.patch(pf, false, false).equals(pf));
                 check("vanilla " + id + " RGB untouched (only alpha written)", pf.contains("fragColor.a = pmPackLightAlpha(fragColor.a, pmLightCoord);") && !pf.contains("fragColor.rgb ="));
-                for (var flags : new Set[] {Set.of(), Set.of("ALPHA_CUTOUT"), Set.of("MULTIDRAW_TERRAIN"), Set.of("ALPHA_CUTOUT", "MULTIDRAW_TERRAIN"), Set.of("OIT_ALPHA_ONLY"), Set.of("OIT", "OIT_ACCUMULATE")}) {
+                for (var flags : new Set[] {Set.of(), Set.of("ALPHA_CUTOUT"), Set.of("MULTIDRAW_TERRAIN"), Set.of("ALPHA_CUTOUT", "MULTIDRAW_TERRAIN"), Set.of("OIT_ALPHA_ONLY"), Set.of("OIT", "OIT_ACCUMULATE"),
+                    Set.of("MULTIDRAW_TERRAIN", "IMPROVED_FOG", "CLOUDS_IN_FOG"), Set.of("ALPHA_CUTOUT", "MULTIDRAW_TERRAIN", "IMPROVED_FOG", "CHECK_WATER_MASK"),
+                    Set.of("OIT", "OIT_ACCUMULATE", "MULTIDRAW_TERRAIN", "IMPROVED_FOG", "CLOUDS_IN_FOG", "CHECK_WATER_MASK")}) {
                     @SuppressWarnings("unchecked") Set<String> f = flags;
                     check("vanilla " + id + " " + f + " vertex compiles with SpecId 78", compiles(pv, "minecraft:" + id, false, f, includes, true));
                     check("vanilla " + id + " " + f + " fragment compiles with SpecId 78", compiles(pf, "minecraft:" + id, true, f, includes, true));
@@ -125,7 +129,8 @@ public final class TestLightPackShaders {
                     String lodV = LodShaderPatch.patch(vsh, true, true, true, true), lodF = LodShaderPatch.patch(fsh, true, false, true, true);
                     String bothV = LightPackShaderPatch.patch(lodV, true, true), bothF = LightPackShaderPatch.patch(lodF, true, false);
                     check(tag + " LOD then light: idempotent", LightPackShaderPatch.patch(bothV, true, true).equals(bothV) && LightPackShaderPatch.patch(bothF, true, false).equals(bothF));
-                    for (var flags : new Set[] {Set.of("USE_FOG", "USE_VERTEX_COMPRESSION"), Set.of("USE_FOG", "USE_VERTEX_COMPRESSION", "ALPHA_CUTOUT"), Set.of("USE_FOG", "USE_VERTEX_COMPRESSION", "OIT_ALPHA_ONLY")}) {
+                    for (var flags : new Set[] {Set.of("USE_FOG", "USE_VERTEX_COMPRESSION"), Set.of("USE_FOG", "USE_VERTEX_COMPRESSION", "ALPHA_CUTOUT"), Set.of("USE_FOG", "USE_VERTEX_COMPRESSION", "OIT_ALPHA_ONLY"),
+                        Set.of("IMPROVED_FOG", "CLOUDS_IN_FOG"), Set.of("ALPHA_CUTOUT", "IMPROVED_FOG", "CHECK_WATER_MASK"), Set.of("OIT", "OIT_ACCUMULATE", "IMPROVED_FOG", "CHECK_WATER_MASK")}) {
                         @SuppressWarnings("unchecked") Set<String> f = flags;
                         check(tag + " " + f + " light only: vertex compiles", compiles(pv, "sodium:blocks/block_layer_opaque", false, f, includes, true));
                         check(tag + " " + f + " light only: fragment compiles", compiles(pf, "sodium:blocks/block_layer_opaque", true, f, includes, true));

@@ -105,8 +105,8 @@ public final class WaveSprites {
                 dirty = true;
                 return false;
             }
-            int width = atlasTexture.getTexture().getWidth(0);
-            int height = atlasTexture.getTexture().getHeight(0);
+            int width = atlasTexture.textureView().texture().getWidth(0);
+            int height = atlasTexture.textureView().texture().getHeight(0);
             if (width < 16 || height < 16 || width > 16384 || height > 16384) {
                 return false;
             }
@@ -145,10 +145,21 @@ public final class WaveSprites {
                     plants++;
                 }
             }
+            // Snow resting on leaves draws through this alias of the snow texture (SnowOnLeaves): it sways with the leaves under it.
+            boolean snowAlias = false;
+            TextureAtlas atlas = SnowOnLeaves.atlas();
+            if (atlas != null) {
+                TextureAtlasSprite snow = SnowOnLeaves.aliasSprite(atlas);
+                if (snow != null) {
+                    snowAlias = true;
+                    WavePatch.paintRect(grid, width, height, snow.getU0(), snow.getV0(), snow.getU1(), snow.getV1(), true, 0, 63);
+                }
+            }
             ByteBuffer direct = ByteBuffer.allocateDirect(grid.length);
             direct.put(grid).flip();
             boolean ok = MetalShaders.waveGrid(direct, width, height);
-            LOGGER.info("Pure Metal: Waving Leaves grid {}x{}: {} leaf sprites, {} plant sprites{}", width, height, leaves, plants, ok ? "" : " (not accepted)");
+            LOGGER.info("Pure Metal: Waving Leaves grid {}x{}: {} leaf sprites, {} plant sprites, snow on leaves {}{}", width, height, leaves, plants,
+                snowAlias ? "on" : "off (no alias sprite)", ok ? "" : " (not accepted)");
             return ok;
         } catch (RuntimeException | LinkageError error) {
             LOGGER.warn("Pure Metal: Waving Leaves could not read the block atlas ({}); leaves stay still", error.toString());

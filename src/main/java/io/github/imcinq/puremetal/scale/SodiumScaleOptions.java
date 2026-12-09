@@ -22,6 +22,7 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
         if (Boolean.getBoolean("puremetal.mixinAudit")) preloadForAudit();
         builder.registerOwnModOptions()
             .setName("Pure Metal")
+            .formatVersion(v -> v.split("\\+", 2)[0])
             .addPage(builder.createOptionPage()
                 .setName(Lang.text("puremetal.options.page"))
                 .addOptionGroup(builder.createOptionGroup()

@@ -16,8 +16,13 @@ import org.jspecify.annotations.Nullable;
 /** The "Pure Metal: ..." line of the F3 screen. The text is rebuilt only when one of its inputs changes. */
 public final class DebugLine implements DebugScreenEntry {
     public static final Identifier ID = Identifier.fromNamespaceAndPath("puremetal", "pure_metal");
+    /** 26.4 keys F3 entries and their saved statuses by registry key. */
+    public static final net.minecraft.resources.ResourceKey<DebugScreenEntry> KEY =
+        net.minecraft.resources.ResourceKey.create(net.minecraft.client.core.registries.ClientRegistries.DEBUG_SCREEN_ENTRY, ID);
     public static final DebugLine INSTANCE = new DebugLine();
     private static final String INACTIVE = "Pure Metal: inactive (OpenGL)";
+    /** 26.4 F3 lines live in groups; an untitled group keeps the Pure Metal lines together as one block, as in 26.3. */
+    private static final net.minecraft.client.gui.components.debug.DebugGroup GROUP = net.minecraft.client.gui.components.debug.DebugGroup.Builder.titleless().build();
 
     private @Nullable String backend;
     private String gpu = "";
@@ -35,17 +40,17 @@ public final class DebugLine implements DebugScreenEntry {
     public void display(final DebugScreenDisplayer displayer, final @Nullable Level level, final @Nullable LevelChunk clientChunk,
                         final @Nullable LevelChunk serverChunk) {
         try {
-            displayer.addLine(line());
+            displayer.addToGroup(GROUP, line());
             if (MetalInfo.backend() != null) {
-                displayer.addLine(io.github.imcinq.puremetal.perf.TerrainMathStatus.line().getString());
-                displayer.addLine(io.github.imcinq.puremetal.visual.Shaders.debugLine());
+                displayer.addToGroup(GROUP, io.github.imcinq.puremetal.perf.TerrainMathStatus.line().getString());
+                displayer.addToGroup(GROUP, io.github.imcinq.puremetal.visual.Shaders.debugLine());
                 String hdr = io.github.imcinq.puremetal.perf.HdrHighlights.debugLine();
                 if (hdr != null) {
-                    displayer.addLine(hdr);
+                    displayer.addToGroup(GROUP, hdr);
                 }
             }
         } catch (Throwable t) {
-            displayer.addLine("Pure Metal: unavailable");
+            displayer.addToGroup(GROUP, "Pure Metal: unavailable");
         }
     }
 

@@ -20,10 +20,10 @@ public final class NoteEntry extends OptionsList.AbstractEntry {
     }
 
     @Override
-    public void extractContent(final GuiGraphicsExtractor graphics, final int mouseX, final int mouseY, final boolean hovered, final float partialTick) {
+    public void extractContent(final GuiGraphicsExtractor graphics, final boolean hovered) {
         io.github.imcinq.puremetal.backend.MetalOffNote.markShown();
         note.setPosition(getContentX() + (getContentWidth() - note.getWidth()) / 2, getContentY() + 2);
-        note.extractRenderState(graphics, mouseX, mouseY, partialTick);
+        note.extractRenderState(graphics);
     }
 
     @Override

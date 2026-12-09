@@ -22,7 +22,7 @@ configurations {
 dependencies {
 	// Sodium NeoForge on Modrinth wraps the actual mod jar inside META-INF/jarjar/*-mod.jar.
 	// Extract the inner jar for compileOnly; at runtime NeoForge's Jar-in-Jar loader unpacks the outer jar directly.
-	def neoforgeSodiumVersion = project.findProperty('neoforgeSodiumVersion') ?: 'mc26.3-0.9.3-neoforge'
+	def neoforgeSodiumVersion = project.findProperty('neoforgeSodiumVersion') ?: 'mc26.4-0.9.4-neoforge'
 	sodiumBundle "maven.modrinth:sodium:${neoforgeSodiumVersion}"
 	compileOnly files(provider {
 		def outDir = layout.buildDirectory.dir('tmp/sodium-api').get().asFile

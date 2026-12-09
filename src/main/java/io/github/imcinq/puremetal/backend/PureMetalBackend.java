@@ -104,7 +104,7 @@ public final class PureMetalBackend implements GpuBackend {
             MetalOffNote.recordPreflight(conflictModId, MetalOffNote.Reason.INCOMPATIBLE);
             if (conflict.endsWith("(distanthorizons)")) {
                 return "Distant Horizons is installed but Pure Metal's support for it is off or can't be used (see the log). "
-                    + "To use Metal, remove DH, or use a DH build that keeps what Pure Metal relies on (tested on 3.3.4), without Iris, with its rendering engine on AUTO or BLAZE_3D and without -D" + DistantHorizonsExperiment.PROPERTY + "=false";
+                    + "To use Metal, remove DH, or use a DH build that keeps what Pure Metal relies on (tested on 3.4.1), without Iris, with its rendering engine on AUTO or BLAZE_3D and without -D" + DistantHorizonsExperiment.PROPERTY + "=false";
             }
             return conflict + " is installed and draws with OpenGL directly (add -Dpuremetal.ignoreIncompatibleMods=true to try anyway)";
         }
@@ -154,7 +154,7 @@ public final class PureMetalBackend implements GpuBackend {
     }
 
     @Override
-    public GpuDevice createDevice(final GpuDebugOptions debugOptions) throws BackendCreationException {
+    public GpuDevice createDevice(final @Nullable String preferredDevice, final int deviceIndex, final GpuDebugOptions debugOptions) throws BackendCreationException {
         if (!StartupGuard.metalStarting()) {
             fallback = true;
             throw new BackendCreationException("Pure Metal is off because its startup marker could not be written", BackendCreationException.Reason.OTHER);
@@ -175,7 +175,7 @@ public final class PureMetalBackend implements GpuBackend {
             throw new BackendCreationException("Pure Metal could not create a Metal device", BackendCreationException.Reason.OTHER);
         }
         try {
-            return new FrontendGpuDevice(new MetalDevice(handle, debugOptions));
+            return new FrontendGpuDevice(new MetalDevice(handle, debugOptions), debugOptions);
         } catch (RuntimeException e) {
             MetalDevice.current = null;
             fallback = true;

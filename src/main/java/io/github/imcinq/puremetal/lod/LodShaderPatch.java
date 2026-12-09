@@ -31,10 +31,18 @@ public final class LodShaderPatch {
             + "layout(location = " + flagLocation + ") flat " + qualifiers + " uint pmRepeatFace;\n";
         if (vertex) {
             if (!lod) return source;
+            // 26.4 vanilla terrain decodes position and atlas coordinate from TerrainVertexBuffer (vertexData) instead of vertex attributes;
+            // vertexData.position is the same section-relative position the Position attribute held.
+            boolean decoded = !sodium && source.contains("texCoord0 = vertexData.UV0;");
             String init = sodium ? "pmLocalPos = _vert_position; pmRepeatFace = (_material_params & 128u) != 0u ? 1u : 0u;"
+                : decoded ? "pmLocalPos = vertexData.position; pmRepeatFace = vertexData.UV0.x >= 2.0 && vertexData.UV0.x <= 3.0 ? 1u : 0u;"
                 : "pmLocalPos = Position; pmRepeatFace = UV0.x >= 2.0 && UV0.x <= 3.0 ? 1u : 0u;";
+            String anchor = sodium ? "_vert_init();" : decoded ? "texCoord0 = vertexData.UV0;" : "texCoord0 = UV0;";
+            int at = source.indexOf(anchor);
+            if (at < 0 || at != source.lastIndexOf(anchor)) throw new IllegalArgumentException("Unsupported LOD vertex shape");
             source = source.replace("void main() {", varyings + "\nvoid main() {");
             source = sodium ? source.replace("_vert_init();", "_vert_init();\n" + init)
+                : decoded ? source.replace(anchor, init + "\ntexCoord0 = vertexData.UV0 - vec2(pmRepeatFace != 0u ? 2.0 : 0.0, 0.0);")
                 : source.replace("texCoord0 = UV0;", init + "\ntexCoord0 = UV0 - vec2(pmRepeatFace != 0u ? 2.0 : 0.0, 0.0);");
         } else {
             String rgss = earlyOut ? resource(sodium ? "rgss_early_out_sodium.glsl" : "rgss_early_out_vanilla.glsl")

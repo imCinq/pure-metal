@@ -32,6 +32,7 @@
     "perf.LevelRendererEarlyUploadMixin",
     "perf.LevelExtractorEarlyUploadMixin",
     "lod.SectionCompilerMixin",
+    "lod.SectionBufferBuilderFluidMixin",
     "lod.FluidRendererMixin",
     "lod.SectionCompilerResultsMixin",
     "lod.CompiledSectionMeshMixin",
@@ -43,6 +44,7 @@
     "lod.sodium.ChunkBuildOutputMixin",
     "lod.sodium.RenderSectionMixin",
     "lod.sodium.RenderSectionManagerMixin",
+    "visual.SnowOnLeavesAtlasMixin",
     "voxel.ClientChunkCacheVoxelMixin",
     "voxel.LevelChunkVoxelMixin"
   ],

@@ -16,7 +16,7 @@ import java.util.zip.ZipFile;
 /**
  * Generates the canonical program table of CanonicalTerrainPins (the second acceptance path of TerrainShaderProof) from a Minecraft client jar and one or more
  * Sodium jars. For every family it enumerates every define combination TerrainShaderProof.reject() can allow (any subset of the relaxed flags, ALPHA_CUTOUT absent
- * or one of the family's values, any subset of the three OIT value defines, each with the real LevelRenderer constant), compiles both stages exactly like the
+ * or one of the family's values, any subset of the integer value defines, each with the real vanilla value), compiles both stages exactly like the
  * canonical proof does (CanonicalProgram.canonicalHash, with the device macros of CanonicalTerrainPins.TABLE_MACROS) and prints the distinct hashes as Java source.
  *
  * <p>Combinations are not compiled one by one: a define that never appears in the main file or any include it can reach cannot change the preprocessed text, so
@@ -24,15 +24,18 @@ import java.util.zip.ZipFile;
  * representative per distinct text is compiled. The tool refuses sources that use token pasting (##), where a macro name could be built from pieces.
  *
  * Usage (see the class header of TestCanonicalTerrain for the classpath):
- *   java -cp OUT:LWJGL tools/PinCanonicalTerrain.java MINECRAFT_CLIENT_JAR OIT_WAVELET_RANK OIT_COEFF_COUNT OIT_COEFF_ATTACHMENT_COUNT [SODIUM_JAR...]
- * The OIT constants are LevelRenderer.OIT_WAVELET_RANK, OIT_COEFFICIENT_COUNT and OIT_TRANSMITTANCE_TARGET_COUNT (javap -c -constants), 2, 8 and 2 in 26.3.
+ *   java -cp OUT:LWJGL tools/PinCanonicalTerrain.java MINECRAFT_CLIENT_JAR DEPTH_BINS TRANSMITTANCE_TARGETS PER_FACE PER_BAKED_FACE PER_BAKED_FACE_VERTEX [SODIUM_JAR...]
+ * The values are LevelRenderer.OIT_NUMBER_OF_DEPTH_BINS and OIT_TRANSMITTANCE_TARGET_COUNT (javap -c -constants), 8 and 2 in 26.4, and the terrain vertex
+ * pulling strides of RenderPipelines.terrain (variant face sizes 32 and 128 bytes over the 16 byte RGBA32_UINT texel): 2, 8 and 2 in 26.4.
  * Output: the add(...) lines for the generated block of CanonicalTerrainPins, plus a summary on stderr.
  */
 public final class PinCanonicalTerrain {
     /** Same sets as TerrainShaderProof: RELAXED_FLAGS (VULKAN is defined by shaderc itself, so a VULKAN flag can never compile and is not enumerated). */
     private static final List<String> FLAGS = List.of("MULTIDRAW_TERRAIN", "USE_FOG", "USE_VERTEX_COMPRESSION", "USE_SPHERICAL_FOG", "OIT", "OIT_ACCUMULATE",
-        "OIT_ALPHA_ONLY", "OIT_DEPTH_BOUNDS", "OIT_TRANSMITTANCE");
-    private static final List<String> OIT_KEYS = List.of("OIT_WAVELET_RANK", "OIT_COEFF_COUNT", "OIT_COEFF_ATTACHMENT_COUNT");
+        "OIT_ALPHA_ONLY", "OIT_DEPTH_BOUNDS", "OIT_TRANSMITTANCE", "IMPROVED_FOG", "CLOUDS_IN_FOG", "CHECK_WATER_MASK");
+    /** Same as TerrainShaderProof.stockValue: the integer defines, in the order of the command line values. */
+    private static final List<String> OIT_KEYS = List.of("OIT_NUMBER_OF_DEPTH_BINS", "OIT_TRANSMITTANCE_TARGET_COUNT", "PER_FACE_INCREMENT",
+        "PER_BAKED_FACE_INCREMENT", "PER_BAKED_FACE_VERTEX_INCREMENT");
     private static final Pattern INCLUDE = Pattern.compile("^\\s*#\\s*include\\s*<([^>]+)>", Pattern.MULTILINE);
 
     private record Family(String id, String[] alphas, String mainPath, boolean sodium) {
@@ -73,11 +76,14 @@ public final class PinCanonicalTerrain {
     }
 
     public static void main(final String[] args) throws Exception {
-        if (args.length < 4) {
-            System.err.println("usage: PinCanonicalTerrain MINECRAFT_CLIENT_JAR OIT_WAVELET_RANK OIT_COEFF_COUNT OIT_COEFF_ATTACHMENT_COUNT [SODIUM_JAR...]");
+        if (args.length < 1 + OIT_KEYS.size()) {
+            System.err.println("usage: PinCanonicalTerrain MINECRAFT_CLIENT_JAR DEPTH_BINS TRANSMITTANCE_TARGETS PER_FACE PER_BAKED_FACE PER_BAKED_FACE_VERTEX [SODIUM_JAR...]");
             System.exit(2);
         }
-        Map<String, String> oit = Map.of("OIT_WAVELET_RANK", args[1], "OIT_COEFF_COUNT", args[2], "OIT_COEFF_ATTACHMENT_COUNT", args[3]);
+        Map<String, String> oit = new TreeMap<>();
+        for (int i = 0; i < OIT_KEYS.size(); i++) {
+            oit.put(OIT_KEYS.get(i), args[1 + i]);
+        }
         for (String value : oit.values()) {
             Integer.parseInt(value);
         }
@@ -86,7 +92,7 @@ public final class PinCanonicalTerrain {
             for (Family family : VANILLA) {
                 collect(table, family, minecraft, null, oit, "minecraft client");
             }
-            for (int i = 4; i < args.length; i++) {
+            for (int i = 1 + OIT_KEYS.size(); i < args.length; i++) {
                 try (ZipFile sodium = new ZipFile(Path.of(args[i]).toFile())) {
                     collect(table, SODIUM, minecraft, sodium, oit, Path.of(args[i]).getFileName().toString());
                 }

@@ -73,6 +73,17 @@ public abstract class ChunkBuilderMeshingTaskMixin {
         return true;
     }
 
+    /** Snow layers on leaves mesh through the leaf-waving snow alias (SnowOnLeaves); every other block keeps its own model. */
+    @org.spongepowered.asm.mixin.injection.ModifyArg(
+        method = EXECUTE, index = 0, require = 0,
+        at = @At(value = "INVOKE", target = "Lnet/caffeinemc/mods/sodium/client/render/chunk/compile/pipeline/BlockRenderer;renderModel(Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/BlockPos;)V")
+    )
+    private BlockStateModel puremetal$snowOnLeaves(
+        final BlockStateModel model, final BlockState state, final BlockPos pos, final BlockPos modelOffset, @Local final LevelSlice slice
+    ) {
+        return io.github.imcinq.puremetal.visual.SnowOnLeaves.wrap(model, state, slice, pos);
+    }
+
     /** Emits a merged water top next to the fluid renderer's own faces; DefaultFluidRenderer skips those tops itself. */
     @WrapWithCondition(
         method = EXECUTE,

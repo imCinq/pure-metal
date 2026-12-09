@@ -5141,7 +5141,7 @@ static bool partial_color_clear(PMDevice *d, void *destination, const float *col
 
 static void diag_split_pass(PMDevice *d, const char *label, int width, int height, bool depth);
 
-// colorLoad: 0 load, 1 clear, -1 unused attachment. depthLoad likewise, depthTex may be NULL.
+// colorLoad: 0 load, 1 clear, 2 old contents not needed (full-area DontCare), -1 unused attachment. depthLoad likewise, depthTex may be NULL.
 PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const int *colorLoad, const float *clearColors,
                             void *depth, int depthLoad, double clearDepth, int width, int height,
                             int sx, int sy, int sw, int sh, const char *label) {
@@ -5315,7 +5315,7 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
             if (colorLoad[i] < 0 || !colors[i]) continue;
             MTLRenderPassColorAttachmentDescriptor *c = rp.colorAttachments[(NSUInteger)i];
             c.texture = PM_OBJ(id<MTLTexture>, colors[i]);
-            c.loadAction = (colorLoad[i] == 1 || foldColor[i]) ? MTLLoadActionClear : MTLLoadActionLoad;
+            c.loadAction = (colorLoad[i] == 1 || foldColor[i]) ? MTLLoadActionClear : colorLoad[i] == 2 ? MTLLoadActionDontCare : MTLLoadActionLoad;
             if (i == backdropColor) c.loadAction = MTLLoadActionDontCare;
             c.storeAction = MTLStoreActionUnknown;
             c.clearColor = foldColor[i]
@@ -9797,7 +9797,13 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     }
     }
     if (bandT > 0.0 && leafPix) tFar = bandT;
-    float aoFar = face == 6u ? sun_far_t(s, c0.w) : tFar;
+    // Far ground (cube faces of blocks that are not foliage): once a block spans only a few pixels, which face a pixel lands on (a top, or the thin side of a
+    // terrace step) changes from frame to frame, and the per face relight turned that into flicker. Its light then fades to the same face independent response
+    // as far foliage (below), over 16 down to about 5 pixels per block; vanilla's own face shade stays in the color.
+    // Only while looking down onto the ground (the case where tops and thin step sides alternate): seen from eye height, far flat ground is all tops and keeps
+    // its own per face light (the averaged cube response would make a far plain change brightness with the view direction). Only pixels with light data.
+    float gFar = (has && !leafPix && face < 6u && tFar <= 0.0) ? smoothstep(1.0, 3.0, c0.w * 16.0 / max(s.pen.y * s.res.x, 1.0e-3)) * smoothstep(0.25, 0.5, -normalize(c0.p).y) : 0.0;
+    float aoFar = face == 6u ? sun_far_t(s, c0.w) : max(tFar, gFar);
     float3 N = face == 7u ? sun_normal_raw(s, depth, f, c0) : sun_face_n(face);
     // Phase 5: the AO of this pixel's own surface (1 for entities and other pixels without light data, emissive blocks, caves, far and fogged pixels).
     float aoV = 1.0;
@@ -9827,6 +9833,18 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         fshF = mix(fshF, aw.x * 0.6 + aw.z * 0.8 + aw.y * (down ? 1.0 : 0.5), tFar);
         eW = dot(aw, saturate((-sign(v) * L + 0.5) / 1.5));
     }
+    float eG = 0.0;
+    if (gFar > 0.0) {
+        // The expected response of a cube seen from this direction: every term averaged over the three camera facing faces weighted by their projected area.
+        float3 vg = normalize(c0.p);
+        float3 aw = abs(vg);
+        aw /= max(aw.x + aw.y + aw.z, 1.0e-6);
+        bool down = vg.y < 0.0;
+        hemi = mix(hemi, (aw.x + aw.z) * s.shape.x + aw.y * (down ? 1.0 : s.shape.y), gFar);
+        bwt = mix(bwt, (aw.x + aw.z) * 0.6 + aw.y * (down ? 0.0 : 1.0), gFar);
+        fshF = mix(fshF, aw.x * 0.6 + aw.z * 0.8 + aw.y * (down ? 1.0 : 0.5), gFar);
+        eG = dot(aw, max(-sign(vg) * L, float3(0.0)));
+    }
     float3 ambC = s.amb.xyz * hemi * (leafPix ? 1.25 : 1.0);
     float3 bounce = float3(1.0, 0.9, 0.7) * (s.amb.w * bwt);
     float3 R = float3(1.0);
@@ -9848,7 +9866,9 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         float wB = float(lv & 255u) * (1.0 / 255.0);
         float lold = max(float((lv >> 8) & 255u) * 0.01, 0.12);
         float3 amb = mix(float3(1.0), (ambC + bounce) * pow(max(lold, 0.2), -s.fogColor.w), day);
-        float3 sunR = sun_term(s, N, v, vis, foliage, leafPix, tFar, eW) / lold;
+        float3 sunR = sun_term(s, N, v, vis, foliage, leafPix, tFar, eW);
+        if (gFar > 0.0) sunR = mix(sunR, s.lightColor.xyz * (eG * mix(s.lightColor.w, 1.0, vis)), gFar);
+        sunR /= lold;
         if (sun_cloud_c) sunR *= sun_cloud_shadow(csp, cloudSh, c0.p);
         float fsh = mix(1.0, fshF, day);
         float3 xs = amb + sunR;

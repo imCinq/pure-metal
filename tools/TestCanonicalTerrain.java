@@ -31,11 +31,11 @@ import org.lwjgl.util.spvc.Spvc;
  * (a constant, an operand order, a reassociation, "+ 0.0", the fog formula, sin() noise, the cutout comparison) and another Sodium version must be refused.
  * Accepted means: both stages compile (the game's options at level 0 without debug info, the device macros of the Metal backend, then dead code removal) to a canonical program hash that is in the
  * table. Every case runs against two tables: one built here from only the stock shaders under test (so a different version is a genuine "unknown program"), and
- * the table pinned in CanonicalTerrainPins (from every pinned version, so cosmetic edits of any of them are accepted).
+ * the table pinned in CanonicalTerrainPins (Minecraft 26.4 and Sodium mc26.4-0.9.4, so cosmetic edits of them are accepted).
  *
  * Build and run from the repository root (JAVA is JDK 25, LWJGL = lwjgl, lwjgl-shaderc, lwjgl-spvc 3.4.3 jars with the macOS natives):
  *   javac -d OUT -cp LWJGL src/main/java/io/github/imcinq/puremetal/perf/Canonical*.java
- *   java --enable-native-access=ALL-UNNAMED -cp OUT:LWJGL tools/TestCanonicalTerrain.java MINECRAFT_CLIENT_JAR SODIUM_0.9.2 SODIUM_0.9.3-beta.5 SODIUM_0.9.3 [SODIUM_0.9.4-beta.2]
+ *   java --enable-native-access=ALL-UNNAMED -cp OUT:LWJGL tools/TestCanonicalTerrain.java MINECRAFT_26.4_CLIENT_JAR SODIUM_MC26.4_0.9.4
  * Exit code 0 only when every positive case is accepted and every negative case refused.
  */
 public final class TestCanonicalTerrain {
@@ -154,35 +154,37 @@ public final class TestCanonicalTerrain {
         if (alpha != null) {
             values.put("ALPHA_CUTOUT", alpha);
         }
-        Set<String> set = new TreeSet<>(List.of(flags));
-        if (family.sodium()) {
-            set.add("USE_VERTEX_COMPRESSION");
-        }
-        return new Defines(name, values, set);
+        values.putAll(strides(family));
+        return new Defines(name, values, new TreeSet<>(List.of(flags)));
     }
 
-    /** The define sets the cases run with: solid, cutout and translucent terrain (the stock pipelines), all with fog. */
+    /** RenderPipelines.terrain vertex pulling strides of 26.4 (face sizes 32 and 128 bytes over the 16 byte texel); only vanilla terrain reads them. */
+    private static Map<String, String> strides(final Fam family) {
+        return family == TERRAIN ? Map.of("PER_FACE_INCREMENT", "2", "PER_BAKED_FACE_INCREMENT", "8", "PER_BAKED_FACE_VERTEX_INCREMENT", "2") : Map.of();
+    }
+
+    /** The define sets the cases run with: solid, cutout and translucent terrain (the stock pipelines), plain and with the 26.4 improved fog and water mask. */
     private static List<Defines> sets(final Fam family) {
         List<Defines> sets = new ArrayList<>();
-        sets.add(defines(family, "solid", null, "MULTIDRAW_TERRAIN", "USE_FOG"));
-        sets.add(defines(family, "cutout", family.alphas()[0], "MULTIDRAW_TERRAIN", "USE_FOG"));
-        sets.add(defines(family, "translucent", family.alphas()[1], "MULTIDRAW_TERRAIN", "USE_FOG"));
-        sets.add(defines(family, "spherical-fog", null, "MULTIDRAW_TERRAIN", "USE_FOG", "USE_SPHERICAL_FOG"));
+        sets.add(defines(family, "solid", null, "MULTIDRAW_TERRAIN"));
+        sets.add(defines(family, "cutout", family.alphas()[0], "MULTIDRAW_TERRAIN"));
+        sets.add(defines(family, "translucent", family.alphas()[1], "MULTIDRAW_TERRAIN"));
+        sets.add(defines(family, "spherical-fog", null, "MULTIDRAW_TERRAIN", "USE_SPHERICAL_FOG"));
+        sets.add(defines(family, "improved-fog+clouds", null, "MULTIDRAW_TERRAIN", "IMPROVED_FOG", "CLOUDS_IN_FOG"));
+        sets.add(defines(family, "translucent+water-mask", family.alphas()[1], "MULTIDRAW_TERRAIN", "IMPROVED_FOG", "CHECK_WATER_MASK"));
         return sets;
     }
 
-    /** The OIT define sets of the stock pipelines (RenderPipelines OIT snippet, OitPipelineSet): accumulate, depth bounds and transmittance, with the 26.3 constants. */
+    /** The OIT define sets of the stock pipelines (RenderPipelines OIT snippets): accumulate, depth bounds and transmittance, with the 26.4 constants. */
     private static List<Defines> oitSets(final Fam family) {
         String alpha = family.alphas()[1];
-        String[] common = {"MULTIDRAW_TERRAIN", "USE_FOG", "OIT"};
+        String[] common = {"MULTIDRAW_TERRAIN", "OIT"};
         List<Defines> sets = new ArrayList<>();
         for (String[] extra : new String[][] {{"OIT_ACCUMULATE"}, {"OIT_ALPHA_ONLY", "OIT_DEPTH_BOUNDS"}, {"OIT_ALPHA_ONLY", "OIT_TRANSMITTANCE"}}) {
-            Map<String, String> values = new TreeMap<>(Map.of("OIT_WAVELET_RANK", "2", "OIT_COEFF_COUNT", "8", "OIT_COEFF_ATTACHMENT_COUNT", "2", "ALPHA_CUTOUT", alpha));
+            Map<String, String> values = new TreeMap<>(Map.of("OIT_NUMBER_OF_DEPTH_BINS", "8", "OIT_TRANSMITTANCE_TARGET_COUNT", "2", "ALPHA_CUTOUT", alpha));
+            values.putAll(strides(family));
             Set<String> flags = new TreeSet<>(List.of(common));
             flags.addAll(List.of(extra));
-            if (family.sodium()) {
-                flags.add("USE_VERTEX_COMPRESSION");
-            }
             sets.add(new Defines(String.join("+", extra), values, flags));
         }
         return sets;
@@ -276,7 +278,7 @@ public final class TestCanonicalTerrain {
             } else if (f.id().endsWith("terrain")) {
                 s.edit(f.vsh(), "chunkFullyVisibleRange = 16.0;", "chunkFullyVisibleRange = 16.00001;");
             } else {
-                s.edit("assets/minecraft/shaders/include/sample_lightmap.glsl", "uv / 256.0", "uv / 256.001");
+                s.edit("assets/minecraft/shaders/include/sample_lightmap.glsl", "(uv / 255.0)", "(uv / 255.001)");
             }
         }, false));
         cases.add(new Case("operand order swapped (a - b -> b - a in the fog ramp)", false, (s, f) -> s.edit(fogInclude(f),
@@ -298,6 +300,8 @@ public final class TestCanonicalTerrain {
             cases.add(new Case("\"" + op[0] + "\" added to the texture coordinate (vertex stage)", false, (s, f) -> {
                 if (f.sodium()) {
                     s.edit(f.vsh(), "+ _vert_tex_diffuse_coord; // FMA", "+ " + op[2] + "; // FMA");
+                } else if (f.id().endsWith("terrain")) {
+                    s.edit(f.vsh(), "texCoord0 = vertexData.UV0;", "texCoord0 = " + op[1].replace("UV0", "vertexData.UV0") + ";");
                 } else {
                     s.edit(f.vsh(), "texCoord0 = UV0;", "texCoord0 = " + op[1] + ";");
                 }
@@ -312,7 +316,14 @@ public final class TestCanonicalTerrain {
             String sampler = f.sodium() ? "u_BlockTex, v_TexCoord" : f.id().endsWith("terrain") || f.id().endsWith("block") ? "Sampler0, texCoord0" : "";
             s.map(f.fsh(), t -> t.replace("void main() {", "void main() {\n    vec4 pmUnusedSample = texture(" + sampler + ");"));
         }, false));
-        cases.add(new Case("fog formula changed (max -> min)", false, (s, f) -> s.edit(fogInclude(f), "return max(linear_fog_value(", "return min(linear_fog_value("), false));
+        cases.add(new Case("fog formula changed (max -> min)", false, (s, f) -> {
+            if (f == BLOCK) {
+                s.edit(fogInclude(f), "return max(linear_fog_value(", "return min(linear_fog_value(");
+            } else {
+                // 26.4 terrain and Sodium compute the fog value in the fragment shader (improved fog), not through the include
+                s.edit(f.fsh(), "float fogValue = max(environmentalValue, renderDistanceValue);", "float fogValue = min(environmentalValue, renderDistanceValue);");
+            }
+        }, false));
         cases.add(new Case("fog formula changed (ramp denominator)", false, (s, f) -> s.edit(fogInclude(f), "/ (fogEnd - fogStart);", "/ (fogEnd - fogStart + 1.0);"), false));
         cases.add(new Case("sin() noise added on the position", false, (s, f) -> {
             if (f.sodium()) {
@@ -387,27 +398,6 @@ public final class TestCanonicalTerrain {
             }
         }
         return table;
-    }
-
-    private static void versions(final Sources v092, final Sources beta5, final Sources v093, final Sources beta2) {
-        Table only093 = tableOf(SODIUM, v093), only092 = tableOf(SODIUM, v092);
-        for (Defines defines : sets(SODIUM)) {
-            String h93v = hash(v093, SODIUM, false, defines), h93f = hash(v093, SODIUM, true, defines);
-            record(h93v != null && h93v.equals(hash(beta5, SODIUM, false, defines)) && h93f != null && h93f.equals(hash(beta5, SODIUM, true, defines)),
-                "Sodium 0.9.3-beta.5 and 0.9.3 have identical canonical programs [" + defines.name() + "] vertex " + short12(h93v) + " fragment " + short12(h93f));
-            record(ownTable(only093).accepts(beta5, SODIUM, defines), "table of 0.9.3 alone accepts 0.9.3-beta.5 [" + defines.name() + "]");
-            record(!ownTable(only093).accepts(v092, SODIUM, defines),
-                "table of 0.9.3 alone must REFUSE Sodium 0.9.2 (camera-relative positions are a real math change) [" + defines.name() + "] 0.9.2 vertex "
-                    + short12(hash(v092, SODIUM, false, defines)) + " fragment " + short12(hash(v092, SODIUM, true, defines)));
-            record(!ownTable(only092).accepts(v093, SODIUM, defines), "table of 0.9.2 alone must REFUSE Sodium 0.9.3 [" + defines.name() + "]");
-            record(PINNED.accepts(v092, SODIUM, defines) && PINNED.accepts(v093, SODIUM, defines), "pinned table accepts both 0.9.2 and 0.9.3 (both are stock versions) [" + defines.name() + "]");
-            if (beta2 != null) {
-                record(ownTable(only093).accepts(beta2, SODIUM, defines),
-                    "table of 0.9.3 alone accepts Sodium 0.9.4-beta.2 (dead USE_FOG guards and unused locals removed) [" + defines.name() + "] vertex "
-                        + short12(hash(beta2, SODIUM, false, defines)) + " fragment " + short12(hash(beta2, SODIUM, true, defines)));
-                record(PINNED.accepts(beta2, SODIUM, defines), "pinned table accepts Sodium 0.9.4-beta.2 [" + defines.name() + "]");
-            }
-        }
     }
 
     private static String short12(final String hash) {
@@ -514,18 +504,15 @@ public final class TestCanonicalTerrain {
     }
 
     public static void main(final String[] args) throws Exception {
-        if (args.length < 4) {
-            System.err.println("usage: TestCanonicalTerrain MINECRAFT_CLIENT_JAR SODIUM_0.9.2 SODIUM_0.9.3-beta.5 SODIUM_0.9.3 [SODIUM_0.9.4-beta.2]");
+        if (args.length != 2) {
+            System.err.println("usage: TestCanonicalTerrain MINECRAFT_26.4_CLIENT_JAR SODIUM_MC26.4_0.9.4");
             System.exit(2);
         }
-        try (ZipFile minecraft = new ZipFile(Path.of(args[0]).toFile()); ZipFile s092 = new ZipFile(Path.of(args[1]).toFile());
-             ZipFile s093b5 = new ZipFile(Path.of(args[2]).toFile()); ZipFile s093 = new ZipFile(Path.of(args[3]).toFile());
-             ZipFile s094b2 = args.length > 4 ? new ZipFile(Path.of(args[4]).toFile()) : null) {
+        try (ZipFile minecraft = new ZipFile(Path.of(args[0]).toFile()); ZipFile s094 = new ZipFile(Path.of(args[1]).toFile())) {
             Sources vanilla = new Sources(minecraft, null);
-            Sources v092 = new Sources(minecraft, s092), beta5 = new Sources(minecraft, s093b5), v093 = new Sources(minecraft, s093);
-            Sources beta2 = s094b2 == null ? null : new Sources(minecraft, s094b2);
+            Sources sodium = new Sources(minecraft, s094);
             if ("spirv".equals(System.getProperty("only"))) {
-                spirvSelfTests(vanilla, v093);
+                spirvSelfTests(vanilla, sodium);
                 System.out.println("TOTAL " + passed + " passed, " + failed + " failed");
                 return;
             }
@@ -536,26 +523,15 @@ public final class TestCanonicalTerrain {
                 run("own-table", family, vanilla, ownTable(tableOf(family, vanilla)), true);
                 run("pinned", family, vanilla, PINNED, true);
             }
-            run("own-table", SODIUM, v093, ownTable(tableOf(SODIUM, v093)), true);
-            run("pinned", SODIUM, v093, PINNED, true);
-            run("pinned", SODIUM, v092, PINNED, false);
-            run("pinned", SODIUM, beta5, PINNED, false);
-            if (beta2 != null) {
-                run("pinned", SODIUM, beta2, PINNED, false);
-            }
-            // The stock OIT pipelines: every stock version must be in the pinned table for them too.
-            for (var stock : List.of(Map.entry(TERRAIN, vanilla), Map.entry(BLOCK, vanilla), Map.entry(SODIUM, v092), Map.entry(SODIUM, beta5), Map.entry(SODIUM, v093))) {
+            run("own-table", SODIUM, sodium, ownTable(tableOf(SODIUM, sodium)), true);
+            run("pinned", SODIUM, sodium, PINNED, true);
+            // The stock OIT pipelines must be in the pinned table too.
+            for (var stock : List.of(Map.entry(TERRAIN, vanilla), Map.entry(BLOCK, vanilla), Map.entry(SODIUM, sodium))) {
                 for (Defines defines : oitSets(stock.getKey())) {
                     record(PINNED.accepts(stock.getValue(), stock.getKey(), defines), "pinned table accepts the stock OIT pipeline " + stock.getKey().id() + " [" + defines.name() + "]");
                 }
             }
-            if (beta2 != null) {
-                for (Defines defines : oitSets(SODIUM)) {
-                    record(PINNED.accepts(beta2, SODIUM, defines), "pinned table accepts the stock OIT pipeline of Sodium 0.9.4-beta.2 [" + defines.name() + "]");
-                }
-            }
-            versions(v092, beta5, v093, beta2);
-            spirvSelfTests(vanilla, v093);
+            spirvSelfTests(vanilla, sodium);
         }
         System.out.println("TOTAL " + passed + " passed, " + failed + " failed");
         System.exit(failed == 0 ? 0 : 1);

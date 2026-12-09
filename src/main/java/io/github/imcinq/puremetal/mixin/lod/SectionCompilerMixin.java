@@ -72,7 +72,8 @@ public abstract class SectionCompilerMixin {
                 return;
             }
         }
-        original.call(renderer, output, x, y, z, level, pos, state, model, seed);
+        // Snow layers on leaves mesh through the leaf-waving snow alias (SnowOnLeaves); every other block passes its own model.
+        original.call(renderer, output, x, y, z, level, pos, state, io.github.imcinq.puremetal.visual.SnowOnLeaves.wrap(model, state, level, pos), seed);
     }
 
     /** Emits a merged water top next to the fluid renderer's own faces; the renderer skips those tops itself. */

@@ -80,6 +80,11 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         if (mixinClassName.contains(".ui.sodium.")) {
             return SODIUM && isSodiumOptionListSupported();
         }
+        if (mixinClassName.endsWith(".diagnostics.TerrainPrepareMixin") || mixinClassName.endsWith(".diagnostics.TerrainIndirectDrawMixin")) {
+            // Still shaped for 26.3's terrain draw path (dev-only diagnostics, not ported to 26.4). A failed apply would also drop the other
+            // Pure Metal hooks on LevelRenderer, so they never load.
+            return false;
+        }
         if (mixinClassName.contains(".diagnostics.")) {
             return (Boolean.getBoolean("puremetal.terrainDiagnostics") || Boolean.getBoolean("puremetal.terrainOcclusionProbe"))
                 && (mixinClassName.contains(".diagnostics.sodium.") == SODIUM);
@@ -496,6 +501,12 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
             }
             if (waterOk && hasMethodContaining(targetClass, "puremetal$coarseWater")) {
                 MixinHooks.confirm(MixinHooks.VLOD_WATER_EMIT);
+            }
+        } else if (mixinClassName.endsWith(".lod.SectionBufferBuilderFluidMixin")) {
+            if (hasMethodContaining(targetClass, "puremetal$lodCornerLight")
+                && hasTargetCall(targetClass, "addFluidQuad", "com/mojang/blaze3d/vertex/SectionBufferBuilder", "addQuad",
+                    "(Lnet/minecraft/client/resources/model/geometry/BakedQuad;FFFIIJ)V")) {
+                MixinHooks.confirm(MixinHooks.VLOD_WATER_CORNERS);
             }
         } else if (mixinClassName.endsWith(".lod.FluidRendererMixin")) {
             if (hasMethodContaining(targetClass, "puremetal$skipMergedTop")

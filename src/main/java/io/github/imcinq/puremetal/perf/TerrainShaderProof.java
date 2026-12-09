@@ -1,13 +1,13 @@
 package io.github.imcinq.puremetal.perf;
 
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
-import com.mojang.renderpearl.api.pipeline.ShaderSource;
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.blaze3d.pipeline.ShaderSource;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.mojang.renderpearl.api.pipeline.PolygonMode;
-import com.mojang.renderpearl.backend.api.BackendRenderPipeline.CreateInfo;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline.CreateInfo;
 import io.github.imcinq.puremetal.backend.FastTerrainMath;
 import io.github.imcinq.puremetal.lod.LodTextureRepeat;
 import java.nio.charset.StandardCharsets;
@@ -181,36 +181,31 @@ public final class TerrainShaderProof implements AutoCloseable {
         }
         return states;
     }
-    /** The extra includes the OIT variants pull in; with VANILLA they cover everything minecraft:core/terrain can reach. */
+    /** The extra includes the OIT variants pull in (Minecraft 26.4); with VANILLA they cover everything minecraft:core/terrain can reach. */
     private static final Map<String,String> OIT=Map.of(
-        "minecraft:oit_common.glsl","bd5f404aea0c8b75f32471e763332fdfa81a30106dfd1318a3fec0a82e1c7720",
-        "minecraft:oit_depth_sample.glsl","fcf65ad828e0a079652096ceea20da9367ef38c53d77e88da74a7f00718e8b90",
+        "minecraft:oit_common.glsl","185013044cdafed496acb7ba64866ea062238e451b92e3f522978165452d1a10",
+        "minecraft:oit_depth_sample.glsl","e4ea8a95c944c429980a7ec5febe91afba79cb1ca93fc4507d8fc9e59f7d3778",
         "minecraft:oit_depth_bounds.glsl","892f076e405e784f44da5f1a59c4aedeffe45b6a1b56ef733ff515c3218c4a04",
-        "minecraft:oit_add_transmittance.glsl","79f5b662a4550428757bac08b9e725dae775d9efc73416b96940009c8ae2a8f4",
-        "minecraft:oit_sample.glsl","92c2735235ac4c7122230baeac027b24784d0d2d4cc0b3740c2ca97855832b90");
+        "minecraft:oit_add_transmittance.glsl","a8e12643acee288d1c627bfd5a4e2ed17b29ca2d35e16e949c9f380573816979",
+        "minecraft:oit_sample.glsl","b76ae2e9c00532720fe2d32a7dc0543ef6a1ebb75ac7d7c558576c7aa6677bfd");
+    /** Minecraft 26.4 core/terrain (vertex pulling from TerrainVertexBuffer): the includes it reaches besides the OIT ones. */
     private static final Map<String,String> VANILLA=Map.of(
-        "minecraft:chunksection.glsl","8bcd0bc9365f6d5cf44254a27247737ed88637b9a917ebf9a574ab8fdd9af4ae",
+        "minecraft:chunksection.glsl","88374e98f1554e574697efb938acb3b841e4ea9a936f451c24b6cf102874d6ac",
         "minecraft:terrainglobals.glsl","92fce71e096e2bab975c192b0b52c433a1fe2694c13259e2d4654bde3814aac9",
-        "minecraft:sample_lightmap.glsl","a9304edbf7f4cae659177dc47b813a5b8a715c9cb3e4a16214273a871eb508e9",
+        "minecraft:sample_lightmap.glsl","f0e64544b55cbfb634bc3b38980c115529b4c2a38643c58888a45d81f9fb93dc",
         "minecraft:projection.glsl","54ad58fcd6b3811992a9432628dba49900b2d9d33e075424224b0e7f0603818e",
         "minecraft:globals.glsl","85784f154ace14501ff33310a69b48e6d01f3af30b52444ce6192b9049be1060",
         "minecraft:fog.glsl","c96edf62b3dca66b2dc314516b0cd74f2e12fbe7514342e28a5440ad8dfc49be",
         "minecraft:texture_sampling.glsl","ffd52a2ed71dc43f83295c71ba7648e20b5b81d3ae43b8d64b027b1881c55c7b",
-        "minecraft:oit.glsl","d90c5f454fffff35e81673b9806531d468d9597557a2bf7d9e37ed5cd7c18989");
-    private static final Map<String,String> SODIUM=Map.of(
-        "sodium:chunk_vertex.glsl","58f051273c13a4eab5658ff74a1e9725b419bbe92b3b1461520ac675a17fd5e1",
-        "sodium:fog.glsl","48bf6249e3e8131e67504f4147122041efa871be20725525744f7c717e8898b4",
-        "sodium:globals.glsl","59ab558e82d31ea2a0a2b2d95b6a63e4cf960d676cc73c309b7c17e47d02d057",
-        "sodium:chunk_material.glsl","456e00dc7904a2e003fe4e1f06b2023bc3189cb7259fec77ba3e854fc4f7a452",
-        "minecraft:oit.glsl","d90c5f454fffff35e81673b9806531d468d9597557a2bf7d9e37ed5cd7c18989");
+        "minecraft:oit.glsl","605438be7e9c26256af745dd61e1a59f18c1c1bb66969b1a42cafea794af774e");
     /** Vanilla core/block (the solid_block, cutout_block and translucent_block pipelines): the includes it reaches besides the OIT ones. */
     private static final Map<String,String> BLOCK=Map.of(
         "minecraft:fog.glsl","c96edf62b3dca66b2dc314516b0cd74f2e12fbe7514342e28a5440ad8dfc49be",
         "minecraft:dynamictransforms.glsl","13db01aebd7ceeabf7769b1d60d0d5691f88072f302350ca2499f5d962237c7a",
         "minecraft:projection.glsl","54ad58fcd6b3811992a9432628dba49900b2d9d33e075424224b0e7f0603818e",
-        "minecraft:sample_lightmap.glsl","a9304edbf7f4cae659177dc47b813a5b8a715c9cb3e4a16214273a871eb508e9",
-        "minecraft:oit.glsl","d90c5f454fffff35e81673b9806531d468d9597557a2bf7d9e37ed5cd7c18989");
-    /** RenderPipelines.ALPHA_CUTOUT_THRESHOLD_CUTOUT_TERRAIN of Minecraft 26.3 (private there; read from the class constant). Re-check on a version bump. */
+        "minecraft:sample_lightmap.glsl","f0e64544b55cbfb634bc3b38980c115529b4c2a38643c58888a45d81f9fb93dc",
+        "minecraft:oit.glsl","605438be7e9c26256af745dd61e1a59f18c1c1bb66969b1a42cafea794af774e");
+    /** TerrainRenderPipelineVariant cutout threshold of Minecraft 26.4 (CUTOUT 0.5, TRANSLUCENT 0.1). Re-check on a version bump. */
     private static final float VANILLA_CUTOUT_ALPHA=0.5F;
     /** Pinned stock text of one shader family version: both stages and every include they reach. */
     private record Variant(String vertexHash,String fragmentHash,Map<String,String> includes) {}
@@ -218,34 +213,30 @@ public final class TerrainShaderProof implements AutoCloseable {
     private record Family(Identifier shader,float[] alphaCutouts,Variant[] variants) {}
     /** ALPHA_CUTOUT: RenderPipelines threshold for cutout terrain / cutout_block (0.5) and its default for translucent and OIT terrain (0.1). */
     private static final float[] VANILLA_ALPHAS={VANILLA_CUTOUT_ALPHA,0.1F};
-    /** Sodium 0.9.x pipelines (ShaderChunkRenderer): cutout 0.5, translucent 0.01. */
+    /** Sodium 0.9.x pipelines (SodiumTerrainPipelines): cutout 0.5, translucent 0.01. */
     private static final float[] SODIUM_ALPHAS={VANILLA_CUTOUT_ALPHA,0.01F};
-    /** Sodium 0.9.3-beta.5, 0.9.3 and 0.9.4-beta.1: camera-relative positions in vertex/fragment/chunk_vertex/fog/globals; chunk_material and oit.glsl unchanged. */
-    private static final Map<String,String> SODIUM_BETA5=Map.of(
-        "sodium:chunk_vertex.glsl","f81998545f37971d167e079b0ea78dee9ae99b660bbf7053053dcfd11e06a793",
-        "sodium:fog.glsl","8f471f062405ed9928e2d298188601966f444072b33675b546b9ebffebe095be",
-        "sodium:globals.glsl","bd44a4ef22ba629caf0c8f887807c340112635d464dc08bc04cfa88d88cfc518",
-        "sodium:chunk_material.glsl","456e00dc7904a2e003fe4e1f06b2023bc3189cb7259fec77ba3e854fc4f7a452",
-        "minecraft:oit.glsl","d90c5f454fffff35e81673b9806531d468d9597557a2bf7d9e37ed5cd7c18989");
-    /** Sodium 0.9.4-beta.2 removed dead USE_FOG guards and unused locals in block_layer_opaque and fog.glsl; math is identical to 0.9.3. */
-    private static final Map<String,String> SODIUM_094_BETA2=Map.of(
+    /**
+     * Sodium mc26.4-0.9.4: block_layer_opaque.vsh and the sodium includes are the 26.3 0.9.4-beta.2 text; the fragment shader adds the 26.4 IMPROVED_FOG,
+     * CLOUDS_IN_FOG and CHECK_WATER_MASK paths and now reaches minecraft:projection.glsl. Sodium builds for older Minecraft versions cannot load on 26.4.
+     */
+    private static final Map<String,String> SODIUM_094=Map.of(
         "sodium:chunk_vertex.glsl","f81998545f37971d167e079b0ea78dee9ae99b660bbf7053053dcfd11e06a793",
         "sodium:fog.glsl","227b3af21c134de0285c2b77a1e444a1c78c3f69de021c8dd0d7170e2c2bc0a6",
         "sodium:globals.glsl","bd44a4ef22ba629caf0c8f887807c340112635d464dc08bc04cfa88d88cfc518",
         "sodium:chunk_material.glsl","456e00dc7904a2e003fe4e1f06b2023bc3189cb7259fec77ba3e854fc4f7a452",
-        "minecraft:oit.glsl","d90c5f454fffff35e81673b9806531d468d9597557a2bf7d9e37ed5cd7c18989");
+        "minecraft:projection.glsl","54ad58fcd6b3811992a9432628dba49900b2d9d33e075424224b0e7f0603818e",
+        "minecraft:oit.glsl","605438be7e9c26256af745dd61e1a59f18c1c1bb66969b1a42cafea794af774e");
     private static final Family[] FAMILIES={
         new Family(Identifier.fromNamespaceAndPath("minecraft","core/terrain"),VANILLA_ALPHAS,new Variant[] {
-            new Variant("001120e03dd7b9d690d3c98a1563334497c465f79ce14dc557d3d4caa02299a0","e440d13f0c3c3aa0ae584a7e006410e4318922c5bc3c94a7a1be28b89b221bf9",VANILLA)}),
+            new Variant("ed7a8fc19bf72cb672eac4a1c0c8ab54a15261045e385e73758fc14ab69f6ed4","30f40044910a77cbe364db9c46dd8660ecfbc1a7cbbceddb7308fbec014bf82e",VANILLA),
+            // NeoForge 26.4.0.2-beta overrides terrain.vsh: tint alpha kept and the color multiplied by the per-vertex baked color (unpackUnorm of
+            // bakedPackedData2.y). Only a color multiply, no relaxed math hazard; everything else, main() included, is identical.
+            new Variant("4dff85f9c8a41a6446a9e121badccb0303ceb7fc43970ae758c462ff41a85fe1","30f40044910a77cbe364db9c46dd8660ecfbc1a7cbbceddb7308fbec014bf82e",VANILLA)}),
         new Family(Identifier.fromNamespaceAndPath("sodium","blocks/block_layer_opaque"),SODIUM_ALPHAS,new Variant[] {
-            // Sodium 0.9.2 and 0.9.3-beta.1 (identical shaders)
-            new Variant("eb663f22c1be14a3a1e391601e466a77b420f8e087f2edf2b06c0c9e64342ce8","380c49c7463bed6382cb993e39a55e4a07e4c00462f8980fc020b66e29bd27a1",SODIUM),
-            // Sodium 0.9.3-beta.5, 0.9.3 and 0.9.4-beta.1
-            new Variant("35b6b4307e2254adf90205733b34f96945939643b9fb6f0d8f3d69826cf74451","db2e196489be7a6be867d8ebfdfe96b58580c6de2b002dcedc3aebbe1e201abc",SODIUM_BETA5),
-            // Sodium 0.9.4-beta.2
-            new Variant("0696311d904626cb44034bebf7be67b480abe03df995ca33e8f91c4c533f573f","06c1bd05a0ee34fdedd1fded1e73f57b08b20637b124a7c555d81eec26b5bdf3",SODIUM_094_BETA2)}),
+            // Sodium mc26.4-0.9.4
+            new Variant("0696311d904626cb44034bebf7be67b480abe03df995ca33e8f91c4c533f573f","f8de07834701d936d0d0878923a79b8d7153127190256eb5fea8c14f0d9c4c5a",SODIUM_094)}),
         new Family(Identifier.fromNamespaceAndPath("minecraft","core/block"),VANILLA_ALPHAS,new Variant[] {
-            new Variant("3c2508a469916fa10c37d1e368b7de8e7505e289bb87c2134aaaf5fed992a9ea","bb8c8bbbae9227219e68ea3f0dab4ef6586c1dd4f745cab16c635c1553ed2ca9",BLOCK)})};
+            new Variant("3c2508a469916fa10c37d1e368b7de8e7505e289bb87c2134aaaf5fed992a9ea","56f546f1f37ba25e8b8eed97e751c139e400b28db9d1800bb6ded8f17d2283ea",BLOCK)})};
     private final FamilyState held;
     private TerrainShaderProof(int value,Accepted relaxed) {
         previous=CURRENT.get();CURRENT.set(value);previousRelaxed=RELAXED.get();RELAXED.set(relaxed);
@@ -287,7 +278,13 @@ public final class TerrainShaderProof implements AutoCloseable {
     private static boolean hash(String value,String expected) throws Exception {
         return value!=null && HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8))).equals(expected);
     }
+    /**
+     * The terrain occlusion probe proof (dev diagnostics only, TerrainProbeScope). Its hashes are the 26.3 shaders and its CPU side reads the 26.3 vertex
+     * attribute layout, so on 26.4 (vertex pulling from TerrainVertexBuffer) it never proves anything and the probe stays off. Relaxed terrain math does not
+     * use it (see relaxedTerrain).
+     */
     private static int validate(RenderPipeline pipeline,ShaderSource borrowed) {
+        if(!PROBE_LAYOUT_SUPPORTED) return 0;
         try {
             ShaderSource source=LodTextureRepeat.originalSource(borrowed);
             Identifier vertex=pipeline.getShaders().get(ShaderType.VERTEX);
@@ -302,7 +299,7 @@ public final class TerrainShaderProof implements AutoCloseable {
                 || !hash(source.getShader(vertex,ShaderType.FRAGMENT),sodium?
                     "380c49c7463bed6382cb993e39a55e4a07e4c00462f8980fc020b66e29bd27a1":
                     "e440d13f0c3c3aa0ae584a7e006410e4318922c5bc3c94a7a1be28b89b221bf9")) return 0;
-            for(var entry:(sodium?SODIUM:VANILLA).entrySet()) {
+            for(var entry:(sodium?SODIUM_094:VANILLA).entrySet()) {
                 var include=source.getInclude(Identifier.parse(entry.getKey()));
                 if(include==null || include.includeResultPtr()==0) return 0;
                 var result=ShadercIncludeResult.create(include.includeResultPtr());
@@ -316,19 +313,38 @@ public final class TerrainShaderProof implements AutoCloseable {
             return sodium?2:1;
         } catch(Exception unsupported) {return 0;}
     }
+    private static final boolean PROBE_LAYOUT_SUPPORTED=false;
     private static final java.util.Set<String> KNOWN_FLAGS=java.util.Set.of("MULTIDRAW_TERRAIN","USE_FOG","USE_VERTEX_COMPRESSION","VULKAN");
-    /** Flags the stock terrain pipelines set: the four above, Sodium's USE_SPHERICAL_FOG (an #ifdef inside the hash-proven sodium:fog.glsl) and the stock OIT ones (OitPipelineSet, LevelRenderer.OIT_SNIPPET). */
+    /**
+     * Flags the stock terrain pipelines set: the four above, Sodium's USE_SPHERICAL_FOG (an #ifdef inside the hash-proven sodium:fog.glsl), the stock OIT ones
+     * (RenderPipelines OIT snippets) and the 26.4 fragment paths IMPROVED_FOG, CLOUDS_IN_FOG (sky and cloud background blend of the fog, plain mixes) and
+     * CHECK_WATER_MASK (discard against the boat water mask, a separate pipeline's depth). All are #ifdefs inside hash-proven files and keep the shader stock.
+     */
     private static final java.util.Set<String> RELAXED_FLAGS=java.util.Set.of("MULTIDRAW_TERRAIN","USE_FOG","USE_VERTEX_COMPRESSION","VULKAN","USE_SPHERICAL_FOG",
-        "OIT","OIT_ACCUMULATE","OIT_ALPHA_ONLY","OIT_DEPTH_BOUNDS","OIT_TRANSMITTANCE");
-    private static boolean oitValue(String key,Object value) {
-        int expected;
+        "OIT","OIT_ACCUMULATE","OIT_ALPHA_ONLY","OIT_DEPTH_BOUNDS","OIT_TRANSMITTANCE","IMPROVED_FOG","CLOUDS_IN_FOG","CHECK_WATER_MASK",
+        // NeoForge 26.4 sets this on every terrain pipeline as a marker for resource packs; no hash-proven file mentions it, so it changes nothing
+        "C_EXTENDED_TERRAIN_VERTEX_COLORS");
+    /** Integer defines of the stock terrain pipelines: the OIT constants and the 26.4 vertex pulling strides, each only with the value vanilla computes. */
+    static boolean stockValue(String key,Object value) {
+        String text=String.valueOf(value);
         switch(key) {
-            case "OIT_WAVELET_RANK" -> expected=net.minecraft.client.renderer.LevelRenderer.OIT_WAVELET_RANK;
-            case "OIT_COEFF_COUNT" -> expected=net.minecraft.client.renderer.LevelRenderer.OIT_COEFFICIENT_COUNT;
-            case "OIT_COEFF_ATTACHMENT_COUNT" -> expected=net.minecraft.client.renderer.LevelRenderer.OIT_TRANSMITTANCE_TARGET_COUNT;
+            case "OIT_NUMBER_OF_DEPTH_BINS" -> {return text.equals(Integer.toString(net.minecraft.client.renderer.LevelRenderer.OIT_NUMBER_OF_DEPTH_BINS));}
+            case "OIT_TRANSMITTANCE_TARGET_COUNT" -> {return text.equals(Integer.toString(net.minecraft.client.renderer.LevelRenderer.OIT_TRANSMITTANCE_TARGET_COUNT));}
+            case "PER_FACE_INCREMENT","PER_BAKED_FACE_INCREMENT","PER_BAKED_FACE_VERTEX_INCREMENT" -> {
+                // RenderPipelines.terrain: the variant's face sizes divided by the texel block size of TerrainVertexBuffer.
+                int texel=net.minecraft.client.renderer.BindGroupLayouts.TERRAIN_VERTEX_TEXEL_FORMAT.blockSize();
+                for(var variant:net.minecraft.client.renderer.pipeline.variant.TerrainRenderPipelineVariant.values()) {
+                    int expected=switch(key) {
+                        case "PER_FACE_INCREMENT" -> variant.vertexFaceSize()/texel;
+                        case "PER_BAKED_FACE_INCREMENT" -> variant.vertexBakedFaceSize()/texel;
+                        default -> variant.vertexBakedFaceSize()/4/texel;
+                    };
+                    if(text.equals(Integer.toString(expected))) return true;
+                }
+                return false;
+            }
             default -> {return false;}
         }
-        return String.valueOf(value).equals(Integer.toString(expected));
     }
     private static final org.slf4j.Logger LOGGER=com.mojang.logging.LogUtils.getLogger();
     private static boolean includeMatches(ShaderSource source,Map.Entry<String,String> entry) throws Exception {
@@ -343,7 +359,7 @@ public final class TerrainShaderProof implements AutoCloseable {
         return content!=null && hash(StandardCharsets.UTF_8.decode(content).toString(),entry.getValue());
     }
     /** Sodium versions whose shaders are pinned in the Sodium variants of FAMILIES (the build metadata after "+" is ignored). Add a version here when pinning it. */
-    private static final java.util.Set<String> PINNED_SODIUM_VERSIONS=java.util.Set.of("0.9.2","0.9.3-beta.1","0.9.3-beta.5","0.9.3","0.9.4-beta.1","0.9.4-beta.2");
+    private static final java.util.Set<String> PINNED_SODIUM_VERSIONS=java.util.Set.of("0.9.2","0.9.3-beta.1","0.9.3-beta.5","0.9.3","0.9.4-beta.1","0.9.4-beta.2","0.9.4");
     private static boolean pinnedSodiumVersion() {
         try {
             return io.github.imcinq.puremetal.ModPlatform.get().mod("sodium")
@@ -363,9 +379,100 @@ public final class TerrainShaderProof implements AutoCloseable {
             }
             if(all) return true;
         }
+        return sodiumExtraStock(family,source);
+    }
+    /**
+     * Sodium Extra rewrites Sodium's terrain shader text by id (FogShaderTransformer.injectRenderDistanceShape: two fog distance varyings and a fog shape
+     * decode). That text is accepted as stock only when both stages hash as a pinned Sodium Extra variant (the output of a reviewed transformer on a pinned Sodium
+     * text) and every include is the proven one; a Sodium Extra version that changes its patch stays strict until it is reviewed and pinned here. The reviewed
+     * decode only compares and subtracts band offsets of 1048576 to 3145728 (float steps of 0.125 to 0.25), so relaxed math moves fog distances by at most
+     * about a quarter block.
+     */
+    private static final Variant[] SODIUM_EXTRA_VARIANTS={
+        // Sodium mc26.4-0.9.4 with Sodium Extra 0.9.9+mc26.4's fog shape patch
+        new Variant("401d81aaac7d3f0b9eca68655b1b5036a1eb4aaf8dab35bc00f4a599980da866","1c4e87386350ea95a9c188fa93d8fe9cfb781bd0d341479617b9d078a67422f8",SODIUM_094)};
+    private static boolean sodiumExtraStock(Family family,ShaderSource source) {
+        Identifier id=family.shader();
+        if(!"sodium".equals(id.getNamespace())) return false;
+        try {
+            String vertex=source.getShader(id,ShaderType.VERTEX),fragment=source.getShader(id,ShaderType.FRAGMENT);
+            for(Variant variant:SODIUM_EXTRA_VARIANTS) {
+                if(!hash(vertex,variant.vertexHash()) || !hash(fragment,variant.fragmentHash())) continue;
+                boolean all=true;
+                for(var group:java.util.List.of(variant.includes(),OIT)) {
+                    for(var entry:group.entrySet()) all&=includeMatches(source,entry);
+                }
+                if(all) {
+                    if(SODIUM_EXTRA_LOGGED.compareAndSet(false,true)) LOGGER.info("Pure Metal: terrain shader family {} accepted as stock with Sodium Extra's fog shape patch",id);
+                    return true;
+                }
+            }
+            return sodiumExtraAnyVersion(family,source,id,vertex,fragment);
+        } catch(Exception failed) {
+            if(SODIUM_EXTRA_LOGGED.compareAndSet(false,true)) LOGGER.info("Pure Metal: Sodium Extra shader check failed: {}",String.valueOf(failed));
+        }
         return false;
     }
-    /** Macros GlslCompiler.createBaseShaderOptions adds for the live device (Minecraft 26.3); the same ones the canonical table was compiled with. */
+    private static final java.util.concurrent.atomic.AtomicBoolean SODIUM_EXTRA_LOGGED=new java.util.concurrent.atomic.AtomicBoolean();
+    /** Constructs whose result relaxed math may change beyond rounding (NaN/infinity tests, bit casts) or that change coverage or depth. */
+    private static final java.util.regex.Pattern RELAXED_UNSAFE=java.util.regex.Pattern.compile(
+        "\\b(isnan|isinf|floatBitsToInt|floatBitsToUint|intBitsToFloat|uintBitsToFloat|discard|gl_FragDepth|precise|invariant|gl_Position|gl_FragCoord|dFdx|dFdy|fwidth)\\b");
+    /**
+     * Any other Sodium Extra version (not pinned above): accepted when (1) Sodium's own jar text hashes as a pinned Sodium variant with every include proven,
+     * (2) Sodium Extra's own transformer, run on that proven text, gives exactly the loaded text for both stages (so nobody else changed it), and (3) every line
+     * Sodium Extra added is free of the constructs relaxed math can break (RELAXED_UNSAFE): no NaN or infinity tests, bit casts, discards, depth, position or
+     * derivative changes. Sodium's own gl_Position line may only be kept, not rewritten. A version that fails any of these keeps strict math, as before.
+     */
+    private static boolean sodiumExtraAnyVersion(Family family,ShaderSource source,Identifier id,String loadedVertex,String loadedFragment) throws Exception {
+        if(loadedVertex==null || loadedFragment==null) return false;
+        Class<?> transformer;
+        try {
+            transformer=Class.forName("me.flashyreese.mods.sodiumextra.client.fog.FogShaderTransformer",false,TerrainShaderProof.class.getClassLoader());
+        } catch(ClassNotFoundException absent) {return false;}
+        var inject=transformer.getMethod("injectRenderDistanceShape",String.class);
+        String vertex=jarShader(id,"vsh"),fragment=jarShader(id,"fsh");
+        if(vertex==null || fragment==null) return false;
+        if(!loadedVertex.equals(inject.invoke(null,vertex)) || !loadedFragment.equals(inject.invoke(null,fragment))) return false;
+        for(Variant variant:family.variants()) {
+            if(!hash(vertex,variant.vertexHash()) || !hash(fragment,variant.fragmentHash())) continue;
+            boolean all=true;
+            for(var group:java.util.List.of(variant.includes(),OIT)) {
+                for(var entry:group.entrySet()) all&=includeMatches(source,entry);
+            }
+            if(!all) return false;
+            String unsafe=unsafeAddedLine(vertex,loadedVertex);
+            if(unsafe==null) unsafe=unsafeAddedLine(fragment,loadedFragment);
+            if(unsafe!=null) {
+                if(SODIUM_EXTRA_LOGGED.compareAndSet(false,true)) LOGGER.info("Pure Metal: Sodium Extra's terrain shader change keeps strict math (it adds: {})",unsafe.strip());
+                return false;
+            }
+            if(SODIUM_EXTRA_LOGGED.compareAndSet(false,true)) LOGGER.info("Pure Metal: terrain shader family {} accepted as stock with this Sodium Extra version's fog patch (not pinned; passed the relaxed math checks)",id);
+            return true;
+        }
+        return false;
+    }
+    /** The first line of {@code changed} that is not a line of {@code stock} (as a multiset) and uses a construct relaxed math can break, or null. */
+    private static String unsafeAddedLine(String stock,String changed) {
+        Map<String,Integer> left=new java.util.HashMap<>();
+        for(String line:stock.split("\n",-1)) left.merge(line.strip(),1,Integer::sum);
+        for(String line:changed.split("\n",-1)) {
+            String key=line.strip();
+            Integer n=left.get(key);
+            if(n!=null && n>0) {left.put(key,n-1); continue;}
+            String code=key.contains("//") ? key.substring(0,key.indexOf("//")) : key;
+            // An added include pulls in text no hash covers: never accept it on this path.
+            if(code.startsWith("#include") || code.startsWith("#moj_import")) return line;
+            if(RELAXED_UNSAFE.matcher(code).find()) return line;
+        }
+        return null;
+    }
+    /** The shader text inside the mod jars (resource packs cannot change it); proven by the caller's hashes. */
+    private static String jarShader(Identifier id,String extension) throws java.io.IOException {
+        try(var in=TerrainShaderProof.class.getClassLoader().getResourceAsStream("assets/"+id.getNamespace()+"/shaders/"+id.getPath()+"."+extension)) {
+            return in==null ? null : new String(in.readAllBytes(),StandardCharsets.UTF_8);
+        }
+    }
+    /** Macros GlslCompiler.createBaseShaderOptions adds for the live device (Minecraft 26.4); the same ones the canonical table was compiled with. */
     private static Map<String,String> deviceMacros() {
         var info=com.mojang.blaze3d.systems.RenderSystem.getDevice().getDeviceInfo();
         java.util.LinkedHashMap<String,String> macros=new java.util.LinkedHashMap<>();
@@ -451,7 +558,7 @@ public final class TerrainShaderProof implements AutoCloseable {
             // The SPIR-V about to be translated is the compile of the ShaderSource's own text with the game's options, and that text is the proven original.
             try(var includes=new SourceIncludes(borrowed)) {
                 for(var shader:info.shaders()) {
-                    ShaderType type=shader.module().type();
+                    ShaderType type=shader.type();
                     if(!"main".equals(shader.entryPoint()) || (type!=ShaderType.VERTEX && type!=ShaderType.FRAGMENT)) return false;
                     String text=borrowed.getShader(id,type);
                     // The proven original text, or Pure Metal's own LOD/early-out patch of it (the same patch the text hash path accepts).
@@ -459,7 +566,7 @@ public final class TerrainShaderProof implements AutoCloseable {
                         LOGGER.info("Pure Metal: canonical program proof refused {} {}: the source is patched or differs from the proven text",info.name(),type);
                         return false;
                     }
-                    java.nio.ByteBuffer actual=shader.module().spv();
+                    java.nio.ByteBuffer actual=shader.spv();
                     java.nio.ByteBuffer exact=CanonicalProgram.compile(text,id.toString(),type==ShaderType.FRAGMENT,values,flags,macros,includes,true);
                     if(actual==null || !CanonicalSpirv.sameExceptBindings(actual,exact)) {
                         LOGGER.info("Pure Metal: canonical program proof refused {} {}: compiled SPIR-V differs from the re-derived one ({})",info.name(),type,spirvDifference(actual,exact));
@@ -520,7 +627,7 @@ public final class TerrainShaderProof implements AutoCloseable {
             boolean hasVertex=false,hasFragment=false;
             for(var shader:info.shaders()) {
                 if(!vertex.toString().equals(shader.name())) return "compiled shader "+shader.name()+" is not "+vertex;
-                if(shader.module().type()==ShaderType.VERTEX) hasVertex=true; else if(shader.module().type()==ShaderType.FRAGMENT) hasFragment=true;
+                if(shader.type()==ShaderType.VERTEX) hasVertex=true; else if(shader.type()==ShaderType.FRAGMENT) hasFragment=true;
             }
             if(!hasVertex || !hasFragment) return "compile input lacks a vertex or fragment stage";
             for(String flag:pipeline.getShaderDefines().flags()) {
@@ -532,7 +639,7 @@ public final class TerrainShaderProof implements AutoCloseable {
                     boolean known=false;
                     for(float alpha:family.alphaCutouts()) known|=isFloat(define.getValue(),alpha);
                     if(!known) return "unknown ALPHA_CUTOUT="+define.getValue();
-                } else if(!oitValue(key,define.getValue())) return "unknown define "+key+"="+define.getValue();
+                } else if(!stockValue(key,define.getValue())) return "unknown define "+key+"="+define.getValue();
             }
             if(!(!CANONICAL_ONLY && generation.stock(family,source)) && !canonicalStock(pipeline,borrowed,source,info,family,generation)) {
                 // Sodium shaders that differ on a Sodium version we pin were changed by a pack or mod; "unknown Sodium version" only when the version itself is not pinned.
