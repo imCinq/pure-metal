@@ -24,7 +24,7 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 | Preset | What you get | FPS cost |
 | --- | --- | --- |
 | **Off** | Vanilla | None |
-| **Low** | A real sky with sunrise, sunset glow, and color grading | Tiny |
+| **Low** | A real sky with sunrise and sunset glow, plus color grading | Tiny |
 | **Medium** | + sun shadows and AO, volumetric clouds with cloud shadows, shaded water | Moderate |
 | **High** | + sharper shadows, glow, haze and light shafts, the land reflects in water | Bigger |
 | **Ultra** | Maximum quality everywhere | Highest |
