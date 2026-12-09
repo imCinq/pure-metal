@@ -199,10 +199,3 @@ Bug reports go to the [issue tracker](https://github.com/imCinq/Pure-Metal/issue
 ## License
 
 Apache License 2.0, see [LICENSE](LICENSE).
-
-## Coming soon
-
-- Sodium Extra support
-- Wind Strength for Waving Leaves
-
-Plans can change.
