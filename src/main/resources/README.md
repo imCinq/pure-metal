@@ -22,7 +22,47 @@ New in 1.0.0. Video Settings → **Shaders**. Built into Pure Metal, no shader p
 *   **Waving Leaves:** leaves, or leaves and plants, sway gently in the wind (any preset from Low). Snow lying on leaves sways with them.
 *   Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
 
+**[Pure Metal](https://github.com/imCinq/Pure-Metal) vs [Metal Shaders](https://github.com/GaelQuinta/minecraft-metal-shaders) (M5 Air, 2940x1846)**
+
+| Renderer                  | Avg FPS               | 1% low                |
+| ------------------------- | --------------------- | --------------------- |
+| Pure Metal 1.0.0 + Sodium | <strong>54.9</strong> | <strong>50.1</strong> |
+| Pure Metal 1.0.0          | 48.0                  | 42.5                  |
+| Metal Shaders 2.0.1-alpha | 41.6                  | 35.3                  |
+
+*Ultra in both, native resolution (no dynamic resolution), VSync off, Improved Transparency on, render distance 16. Same world, same 20 second spectator flight and time of day, one run each. Metal Shaders runs without Sodium, since the two are incompatible.*
+
 ![](https://media.forgecdn.net/attachments/description/1732201/description_a075e1a4-6360-4e5d-a779-a00624562d81.png)
+
+## Performance 📊
+
+Default settings, render distance 16, VSync off, no FPS cap. Every run starts at the same spot and view: 8 seconds of warm-up, then 20 seconds measured. Medians of 3 runs in alternating order.
+
+**With Sodium (v0.6.0, M5 Air, 2940x1846)**
+
+| Renderer   | Avg FPS              | 1-in-50 slowest frame (p98) | 1-in-200 slowest frame (p99.5) |
+| ---------- | -------------------- | --------------------------- | ------------------------------ |
+| Pure Metal | <strong>315</strong> | <strong>5.2 ms</strong>     | <strong>6.4 ms</strong>        |
+| OpenGL     | 117                  | 11.0 ms                     | 11.9 ms                        |
+
+**Without Sodium (v0.4.5, M2 Air, 3420x2148)**
+
+| Renderer   | Avg FPS              | 1-in-50 slowest frame (p98) |
+| ---------- | -------------------- | --------------------------- |
+| Pure Metal | <strong>147</strong> | <strong>7.1 ms</strong>     |
+| OpenGL     | 58                   | 25.0 ms                     |
+
+**Pure Metal vs mcopt (v0.4.5, M2 Air, 1920x1080)**
+
+| Renderer                       | Avg FPS              | 1-in-200 slowest frame (p99.5) |
+| ------------------------------ | -------------------- | ------------------------------ |
+| Pure Metal + Sodium, 50% scale | <strong>453</strong> | <strong>3.0 ms</strong>        |
+| mcopt                          | 438                  | 3.2 ms                         |
+| Pure Metal + Sodium            | 352                  | 3.3 ms                         |
+| Pure Metal                     | 216                  | 5.0 ms                         |
+| OpenGL (no Sodium)             | 60                   | 23.7 ms                        |
+
+*mcopt runs without Sodium, since the two are incompatible.*
 
 ## Render Scale 🎚️
 

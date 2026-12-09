@@ -2,7 +2,7 @@
 
 A native Metal renderer for Minecraft on Apple Silicon Macs with built-in shaders. Vanilla visuals and much higher FPS on Apple's Metal API instead of OpenGL, or turn on **Shaders** for real shadows, volumetric clouds and reflective water.
 
-[Shaders](#shaders) · [Install](#install) · [Requirements](#requirements)
+[Shaders](#shaders) · [Install](#install) · [Performance](#performance) · [Requirements](#requirements)
 
 ![Pure Metal Shaders: cherry grove at sunset with light shafts](docs/gallery/0-shaders-cherry.webp)
 
@@ -36,9 +36,49 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 
 ![Pure Metal Shaders: autumn forest at sunset with volumetric clouds](docs/gallery/4-shaders-sunset.webp)
 
+**Pure Metal vs [Metal Shaders](https://github.com/GaelQuinta/minecraft-metal-shaders) (M5 Air, 2940x1846)**
+
+*Ultra in both, native resolution (no dynamic resolution), VSync off, Improved Transparency on, render distance 16. Same world, same 20 second spectator flight and time of day, one run each. Metal Shaders runs without Sodium, since the two are incompatible.*
+
+| Renderer | Avg FPS | 1% low |
+| --- | --- | --- |
+| Pure Metal 1.0.0 + Sodium | <strong>54.9</strong> | <strong>50.1</strong> |
+| Pure Metal 1.0.0 | 48.0 | 42.5 |
+| Metal Shaders 2.0.1-alpha | 41.6 | 35.3 |
+
+## Performance
+
+*Default settings, render distance 16, VSync off, no FPS cap. Every run starts at the same spot and view: 8 seconds of warm-up, then 20 seconds measured. Medians of 3 runs in alternating order.*
+
+**With Sodium (v0.6.0, M5 Air, 2940x1846)**
+
+| Renderer | Avg FPS | 1-in-50 slowest frame (p98) | 1-in-200 slowest frame (p99.5) |
+| --- | --- | --- | --- |
+| Pure Metal | <strong>315</strong> | <strong>5.2 ms</strong> | <strong>6.4 ms</strong> |
+| OpenGL | 117 | 11.0 ms | 11.9 ms |
+
+**Without Sodium (v0.4.5, M2 Air, 3420x2148)**
+
+| Renderer | Avg FPS | 1-in-50 slowest frame (p98) |
+| --- | --- | --- |
+| Pure Metal | <strong>147</strong> | <strong>7.1 ms</strong> |
+| OpenGL | 58 | 25.0 ms |
+
+**Pure Metal vs mcopt (v0.4.5, M2 Air, 1920x1080)**
+
+*mcopt runs without Sodium, since the two are incompatible.*
+
+| Renderer | Avg FPS | 1-in-200 slowest frame (p99.5) |
+| --- | --- | --- |
+| Pure Metal + Sodium, 50% scale | <strong>453</strong> | <strong>3.0 ms</strong> |
+| mcopt | 438 | 3.2 ms |
+| Pure Metal + Sodium | 352 | 3.3 ms |
+| Pure Metal | 216 | 5.0 ms |
+| OpenGL (no Sodium) | 60 | 23.7 ms |
+
 ## Requirements
 
-- macOS 14 or newer on Apple Silicon. Fast Terrain needs macOS 15. The optional Metal 4 mode needs macOS 26.
+- macOS 14 or newer on Apple Silicon (tested on M2). Fast Terrain needs macOS 15. The optional Metal 4 mode needs macOS 26.
 - Minecraft 26.4 with Fabric or NeoForge (NeoForge 26.4.0.2-beta or newer; NeoForge 26.4 is still in beta)
 - Java 25 (ARM64 / Apple Silicon build, not Intel/Rosetta)
 - Sodium and Sodium Extra (optional)
