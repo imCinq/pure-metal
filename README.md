@@ -15,8 +15,6 @@ A native Metal renderer for Minecraft on Apple Silicon Macs with built-in shader
 - **Mod support:** Works on **Fabric** and **NeoForge** with **Sodium**, **Sodium Extra** and [Distant Horizons](#distant-horizons), including **Lite LOD Shaders** for distant terrain and water.
 - **Metal 4 & F3 info:** Experimental **Metal 4** mode (macOS 26+) and native GPU % timing on the F3 screen.
 
-![Pure Metal vs Vulkan vs OpenGL with Sodium: 256 vs 231 vs 170 FPS average, 185 vs 97 vs 113 FPS 1% low](docs/gallery/1-sodium.webp)
-
 ## Shaders
 
 Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris needed. Changes apply live.
@@ -47,6 +45,8 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 | Metal Shaders 2.0.1-alpha | 41.6 | 35.3 |
 
 ## Performance
+
+![Pure Metal vs Vulkan vs OpenGL with Sodium: 256 vs 231 vs 170 FPS average, 185 vs 97 vs 113 FPS 1% low](docs/gallery/1-sodium.webp)
 
 **Minecraft 26.4, Pure Metal 1.1.2, MacBook Air M5, 2940x1846 fullscreen**
 
