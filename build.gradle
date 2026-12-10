@@ -151,6 +151,8 @@ loom {
 			if (project.hasProperty("debug")) vmArgs "-Dpuremetal.debug=true"
 			if (project.hasProperty("dumpShaders")) vmArgs "-Dpuremetal.dumpShaders=true"
 			if (project.hasProperty("world")) programArgs "--quickPlaySingleplayer", project.property("world")
+			// Vanilla backend for comparisons: -PgraphicsBackend=opengl or vulkan (with -Pvanilla).
+			if (project.hasProperty("graphicsBackend")) programArgs "--graphicsBackend", project.property("graphicsBackend")
 			if (project.hasProperty("shaderBenchRun")) {
 				def run = project.property("shaderBenchRun").toString()
 				if (!(run ==~ /[A-Za-z0-9][A-Za-z0-9_-]{0,47}/)) {
