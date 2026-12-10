@@ -58,7 +58,6 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 | --- | --- | --- | --- |
 | Without Sodium | <strong>242</strong> / <strong>204</strong> | 248 / 168 | 62 / 47 |
 | With Sodium 0.9.4 | <strong>256</strong> / <strong>185</strong> | 231 / 97 | 170 / 113 |
-| Shaders Ultra, with Sodium | 46 / 36 | n/a | n/a |
 
 On this route, which keeps loading new chunks, average FPS is close to vanilla Vulkan because the CPU sets the limit. Pure Metal's lead is in the slowest frames: 1% lows are 21% higher than Vulkan without Sodium and almost twice as high with Sodium, so flying and exploring feel smoother.
 
