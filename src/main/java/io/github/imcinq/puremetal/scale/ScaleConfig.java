@@ -56,7 +56,8 @@ public final class ScaleConfig {
      * Config-only (temporalOutputScale in puremetal.properties, a number from 0.5 to 1 or "auto"): MetalFX Temporal writes
      * this fraction of the screen size and a plain bilinear pass stretches it up, which costs much less on high-resolution
      * displays (the scaler's cost follows its output pixels). Render Scale then applies to that output size, so the world is
-     * drawn at scale x this fraction. 0 = auto: the logical-point size on a HiDPI display, full size otherwise.
+     * drawn at scale x this fraction. 0 = auto: the logical-point size on a HiDPI display, half size on a 1x display
+     * above {@link #LARGE_1X_PIXELS}, full size otherwise.
      */
     private static float temporalOutputScale;
 
@@ -147,10 +148,19 @@ public final class ScaleConfig {
             return temporalOutputScale;
         }
         float density = backingDensity();
-        return density >= 1.5F ? Math.max(1.0F / density, 0.5F) : 1.0F;
+        if (density >= 1.5F) {
+            return Math.max(1.0F / density, 0.5F);
+        }
+        // A large 1x display (a 4K monitor without HiDPI): full-size Temporal output costs more than 50% Render Scale saves
+        // (measured on an M5 at 2940x1846: Temporal 50% at full output 5.07 ms vs native 3.42 ms vs half output 2.11 ms).
+        Window window = Minecraft.getInstance().getWindow();
+        return (long)window.getWidth() * window.getHeight() > LARGE_1X_PIXELS ? 0.5F : 1.0F;
     }
 
-    /** True when 1:1 MetalFX Temporal at 100% outputs at full screen resolution (non-Retina or temporalOutputScale=1). */
+    /** Above this many pixels a 1x display gets half-size Temporal output (3840x2160 is 8.3 M, 2560x1440 3.7 M, 3440x1440 4.95 M). */
+    private static final long LARGE_1X_PIXELS = 5_000_000L;
+
+    /** True when 1:1 MetalFX Temporal at 100% outputs at full screen resolution (non-Retina up to LARGE_1X_PIXELS, or temporalOutputScale=1). */
     public static boolean nativeAaEligible() {
         return !benchLocked() && temporalOutputScale() >= 0.999F;
     }
