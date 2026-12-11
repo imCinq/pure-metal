@@ -473,6 +473,8 @@ public final class ShaderPasses {
         int quality = Shaders.quality();
         boolean high = quality >= 2;
         p.divisor = high ? 2 : 4;
+        p.jitterClipX = io.github.imcinq.puremetal.scale.TemporalUpscaler.levelJitterClipX();
+        p.jitterClipY = io.github.imcinq.puremetal.scale.TemporalUpscaler.levelJitterClipY();
         p.taps = quality >= 3 ? 16 : 12;
         p.passes = quality >= 3 ? 2 : 1;
         p.aoMode = !Shaders.gtao() ? SunPass.AO_OFF : high ? SunPass.AO_HIGH : SunPass.AO_MEDIUM;

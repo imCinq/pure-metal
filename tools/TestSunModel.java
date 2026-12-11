@@ -143,8 +143,8 @@ public final class TestSunModel {
             check(near(Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), 1.0, 1.0e-12), "tilted direction is not a unit vector");
             check(near(d[2], Math.cos(a) * Math.sin(Math.toRadians(tilt)), 1.0e-12), "tilted z");
         }
-        // Parameter block layout (offsets are shared with PMSunParams in puremetal.m): 2 matrices, 11 vec4, lut, masks.
-        check(SunPass.PARAM_BYTES == 128 + 16 * 11 + 1024 + 1024, "PARAM_BYTES " + SunPass.PARAM_BYTES);
+        // Parameter block layout (offsets are shared with PMSunParams in puremetal.m): 2 matrices, 12 vec4, lut, masks.
+        check(SunPass.PARAM_BYTES == 128 + 16 * 12 + 1024 + 1024, "PARAM_BYTES " + SunPass.PARAM_BYTES);
         SunPass p = new SunPass();
         for (int i = 0; i < 16; i++) {
             p.viewProjection[i] = 1.0F + i;
@@ -186,13 +186,13 @@ public final class TestSunModel {
         check(p.fill(b) && b.getFloat(300) == 0.0F, "unknown AO mode is not sent as off");
         p.aoMode = SunPass.AO_OFF;
         check(p.fill(b) && b.getFloat(300) == 0.0F, "AO off in res.w");
-        check(b.getInt(1328) == 0x12345678 && b.getInt(1328 + 255 * 4) == 0x0FEDCBA9, "masks");
+        check(b.getInt(1344) == 0x12345678 && b.getInt(1344 + 255 * 4) == 0x0FEDCBA9, "masks");
         // The light table: no block light means no block dominance, full block light at sky 0 means all block, the old luma grows with the light.
         int[] lut = p.lut();
         check((lut[15 * 16] & 255) == 0 || (lut[15 * 16] & 255) < 10, "sky only light has block share " + (lut[15 * 16] & 255));
         check((lut[15] & 255) > 200, "block only light has block share " + (lut[15] & 255));
         check(((lut[15 * 16 + 15] >> 8) & 255) > ((lut[8 * 16] >> 8) & 255) && ((lut[8 * 16] >> 8) & 255) > ((lut[0] >> 8) & 255), "old light luma is not monotonic");
-        check(b.getInt(304 + 4 * 15) == lut[15], "lut in the block");
+        check(b.getInt(320 + 4 * 15) == lut[15], "lut in the block");
         // Lightmap effects enter the old luma in vanilla's order: night vision lifts a dark pixel, the darkness effect and the boss tint lower a lit one.
         int[] base = p.lut().clone();
         p.nightVisionColor[0] = 0.3F; p.nightVisionColor[1] = 0.3F; p.nightVisionColor[2] = 0.4F; p.nightVisionFactor = 1.0F;

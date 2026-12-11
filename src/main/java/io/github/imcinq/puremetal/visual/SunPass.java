@@ -11,7 +11,7 @@ import java.nio.ByteBuffer;
  */
 public final class SunPass {
     /** Bytes of the native parameter block: two matrices, eleven vec4, the light dominance table and the leaf masks. */
-    public static final int PARAM_BYTES = 64 + 64 + 16 * 11 + 1024 + 1024;
+    public static final int PARAM_BYTES = 64 + 64 + 16 * 12 + 1024 + 1024;
 
     /** Switches in {@link #flags}. */
     public static final int FLAG_TRACE = 1;
@@ -74,6 +74,9 @@ public final class SunPass {
     public float pixelsPerUnit;
     /** Shadow resolution divisor (2 half, 4 quarter), filter taps (12..32) and filter passes (1 or 2). */
     public int divisor = 4;
+    /** MetalFX Temporal: this frame's clip-space jitter of the level (0 without it); solid faces trace from the unjittered pixel centre so shadow edges hold still. */
+    public float jitterClipX;
+    public float jitterClipY;
     public int taps = 12;
     public int passes = 1;
     /** Vanilla fog: environmental start and end, render distance start and end (blocks), and the fog color alpha. */
@@ -105,6 +108,10 @@ public final class SunPass {
      * Fills {@code out} (at least {@link #PARAM_BYTES} bytes, absolute index 0, little endian) and returns true; false (nothing written) when a value is not finite or
      * the size is not positive. {@code lightDir} must be a unit vector.
      */
+    private static float finiteOr0(final float v) {
+        return Float.isFinite(v) ? v : 0.0F;
+    }
+
     public boolean fill(final ByteBuffer out) {
         if (this.width <= 0 || this.height <= 0 || !finite(this.viewProjection) || !finite(this.inverseViewProjection) || !finite(this.lightDir)
             || !finite(this.lightColor) || !finite(this.ambient)) {
@@ -139,6 +146,7 @@ public final class SunPass {
         o += 16;
         o = vec4(out, o, this.fogColor[0], this.fogColor[1], this.fogColor[2], CANOPY_LIFT);
         o = vec4(out, o, div, 1.0F, Math.max(this.heightTop, this.heightmapTop), this.aoMode == AO_HIGH || this.aoMode == AO_MEDIUM ? this.aoMode : AO_OFF);
+        o = vec4(out, o, finiteOr0(this.jitterClipX), finiteOr0(this.jitterClipY), 0.0F, 0.0F);
         buildLut();
         for (int i = 0; i < 256; i++) {
             out.putInt(o + i * 4, this.lut[i]);

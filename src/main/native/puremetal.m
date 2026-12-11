@@ -8519,6 +8519,7 @@ struct SunP {
     uint4 dims;
     float4 fogColor;
     float4 res;
+    float4 jit;
     uint4 lut[64];
     uint4 masks[64];
 };
@@ -8575,6 +8576,23 @@ Surf sun_surf(constant SunP &s, texture2d<float, access::read> depth, int2 c) {
     if (!(sun_below(ww, 0x47c35000u) && sun_below(pp.x, 0x47c35000u) && sun_below(pp.y, 0x47c35000u) && sun_below(pp.z, 0x47c35000u))) return r;
     r.p = pp; r.w = ww; r.ok = true;
     return r;
+}
+// MetalFX Temporal: the offset from c0 (on a flat face with normal n) to where the UNjittered ray of pixel c meets that face's plane. The level is drawn with
+// a sub-pixel jitter that changes every frame; tracing from the jittered point lets a shadow edge flip lit/shadowed per frame on the coarse shadow grid,
+// which MetalFX cannot settle. Zero when there is no jitter or the ray is near grazing.
+float3 sun_unjitter(constant SunP &s, float z, int2 c, float3 p0, float3 n) {
+    if (s.jit.x == 0.0 && s.jit.y == 0.0) return float3(0.0);
+    float2 ndc = (float2(c) + 0.5) * float2(1.0 / float(s.dims.x), 1.0 / float(s.dims.y)) * 2.0 - 1.0 + s.jit.xy;
+    float4 h0 = s.invViewProj * float4(ndc, z, 1.0);
+    float4 h1 = s.invViewProj * float4(ndc, z < 0.5 ? z + 0.25 : z - 0.25, 1.0);
+    if (!sun_above(h0.w, 0x33d6bf95u) || !sun_above(h1.w, 0x33d6bf95u)) return float3(0.0);
+    float3 q0 = h0.xyz / h0.w;
+    float3 dir = q0 - h1.xyz / h1.w;
+    float dn = dot(dir, n);
+    if (abs(dn) < 1.0e-3 * length(dir)) return float3(0.0);
+    float3 d = q0 + dir * (dot(p0 - q0, n) / dn) - p0;
+    float lim = 0.02 * length(p0) + 0.01;
+    return all(isfinite(d)) && dot(d, d) < lim * lim ? d : float3(0.0);
 }
 Surf sun_surf_h(float4 base, float4 col2, texture2d<float, access::read> depth, int2 c, int2 dims) {
     Surf r; r.p = float3(0.0); r.w = 1.0; r.ok = false;
@@ -9139,6 +9157,12 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
             if (tFar >= 0.5) nS = nF;
         } else {
             vbS = cl.face == 6u ? float3(floor(vb.x) + 0.5, floor(vb.y) + 0.08, floor(vb.z) + 0.5) : (cl.leaf && exact ? sun_leaf_anchor(leafPos, cl.face, c0.w / max(s.pen.y, 1.0e-3)) : vb);
+            if (cl.face < 6u && !cl.leaf) {
+                // Kept only when the moved origin is open air in front of the face: at a wall foot or an inner corner the plane point can sit inside the
+                // neighbouring block, and a trace from there would read a jitter dependent dark line.
+                float3 vbU = vb + sun_unjitter(s, depth.read(uint2(f)).x, f, c0.p, cl.n);
+                if (vox_read(vol, p, int3(floor(vbU + cl.n * 0.02))) != 1u) vbS = vbU;
+            }
         }
         float2 sh = sun_shadow(p, s, vol, coarse, hmap, vbS, nS, L, c0.w, cl.leaf || tFar > 0.0);
         vis = sh.x;
@@ -9910,10 +9934,11 @@ typedef struct {
     uint32_t dims[4];      // full width, full height, shadow texel width, shadow texel height
     float fogColor[4];     // vanilla fog color rgb (the relight keeps the fog contribution as it was), canopy ambient lift exponent
     float res[4];          // x: full pixels per shadow texel (2 or 4)
+    float jit[4];          // xy: MetalFX Temporal clip-space jitter of the level this frame (0 without it)
     uint32_t lut[256];     // [sky * 16 + block]: block light dominance (0..255) | (old light luma x 100) << 8
     uint32_t masks[256];   // 32 leaf masks of 8 words (16 rows of 16 bits, two rows per word); slot 0 is the generic leaf, slot k the leaf variant with id 63 + k
 } PMSunParams;
-_Static_assert(sizeof(PMSunParams) == 64 + 64 + 16 * 11 + 1024 + 1024, "PMSunParams layout is shared with the shader and the Java side");
+_Static_assert(sizeof(PMSunParams) == 64 + 64 + 16 * 12 + 1024 + 1024, "PMSunParams layout is shared with the shader and the Java side");
 
 // Phase 5 AO: the native only parameter block (AoP in the shader), derived from PMSunParams each frame. The AO mode comes in PMSunParams.res[3] (0 off, 1 Medium,
 // 2 High; SunPass.aoMode). Constants, see docs/SHADERS.md "Phase 5 as built":

@@ -327,6 +327,7 @@ typedef struct {
     double *view;            // view depth w per pixel
     uint8_t *sky, *blk;      // per pixel light data (sky 255 = none)
     float vp[16], inv[16];
+    float jit[2];            // clip-space jitter of vp (2 j / size), sent to the sun pass like TemporalUpscaler.levelJitterClip (0 without jitter)
     Cam cam;
 } Frame;
 
@@ -379,6 +380,7 @@ static void build_camera_matrices(Frame *f, double jx, double jy, double vpD[16]
 static void make_frame(Frame *f, int W, int H, const Cam *cam, double jx, double jy) {
     memset(f, 0, sizeof(*f));
     f->W = W; f->H = H; f->cam = *cam;
+    f->jit[0] = (float)(2.0 * jx / W); f->jit[1] = (float)(2.0 * jy / H);
     f->depth = calloc((size_t)W * H, 4);
     f->hit = calloc((size_t)W * H * 3, 8);
     f->nrm = calloc((size_t)W * H * 3, 8);
@@ -512,6 +514,7 @@ static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, P
     memset(vp, 0, sizeof(*vp));
     memset(sp, 0, sizeof(*sp));
     memcpy(vp->invProj, f->inv, sizeof(f->inv));
+    if (!getenv("PM_SUN_NOJIT")) { sp->jit[0] = f->jit[0]; sp->jit[1] = f->jit[1]; } // PM_SUN_NOJIT: the pass is not told (the old behavior)
     double cfl = floor(f->cam.pos[0]), cfy = floor(f->cam.pos[1]), cfz = floor(f->cam.pos[2]);
     vp->camFrac[0] = (float)(f->cam.pos[0] - cfl); vp->camFrac[1] = (float)(f->cam.pos[1] - cfy); vp->camFrac[2] = (float)(f->cam.pos[2] - cfz);
     vp->camBlock[0] = (int)cfl; vp->camBlock[1] = (int)cfy; vp->camBlock[2] = (int)cfz;
@@ -860,6 +863,9 @@ static void test_jitter(PMDevice *d, uint64_t *seq, Scene *scene) {
     const double jit[4][2] = { { 0.0, 0.0 }, { 0.35, 0.2 }, { -0.3, 0.4 }, { 0.1, -0.45 } };
     double edge[4][64];
     int count[4] = { 0 };
+    // Temporal flicker: a floor pixel must show the same visibility under every jitter as in the unjittered frame (MetalFX sees a flip as real change).
+    float *base = NULL;
+    int flips = 0, floorPx = 0;
     for (int j = 0; j < 4; j++) {
         Frame f;
         make_frame(&f, 480, 320, &cam, jit[j][0], jit[j][1]);
@@ -890,6 +896,16 @@ static void test_jitter(PMDevice *d, uint64_t *seq, Scene *scene) {
             if (got == 1) edge[j][found++] = cross;
         }
         count[j] = found;
+        if (j == 0) {
+            base = malloc((size_t)f.W * f.H * sizeof(float));
+            for (int i = 0; i < f.W * f.H; i++) base[i] = is_floor(&f, i) ? o.rgba[i * 4] : -1.0f;
+        } else {
+            for (int i = 0; i < f.W * f.H; i++) {
+                if (base[i] < 0.0f || !is_floor(&f, i)) continue;
+                floorPx++;
+                if (fabsf(o.rgba[i * 4] - base[i]) > 0.25f) flips++;
+            }
+        }
         CHECK(found >= 8, "found only %d edge rows", found);
         free_out(&o);
         free_frame(&f);
@@ -905,6 +921,9 @@ static void test_jitter(PMDevice *d, uint64_t *seq, Scene *scene) {
     printf("  %s jitter: shadow edge at world x %.2f (analytic %.2f), mean spread over 4 sub-pixel jitters %.3f, worst row error %.3f\n", mode_name(d), mean[0], analytic,
            maxSpread, maxErr);
     CHECK(maxSpread < 0.1, "the shadow edge moves by %.3f blocks under jitter", maxSpread);
+    printf("  %s jitter: %d of %d floor pixels change visibility by more than 0.25 against the unjittered frame\n", mode_name(d), flips, floorPx);
+    CHECK(flips * 1000 <= floorPx, "%d of %d floor pixels flip under jitter (Temporal flicker)", flips, floorPx);
+    free(base);
     CHECK(fabs(mean[0] - analytic) < 0.3, "the shadow edge is %.3f blocks from the analytic position", fabs(mean[0] - analytic));
 }
 

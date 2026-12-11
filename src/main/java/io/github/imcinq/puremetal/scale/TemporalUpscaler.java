@@ -390,6 +390,16 @@ public final class TemporalUpscaler {
         }
     }
 
+    /** This frame's clip-space jitter of the level projection (x), or 0 when the level was not drawn jittered. The sun pass traces from the unjittered point. */
+    public static float levelJitterClipX() {
+        return active && sawCurrent && inputWidth > 0 ? 2.0F * jitterX / inputWidth : 0.0F;
+    }
+
+    /** As {@link #levelJitterClipX()}, for y. */
+    public static float levelJitterClipY() {
+        return active && sawCurrent && inputHeight > 0 ? 2.0F * jitterY / inputHeight : 0.0F;
+    }
+
     /** {@code projection} with a clip-space shift, written to {@code into} (which may be {@code projection} itself). */
     private static Matrix4f jitter(final Matrix4f projection, final Matrix4f into) {
         return into.set(projection).translateLocal(2.0F * jitterX / inputWidth, 2.0F * jitterY / inputHeight, 0.0F);
