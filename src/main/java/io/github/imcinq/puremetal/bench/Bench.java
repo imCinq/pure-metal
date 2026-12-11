@@ -363,6 +363,7 @@ public final class Bench {
     }
 
     public static void frame(final Minecraft minecraft) {
+        DemoCycle.frame(minecraft);
         if (SECONDS <= 0 || done) {
             return;
         }
