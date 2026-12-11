@@ -35,6 +35,7 @@
   "puremetal.options.section.experimental": "Experimental",
   "puremetal.options.renderScale": "Render Scale",
   "puremetal.options.renderScale.native": "Native",
+  "puremetal.options.renderScale.nativeAa": "Native + AA",
   "puremetal.options.renderScale.readout": "Draws the world at %1$s×%2$s, then enlarges it to fill your screen (%3$s×%4$s).",
   "puremetal.options.renderScale.readout.half": "Draws the world at %1$s×%2$s, MetalFX rebuilds it to %3$s×%4$s, then it is stretched to fill your screen (%5$s×%6$s).",
   "puremetal.options.renderScale.readout.native": "Draws the world at your full screen size (%1$s×%2$s). No upscaling.",

@@ -62,7 +62,16 @@ public final class ScaleOptions {
 
     /** Value label: "Native" or the percentage. */
     public static Component scaleLabel(final int percent) {
-        return percent >= ScaleConfig.MAX_SCALE ? Lang.text("puremetal.options.renderScale.native") : Component.literal(percent + "%");
+        if (percent < ScaleConfig.MAX_SCALE) {
+            return Component.literal(percent + "%");
+        }
+        // 100% with MetalFX Temporal on a display where it runs 1:1: still full resolution, but anti-aliased at a GPU cost.
+        return Lang.text(nativeAaShown() ? "puremetal.options.renderScale.nativeAa" : "puremetal.options.renderScale.native");
+    }
+
+    private static boolean nativeAaShown() {
+        return ScaleConfig.effectiveUpscaler() == ScaleConfig.Upscaler.TEMPORAL
+            && ScaleConfig.nativeAaEligible() && TemporalUpscaler.nativeAaSupported();
     }
 
     /** Where the percentage lands on this display, e.g. "Renders at 1707×1067 → 2560×1600" (live while the slider moves). */
@@ -71,10 +80,8 @@ public final class ScaleOptions {
         int width = window.getWidth();
         int height = window.getHeight();
         if (percent >= ScaleConfig.MAX_SCALE) {
-            boolean nativeAa = ScaleConfig.effectiveUpscaler() == ScaleConfig.Upscaler.TEMPORAL
-                && ScaleConfig.nativeAaEligible() && TemporalUpscaler.nativeAaSupported();
             return Lang.text(
-                nativeAa ? "puremetal.options.renderScale.readout.nativeAa" : "puremetal.options.renderScale.readout.native",
+                nativeAaShown() ? "puremetal.options.renderScale.readout.nativeAa" : "puremetal.options.renderScale.readout.native",
                 width, height
             );
         }
