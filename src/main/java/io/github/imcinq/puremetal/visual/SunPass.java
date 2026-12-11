@@ -104,14 +104,14 @@ public final class SunPass {
     private final float[] lutKey = new float[18];
     private boolean lutValid;
 
-    /**
-     * Fills {@code out} (at least {@link #PARAM_BYTES} bytes, absolute index 0, little endian) and returns true; false (nothing written) when a value is not finite or
-     * the size is not positive. {@code lightDir} must be a unit vector.
-     */
     private static float finiteOr0(final float v) {
         return Float.isFinite(v) ? v : 0.0F;
     }
 
+    /**
+     * Fills {@code out} (at least {@link #PARAM_BYTES} bytes, absolute index 0, little endian) and returns true; false (nothing written) when a value is not finite or
+     * the size is not positive. {@code lightDir} must be a unit vector.
+     */
     public boolean fill(final ByteBuffer out) {
         if (this.width <= 0 || this.height <= 0 || !finite(this.viewProjection) || !finite(this.inverseViewProjection) || !finite(this.lightDir)
             || !finite(this.lightColor) || !finite(this.ambient)) {
