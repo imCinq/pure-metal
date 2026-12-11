@@ -31,6 +31,12 @@ public final class ScaleConfig {
         TEMPORAL
     }
 
+    /** MetalFX Temporal output on a large 1x display: half the screen (fast, softer) or the full screen (sharp, costs more). */
+    public enum OutputSize {
+        HALF,
+        FULL
+    }
+
     public enum Sharpening {
         OFF(0.0F),
         LOW(0.35F),
@@ -56,10 +62,12 @@ public final class ScaleConfig {
      * Config-only (temporalOutputScale in puremetal.properties, a number from 0.5 to 1 or "auto"): MetalFX Temporal writes
      * this fraction of the screen size and a plain bilinear pass stretches it up, which costs much less on high-resolution
      * displays (the scaler's cost follows its output pixels). Render Scale then applies to that output size, so the world is
-     * drawn at scale x this fraction. 0 = auto: the logical-point size on a HiDPI display, half size on a 1x display
-     * above {@link #LARGE_1X_PIXELS}, full size otherwise.
+     * drawn at scale x this fraction. 0 = auto: the logical-point size on a HiDPI display, on a 1x display
+     * above {@link #LARGE_1X_PIXELS} the player's Output Size (half by default), full size otherwise.
      */
     private static float temporalOutputScale;
+    /** Player choice (temporalOutputSize in puremetal.properties), only used on a 1x display above {@link #LARGE_1X_PIXELS}. */
+    private static OutputSize outputSize = OutputSize.HALF;
 
     /** What runs and the Temporal output fraction, fixed per frame by {@link #refreshEffective} so every use in a frame agrees. */
     private static Upscaler effective;
@@ -151,16 +159,60 @@ public final class ScaleConfig {
         if (density >= 1.5F) {
             return Math.max(1.0F / density, 0.5F);
         }
-        // A large 1x display (a 4K monitor without HiDPI): full-size Temporal output costs more than 50% Render Scale saves
-        // (measured on an M5 at 2940x1846: Temporal 50% at full output 5.07 ms vs native 3.42 ms vs half output 2.11 ms).
+        // A large 1x display (a 4K monitor without HiDPI): full-size Temporal output can cost more than 50% Render Scale saves
+        // (M5 at 2940x1846, Shaders off: Temporal 50% full output 5.07 ms vs native 3.42 ms vs half output 2.11 ms; Shaders Ultra:
+        // 8.73 vs 15.28 vs 4.03 ms). So the player picks: Half (default) or Full.
+        return large1xDisplay() && outputSize == OutputSize.HALF ? 0.5F : 1.0F;
+    }
+
+    private static boolean large1xDisplay() {
         Window window = Minecraft.getInstance().getWindow();
-        return (long)window.getWidth() * window.getHeight() > LARGE_1X_PIXELS ? 0.5F : 1.0F;
+        return (long)window.getWidth() * window.getHeight() > LARGE_1X_PIXELS;
+    }
+
+    /** True when the MetalFX Output Size option applies: a 1x display above {@link #LARGE_1X_PIXELS} and no hand-set temporalOutputScale. */
+    public static boolean outputSizeChoiceAvailable() {
+        return temporalOutputScale <= 0.0F && backingDensity() < 1.5F && large1xDisplay();
+    }
+
+    /**
+     * For pages built once per session (Sodium): also true when the window is small but its 1x monitor is large, so a game
+     * started windowed on a 4K monitor still lists the option after going fullscreen.
+     */
+    public static boolean outputSizeChoiceOnMonitor() {
+        if (outputSizeChoiceAvailable()) {
+            return true;
+        }
+        if (temporalOutputScale > 0.0F || backingDensity() >= 1.5F) {
+            return false;
+        }
+        com.mojang.blaze3d.platform.Monitor monitor = Minecraft.getInstance().getWindow().findBestMonitor();
+        if (monitor == null) {
+            return false;
+        }
+        com.mojang.blaze3d.platform.VideoMode mode = monitor.currentMode();
+        return (long)mode.getWidth() * mode.getHeight() > LARGE_1X_PIXELS;
+    }
+
+    public static OutputSize outputSize() {
+        return outputSize;
+    }
+
+    public static void setOutputSize(final OutputSize value) {
+        if (benchLocked() || value == outputSize) {
+            return;
+        }
+        outputSize = value;
+        refreshEffective();
+        RenderScale.resetNativeAaFallback();
+        RenderScale.markDirty();
+        writeProperties(p -> p.setProperty("temporalOutputSize", value.name()));
     }
 
     /** Above this many pixels a 1x display gets half-size Temporal output (3840x2160 is 8.3 M, 2560x1440 3.7 M, 3440x1440 4.95 M). */
     private static final long LARGE_1X_PIXELS = 5_000_000L;
 
-    /** True when 1:1 MetalFX Temporal at 100% outputs at full screen resolution (non-Retina up to LARGE_1X_PIXELS, or temporalOutputScale=1). */
+    /** True when 1:1 MetalFX Temporal at 100% outputs at full screen resolution (non-Retina up to LARGE_1X_PIXELS or with Output Size Full, or temporalOutputScale=1). */
     public static boolean nativeAaEligible() {
         return !benchLocked() && temporalOutputScale() >= 0.999F;
     }
@@ -268,6 +320,7 @@ public final class ScaleConfig {
         }
         Upscaler newUpscaler = parseEnum(p, "upscaler", Upscaler.class, Upscaler.BILINEAR);
         Sharpening newSharpening = parseEnum(p, "sharpening", Sharpening.class, Sharpening.LOW);
+        OutputSize newOutputSize = parseEnum(p, "temporalOutputSize", OutputSize.class, OutputSize.HALF);
         float newOutputScale = 0.0F;
         value = p.getProperty("temporalOutputScale");
         if (value != null && !value.isBlank() && !value.trim().equalsIgnoreCase("auto")) {
@@ -286,6 +339,7 @@ public final class ScaleConfig {
         upscaler = newUpscaler;
         sharpening = newSharpening;
         temporalOutputScale = newOutputScale;
+        outputSize = newOutputSize;
     }
 
     private static <E extends Enum<E>> E parseEnum(final Properties p, final String key, final Class<E> type, final E fallback) {

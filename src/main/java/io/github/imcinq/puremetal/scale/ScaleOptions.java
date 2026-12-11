@@ -48,6 +48,18 @@ public final class ScaleOptions {
         return Lang.text("puremetal.options.upscaler");
     }
 
+    public static Component outputSizeName() {
+        return Lang.text("puremetal.options.outputSize");
+    }
+
+    public static Component outputSizeLabel(final ScaleConfig.OutputSize value) {
+        return Lang.text("puremetal.options.outputSize." + value.name().toLowerCase(Locale.ROOT));
+    }
+
+    public static Component outputSizeTooltip(final ScaleConfig.OutputSize value) {
+        return withInactiveNote(Lang.text("puremetal.options.outputSize.tooltip"));
+    }
+
     /** Value label: "Native" or the percentage. */
     public static Component scaleLabel(final int percent) {
         return percent >= ScaleConfig.MAX_SCALE ? Lang.text("puremetal.options.renderScale.native") : Component.literal(percent + "%");
@@ -65,6 +77,11 @@ public final class ScaleOptions {
                 nativeAa ? "puremetal.options.renderScale.readout.nativeAa" : "puremetal.options.renderScale.readout.native",
                 width, height
             );
+        }
+        float output = ScaleConfig.effectiveUpscaler() == ScaleConfig.Upscaler.TEMPORAL ? ScaleConfig.temporalOutputScale() : 1.0F;
+        if (output < 0.999F) {
+            return Lang.text("puremetal.options.renderScale.readout.half", scaledSize(width, percent), scaledSize(height, percent),
+                Math.round(width * output), Math.round(height * output), width, height);
         }
         return Lang.text("puremetal.options.renderScale.readout", scaledSize(width, percent), scaledSize(height, percent), width, height);
     }
@@ -130,6 +147,25 @@ public final class ScaleOptions {
 
     /** The Resolution section of Pure Metal's vanilla settings screen. Built on each call so the values are read from the live config. */
     public static OptionInstance<?>[] vanillaResolution() {
+        OptionInstance<?>[] base = vanillaResolutionBase();
+        if (!ScaleConfig.outputSizeChoiceAvailable()) {
+            return base;
+        }
+        OptionInstance<?>[] all = java.util.Arrays.copyOf(base, base.length + 1);
+        all[base.length] = Lang.withCaption(new OptionInstance<>(
+            "puremetal.options.outputSize",
+            value -> Tooltip.create(outputSizeTooltip(value)),
+            (caption, value) -> outputSizeLabel(value),
+            new TemporalLockedValues<>(new OptionInstance.Enum<>(
+                List.of(ScaleConfig.OutputSize.HALF, ScaleConfig.OutputSize.FULL), enumCodec(ScaleConfig.OutputSize.class)
+            )),
+            ScaleConfig.outputSize(),
+            ScaleConfig::setOutputSize
+        ), outputSizeName());
+        return all;
+    }
+
+    private static OptionInstance<?>[] vanillaResolutionBase() {
         return new OptionInstance<?>[]{
             new OptionInstance<>(
                 "puremetal.options.renderScale",
@@ -158,7 +194,10 @@ public final class ScaleOptions {
                     enumCodec(ScaleConfig.Upscaler.class)
                 ),
                 ScaleConfig.upscaler(),
-                ScaleConfig::setUpscaler
+                value -> {
+                    ScaleConfig.setUpscaler(value);
+                    TemporalLockedValues.refresh();
+                }
             ), upscalerName())
         };
     }
@@ -201,6 +240,39 @@ public final class ScaleOptions {
 
         @Override
         public Codec<Boolean> codec() {
+            return values.codec();
+        }
+    }
+
+    /** MetalFX Output Size, greyed out unless MetalFX Temporal is the upscaler. */
+    private record TemporalLockedValues<T>(OptionInstance.ValueSet<T> values) implements OptionInstance.ValueSet<T> {
+        private static WeakReference<AbstractWidget> button = new WeakReference<>(null);
+
+        static void refresh() {
+            AbstractWidget widget = button.get();
+            if (widget != null) {
+                widget.active = ScaleConfig.upscaler() == ScaleConfig.Upscaler.TEMPORAL;
+            }
+        }
+
+        @Override
+        public OptionInstance.ButtonFactory<T> buttonFactory() {
+            final OptionInstance.ButtonFactory<T> create = values.buttonFactory();
+            return (option, tooltip, options, x, y, width, onValueUpdate) -> {
+                AbstractWidget widget = create.createButton(option, tooltip, options, x, y, width, onValueUpdate);
+                button = new WeakReference<>(widget);
+                refresh();
+                return widget;
+            };
+        }
+
+        @Override
+        public Optional<T> validateValue(final T value) {
+            return values.validateValue(value);
+        }
+
+        @Override
+        public Codec<T> codec() {
             return values.codec();
         }
     }
