@@ -1896,8 +1896,11 @@ static void test_waving_leaf_layers(PMDevice *d, uint64_t *seq) {
 // in the shadow of the riser above it with a thin lit strip at its front edge (the in-game report: moving stripes while flying toward and away, and shadows that come
 // and go with distance). The camera flies back along +z with the game's voxel window (8 chunks around the camera chunk), so the hill leaves the volume on the way
 // and only the heightmap knows it. The frame is 960 x 600 at the pixel angle of 2940 x 1846 at fovy 70. Measured on the visibility view (after the filter):
-// frame to frame change of 8 x 8 pixel block means over the hill (shimmer), the mean visibility of the hill against the exact average of the same pixels (a CPU
-// column walk of the heightfield), and the largest jump of that mean between two steps (the volume and heightmap handoff).
+// the mean visibility of the hill against the exact average of the same pixels (a CPU column walk of the heightfield) and the largest jump of that mean between
+// two steps (the volume and heightmap handoff, checked). Shimmer (printed, not checked yet): the change of the visibility of the same world point between steps
+// (the previous frame's pixel that saw it), the share that changes by more than 0.25 against exact point samples, the same for the final luminance of a grey
+// world, and the change of the means of 4 x 4 block world patches (slow moire bands) against the exact patch means. PM_SUN_TERRACE_PGM=prefix writes the
+// visibility view of the first two steps; PM_SUN_DIV and PM_SUN_PASSES override the Ultra settings.
 static int g_terrZ0 = -40;
 static int terrace_h(int wx, int wz) {
     double s = (double)(g_terrZ0 - wz) + 5.0 * sin(wx * 0.06) + 3.0 * sin(wx * 0.17 + 1.0);
@@ -1934,19 +1937,23 @@ static void terrace_volume(int winX, int winZ) {
     for (int wz = winZ - 128; wz < winZ - 128 + 512; wz++) for (int wx = winX - 128; wx < winX - 128 + 512; wx++)
         g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)(terrace_h(wx, wz) + 2); // first free layer + 1
 }
-typedef struct { double avgBlock, worstJump, worstBias, meanIn, meanOut, truthIn, truthOut; } TerraceStats;
+typedef struct { double avgBlock, worstJump, worstBias, meanIn, meanOut, truthIn, truthOut; long flips, samples, topN, topFlips, truthFlips, lumFlips, patchN; double lumChange, lumMean, patchVis, patchLum, patchTruth; } TerraceStats;
 static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int jitter, int verbose) {
     TerraceStats st; memset(&st, 0, sizeof(st));
     const int W = 960, H = 600;
     const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
     SunCfg c = default_cfg();
     c.div = 2; c.taps = 16; c.passes = 2; // Ultra
+    if (getenv("PM_SUN_DIV")) c.div = atoi(getenv("PM_SUN_DIV"));
+    if (getenv("PM_SUN_PASSES")) c.passes = atoi(getenv("PM_SUN_PASSES"));
     c.debug = 1; c.flags = 3; c.top = 180; c.htop = 180;
     set_light_elevation(&c, elev, 150.0);
     double L[3] = { c.light[0], c.light[1], c.light[2] };
     const int steps = getenv("PM_SUN_TERRACE_STEPS") ? atoi(getenv("PM_SUN_TERRACE_STEPS")) : 128;
     const double z0 = g_terrZ0 + 70.0, dz = 0.5; // camera from 70 to 134 blocks before the hill's foot: the hill leaves the volume window by window on the way
-    float *prev = NULL;
+    float *prev = NULL, *prevHit = NULL, *prevT = NULL, *prevL = NULL, prevVp[16];
+    double prevPV[260], prevPN[260], prevPL[260], prevPT[260];
+    double prevCam[3] = { 0, 0, 0 };
     double sumBlock = 0.0; long nBlock = 0;
     double prevMean = -1.0, sIn = 0, tIn = 0, sOut = 0, tOut = 0; int nIn = 0, nOut = 0;
     int curWin = 1 << 30;
@@ -1973,18 +1980,37 @@ static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int ji
         int r = 0;
         Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
         CHECK(r == 1, "sun pass result %d", r);
-        float *vis = malloc((size_t)W * H * sizeof(float));
+        // The final color (the relight of a uniform grey world) for the luminance change.
+        SunCfg cc = c; cc.debug = 0; cc.flags = 7;
+        Out oc = run_sun(d, seq, &scene, &f, &cc, NULL, &r, NULL);
+        float *lum = malloc((size_t)W * H * sizeof(float));
+        for (int i = 0; i < W * H; i++) lum[i] = 0.299f * oc.rgba[i * 4] + 0.587f * oc.rgba[i * 4 + 1] + 0.114f * oc.rgba[i * 4 + 2];
+        free_out(&oc);
+        float *vis = malloc((size_t)W * H * sizeof(float)), *tv = malloc((size_t)W * H * sizeof(float));
         double sumV = 0, sumT = 0; long n = 0;
+        double patchV[260] = { 0 }, patchN[260] = { 0 }, patchL[260] = { 0 }, patchT[260] = { 0 };
         int farEdge = g_terrZ0 - 50;
         for (int i = 0; i < W * H; i++) {
-            vis[i] = -1.0f;
+            vis[i] = -1.0f; tv[i] = -1.0f;
             if (f.depth[i] <= 0.0f) continue;
             double P[3] = { f.hit[i * 3] - 128.0, f.hit[i * 3 + 1], f.hit[i * 3 + 2] + rwz };
             if (P[2] > g_terrZ0 + 0.5 || P[2] < farEdge || fabs(P[0]) > 40.0) continue;
             if (P[1] < 128.5) continue;
             vis[i] = o.rgba[i * 4];
             const double Nn[3] = { f.nrm[i * 3], f.nrm[i * 3 + 1], f.nrm[i * 3 + 2] };
-            sumV += vis[i]; sumT += terrace_lit(P, Nn, L); n++;
+            tv[i] = (float)terrace_lit(P, Nn, L);
+            { int bx = (int)floor((P[0] + 40.0) / 4.0), bz = (int)floor((P[2] - farEdge) / 4.0); if (bx >= 0 && bx < 20 && bz >= 0 && bz < 13) { int b = bz * 20 + bx; patchV[b] += vis[i]; patchN[b] += 1.0; patchL[b] += lum[i]; patchT[b] += tv[i]; } }
+            sumV += vis[i]; sumT += tv[i]; n++;
+        }
+        if (getenv("PM_SUN_TERRACE_PGM") && k < 2 && !jitter && elev > 25.0) { // PM_SUN_TERRACE_PGM=prefix: the visibility view of the first two steps as PGM files
+            char path[512];
+            snprintf(path, sizeof(path), "%s%d.pgm", getenv("PM_SUN_TERRACE_PGM"), k);
+            FILE *pf = fopen(path, "wb");
+            if (pf) {
+                fprintf(pf, "P5 %d %d 255\n", W, H);
+                for (int y = H - 1; y >= 0; y--) for (int x = 0; x < W; x++) { float v = o.rgba[(y * W + x) * 4]; fputc((int)(fminf(fmaxf(v, 0.0f), 1.0f) * 255.0f + 0.5f), pf); }
+                fclose(pf);
+            }
         }
         double mean = n ? sumV / n : 0, truth = n ? sumT / n : 0;
         // which part of the hill is in the volume
@@ -1994,27 +2020,61 @@ static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int ji
         if (prevMean >= 0) st.worstJump = fmax(st.worstJump, fabs(mean - prevMean));
         if (verbose) printf("    cam z %.1f win z %d hill px %ld mean %.3f exact %.3f%s\n", camZ, winZ, n, mean, truth, hillIn ? "" : " (hill partly beyond the volume)");
         prevMean = mean;
+        // Shimmer: the change of the visibility of the same world point (the previous frame's pixel that saw it, reprojected) from one step to the next.
+        float *hitW = malloc((size_t)W * H * 3 * sizeof(float));
+        for (int i = 0; i < W * H; i++) { hitW[i * 3] = (float)(f.hit[i * 3] - 128.0); hitW[i * 3 + 1] = (float)f.hit[i * 3 + 1]; hitW[i * 3 + 2] = (float)(f.hit[i * 3 + 2] + rwz); }
         if (prev) {
-            for (int by = 0; by + 8 <= H; by += 8) for (int bx = 0; bx + 8 <= W; bx += 8) {
-                double a = 0, b = 0; int ok = 1;
-                for (int y = by; y < by + 8 && ok; y++) for (int x = bx; x < bx + 8; x++) {
-                    int i = y * W + x;
-                    if (vis[i] < 0 || prev[i] < 0) { ok = 0; break; }
-                    a += vis[i]; b += prev[i];
-                }
-                if (!ok) continue;
-                sumBlock += fabs(a - b) / 64.0; nBlock++;
+            for (int i = 0; i < W * H; i++) {
+                if (vis[i] < 0) continue;
+                double Pr[3] = { hitW[i * 3] - prevCam[0], hitW[i * 3 + 1] - prevCam[1], hitW[i * 3 + 2] - prevCam[2] }, cl[4];
+                for (int r2 = 0; r2 < 4; r2++) cl[r2] = prevVp[r2] * Pr[0] + prevVp[4 + r2] * Pr[1] + prevVp[8 + r2] * Pr[2] + prevVp[12 + r2];
+                if (cl[3] <= 0.0) continue;
+                int px = (int)floor((cl[0] / cl[3] + 1.0) * 0.5 * W), py = (int)floor((cl[1] / cl[3] + 1.0) * 0.5 * H);
+                if (px < 0 || py < 0 || px >= W || py >= H) continue;
+                int j = py * W + px;
+                if (prev[j] < 0) continue;
+                double e0 = prevHit[j * 3] - hitW[i * 3], e1 = prevHit[j * 3 + 1] - hitW[i * 3 + 1], e2 = prevHit[j * 3 + 2] - hitW[i * 3 + 2];
+                if (e0 * e0 + e1 * e1 + e2 * e2 > 0.1 * 0.1) continue;
+                double dv = fabs(vis[i] - prev[j]);
+                double dl = fabs(lum[i] - prevL[j]);
+                st.lumChange += dl; st.lumMean += lum[i];
+                if (dl > 0.1 * fmax(lum[i], 0.05)) st.lumFlips++;
+                sumBlock += dv; nBlock++;
+                if (dv > 0.25) st.flips++;
+                if (fabs(tv[i] - prevT[j]) > 0.25) st.truthFlips++;
+                if (f.nrm[i * 3 + 1] > 0.5) { st.topN++; if (dv > 0.25) st.topFlips++; }
             }
             free(prev);
+            free(prevHit);
+            free(prevT);
+            free(prevL);
         }
+        // World patches of 4 x 4 blocks: the change of their mean visibility and luminance between steps (moire is a slow pattern moving over the hill).
+        if (k > 0) for (int b = 0; b < 260; b++) {
+            if (patchN[b] < 30 || prevPN[b] < 30) continue;
+            st.patchVis += fabs(patchV[b] / patchN[b] - prevPV[b] / prevPN[b]);
+            st.patchLum += fabs(patchL[b] / patchN[b] - prevPL[b] / prevPN[b]);
+            st.patchTruth += fabs(patchT[b] / patchN[b] - prevPT[b] / prevPN[b]);
+            st.patchN++;
+        }
+        memcpy(prevPV, patchV, sizeof(patchV)); memcpy(prevPN, patchN, sizeof(patchN)); memcpy(prevPL, patchL, sizeof(patchL)); memcpy(prevPT, patchT, sizeof(patchT));
+        prevHit = hitW;
+        prevT = tv;
+        prevL = lum;
+        for (int q = 0; q < 16; q++) prevVp[q] = f.vp[q];
+        for (int q = 0; q < 3; q++) prevCam[q] = f.cam.pos[q];
         prev = vis;
         free_out(&o);
         free_frame(&f);
     }
     free(prev);
+    free(prevHit);
+    free(prevT);
+    free(prevL);
     free(renderVox);
     free_scene(&scene);
     st.avgBlock = nBlock ? sumBlock / nBlock : 0;
+    st.samples = nBlock;
     st.meanIn = nIn ? sIn / nIn : -1; st.truthIn = nIn ? tIn / nIn : -1;
     st.meanOut = nOut ? sOut / nOut : -1; st.truthOut = nOut ? tOut / nOut : -1;
     g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
@@ -2027,8 +2087,10 @@ static void test_far_terraces(PMDevice *d, uint64_t *seq) {
     const int jit[3] = { 0, 1, 0 };
     for (int k = 0; k < 3; k++) {
         TerraceStats s = run_terraces(d, seq, elevs[k], jit[k], getenv("PM_SUN_TERRACE_VERBOSE") != NULL);
-        printf("  %s far terraces, sun %.0f deg%s: 8x8 block change per step %.4f; hill mean in the volume %.3f (exact %.3f), beyond it %.3f (exact %.3f); worst step jump %.3f, worst bias %.3f\n",
-               mode_name(d), elevs[k], jit[k] ? ", jittered" : "", s.avgBlock, s.meanIn, s.truthIn, s.meanOut, s.truthOut, s.worstJump, s.worstBias);
+        printf("  %s far terraces, sun %.0f deg%s: world point change per step %.4f, %.2f %% flip by more than 0.25 (tops %.2f %% of %ld; exact point samples %.2f %%); hill mean in the volume %.3f (exact %.3f), beyond it %.3f (exact %.3f); worst step jump %.3f, worst bias %.3f; final luminance change %.4f of mean %.3f, %.2f %% change by more than 10 %%; 4x4 block patches: visibility change %.4f (exact %.4f), luminance change %.4f\n",
+               mode_name(d), elevs[k], jit[k] ? ", jittered" : "", s.avgBlock, s.samples ? 100.0 * s.flips / s.samples : 0.0, s.topN ? 100.0 * s.topFlips / s.topN : 0.0, s.topN, s.samples ? 100.0 * s.truthFlips / s.samples : 0.0, s.meanIn, s.truthIn, s.meanOut, s.truthOut, s.worstJump, s.worstBias,
+               s.samples ? s.lumChange / s.samples : 0.0, s.samples ? s.lumMean / s.samples : 0.0, s.samples ? 100.0 * s.lumFlips / s.samples : 0.0,
+               s.patchN ? s.patchVis / s.patchN : 0.0, s.patchN ? s.patchTruth / s.patchN : 0.0, s.patchN ? s.patchLum / s.patchN : 0.0);
         // The same hill shades the same inside the volume and beyond it (heightmap), and does not jump when the window moves.
         CHECK(fabs(s.meanOut - s.meanIn) < 0.03 && s.worstBias < 0.06, "far terraces: hill mean %.3f in the volume, %.3f beyond it (exact %.3f / %.3f)", s.meanIn, s.meanOut, s.truthIn, s.truthOut);
         if (!jit[k]) CHECK(s.worstJump < 0.03, "far terraces: the hill's mean visibility jumps by %.3f between two camera steps", s.worstJump);

@@ -518,6 +518,14 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   between two steps 0.098 -> 0.010. Sun 18 degrees: beyond 0.032 -> 0.013 (exact 0.012).
 - Cost (realistic bench, High, 2940 x 1846, PM_SUN_FAR=1: every receiver beyond the window, the upper bound): trace 1.17 -> 1.27 ms on Metal 3 and 4; nothing changes
   for receivers inside the window (the normal bench).
+- Shimmer on the same far terraces (moving stripes, not fixed yet): the lit strip on each tread is narrower than a shadow texel, so the half resolution grid point
+  samples it, and the relight then gives a tread pixel the face and visibility of whichever texel lies near (often the riser). Measured (sun 30 degrees, 128 steps,
+  Metal 3 and 4 equal): the visibility of the same world point changes by more than 0.25 between half block steps on 5.2 % of hill pixels (exact point samples
+  1.6 %; tops 9.6 %), the final luminance by more than 10 % on 9.1 %, 4 x 4 block patch means by 0.022 (exact 0.013). Tried and rejected: world locked trace
+  origins on far solid faces (cell centres, anisotropic footprint, cells capped at a block: 5.2 -> 4.9 %, hill mean 0.130 -> 0.188 against exact 0.116), the
+  pixel's exact cube face from the voxels in the relight with texels of that face (5.2 % unchanged alone), a wider far filter across parallel planes (radius x 4,
+  plane tolerance 3 blocks, from 0.1 to 0.2 block texels; free: per pixel 5.2 -> 3.5 %, luminance 9.1 -> 5.9 %, but the patch moire stays 0.021 and the hill mean
+  rises to 0.136 / 0.150). The patch level moire needs more samples of each tread (area coverage of the near steps), which costs more than 0.1 ms; not built.
 
 ## Volumetric clouds (P1)
 
