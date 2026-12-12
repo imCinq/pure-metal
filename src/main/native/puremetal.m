@@ -593,27 +593,13 @@ typedef struct PMDevice {
     // (trace output and filter ping-pong) and the debug counters. Render thread only.
     // Phase 5 adds pipelines [4] trace with the AO downsample, [5] AO, [6] AO blur and the AO targets on the sun texel grid (depth, flags, value ping-pong).
     // The speed round specializes the filter and the relight with function constants: entry [which * 8 + spec] (ensure_sun_pipeline).
-    void *shSunLibrary, *shSunPipe[80], *shSunT0, *shSunT1, *shSunD, *shRain;
-    int shSunLibraryFailed, shSunFailed[80];
+    void *shSunLibrary, *shSunPipe[72], *shSunT0, *shSunT1, *shSunD, *shRain;
+    int shSunLibraryFailed, shSunFailed[72];
     void *shAoZ, *shAoF, *shAoA, *shAoB;
     NSUInteger shAoW, shAoH, shAoFailW, shAoFailH;
     NSUInteger shSunW, shSunH, shSunFailW, shSunFailH;
     uint64_t shSunPasses, shSunEncodeNs, shSunLoggedMs;
     int shSunSpecUsed; // last sun pass: bit 0 the filter, bit 1 the relight ran a specialized pipeline (tests assert it, PM_SUN_SPEC_REPORT)
-    // Sun temporal (pm_shaders_sun_pass): the visibility history ping-pong on the shadow texel grid and what it was made with (reprojection and reset checks).
-    // A struct so the tests can keep one history per sequence of frames.
-    int shSunTemporalOff; // tests only: no sun temporal pass
-    struct PMSunHistory {
-        void *tex[2];
-        int cur, valid, frames;
-        NSUInteger w, h, div;
-        float prevVP[16];
-        double cam[3];
-        float light[3];
-        float cfg[4];
-        float jit[2];
-        double time;
-    } shSunHist;
     // Shaders phase 7 (pm_shaders_clouds*): the noise job (built on a worker once) and its textures (shape 64^3 R16Unorm, detail 32^3 R8Unorm, weather 128^2
     // R16Unorm), the cloud library and pipelines [0 shadow map, 1 trace, 2 temporal, 3 upsample RGBA8, 4 upsample RGBA16F], the cloud shadow map (256^2 R16F),
     // the trace targets (radiance and transmittance RGBA16F, depths RGBA16F) and the history ping-pong of both. The parameter block of this frame and a copy of
@@ -4310,7 +4296,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         for (int f = 0; f < 2; f++) { pm_release(d->shVoxPipeline[f]); d->shVoxPipeline[f] = NULL; }
         pm_release(d->shVoxLibrary);
         d->shVoxLibrary = NULL;
-        for (int f = 0; f < 80; f++) { pm_release(d->shSunPipe[f]); d->shSunPipe[f] = NULL; }
+        for (int f = 0; f < 72; f++) { pm_release(d->shSunPipe[f]); d->shSunPipe[f] = NULL; }
         pm_release(d->shSunLibrary);
         d->shSunLibrary = NULL;
         sun_release_textures(d);
@@ -8568,7 +8554,6 @@ PM_EXPORT int pm_shaders_voxel_debug(PMDevice *d, void *colorView, void *depthVi
 //           and exit faces of the leaf voxel only. Contact shadows: a short depth march, soft, near the camera.
 //   filter  1 or 2 passes (Medium, High): contact hardening disc filter at half resolution, radius from the blocker distance, edge stopped by face id, plane distance and
 //           sky light.
-//   temporal (after the filter) the filtered visibility of each texel blended with its reprojected history (pm_sh_sun_temporal_fs, sun_temporal_encode).
 //   relight full resolution: the four nearest half resolution texels (plane matched, the best one gives the face id) and the ratio R applied on top of the framebuffer
 //           (sky ambient + bounce + sun, divided by the vanilla face shade, blended by block light dominance from a CPU table). No lightmap evaluation.
 // The sun parameter block (SunP) is PMSunParams below and SunPass.java; the voxel block (VoxP) is the one of the voxel debug view.
@@ -9386,95 +9371,6 @@ fragment uint4 pm_sh_sun_filter_fs(SunV in [[stage_in]], texture2d<uint, access:
     uint4 o = c;
     o.x = uint(clamp(sumV / sumW, 0.0, 255.0) + 0.5);
     o.y = maxB;
-    return o;
-}
-// ---- Sun temporal: the filtered visibility of each shadow texel blended with its reprojected history (shimmer of sub-texel detail while the camera moves) ----
-// SunTP: prevVP the previous frame's camera relative view-projection (jitter included, like SunP.viewProj); delta.xyz this camera minus the previous one
-// (world), delta.w and k.w the previous frame's clip-space jitter (SunP.jit.xy); k.x blend weight of the current value, k.y 1 when the history is valid,
-// k.z clamp margin.
-// History texel (R32Uint): visibility x 2047 in bits 0..10, bit 11 a receiver texel (else nothing to reuse), bits 12..15 the class key (face | leaf), bits
-// 16..31 the view depth of the traced pixel as a half float.
-// A texel takes the history of the point it traced, bilinear over the four history texels around its reprojection that have its class and a view depth within
-// 2 % + 0.1 block; the result is clamped to the min/max of the current visibility of the same class in its 3 x 3 neighbourhood (plus a margin), so a moving
-// shadow or a disocclusion takes the current value at once. Entities (no light data) and texels without a usable history keep the current value.
-// The point is rebuilt from the view depth the trace stored (no depth read) on the UNjittered ray of the texel's pixel centre: under MetalFX Temporal that
-// point is the same every frame on a still camera, so the history is read at whole texels (no blur that changes with the jitter); the previous frame's
-// position is moved back by its own jitter (the texels of every frame stand for unjittered pixel centres). Far foliage (class 14) stores another distance
-// and reads the depth.
-struct SunTP { float4x4 prevVP; float4 delta; float4 k; };
-struct SunTempOut { uint4 a [[color(0)]]; uint h [[color(1)]]; };
-uint sun_hist_pack(float v, uint key, float w) {
-    return uint(saturate(v) * 2047.0 + 0.5) | 2048u | (key << 12) | (uint(as_type<ushort>(half(clamp(w, 0.0, 60000.0)))) << 16);
-}
-fragment SunTempOut pm_sh_sun_temporal_fs(SunV in [[stage_in]], texture2d<uint, access::read> src [[texture(0)]], texture2d<float, access::read> td [[texture(1)]],
-                                          texture2d<uint, access::read> hist [[texture(2)]], texture2d<float, access::read> depth [[texture(3)]],
-                                          constant SunP &s [[buffer(0)]], constant SunTP &t [[buffer(1)]]) {
-    int2 h = int2(in.pos.xy);
-    uint4 c = src.read(uint2(h));
-    SunTempOut o;
-    o.a = c;
-    o.h = 0u;
-    if ((c.z & 96u) != 96u) return o; // no geometry, or an entity (moves on its own)
-    uint key = c.z & 15u;
-    float v = float(c.x) * (1.0 / 255.0);
-    int2 f = min(h * int(s.res.x), int2(int(s.dims.x), int(s.dims.y)) - 1);
-    float w = td.read(uint2(h)).y;
-    if (key == 14u) {
-        Surf c0 = sun_surf(s, depth, f);
-        if (!c0.ok) return o;
-        w = c0.w;
-    }
-    if (!(w > 0.01 && w < 60000.0)) return o;
-    o.h = sun_hist_pack(v, key, w);
-    if (t.k.y < 0.5) return o;
-    float2 ndc = (float2(f) + 0.5) * float2(1.0 / float(s.dims.x), 1.0 / float(s.dims.y)) * 2.0 - 1.0 + s.jit.xy;
-    float4 h1 = s.invViewProj * float4(ndc, 0.25, 1.0);
-    float4 h2 = s.invViewProj * float4(ndc, 0.75, 1.0);
-    if (!sun_above(h1.w, 0x33d6bf95u) || !sun_above(h2.w, 0x33d6bf95u)) return o;
-    float w1 = 1.0 / h1.w, w2 = 1.0 / h2.w;
-    if (!(abs(w2 - w1) > 1.0e-6)) return o;
-    float3 pu = mix(h1.xyz * w1, h2.xyz * w2, (w - w1) / (w2 - w1));
-    float4 pc = t.prevVP * float4(pu + t.delta.xyz, 1.0);
-    if (!(pc.w > 0.05) || !all(isfinite(pc))) return o;
-    float2 lim = float2(float(s.dims.z), float(s.dims.w));
-    float2 ndcPrev = pc.xy / pc.w - float2(t.delta.w, t.k.w);
-    float2 q = ((ndcPrev * 0.5 + 0.5) * float2(float(s.dims.x), float(s.dims.y)) - 0.5) / s.res.x; // texel h traced the pixel centre h x div + 0.5
-    if (!(all(q > float2(-1.0)) && all(q < lim))) return o;
-    float2 b = floor(q);
-    float2 fr = q - b;
-    float tol = 0.02 * pc.w + 0.1;
-    float sv = 0.0, sw = 0.0;
-    for (uint i = 0u; i < 4u; i++) {
-        int2 tt = int2(b) + int2(int(i & 1u), int(i >> 1));
-        if (tt.x < 0 || tt.y < 0 || tt.x >= int(s.dims.z) || tt.y >= int(s.dims.w)) continue;
-        uint hv = hist.read(uint2(tt)).x;
-        if ((hv & 2048u) == 0u || ((hv >> 12) & 15u) != key || abs(float(as_type<half>(ushort(hv >> 16))) - pc.w) > tol) continue;
-        float wgt = ((i & 1u) != 0u ? fr.x : 1.0 - fr.x) * ((i >> 1) != 0u ? fr.y : 1.0 - fr.y) + 1.0e-4;
-        sv += float(hv & 2047u) * (1.0 / 2047.0) * wgt;
-        sw += wgt;
-    }
-    if (!(sw > 0.05)) return o;
-    float hc = sv / sw;
-    // The clamp box always holds [v - margin, v + margin]: a history that close needs no neighbourhood (most texels: steady light or shadow).
-    if (abs(hc - v) > t.k.z) {
-    float lo = v, hi = v;
-    int2 hl = int2(int(s.dims.z), int(s.dims.w)) - 1;
-    for (int dy = -1; dy <= 1; dy++) {
-        for (int dx = -1; dx <= 1; dx++) {
-            if (dx == 0 && dy == 0) continue;
-            uint4 u = src.read(uint2(clamp(h + int2(dx, dy), int2(0), hl)));
-            if ((u.z & 15u) != key || (u.z & 64u) == 0u) continue;
-            float uv = float(u.x) * (1.0 / 255.0);
-            lo = min(lo, uv);
-            hi = max(hi, uv);
-        }
-    }
-    hc = clamp(hc, lo - t.k.z, hi + t.k.z);
-    }
-    float a = mix(1.0, t.k.x, saturate(sw));
-    float nv = saturate(mix(hc, v, a));
-    o.h = sun_hist_pack(nv, key, w);
-    o.a.x = uint(nv * 255.0 + 0.5);
     return o;
 }
 // ---- Phase 5: ground truth ambient occlusion (GTAO), half resolution, before the relight, which applies it to the ambient term only ----
@@ -10442,8 +10338,6 @@ static void ao_release_textures(PMDevice *d) {
 
 static void sun_release_textures(PMDevice *d) {
     pm_release(d->shRain); d->shRain = NULL;
-    pm_release(d->shSunHist.tex[0]); pm_release(d->shSunHist.tex[1]);
-    memset(&d->shSunHist, 0, sizeof(d->shSunHist));
     pm_release(d->shSunT0); pm_release(d->shSunT1); pm_release(d->shSunD);
     d->shSunT0 = d->shSunT1 = d->shSunD = NULL;
     d->shSunW = d->shSunH = 0;
@@ -10502,8 +10396,7 @@ static int ensure_ao_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH, NS
     return 1;
 }
 
-// The sun pipelines: [0] trace, [1] filter, [2] relight RGBA8, [3] relight RGBA16F, [4] trace with the AO downsample, [5] AO, [6] AO blur, [7] wet ground,
-// [8] AO downsample, [9] sun temporal. Built once from the voxel and sun shader sources; a failure is not retried.
+// The sun pipelines: [0] trace, [1] filter, [2] relight RGBA8, [3] relight RGBA16F, [4] trace with the AO downsample, [5] AO, [6] AO blur. Built once from the voxel and sun shader sources; a failure is not retried.
 // `spec` (0..7) selects a specialization of the filter (1: 1 taps 12, 2 taps 16) and the relight (2 or 3: 1 AO off, 2 AO on); 0 is the generic
 // pipeline, which reads every value from the parameter block (debug views, test flags). The trace is not specialized: with a constant divisor the compiler
 // fused the pixel position math differently and some classifications changed (visible), for about 1 % of its time. The trace (0 and 4) has one debug variant,
@@ -10568,11 +10461,6 @@ static id<MTLRenderPipelineState> ensure_sun_pipeline(PMDevice *d, int which, in
         p.fragmentFunction = sun_function(lib, @"pm_sh_ao_down_fs", which, spec, &error);
         p.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
         p.colorAttachments[1].pixelFormat = MTLPixelFormatR8Uint;
-    } else if (which == 9) {
-        p.label = @"Pure Metal sun temporal";
-        p.fragmentFunction = [lib newFunctionWithName:@"pm_sh_sun_temporal_fs"];
-        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Uint;
-        p.colorAttachments[1].pixelFormat = MTLPixelFormatR32Uint;
     } else if (which == 7) {
         p.label = @"Pure Metal wet ground";
         p.fragmentFunction = [lib newFunctionWithName:@"pm_sh_rain_fs"];
@@ -10639,72 +10527,6 @@ static void sun_close_pass(PMDevice *d, id<MTLRenderCommandEncoder> e) {
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
     [e endEncoding];
-}
-
-// The sun temporal block (SunTP in the shader).
-typedef struct { float prevVP[16]; float delta[4]; float k[4]; } PMSunTemporalParams;
-// Sun temporal history targets (two R32Uint on the shadow texel grid). False on failure (the pass is skipped, the frame stays valid).
-static int ensure_sun_history(PMDevice *d, NSUInteger w, NSUInteger h, NSUInteger div) {
-    struct PMSunHistory *hs = &d->shSunHist;
-    if (hs->tex[0] && hs->tex[1] && hs->w == w && hs->h == h && hs->div == div) return 1;
-    pm_release(hs->tex[0]); pm_release(hs->tex[1]);
-    memset(hs, 0, sizeof(*hs));
-    id<MTLTexture> a = sun_target(d, MTLPixelFormatR32Uint, w, h, @"Pure Metal sun history A");
-    id<MTLTexture> b = sun_target(d, MTLPixelFormatR32Uint, w, h, @"Pure Metal sun history B");
-    if (!a || !b) return 0;
-    hs->tex[0] = pm_retain(a); hs->tex[1] = pm_retain(b);
-    hs->w = w; hs->h = h; hs->div = div;
-    return 1;
-}
-// Encodes the sun temporal pass from `src` into `dst`. The history is dropped when the settings that shape the visibility (flags, filter passes and taps, debug
-// view), the light direction (more than 1 degree, a time jump), the camera (more than 16 blocks: teleport, respawn, dimension) or the frame rhythm (more than
-// half a second since the last pass) changed. Returns 0 when nothing was encoded.
-static int sun_temporal_encode(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> pipe, id<MTLTexture> src, id<MTLTexture> dst, id<MTLTexture> plane,
-                               id<MTLTexture> depth, const PMSunParams *sp, const PMVoxDebugParams *vp) {
-    NSUInteger div = (NSUInteger)(sp->res[0] + 0.5f);
-    if (!ensure_sun_history(d, src.width, src.height, div)) return 0;
-    struct PMSunHistory *hs = &d->shSunHist;
-    double cam[3];
-    for (int i = 0; i < 3; i++) cam[i] = (double)vp->camBlock[i] + (double)vp->camFrac[i];
-    double now = CACurrentMediaTime();
-    bool ok = hs->valid != 0;
-    if (ok) {
-        double dx = cam[0] - hs->cam[0], dy = cam[1] - hs->cam[1], dz = cam[2] - hs->cam[2];
-        float dl = sp->light[0] * hs->light[0] + sp->light[1] * hs->light[1] + sp->light[2] * hs->light[2];
-        if (!(dx * dx + dy * dy + dz * dz < 16.0 * 16.0) || !(dl > 0.99985f) || now - hs->time > 0.5 || now < hs->time
-                || sp->cfg[0] != hs->cfg[0] || sp->cfg[2] != hs->cfg[2] || sp->cfg[3] != hs->cfg[3] || sp->pen[3] != hs->cfg[1]) {
-            ok = false;
-        }
-    }
-    PMSunTemporalParams tpar;
-    memset(&tpar, 0, sizeof(tpar));
-    memcpy(tpar.prevVP, hs->prevVP, sizeof(tpar.prevVP));
-    for (int i = 0; i < 3; i++) tpar.delta[i] = (float)(cam[i] - hs->cam[i]);
-    tpar.delta[3] = hs->jit[0];
-    tpar.k[3] = hs->jit[1];
-    tpar.k[0] = 0.15f; // about 13 frames to settle; 0.1 and 0.2 measured the same on the far terraces
-    tpar.k[1] = ok ? 1.0f : 0.0f;
-    tpar.k[2] = 0.02f;
-    id<MTLTexture> prev = PM_OBJ(id<MTLTexture>, hs->tex[hs->cur]);
-    id<MTLTexture> next = PM_OBJ(id<MTLTexture>, hs->tex[hs->cur ^ 1]);
-    id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, dst, next, false, "Pure Metal sun temporal", pipe);
-    if (!e) return 0;
-    bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
-    bind_texture(d, e, PM_STAGE_FRAGMENT, plane, 1);
-    bind_texture(d, e, PM_STAGE_FRAGMENT, prev, 2);
-    bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 3);
-    bind_bytes(d, e, PM_STAGE_FRAGMENT, sp, sizeof(PMSunParams), 0);
-    bind_bytes(d, e, PM_STAGE_FRAGMENT, &tpar, sizeof(tpar), 1);
-    sun_close_pass(d, e);
-    hs->cur ^= 1;
-    hs->valid = 1;
-    hs->frames = ok ? hs->frames + 1 : 0;
-    memcpy(hs->prevVP, sp->viewProj, sizeof(hs->prevVP));
-    for (int i = 0; i < 3; i++) { hs->cam[i] = cam[i]; hs->light[i] = sp->light[i]; }
-    hs->cfg[0] = sp->cfg[0]; hs->cfg[1] = sp->pen[3]; hs->cfg[2] = sp->cfg[2]; hs->cfg[3] = sp->cfg[3];
-    hs->time = now;
-    hs->jit[0] = sp->jit[0]; hs->jit[1] = sp->jit[1];
-    return 1;
 }
 
 // Phase 7: the cloud shadow lookup block of the relight (CloudShP in the sun shader): origin xy = the map's minimum corner (camera relative x, z), z = 1 / its extent,
@@ -10855,14 +10677,6 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &pass, sizeof(pass), 1);
             sun_close_pass(d, e);
             result = dstT;
-        }
-        // 2b. temporal: the filtered visibility blended with its reprojected history into the free target (`result` then points there), the history ping-pong
-        // updated. Without a usable history (first frame, size, settings, sun or camera jump) the texels pass through unchanged and the history restarts.
-        if (!d->shSunTemporalOff && ((int)(sp->cfg[0] + 0.5f) & 1) != 0) {
-            id<MTLRenderPipelineState> tpipe = ensure_sun_pipeline(d, 9, 0);
-            if (tpipe && sun_temporal_encode(d, cb, tpipe, result, result == ta ? tb : ta, tp, depth, sp, (const PMVoxDebugParams *)voxParams)) {
-                result = result == ta ? tb : ta;
-            }
         }
         // 3. AO on the sun texel grid: GTAO, 3x3 blur. `aoResult` is what the relight reads.
         id<MTLTexture> aoResult = nil;

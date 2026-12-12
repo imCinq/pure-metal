@@ -17,11 +17,7 @@
 //      sets the game's settings and AO, PM_SUN_BIG=1 the 2940 x 1846 render size, PM_SUN_CAVE=1 sky light 0..4, PM_SUN_FAR=1 every receiver beyond the volume. PM_SUN_DUMP / PM_SUN_REF write and compare the
 //      final color, visibility and AO views of one frame (tools/test_shaders_speed_compare.sh: a base revision against the working tree).
 //  11. far terraces: a stair-stepped hillside under a low sun keeps its shading while the camera flies away and the voxel window leaves it (heightmap walk), with
-//      the frame to frame change printed (PM_SUN_TERRACE_ONLY=1 runs only this, PM_SUN_TERRACE_VERBOSE=1 prints every step). With the sun temporal history
-//      every measured step is the last of PM_SUN_TERRACE_SUB (4) frames; the shimmer is checked.
-//  12. sun temporal (the visibility history): a walking pillar, a turning camera and a jittered still camera leave no trails and the jitter gets no less stable
-//      (PM_SUN_GHOST_ONLY=1 runs only this). PM_SUN_TEMPORAL=0 turns the history off for the whole run (the numbers before it); every other test renders each
-//      frame without a history.
+//      the frame to frame change printed (PM_SUN_TERRACE_ONLY=1 runs only this, PM_SUN_TERRACE_VERBOSE=1 prints every step).
 // clang -fobjc-arc -O2 -mmacosx-version-min=14.0 -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface tools/test_shaders_sun.m -o /tmp/pm-shaders-sun
 // MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog /tmp/pm-shaders-sun
 #include "../src/main/native/puremetal.m"
@@ -37,7 +33,6 @@
 #define VOL_BYTES ((size_t)VX * VZ * VY)
 
 static int g_checks = 0;
-static int g_keep_hist = 0; // run_sun keeps the sun temporal history (a sequence of frames); otherwise each frame starts without one
 #define CHECK(cond, ...) do { g_checks++; if (!(cond)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); exit(1); } } while (0)
 
 static void submit_and_wait(PMDevice *d, uint64_t *seq) {
@@ -607,7 +602,6 @@ static Out run_sun(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f, con
     PMVoxDebugParams *vp = calloc(1, sizeof(PMVoxDebugParams));
     PMSunParams *sp = calloc(1, sizeof(PMSunParams));
     fill_params(f, c, vp, sp);
-    if (!g_keep_hist) d->shSunHist.valid = 0; // every frame stands alone unless a test runs a sequence
     int r = pm_shaders_sun_pass_lit(d, color, depth, scene->vol, scene->crs, scene->hgt, vp, (int)sizeof(*vp),
         sp, (int)sizeof(*sp), c->blockGrid, -12, 56, -12, c->blockStrength);
     if (sunResult) *sunResult = r;
@@ -1943,7 +1937,7 @@ static void terrace_volume(int winX, int winZ) {
     for (int wz = winZ - 128; wz < winZ - 128 + 512; wz++) for (int wx = winX - 128; wx < winX - 128 + 512; wx++)
         g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)(terrace_h(wx, wz) + 2); // first free layer + 1
 }
-typedef struct { double avgBlock, worstJump, worstBias, meanIn, meanOut, truthIn, truthOut; long histUsed, histFrames, flips, samples, topN, topFlips, truthFlips, lumFlips, patchN; double lumChange, lumMean, patchVis, patchLum, patchTruth; } TerraceStats;
+typedef struct { double avgBlock, worstJump, worstBias, meanIn, meanOut, truthIn, truthOut; long flips, samples, topN, topFlips, truthFlips, lumFlips, patchN; double lumChange, lumMean, patchVis, patchLum, patchTruth; } TerraceStats;
 static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int jitter, int verbose) {
     TerraceStats st; memset(&st, 0, sizeof(st));
     const int W = 960, H = 600;
@@ -1969,45 +1963,26 @@ static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int ji
     g_vox = renderVox;
     terrace_volume(-128, g_terrZ0 - 56);
     g_vox = gameVox0;
-    // Sun temporal: with the history on (the default) every measured step is the last of `sub` frames spread over the half block, each frame with the history
-    // of the one before (the visibility view and the final color keep one history each); PM_SUN_TEMPORAL=0 turns it off (then every frame stands alone).
-    const int sub = d->shSunTemporalOff ? 1 : (getenv("PM_SUN_TERRACE_SUB") ? atoi(getenv("PM_SUN_TERRACE_SUB")) : 4);
-    struct PMSunHistory saved = d->shSunHist, hVis, hCol;
-    memset(&d->shSunHist, 0, sizeof(d->shSunHist));
-    memset(&hVis, 0, sizeof(hVis)); memset(&hCol, 0, sizeof(hCol));
-    g_keep_hist = 1;
     for (int k = 0; k < steps; k++) {
-      double camZ = 0.0;
-      int rwz = 0;
-      Frame f;
-      Out o, oc;
-      for (int sf = 0; sf < sub; sf++) {
-        camZ = z0 + dz * k - dz * (double)(sub - 1 - sf) / sub;
-        int fi = k * sub + sf;
+        double camZ = z0 + dz * k;
         Cam cam = { { 0.5, 196.5, camZ }, 0.0, -20.0, fovy };
         int winZ = (((int)floor(camZ) >> 4) - 8) * 16;
         // The depth comes from a window holding the whole hill and the camera (built once); the sun pass then sees the game's window.
         uint8_t *gameVox = g_vox;
         g_vox = renderVox; g_win[0] = -128; g_win[2] = g_terrZ0 - 56;
+        Frame f;
         double jx = 0.0, jy = 0.0;
-        if (jitter) { jx = ((fi * 5) % 8) / 8.0 - 0.4375; jy = ((fi * 3) % 8) / 8.0 - 0.4375; }
+        if (jitter) { jx = ((k * 5) % 8) / 8.0 - 0.4375; jy = ((k * 3) % 8) / 8.0 - 0.4375; }
         make_frame(&f, W, H, &cam, jx, jy);
-        rwz = g_win[2];
+        int rwz = g_win[2];
         g_vox = gameVox; g_win[2] = curWin;
         if (winZ != curWin) { terrace_volume(-128, winZ); if (scene.vol) free_scene(&scene); scene = upload_scene(d, seq); curWin = winZ; }
         int r = 0;
-        d->shSunHist = hVis;
-        o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
-        hVis = d->shSunHist;
+        Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
         CHECK(r == 1, "sun pass result %d", r);
         // The final color (the relight of a uniform grey world) for the luminance change.
         SunCfg cc = c; cc.debug = 0; cc.flags = 7;
-        d->shSunHist = hCol;
-        oc = run_sun(d, seq, &scene, &f, &cc, NULL, &r, NULL);
-        hCol = d->shSunHist;
-        if (fi > 0) { st.histFrames++; if (hVis.frames > 0 && hCol.frames > 0) st.histUsed++; }
-        if (sf + 1 < sub) { free_out(&o); free_out(&oc); free_frame(&f); }
-      }
+        Out oc = run_sun(d, seq, &scene, &f, &cc, NULL, &r, NULL);
         float *lum = malloc((size_t)W * H * sizeof(float));
         for (int i = 0; i < W * H; i++) lum[i] = 0.299f * oc.rgba[i * 4] + 0.587f * oc.rgba[i * 4 + 1] + 0.114f * oc.rgba[i * 4 + 2];
         free_out(&oc);
@@ -2039,11 +2014,11 @@ static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int ji
         }
         double mean = n ? sumV / n : 0, truth = n ? sumT / n : 0;
         // which part of the hill is in the volume
-        int hillIn = (g_terrZ0 - 50) >= curWin;
+        int hillIn = (g_terrZ0 - 50) >= winZ;
         if (hillIn) { sIn += mean; tIn += truth; nIn++; } else { sOut += mean; tOut += truth; nOut++; }
         st.worstBias = fmax(st.worstBias, fabs(mean - truth));
         if (prevMean >= 0) st.worstJump = fmax(st.worstJump, fabs(mean - prevMean));
-        if (verbose) printf("    cam z %.1f win z %d hill px %ld mean %.3f exact %.3f%s\n", camZ, curWin, n, mean, truth, hillIn ? "" : " (hill partly beyond the volume)");
+        if (verbose) printf("    cam z %.1f win z %d hill px %ld mean %.3f exact %.3f%s\n", camZ, winZ, n, mean, truth, hillIn ? "" : " (hill partly beyond the volume)");
         prevMean = mean;
         // Shimmer: the change of the visibility of the same world point (the previous frame's pixel that saw it, reprojected) from one step to the next.
         float *hitW = malloc((size_t)W * H * 3 * sizeof(float));
@@ -2097,9 +2072,6 @@ static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int ji
     free(prevT);
     free(prevL);
     free(renderVox);
-    g_keep_hist = 0;
-    pm_release(hVis.tex[0]); pm_release(hVis.tex[1]); pm_release(hCol.tex[0]); pm_release(hCol.tex[1]);
-    d->shSunHist = saved;
     free_scene(&scene);
     st.avgBlock = nBlock ? sumBlock / nBlock : 0;
     st.samples = nBlock;
@@ -2108,133 +2080,6 @@ static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int ji
     g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
     return st;
 }
-// ---- sun temporal: no trails --------------------------------------------------------------------------------------------------------------
-// The visibility history must follow what moves: (a) a pillar walking one block per frame across the floor, then standing still; (b) the camera turning 1.5
-// degrees per frame; (c) a still camera under a MetalFX Temporal style jitter (8 offsets). Each frame of the sequence (history kept) is compared with the same
-// frame rendered alone (no history): pixels more than 0.25 darker (a shadow trail) or brighter (a late shadow). (c) also compares the frame to frame change
-// with and without the history: the jittered sequence must not get less stable.
-static Out run_seq(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f, const SunCfg *c, struct PMSunHistory *h, int *used) {
-    struct PMSunHistory saved = d->shSunHist;
-    d->shSunHist = *h;
-    g_keep_hist = 1;
-    int r = 0;
-    Out o = run_sun(d, seq, scene, f, c, NULL, &r, NULL);
-    CHECK(r == 1, "sun pass result %d", r);
-    if (used) *used = d->shSunHist.frames > 0;
-    *h = d->shSunHist;
-    d->shSunHist = saved;
-    g_keep_hist = 0;
-    return o;
-}
-static void ghost_compare(const Frame *f, const Out *a, const Out *b, long *dark, long *bright, long *n) {
-    *dark = *bright = *n = 0;
-    for (int i = 0; i < f->W * f->H; i++) {
-        if (f->depth[i] <= 0.0f || f->sky[i] == 0) continue;
-        (*n)++;
-        float dv = a->rgba[i * 4] - b->rgba[i * 4];
-        if (dv < -0.25f) (*dark)++;
-        if (dv > 0.25f) (*bright)++;
-    }
-}
-static void test_temporal_ghost(PMDevice *d, uint64_t *seq) {
-    if (d->shSunTemporalOff) return;
-    const int W = 480, H = 320;
-    SunCfg c = default_cfg();
-    c.debug = 1; c.flags = 3; c.passes = 2;
-    set_light_elevation(&c, 35.0, 90.0);
-    struct PMSunHistory h;
-    // (a) a 2 x 2 pillar, 5 high, walks +x (away from its shadow, which falls toward -x) one block per frame for 10 frames, then stands for 6.
-    memset(&h, 0, sizeof(h));
-    double worstMove = 0.0, worstRest = 0.0; int usedN = 0;
-    Cam cam = stage_cam();
-    for (int k = 0; k < 16; k++) {
-        int px = -12 + (k < 10 ? k : 9);
-        build_flat_floor();
-        for (int x = px; x < px + 2; x++) for (int z = -2; z < 0; z++) for (int y = 64; y <= 68; y++) put(x, y, z, 1);
-        finish_scene();
-        fill_heightmap();
-        Scene scene = upload_scene(d, seq);
-        Frame f;
-        make_frame(&f, W, H, &cam, 0, 0);
-        int used = 0;
-        Out oh = run_seq(d, seq, &scene, &f, &c, &h, &used);
-        Out of = run_sun(d, seq, &scene, &f, &c, NULL, NULL, NULL);
-        long dark, bright, n;
-        ghost_compare(&f, &oh, &of, &dark, &bright, &n);
-        double share = n ? (double)(dark + bright) / n : 0.0;
-        if (k > 0) usedN += used;
-        if (k < 10) worstMove = fmax(worstMove, share); else if (k >= 12) worstRest = fmax(worstRest, share);
-        if (getenv("PM_SUN_GHOST_VERBOSE")) printf("    pillar frame %d: %ld darker, %ld brighter of %ld\n", k, dark, bright, n);
-        free_out(&oh); free_out(&of); free_frame(&f); free_scene(&scene);
-    }
-    pm_release(h.tex[0]); pm_release(h.tex[1]);
-    CHECK(usedN == 15, "sun temporal: the pillar sequence used the history in %d of 15 frames", usedN);
-    // (b) the camera turns over the stage
-    build_stage();
-    Scene scene = upload_scene(d, seq);
-    memset(&h, 0, sizeof(h));
-    double worstTurn = 0.0; usedN = 0;
-    for (int k = 0; k < 12; k++) {
-        Cam ct = stage_cam();
-        ct.yawDeg = -9.0 + 1.5 * k;
-        Frame f;
-        make_frame(&f, W, H, &ct, 0, 0);
-        int used = 0;
-        Out oh = run_seq(d, seq, &scene, &f, &c, &h, &used);
-        Out of = run_sun(d, seq, &scene, &f, &c, NULL, NULL, NULL);
-        long dark, bright, n;
-        ghost_compare(&f, &oh, &of, &dark, &bright, &n);
-        if (k > 0) { usedN += used; worstTurn = fmax(worstTurn, n ? (double)(dark + bright) / n : 0.0); }
-        free_out(&oh); free_out(&of); free_frame(&f);
-    }
-    pm_release(h.tex[0]); pm_release(h.tex[1]);
-    CHECK(usedN == 11, "sun temporal: the turning sequence used the history in %d of 11 frames", usedN);
-    // (c) jitter on a still camera: frame to frame change with and without the history, and the difference to the frame alone.
-    memset(&h, 0, sizeof(h));
-    const double jit[8][2] = { { 0.0, -0.1667 }, { -0.25, 0.1667 }, { 0.25, -0.3889 }, { -0.375, -0.0556 }, { 0.125, 0.2778 }, { -0.125, -0.2778 }, { 0.375, 0.0556 }, { -0.4375, 0.3889 } };
-    float *prevH = NULL, *prevF = NULL;
-    double chH = 0.0, chF = 0.0, worstJit = 0.0; long flH = 0, flF = 0, smH = 0, smF = 0, nCh = 0;
-    for (int k = 0; k < 24; k++) {
-        Frame f;
-        make_frame(&f, W, H, &cam, jit[k & 7][0], jit[k & 7][1]);
-        Out oh = run_seq(d, seq, &scene, &f, &c, &h, NULL);
-        Out of = run_sun(d, seq, &scene, &f, &c, NULL, NULL, NULL);
-        long dark, bright, n;
-        ghost_compare(&f, &oh, &of, &dark, &bright, &n);
-        if (k >= 8) worstJit = fmax(worstJit, n ? (double)(dark + bright) / n : 0.0);
-        float *vh = malloc((size_t)W * H * sizeof(float)), *vf = malloc((size_t)W * H * sizeof(float));
-        for (int i = 0; i < W * H; i++) {
-            int ok = f.depth[i] > 0.0f && f.sky[i] != 0;
-            vh[i] = ok ? oh.rgba[i * 4] : -1.0f; vf[i] = ok ? of.rgba[i * 4] : -1.0f;
-        }
-        if (prevH && k >= 8) for (int i = 0; i < W * H; i++) {
-            if (vh[i] < 0.0f || prevH[i] < 0.0f) continue;
-            double a = fabs(vh[i] - prevH[i]), b = fabs(vf[i] - prevF[i]);
-            chH += a; chF += b; nCh++;
-            if (a > 0.25) flH++;
-            if (b > 0.25) flF++;
-            if (a > 0.05) smH++;
-            if (b > 0.05) smF++;
-        }
-        free(prevH); free(prevF);
-        prevH = vh; prevF = vf;
-        free_out(&oh); free_out(&of); free_frame(&f);
-    }
-    free(prevH); free(prevF);
-    pm_release(h.tex[0]); pm_release(h.tex[1]);
-    free_scene(&scene);
-    printf("  %s sun temporal: pillar walking 1 block per frame: worst %.3f %% of pixels off the frame alone by more than 0.25, standing (3 frames on) %.3f %%; "
-           "camera turning 1.5 deg per frame: %.3f %%; jitter: %.3f %% off, frame to frame change %.4f (alone %.4f), %.3f %% change by more than 0.05 (alone %.3f %%), %.3f %% by more than 0.25 (alone %.3f %%)\n",
-           mode_name(d), 100.0 * worstMove, 100.0 * worstRest, 100.0 * worstTurn, 100.0 * worstJit, nCh ? chH / nCh : 0.0, nCh ? chF / nCh : 0.0,
-           nCh ? 100.0 * smH / nCh : 0.0, nCh ? 100.0 * smF / nCh : 0.0, nCh ? 100.0 * flH / nCh : 0.0, nCh ? 100.0 * flF / nCh : 0.0);
-    CHECK(worstMove < 0.01 && worstRest < 0.0005, "sun temporal: a moving caster leaves a trail (%.3f %% while moving, %.3f %% after it stopped)", 100.0 * worstMove, 100.0 * worstRest);
-    CHECK(worstTurn < 0.005, "sun temporal: a turning camera leaves trails (%.3f %%)", 100.0 * worstTurn);
-    // Visible changes (more than 0.05 and more than 0.25) must not get more frequent; the mean change may rise a little (many tiny steps of the blend
-    // instead of rare jumps).
-    CHECK(worstJit < 0.005 && smH <= smF && flH <= flF, "sun temporal: the jittered sequence got worse (%.3f %% off; changes above 0.05: %ld against %ld alone, above 0.25: %ld against %ld)",
-          100.0 * worstJit, smH, smF, flH, flF);
-}
-
 // Before the fix (7bbd71e), sun 30 degrees: in the volume 0.130, beyond it 0.239 (exact 0.116), worst step jump 0.098 (the hill brightened by about 0.1 each time
 // the window moved past another chunk of it: the heightmap walk skipped the first 2.5 + 0.02 x distance blocks and let rays pass 1.35 below a column's top).
 static void test_far_terraces(PMDevice *d, uint64_t *seq) {
@@ -2249,12 +2094,6 @@ static void test_far_terraces(PMDevice *d, uint64_t *seq) {
         // The same hill shades the same inside the volume and beyond it (heightmap), and does not jump when the window moves.
         CHECK(fabs(s.meanOut - s.meanIn) < 0.03 && s.worstBias < 0.06, "far terraces: hill mean %.3f in the volume, %.3f beyond it (exact %.3f / %.3f)", s.meanIn, s.meanOut, s.truthIn, s.truthOut);
         if (!jit[k]) CHECK(s.worstJump < 0.03, "far terraces: the hill's mean visibility jumps by %.3f between two camera steps", s.worstJump);
-        // Sun temporal (Ultra, 128 steps of 4 frames): per pixel flips 5.19 -> 2.48 %, patches 0.0217 -> 0.0151 (exact 0.0132) at sun 30 degrees.
-        if (!d->shSunTemporalOff && !getenv("PM_SUN_DIV") && !getenv("PM_SUN_PASSES") && !getenv("PM_SUN_TERRACE_SUB") && !getenv("PM_SUN_TERRACE_STEPS")) {
-            CHECK(s.histUsed == s.histFrames, "far terraces: the history was used in %ld of %ld frames", s.histUsed, s.histFrames);
-            if (k == 0) CHECK(100.0 * s.flips / s.samples < 3.0 && s.patchVis / s.patchN < 0.018, "far terraces: shimmer with the history %.2f %% flips, patches %.4f",
-                              100.0 * s.flips / s.samples, s.patchVis / s.patchN);
-        }
     }
 }
 
@@ -2270,9 +2109,7 @@ int main(void) {
             if (!d) { printf("SKIP %s (Metal unavailable)\n", m4 ? "Metal 4" : "Metal 3"); continue; }
             if (m4 && !d->m4) { printf("SKIP Metal 4 (%s)\n", d->m4Reason); pm_device_destroy(d); continue; }
             uint64_t seq = 0;
-            if (getenv("PM_SUN_TEMPORAL") && atoi(getenv("PM_SUN_TEMPORAL")) == 0) d->shSunTemporalOff = 1;
             if (getenv("PM_SUN_TERRACE_ONLY")) { test_far_terraces(d, &seq); pm_device_destroy(d); continue; }
-            if (getenv("PM_SUN_GHOST_ONLY")) { test_temporal_ghost(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_PERF_ONLY")) { test_perf(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_RAIN_ONLY")) {
                 build_stage();
@@ -2293,7 +2130,6 @@ int main(void) {
             test_heightmap(d, &seq);
             test_heightmap_top(d, &seq);
             test_far_terraces(d, &seq);
-            test_temporal_ghost(d, &seq);
             build_stage();
             free_scene(&scene);
             scene = upload_scene(d, &seq);
