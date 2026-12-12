@@ -20,8 +20,6 @@
   "puremetal.options.shaders.glow": "Glow and Light Shafts",
   "puremetal.options.shaders.glow.tooltip": "Bloom, distance haze and light shafts.",
   "puremetal.options.shaders.coloredLight": "Colored Block Lighting",
-  "puremetal.options.shaders.aurora": "Aurora Nights",
-  "puremetal.options.shaders.aurora.tooltip": "Some clear nights light up with a soft aurora, more often in snowy biomes. Tiny FPS cost.",
   "puremetal.options.shaders.coloredLight.tooltip": "Controls how strongly torches, lanterns and exposed ores tint nearby surfaces. Set to 0% to turn it off.",
   "puremetal.options.shaders.windStrength": "Wind Strength",
   "puremetal.options.shaders.windStrength.tooltip": "Controls how strongly leaves, vines and plants sway in the wind. Set to 0% to disable movement.",

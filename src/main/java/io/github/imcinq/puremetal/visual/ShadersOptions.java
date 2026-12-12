@@ -81,23 +81,7 @@ public final class ShadersOptions {
             new OptionInstance.IntRange(0, 100, false), Shaders.coloredLightPercent(), Shaders::setColoredLightPercent);
     }
 
-    public static Component auroraName() {
-        return Lang.text("puremetal.options.shaders.aurora");
-    }
 
-    public static Component auroraTooltip() {
-        return Lang.text("puremetal.options.shaders.aurora.tooltip");
-    }
-
-    public static OptionInstance<Boolean> auroraVanilla() {
-        return Lang.withCaption(OptionInstance.createBoolean(
-            "puremetal.options.shaders.aurora",
-            value -> Tooltip.create(auroraTooltip()),
-            (caption, value) -> value ? CommonComponents.OPTION_ON : CommonComponents.OPTION_OFF,
-            Shaders.auroraOn(),
-            Shaders::setAurora
-        ), auroraName());
-    }
 
     public static Component windStrengthName() {
         return Lang.text("puremetal.options.shaders.windStrength");

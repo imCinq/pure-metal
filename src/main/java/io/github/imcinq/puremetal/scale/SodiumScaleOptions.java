@@ -93,8 +93,7 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.WATER, "shaders_water"))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.GLOW, "shaders_glow"))
                     .addOption(windStrengthOption(builder))
-                    .addOption(coloredLightOption(builder))
-                    .addOption(auroraOption(builder)))
+                    .addOption(coloredLightOption(builder)))
                 .addOptionGroup(builder.createOptionGroup()
                     .setName(Lang.text("puremetal.options.section.misc"))
                     .addOption(builder.createBooleanOption(id("generation_fps_cap"))
@@ -184,19 +183,6 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
             .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
             .setBinding(value -> io.github.imcinq.puremetal.visual.Shaders.stageToggle(toggle, value),
                 () -> io.github.imcinq.puremetal.visual.Shaders.isOn(toggle));
-    }
-
-    private static BooleanOptionBuilder auroraOption(final ConfigBuilder builder) {
-        var preset = id("shaders");
-        return builder.createBooleanOption(id("shaders_aurora"))
-            .setName(io.github.imcinq.puremetal.visual.ShadersOptions.auroraName())
-            .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.auroraTooltip())
-            .setImpact(OptionImpact.LOW)
-            .setDefaultValue(true)
-            .setEnabledProvider(state -> io.github.imcinq.puremetal.visual.Shaders.auroraEnabled(
-                state.readEnumOption(preset, io.github.imcinq.puremetal.visual.Shaders.Preset.class)), preset, ConfigState.UPDATE_ON_REBUILD)
-            .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
-            .setBinding(io.github.imcinq.puremetal.visual.Shaders::stageAurora, io.github.imcinq.puremetal.visual.Shaders::auroraOn);
     }
 
     private static net.caffeinemc.mods.sodium.api.config.structure.IntegerOptionBuilder coloredLightOption(final ConfigBuilder builder) {

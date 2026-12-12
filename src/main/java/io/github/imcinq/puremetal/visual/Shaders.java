@@ -53,9 +53,6 @@ public final class Shaders {
     public static final int DEFAULT_COLORED_LIGHT = 60;
     private static final String COLOR_KEY = "shadersColoredLight";
     private static volatile int coloredLight = readColoredLight(ScaleConfig.readProperties());
-    private static final String AURORA_KEY = "shadersAurora";
-    private static volatile boolean aurora = !"false".equals(ScaleConfig.readProperties() == null ? null
-        : ScaleConfig.readProperties().getProperty(AURORA_KEY, "true").trim());
     private static volatile long generation;
 
     static int readColoredLight(Properties props) {
@@ -89,30 +86,13 @@ public final class Shaders {
         writer.accept(p -> p.setProperty(COLOR_KEY, Integer.toString(value)));
     }
 
-    /** Aurora nights: High and Ultra only (the analytic sky runs on every preset but Off). */
+    /** Aurora nights: always on for High and Ultra (no option; the analytic sky runs on every preset but Off). */
     public static boolean auroraEnabled(Preset value) {
         return value == Preset.HIGH || value == Preset.ULTRA;
     }
 
-    public static boolean auroraOn() {
-        return aurora;
-    }
-
     public static boolean auroraActive() {
-        return aurora && sky() && auroraEnabled(preset);
-    }
-
-    public static void setAurora(boolean on) {
-        if (ScaleConfig.benchLocked() || aurora == on) return;
-        synchronized (Shaders.class) {
-            aurora = on;
-            generation++;
-        }
-        writer.accept(p -> p.setProperty(AURORA_KEY, Boolean.toString(on)));
-    }
-
-    public static synchronized void stageAurora(boolean on) {
-        stagedAurora = on;
+        return sky() && auroraEnabled(preset);
     }
 
     public static synchronized void stageColoredLight(int value) {
@@ -221,7 +201,6 @@ public final class Shaders {
     private static Preset stagedPreset;
     private static final Boolean[] STAGED_TOGGLES = new Boolean[Toggle.values().length];
     private static Integer stagedWaveStrength, stagedColor;
-    private static Boolean stagedAurora;
 
     /** Sodium's preset setter: staged until {@link #commitStaged()}. */
     public static void stagePreset(final Preset value) {
@@ -252,12 +231,9 @@ public final class Shaders {
         final Preset preset;
         final Boolean[] toggles;
         final Integer strength, color;
-        final Boolean auroraOn;
         synchronized (Shaders.class) {
             color = stagedColor;
             stagedColor = null;
-            auroraOn = stagedAurora;
-            stagedAurora = null;
             strength = stagedWaveStrength;
             stagedWaveStrength = null;
             preset = stagedPreset;
@@ -275,7 +251,6 @@ public final class Shaders {
             }
         }
         if (color != null) setColoredLightPercent(color);
-        if (auroraOn != null) setAurora(auroraOn);
         if (strength != null) {
             setWaveStrengthPercent(strength);
         }
