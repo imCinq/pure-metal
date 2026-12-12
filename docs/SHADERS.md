@@ -1050,7 +1050,8 @@ no trees or plants costs 1.6 to 1.95 ms: the common path, not the foliage, domin
 ## Wind Strength
 
 **Wind Strength** controls leaves, vines and plants together from Low through Ultra. The slider runs from Off (0%) to 200%, with 100% as the default.
-Changing presets preserves the value. Legacy `shadersWaving=off` maps to zero. Both former enabled modes keep their saved strength.
+Changing presets preserves the value. Legacy `shadersWaving=off` maps to zero, unless the saved preset is Off (up to 1.1.2 the Off preset also saved the toggle as off).
+Both former enabled modes keep their saved strength. Saving a preset settles the legacy key into `shadersWindStrength` against the old preset.
 Editing the slider saves `shadersWindStrength` and removes the legacy key. At zero, with Shaders Off or with `-Dpuremetal.shadersWaving=false`,
 the renderer skips wind setup and uses the stock terrain pipelines.
 

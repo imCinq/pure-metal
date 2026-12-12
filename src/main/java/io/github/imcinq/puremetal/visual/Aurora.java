@@ -1,5 +1,6 @@
 package io.github.imcinq.puremetal.visual;
 
+import java.lang.ref.WeakReference;
 import java.util.Locale;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -21,6 +22,7 @@ public final class Aurora {
     /** Dev only: -Dpuremetal.auroraForce=true makes every clear night an aurora night (cold strength), to review the look. */
     private static final boolean FORCE = Boolean.getBoolean("puremetal.auroraForce");
 
+    private static WeakReference<ClientLevel> lastWorld = new WeakReference<>(null);
     private static double level;
     private static long lastClock = Long.MIN_VALUE;
     private static long clockChangedAt;
@@ -54,6 +56,13 @@ public final class Aurora {
         long now = System.nanoTime();
         double dt = lastFrame == 0L ? 0.0 : Math.min((now - lastFrame) * 1e-9, 0.5);
         lastFrame = now;
+        if (lastWorld.get() != world) {
+            // Another world (or server) starts dark: the last world's aurora must not linger while this one's night is unknown.
+            lastWorld = new WeakReference<>(world);
+            level = 0.0;
+            lastClock = Long.MIN_VALUE;
+            clockChangedAt = 0L;
+        }
         double goal = 0.0;
         if (Shaders.auroraActive()) {
             long clock = world.getOverworldClockTime();

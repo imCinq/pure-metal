@@ -5,7 +5,7 @@
 <img src="docs/gallery/6-aurora-1.2.0.webp" width="49%" alt="Pure Metal 1.2.0 Shaders: Aurora Nights"> <img src="docs/gallery/7-rainbow-1.2.0.webp" width="49%" alt="Pure Metal 1.2.0 Shaders: a rainbow after rain">
 
 **Sky & Weather**
-- Added Aurora Nights on High and Ultra. Some clear nights now light up with a soft aurora, more often and brighter in snowy biomes. It's client only, and everyone on the same server sees the same aurora nights.
+- Added Aurora Nights on High and Ultra. Some clear nights now light up with a soft aurora, more often and brighter in snowy biomes. It's client only, and players who join a server with the same address see the same aurora nights.
 - Added rainbows after rain on High and Ultra. They show up opposite the sun, with a faint second bow.
 - Added wet ground in rain on High and Ultra, with soft reflections and smooth dry edges under overhangs.
 - Stronger atmospheric haze in the Overworld, so distant terrain fades into the sky and thins out with height.
