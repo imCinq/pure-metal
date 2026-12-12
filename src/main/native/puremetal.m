@@ -7361,26 +7361,25 @@ static void dispatch_temporal(id<MTLComputeCommandEncoder> e, id<MTLComputePipel
     "  float3 col = mix(float3(0.12, 1.0, 0.42), float3(0.55, 0.18, 0.85), 0.75 * top);\n" \
     "  return col * (g * rays * pulse * fade * a * 0.30);\n" \
     "}\n" \
-    /* Rainbow after rain (Rainbow.java, the same slot as the aurora with a negative sign): a soft primary bow at 42 degrees around the antisolar point (red */ \
-    /* outside, violet inside) and a much fainter secondary at 51 with reversed colors, scaled by the sky's own luminance so it never glows, faded at the */ \
-    /* horizon. Exactly 0 outside 37..56 degrees. */ \
-    "float3 pm_rb_spec(float h) {\n" \
-    "  float r = smoothstep(0.40, 0.85, h) + 0.30 * (1.0 - smoothstep(0.0, 0.22, h));\n" \
-    "  float g = exp(-(h - 0.52) * (h - 0.52) * 18.0);\n" \
-    "  float b = exp(-(h - 0.15) * (h - 0.15) * 22.0);\n" \
-    "  return float3(r, g, b);\n" \
-    "}\n" \
+    /* Rainbow after rain (Rainbow.java, the same slot as the aurora with a negative sign), shaped like a real one: a saturated full spectrum primary bow */ \
+    /* at 40.4..42.5 degrees around the antisolar point (violet inside, red outside), a secondary at about 51..54 with reversed colors at a third of the */ \
+    /* strength, the sky inside the primary a little brighter and the band between the bows a little darker (Alexander's band). Scaled by the sky's own */ \
+    /* luminance, faded at the horizon. Exactly 0 outside 22..57 degrees. */ \
+    "float3 pm_rb_hue(float h) { float hue = (1.0 - h) * 0.76; return saturate(abs(fract(hue + float3(1.0, 0.6666667, 0.3333333)) * 6.0 - 3.0) - 1.0); }\n" \
     "float3 pm_rainbow(float3 dir, float3 sun, float a, float3 sky) {\n" \
     "  if (dir.y <= 0.0) return float3(0.0);\n" \
     "  float ang = acos(clamp(-dot(dir, sun), -1.0, 1.0)) * 57.29578;\n" \
-    "  if (ang < 37.0 || ang > 56.0) return float3(0.0);\n" \
-    "  float h1 = (ang - 40.3) * (1.0 / 2.2);\n" \
-    "  float w1 = smoothstep(-0.35, 0.10, h1) * (1.0 - smoothstep(0.90, 1.30, h1));\n" \
-    "  float h2 = (53.6 - ang) * (1.0 / 3.4);\n" \
-    "  float w2 = smoothstep(-0.35, 0.10, h2) * (1.0 - smoothstep(0.90, 1.30, h2));\n" \
-    "  float3 col = pm_rb_spec(saturate(h1)) * w1 + pm_rb_spec(saturate(h2)) * (w2 * 0.22);\n" \
+    "  if (ang < 22.0 || ang > 57.0) return float3(0.0);\n" \
+    "  float h1 = (ang - 40.4) * (1.0 / 2.1);\n" \
+    "  float w1 = smoothstep(-0.25, 0.15, h1) * (1.0 - smoothstep(0.85, 1.20, h1));\n" \
+    "  float h2 = (53.8 - ang) * (1.0 / 3.2);\n" \
+    "  float w2 = smoothstep(-0.25, 0.15, h2) * (1.0 - smoothstep(0.85, 1.20, h2));\n" \
     "  float lum = max(dot(sky, float3(0.2126, 0.7152, 0.0722)), 0.0);\n" \
-    "  return col * (a * 0.30 * smoothstep(0.0, 0.10, dir.y) * lum);\n" \
+    "  float3 bows = pm_rb_hue(saturate(h1)) * w1 + pm_rb_hue(saturate(h2)) * (w2 * 0.33);\n" \
+    "  float inside = smoothstep(22.0, 39.0, ang) * (1.0 - smoothstep(39.4, 40.6, ang));\n" \
+    "  float band = smoothstep(42.4, 43.6, ang) * (1.0 - smoothstep(49.4, 50.6, ang));\n" \
+    "  float fade = a * smoothstep(0.0, 0.10, dir.y);\n" \
+    "  return (bows * (0.70 * lum) + sky * (0.10 * inside - 0.12 * band)) * fade;\n" \
     "}\n"
 #define PM_SKY_FN \
     "struct PMSky { float4x4 invViewProj; float4 size; float4 sun; float4 moon; float4 zenith; float4 fog; float4 gold; float4 pink; float4 belt; float4 sunCol;\n" \

@@ -110,8 +110,7 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         }
         if (mixinClassName.endsWith(".MinecraftBenchMixin")) {
             return Integer.getInteger("puremetal.bench", 0) > 0 || Boolean.getBoolean("puremetal.bench.shaders") || Boolean.getBoolean("puremetal.profile")
-                || Boolean.getBoolean("puremetal.terrainDiagnostics") || Boolean.getBoolean("puremetal.terrainOcclusionProbe")
-                || Boolean.getBoolean("puremetal.hazeReview");
+                || Boolean.getBoolean("puremetal.terrainDiagnostics") || Boolean.getBoolean("puremetal.terrainOcclusionProbe");
         }
         // Terrain LOD hooks the mesher that is actually in use: Sodium's when it is installed, vanilla's otherwise.
         if (mixinClassName.endsWith(".lod.LodTextureShaderMixin")) {

@@ -17,7 +17,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public class MinecraftBenchMixin {
     @Inject(method = "runTick", at = @At("HEAD"), require = 0)
     private void puremetal$benchFrame(final boolean advanceGameTime, final CallbackInfo ci) {
-        io.github.imcinq.puremetal.visual.HazeReview.frame((Minecraft)(Object)this);
         if (SubmissionProfile.ENABLED) {
             Minecraft minecraft = (Minecraft)(Object)this;
             FrameProfile.frame(System.nanoTime(), minecraft.level != null && minecraft.gui.screen() == null);

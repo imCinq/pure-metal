@@ -41,8 +41,8 @@ public final class AtmosModel {
     public static final int HAZE_CURRENT = 0;
     public static final int HAZE_STRONGER = 1;
     public static final int HAZE_STRONGEST = 2;
-    /** The level used in play (-Dpuremetal.hazeReview=true cycles the others with F7 for a side by side look). */
-    public static final int HAZE_LEVEL_DEFAULT = HAZE_CURRENT;
+    /** The level used in play (chosen by the owner in game, 2026-12-12). */
+    public static final int HAZE_LEVEL_DEFAULT = HAZE_STRONGEST;
     public static final String[] HAZE_LEVEL_NAMES = {"Current", "Stronger", "Strongest"};
     /** Per level: density multiplier and scale height (a lower scale height thins the haze with height: peaks poke out, valleys stay misty). */
     private static final double[] HAZE_LEVEL_DENSITY = {1.0, 1.5, 2.5};

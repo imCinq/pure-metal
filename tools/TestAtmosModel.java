@@ -128,11 +128,12 @@ public final class TestAtmosModel {
         atmos(SCENES[6], sun).fill(b);
         float sr = b.getFloat(192 + 10 * 16), sg = b.getFloat(192 + 10 * 16 + 4), sb = b.getFloat(192 + 10 * 16 + 8);
         check(sr > sg && sg > sb && sb > 0.0F, "underwater extinction red > green > blue: " + sr + " " + sg + " " + sb);
-        // Haze levels: Current is the default; Stronger and Strongest are denser, thinner with height, bluer in clear daylight only; other modes untouched.
-        check(AtmosModel.HAZE_LEVEL_DEFAULT == AtmosModel.HAZE_CURRENT, "Current is the default haze level");
+        // Haze levels: Strongest is the default (owner pick 2026-12-12); Stronger and Strongest are denser, thinner with height, bluer in clear daylight only; other modes untouched.
+        check(AtmosModel.HAZE_LEVEL_DEFAULT == AtmosModel.HAZE_STRONGEST, "Strongest is the default haze level");
         ByteBuffer lb = ByteBuffer.allocate(AtmosModel.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
         for (Scene s : SCENES) {
             AtmosModel c0 = atmos(s, sun);
+            c0.hazeLevel = AtmosModel.HAZE_CURRENT;
             c0.fill(b);
             for (int level = AtmosModel.HAZE_STRONGER; level <= AtmosModel.HAZE_STRONGEST; level++) {
                 AtmosModel c1 = atmos(s, sun);

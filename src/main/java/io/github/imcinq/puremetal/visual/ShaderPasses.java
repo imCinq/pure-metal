@@ -730,7 +730,7 @@ public final class ShaderPasses {
         m.flags = flags;
         m.debugView = ShadersIsolate.viewBloom() ? AtmosModel.DEBUG_BLOOM : DEBUG_SHAFTS ? AtmosModel.DEBUG_SHAFTS : AtmosModel.DEBUG_NONE;
         m.high = Shaders.quality() >= 2;
-        m.hazeLevel = HazeReview.level();
+        m.hazeLevel = AtmosModel.HAZE_LEVEL_DEFAULT;
         m.shaftTaps = Shaders.quality() >= 3 ? 12 : 8;
         m.rain = rain;
         m.thunder = thunder;

@@ -386,8 +386,8 @@ static void test_rainbow(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, const c
     const uint16_t *p[4];
     for (int i = 0; i < 4; i++) p[i] = pm_buffer_contents(rb[i]);
     const float *z = pm_buffer_contents(rbDepth);
-    double outerR = 0, outerB = 0, innerR = 0, innerB = 0, prim = 0, sec = 0, gap = 0;
-    int nOuter = 0, nInner = 0, nPrim = 0, nSec = 0, nGap = 0, sky = 0;
+    double outerR = 0, outerB = 0, innerR = 0, innerB = 0, prim = 0, sec = 0, gap = 0, in = 0;
+    int nOuter = 0, nInner = 0, nPrim = 0, nSec = 0, nGap = 0, nIn = 0, sky = 0;
     float worstPath = 0.0f;
     for (int y = 0; y < VH; y++) {
         for (int x = 0; x < VW; x++) {
@@ -407,7 +407,7 @@ static void test_rainbow(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, const c
                 worstPath = fmaxf(worstPath, fabsf(df[j] - ds2[j]));
             }
             // Away from the bows (with a margin for the ray rounding) and below the horizon nothing changes, on both paths.
-            if (dv.y < -0.002f || ang < 36.8f || ang > 56.2f) {
+            if (dv.y < -0.002f || ang < 21.8f || ang > 57.2f) {
                 CHECK(df[0] == 0.0f && df[1] == 0.0f && df[2] == 0.0f, "rainbow: fast path changed pixel %d,%d at %.2f degrees", x, y, ang);
                 CHECK(ds2[0] == 0.0f && ds2[1] == 0.0f && ds2[2] == 0.0f, "rainbow: slow path changed pixel %d,%d at %.2f degrees", x, y, ang);
             }
@@ -417,7 +417,8 @@ static void test_rainbow(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, const c
             if (ang > 40.3f && ang < 40.9f) { innerR += df[0]; innerB += df[2]; nInner++; }
             if (ang > 40.0f && ang < 43.0f) { prim += sum; nPrim++; }
             if (ang > 50.0f && ang < 54.0f) { sec += sum; nSec++; }
-            if (ang > 45.0f && ang < 48.0f) { gap += fabsf(sum); nGap++; }
+            if (ang > 45.0f && ang < 48.0f) { gap += sum; nGap++; }
+            if (ang > 30.0f && ang < 37.0f) { in += sum; nIn++; }
         }
     }
     CHECK(nOuter > 50 && nInner > 50 && nPrim > 200 && nSec > 200 && nGap > 100, "rainbow: the view holds both bows (%d %d %d %d %d)", nOuter, nInner, nPrim, nSec, nGap);
@@ -425,8 +426,10 @@ static void test_rainbow(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, const c
     CHECK(outerR > 2.0 * outerB && outerR > 0.02, "rainbow: red outside (r %.4f b %.4f)", outerR, outerB);
     CHECK(innerB > 2.0 * innerR && innerB > 0.02, "rainbow: violet inside (r %.4f b %.4f)", innerR, innerB);
     CHECK(sec > 0.0 && sec < 0.5 * prim, "rainbow: secondary fainter (%.4f vs %.4f)", sec, prim);
-    CHECK(gap == 0.0, "rainbow: nothing between the bows (%.5f)", gap);
-    CHECK(prim < 0.6, "rainbow: subtle (primary adds %.4f)", prim);
+    CHECK(gap < 0.0, "rainbow: darker band between the bows (%.5f)", gap);
+    in /= nIn;
+    CHECK(nIn > 100 && in > 0.0 && in < prim, "rainbow: sky inside the bow a little brighter (%.5f vs primary %.5f)", in, prim);
+    CHECK(prim < 1.2, "rainbow: not glowing (primary adds %.4f)", prim);
     CHECK(worstPath < 0.02f, "rainbow: fast and slow paths differ by %.4f", worstPath);
     printf("  %s rainbow: %d sky pixels, primary +%.4f (outer r %.4f b %.4f, inner r %.4f b %.4f), secondary +%.4f, fast vs slow %.5f\n",
            d->m4 ? "Metal 4" : "Metal 3", sky, prim, outerR, outerB, innerR, innerB, sec, worstPath);
