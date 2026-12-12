@@ -10022,6 +10022,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
             }
             if (pw > 0.0) { plantFast = true; plantVis = pv / pw; }
         }
+        float fpd = 1.0e9; // how far this pixel lies off the plane of the texel that gives its face
         bool uni = !plantFast && (u0.z & 64u) != 0u && all(u1 == u0) && all(u2 == u0) && all(u3 == u0) && (u0.z & 7u) != 7u;
         if (uni) {
             // Four equal texels still have to describe this pixel's surface: the receiver plane of the nearest texel must agree (a thin silhouette between texels does not).
@@ -10032,6 +10033,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
             float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
             float pd = tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5;
             uni = pd <= (tf < 6u ? 0.05 + 0.01 * c0.w : 0.2 + 0.03 * c0.w) && (tf < 6u || (!wallPix && tdv.x == pid));
+            if (uni) fpd = pd;
         }
         bool cop = false;
         if (!plantFast && !uni && (u0.z & 64u) != 0u && (u0.z & 7u) != 7u && u1.z == u0.z && u2.z == u0.z && u3.z == u0.z && (u1.w & 15u) == (u0.w & 15u) && (u2.w & 15u) == (u0.w & 15u) && (u3.w & 15u) == (u0.w & 15u)) {
@@ -10047,6 +10049,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                 pd = max(pd, tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5);
             }
             cop = pd <= tol;
+            if (cop) fpd = pd;
         }
         if (plantFast) {
             vis = plantVis;
@@ -10085,7 +10088,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                     bool tHas = (u.z & 32u) != 0u;
                     float sw = tHas == has ? (has ? exp(-abs(float(ld.x) - float(u.w & 15u)) * 0.35) : 1.0) : 0.02;
                     wv = bw * exp(-score * score) * sw;
-                    if (score - bw * 0.01 < bestScore) { bestScore = score - bw * 0.01; bu = u; found = true; }
+                    if (score - bw * 0.01 < bestScore) { bestScore = score - bw * 0.01; bu = u; found = true; fpd = pd; }
                 }
                 if (k == 0) w0 = wv; else if (k == 1) w1 = wv; else if (k == 2) w2 = wv; else w3 = wv;
             }
@@ -10109,6 +10112,24 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                 }
             }
         }
+    // Block faces lie on whole block planes, so the face a pixel shows follows from its own position: the axis whose coordinate is nearest a whole number (world
+    // locked: no depth normal, no texel). At an edge the winning texel above can sit on the perpendicular face (far terrace steps, thin stalks), and which texel
+    // wins flipped with the MetalFX jitter and sub-pixel camera motion, a 4 x 4 pixel texel at a time on Medium (the relight shimmered even with the sun trace
+    // off). So the pixel takes that face when it lies off the texel face's block planes or nearer another block plane; a pixel off every block plane, or on its
+    // texel's plane off the whole planes (a shape), keeps the texel's face. No voxel reads (a voxel walk was exact but cost more and missed the far terrain).
+    if (has && !plantPix && face < 6u) {
+        float3 frF = abs(vb - round(vb));
+        float frMin = min(frF.x, min(frF.y, frF.z));
+        float tightF = 0.004 + 0.0005 * c0.w;
+        uint fa = face >> 1;
+        float frA = fa == 0u ? frF.x : (fa == 1u ? frF.y : frF.z);
+        if (frMin <= tightF && frMin < frA && (frA <= tightF || fpd > tightF)) {
+            uint ax = frF.x == frMin ? 0u : (frF.y == frMin ? 1u : 2u);
+            float pa = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
+            face = ax * 2u + (pa < 0.0 ? 0u : 1u);
+            leafPix = false;
+        }
+    }
     if (plantPix) { face = 6u; leafPix = false; } // voxel-confirmed upright plant: never flip to ground/cube face when half-res texels miss thin blades
     if (lf < 6u) { face = lf; leafPix = true; } // a leaf pixel with no texel on its plane: the generic visibility, its own face
     else if (lf == 8u && leafPix) {

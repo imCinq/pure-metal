@@ -18,6 +18,8 @@
 //      final color, visibility and AO views of one frame (tools/test_shaders_speed_compare.sh: a base revision against the working tree).
 //  11. far terraces: a stair-stepped hillside under a low sun keeps its shading while the camera flies away and the voxel window leaves it (heightmap walk), with
 //      the frame to frame change printed (PM_SUN_TERRACE_ONLY=1 runs only this, PM_SUN_TERRACE_VERBOSE=1 prints every step).
+//  12. relight face flicker: the terraces with thin stalks under a still camera with the MetalFX Halton jitter and under sub-pixel camera motion, Medium and High: the
+//      same block face keeps its luminance from frame to frame (PM_SUN_JFLICKER_ONLY=1 runs only this).
 // clang -fobjc-arc -O2 -mmacosx-version-min=14.0 -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface tools/test_shaders_sun.m -o /tmp/pm-shaders-sun
 // MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog /tmp/pm-shaders-sun
 #include "../src/main/native/puremetal.m"
@@ -1902,11 +1904,13 @@ static void test_waving_leaf_layers(PMDevice *d, uint64_t *seq) {
 // world, and the change of the means of 4 x 4 block world patches (slow moire bands) against the exact patch means. PM_SUN_TERRACE_PGM=prefix writes the
 // visibility view of the first two steps; PM_SUN_DIV and PM_SUN_PASSES override the Ultra settings.
 static int g_terrZ0 = -40;
+static int terrace_stalk(int wx, int wz);
 static int terrace_h(int wx, int wz) {
     double s = (double)(g_terrZ0 - wz) + 5.0 * sin(wx * 0.06) + 3.0 * sin(wx * 0.17 + 1.0);
-    if (s < 0.0) return 128;
+    int st = terrace_stalk(wx, wz) ? 4 : 0;
+    if (s < 0.0) return 128 + st;
     if (s > 50.0) s = 50.0;
-    return 128 + (int)floor(s / 2.0);
+    return 128 + (int)floor(s / 2.0) + st;
 }
 // Exact visibility of a world point on the heightfield (top block of column (x, z) is terrace_h): the ray toward the sun is blocked when it enters a column below its top.
 static int terrace_lit(const double P[3], const double N[3], const double L[3]) {
@@ -2097,6 +2101,103 @@ static void test_far_terraces(PMDevice *d, uint64_t *seq) {
     }
 }
 
+// Still camera jitter flicker (MetalFX Temporal) and sub-pixel camera motion (Bilinear) over the stair-stepped hill with 1 x 1 stalks 4 blocks tall on it: the same
+// block face seen in two consecutive frames (reprojected, within one pixel footprint) must keep its final luminance. Relight only (flags 4, like the in-game isolate
+// mode 2: no trace, visibility 1, so any change is a face or texel decision flip) and full (flags 7; pixels whose exact visibility differs are skipped).
+// Printed: the share of matched pixels whose luminance changes by more than 10 %. PM_SUN_JFLICKER_ONLY=1 runs only this.
+static int g_terrStalks = 0;
+static int terrace_stalk(int wx, int wz) { return g_terrStalks && wx >= -40 && wx <= 40 && ((wx % 5) + 5) % 5 == 0 && ((wz % 7) + 7) % 7 == 0 && wz < g_terrZ0 + 4; }
+static double halton_d(int i, int b) { double f = 1.0, r = 0.0; while (i > 0) { f /= b; r += f * (i % b); i /= b; } return r; }
+typedef struct { long n, flips; } JfStats;
+static JfStats run_jflicker(PMDevice *d, uint64_t *seq, int div, int flags, int moving) {
+    JfStats st = { 0, 0 };
+    const int W = 960, H = 600, N = 9;
+    const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
+    const double pxAng = 2.0 * tan(fovy * M_PI / 360.0) / H;
+    SunCfg c = default_cfg();
+    c.div = div; c.taps = 12; c.passes = 1; c.top = 190; c.htop = 190;
+    c.debug = 0; c.flags = flags;
+    set_light_elevation(&c, 35.0, 150.0);
+    double L[3] = { c.light[0], c.light[1], c.light[2] };
+    g_terrStalks = 1;
+    // PM_SUN_JFLICKER_WINZ=z: the sun pass sees the voxel window starting at z (the hill partly beyond it: heightmap only), the depth comes from the whole hill.
+    int winZ = getenv("PM_SUN_JFLICKER_WINZ") ? atoi(getenv("PM_SUN_JFLICKER_WINZ")) : -200;
+    uint8_t *gameVox = g_vox, *renderVox = malloc(VOL_BYTES);
+    g_vox = renderVox;
+    terrace_volume(-128, -200);
+    g_vox = gameVox;
+    terrace_volume(-128, winZ);
+    Scene scene = upload_scene(d, seq);
+    float *prevL = NULL; double *prevP = NULL, *prevN = NULL; int *prevT = NULL; float prevVp[16]; double prevCam[3] = { 0, 0, 0 };
+    for (int k = 0; k < N; k++) {
+        Cam cam = { { 0.5 + (moving ? 0.03 * k : 0.0), 170.5, 40.0 }, 0.0, -18.0, fovy };
+        double jx = 0.0, jy = 0.0;
+        if (!moving) { jx = halton_d(k % 8 + 1, 2) - 0.5; jy = halton_d(k % 8 + 1, 3) - 0.5; }
+        Frame f;
+        g_vox = renderVox; g_win[2] = -200;
+        make_frame(&f, W, H, &cam, jx, jy);
+        g_vox = gameVox; g_win[2] = winZ;
+        int r = 0;
+        Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+        CHECK(r == 1, "sun pass result %d", r);
+        float *lum = malloc((size_t)W * H * sizeof(float));
+        double *P = malloc((size_t)W * H * 3 * sizeof(double)), *Nn = malloc((size_t)W * H * 3 * sizeof(double));
+        int *tl = malloc((size_t)W * H * sizeof(int));
+        for (int i = 0; i < W * H; i++) {
+            lum[i] = -1.0f;
+            if (f.depth[i] <= 0.0f) continue;
+            lum[i] = 0.299f * o.rgba[i * 4] + 0.587f * o.rgba[i * 4 + 1] + 0.114f * o.rgba[i * 4 + 2];
+            for (int a = 0; a < 3; a++) { P[i * 3 + a] = f.hit[i * 3 + a] + (a == 2 ? -200 : g_win[a]); Nn[i * 3 + a] = f.nrm[i * 3 + a]; }
+            tl[i] = (flags & 1) ? terrace_lit(&P[i * 3], &Nn[i * 3], L) : 1;
+        }
+        if (prevL) {
+            for (int i = 0; i < W * H; i++) {
+                if (lum[i] < 0.0f) continue;
+                double Pr[3] = { P[i * 3] - prevCam[0], P[i * 3 + 1] - prevCam[1], P[i * 3 + 2] - prevCam[2] }, cl[4];
+                for (int r2 = 0; r2 < 4; r2++) cl[r2] = prevVp[r2] * Pr[0] + prevVp[4 + r2] * Pr[1] + prevVp[8 + r2] * Pr[2] + prevVp[12 + r2];
+                if (cl[3] <= 0.0) continue;
+                int px = (int)floor((cl[0] / cl[3] + 1.0) * 0.5 * W), py = (int)floor((cl[1] / cl[3] + 1.0) * 0.5 * H);
+                if (px < 0 || py < 0 || px >= W || py >= H) continue;
+                int j = py * W + px;
+                if (prevL[j] < 0.0f) continue;
+                int same = 1;
+                for (int a = 0; a < 3; a++) {
+                    if (fabs(prevN[j * 3 + a] - Nn[i * 3 + a]) > 1e-6) same = 0;
+                    if ((int)floor(prevP[j * 3 + a] - prevN[j * 3 + a] * 1e-3) != (int)floor(P[i * 3 + a] - Nn[i * 3 + a] * 1e-3)) same = 0;
+                }
+                double e0 = prevP[j * 3] - P[i * 3], e1 = prevP[j * 3 + 1] - P[i * 3 + 1], e2 = prevP[j * 3 + 2] - P[i * 3 + 2];
+                if (!same || sqrt(e0 * e0 + e1 * e1 + e2 * e2) > 1.5 * pxAng * f.view[i] + 0.01) continue;
+                if (tl[i] != prevT[j]) continue;
+                st.n++;
+                if (fabsf(lum[i] - prevL[j]) > 0.1f * fmaxf(fmaxf(lum[i], prevL[j]), 0.05f)) st.flips++;
+            }
+            free(prevL); free(prevP); free(prevN); free(prevT);
+        }
+        prevL = lum; prevP = P; prevN = Nn; prevT = tl;
+        for (int q = 0; q < 16; q++) prevVp[q] = f.vp[q];
+        for (int q = 0; q < 3; q++) prevCam[q] = f.cam.pos[q];
+        free_out(&o);
+        free_frame(&f);
+    }
+    free(prevL); free(prevP); free(prevN); free(prevT);
+    free_scene(&scene);
+    free(renderVox);
+    g_terrStalks = 0;
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+    return st;
+}
+static void test_jitter_flicker(PMDevice *d, uint64_t *seq) {
+    const int divs[2] = { 4, 2 }, fl[2] = { 4, 7 };
+    for (int m = 0; m < 2; m++) for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {
+        if (getenv("PM_SUN_JFLICKER_CASE") && atoi(getenv("PM_SUN_JFLICKER_CASE")) != m * 4 + a * 2 + b) continue;
+        JfStats s = run_jflicker(d, seq, divs[a], fl[b], m);
+        printf("  %s flicker, %s, %s, %s: %.2f %% of %ld matched pixels change luminance by more than 10 %%\n", mode_name(d), m ? "camera moving, no jitter" : "still camera, Halton jitter",
+               divs[a] == 4 ? "Medium" : "High", fl[b] == 4 ? "relight only" : "full", s.n ? 100.0 * s.flips / s.n : 0.0, s.n);
+        // Before the fix (texel face at block edges) the relight alone flipped 2.36 % (Medium, jitter), 1.82 % (High), 0.51 % / 0.27 % (moving); after it 0.09 % or less.
+        if (fl[b] == 4) CHECK(s.flips * 200 < s.n, "relight face flicker: %.2f %% of %ld pixels", 100.0 * s.flips / s.n, s.n);
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
@@ -2109,6 +2210,7 @@ int main(void) {
             if (!d) { printf("SKIP %s (Metal unavailable)\n", m4 ? "Metal 4" : "Metal 3"); continue; }
             if (m4 && !d->m4) { printf("SKIP Metal 4 (%s)\n", d->m4Reason); pm_device_destroy(d); continue; }
             uint64_t seq = 0;
+            if (getenv("PM_SUN_JFLICKER_ONLY")) { test_jitter_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_TERRACE_ONLY")) { test_far_terraces(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_PERF_ONLY")) { test_perf(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_RAIN_ONLY")) {
@@ -2130,6 +2232,7 @@ int main(void) {
             test_heightmap(d, &seq);
             test_heightmap_top(d, &seq);
             test_far_terraces(d, &seq);
+            test_jitter_flicker(d, &seq);
             build_stage();
             free_scene(&scene);
             scene = upload_scene(d, &seq);

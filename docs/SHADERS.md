@@ -526,6 +526,14 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   pixel's exact cube face from the voxels in the relight with texels of that face (5.2 % unchanged alone), a wider far filter across parallel planes (radius x 4,
   plane tolerance 3 blocks, from 0.1 to 0.2 block texels; free: per pixel 5.2 -> 3.5 %, luminance 9.1 -> 5.9 %, but the patch moire stays 0.021 and the hill mean
   rises to 0.136 / 0.150). The patch level moire needs more samples of each tread (area coverage of the near steps), which costs more than 0.1 ms; not built.
+- Relight face flicker (Medium+, MetalFX Temporal still camera, Bilinear while moving; stayed with the sun trace off): at a block edge the relight took the face
+  of whichever nearby shadow texel matched best, often the perpendicular face (a riser texel for a tread pixel), and which texel won flipped with the jitter and
+  sub-pixel motion. Fix: a pixel off its texel face's block planes, or nearer another block plane, takes the face of the block plane it lies on (its own
+  position; a shape off the whole planes keeps the texel's face). Test (tools/test_shaders_sun.m relight face flicker, terraces with 1 x 1 stalks, 960 x 600 at
+  the 2940 x 1846 pixel angle, same block face matched between frames, share changing luminance by more than 10 %): relight only, Halton jitter, Medium 2.36 ->
+  0.09 %, High 1.82 -> 0.12 %; moving 0.51 -> 0.04 % and 0.27 -> 0.06 %; full (trace on) 3.69 -> 1.66 % and 3.68 -> 2.12 % (the rest is shadow sampling).
+  Hill beyond the voxel window: 2.50 -> 0.25 %. Cost about +0.085 ms relight at 2940 x 1846 Medium. Rejected: an exact voxel walk along the view ray (0.01 %,
+  but +0.1 ms and blind beyond the window without a heightmap path).
 
 ## Volumetric clouds (P1)
 
