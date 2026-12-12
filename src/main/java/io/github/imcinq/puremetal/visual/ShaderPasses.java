@@ -363,6 +363,7 @@ public final class ShaderPasses {
             SKY.compute();
             SKY.aurora = Aurora.update(level, camera.pos.x, camera.pos.y, camera.pos.z, gradeSunElevation, rain);
             SKY.auroraSeconds = animatedSeconds();
+            SKY.rainbow = Rainbow.update(level, gradeSunElevation, rain);
             skyFogData = camera.fogData;
             skyWanted = true;
             // Phase 7: our clouds replace vanilla's (Medium and High, the vanilla cloud option not Off unless Distant Horizons disabled vanilla clouds, and a cloud
@@ -395,6 +396,7 @@ public final class ShaderPasses {
             SKY.viewSky = false;
             SKY.compute();
             SKY.aurora = 0.0;
+            SKY.rainbow = 0.0;
             waterUnder = true;
         }
         // Phase 8: the water needs this frame's sky block (the analytic sky runs: overworld, not in a fluid, no blindness) and the temporal camera rule.

@@ -75,7 +75,8 @@ public final class Aurora {
         return level;
     }
 
-    private static long seed() {
+    /** The world seed in singleplayer, a hash of the lowercased server address in multiplayer (also the rainbow's seed). */
+    static long seed() {
         Minecraft mc = Minecraft.getInstance();
         var server = mc.getSingleplayerServer();
         if (server != null) {

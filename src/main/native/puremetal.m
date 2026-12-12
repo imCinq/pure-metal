@@ -7322,7 +7322,7 @@ static void dispatch_temporal(id<MTLComputeCommandEncoder> e, id<MTLComputePipel
 //   size (render width, height), sun (direction, corona strength), moon (direction, corona strength), zenith (zenith color: vanilla's sky color times a tint
 //   plus a floor, horizon band k), fog (vanilla fog = clear color, sunset band alpha), gold, pink, belt (the three sunset layers: color, strength),
 //   sunCol (corona color, brightness), moonCol (moon halo color, weather desaturation), lobes (sun corona lobe weights at g 0.90, 0.76, 0.55, horizon cut),
-//   misc (xy: unit sun azimuth),
+//   misc (xy: unit sun azimuth, z: aurora strength or, negative, minus the rainbow strength, w: aurora clock),
 // and a 64 bin table over the view elevation (u = 0.5 + 0.5 sign(s) sqrt(|s|), s = sin(elevation)): per bin the sky profile (Rayleigh + Mie single scattering
 // relative to the zenith, computed on the CPU from the sun or moon elevation) and the Mie profile (the corona brightness by elevation).
 // pm_sky_color(dir, k) is the reusable sky function (later: water reflections, cloud lighting): the zenith color shaped by the profile, blended to the fog
@@ -7356,6 +7356,27 @@ static void dispatch_temporal(id<MTLComputeCommandEncoder> e, id<MTLComputePipel
     "  float top = saturate(1.0 - exp(min(d1, 0.0) * 1.2));\n" \
     "  float3 col = mix(float3(0.12, 1.0, 0.42), float3(0.55, 0.18, 0.85), 0.75 * top);\n" \
     "  return col * (g * rays * pulse * fade * a * 0.30);\n" \
+    "}\n" \
+    /* Rainbow after rain (Rainbow.java, the same slot as the aurora with a negative sign): a soft primary bow at 42 degrees around the antisolar point (red */ \
+    /* outside, violet inside) and a much fainter secondary at 51 with reversed colors, scaled by the sky's own luminance so it never glows, faded at the */ \
+    /* horizon. Exactly 0 outside 37..56 degrees. */ \
+    "float3 pm_rb_spec(float h) {\n" \
+    "  float r = smoothstep(0.40, 0.85, h) + 0.30 * (1.0 - smoothstep(0.0, 0.22, h));\n" \
+    "  float g = exp(-(h - 0.52) * (h - 0.52) * 18.0);\n" \
+    "  float b = exp(-(h - 0.15) * (h - 0.15) * 22.0);\n" \
+    "  return float3(r, g, b);\n" \
+    "}\n" \
+    "float3 pm_rainbow(float3 dir, float3 sun, float a, float3 sky) {\n" \
+    "  if (dir.y <= 0.0) return float3(0.0);\n" \
+    "  float ang = acos(clamp(-dot(dir, sun), -1.0, 1.0)) * 57.29578;\n" \
+    "  if (ang < 37.0 || ang > 56.0) return float3(0.0);\n" \
+    "  float h1 = (ang - 40.3) * (1.0 / 2.2);\n" \
+    "  float w1 = smoothstep(-0.35, 0.10, h1) * (1.0 - smoothstep(0.90, 1.30, h1));\n" \
+    "  float h2 = (53.6 - ang) * (1.0 / 3.4);\n" \
+    "  float w2 = smoothstep(-0.35, 0.10, h2) * (1.0 - smoothstep(0.90, 1.30, h2));\n" \
+    "  float3 col = pm_rb_spec(saturate(h1)) * w1 + pm_rb_spec(saturate(h2)) * (w2 * 0.22);\n" \
+    "  float lum = max(dot(sky, float3(0.2126, 0.7152, 0.0722)), 0.0);\n" \
+    "  return col * (a * 0.30 * smoothstep(0.0, 0.10, dir.y) * lum);\n" \
     "}\n"
 #define PM_SKY_FN \
     "struct PMSky { float4x4 invViewProj; float4 size; float4 sun; float4 moon; float4 zenith; float4 fog; float4 gold; float4 pink; float4 belt; float4 sunCol;\n" \
@@ -7480,6 +7501,7 @@ static NSString *const SHADERS_LIGHT_SHADER =
      "    float3 dir = pm_sky_ray(in.a, in.b);\n"
      "    float3 sky = pm_sky_color(dir, k);\n"
      "    if (k.misc.z > 0.0) sky += pm_aurora(dir, k.misc.z, k.misc.w);\n"
+     "    else if (k.misc.z < 0.0) sky += pm_rainbow(dir, k.sun.xyz, -k.misc.z, sky);\n"
      "    float3 rgb = max(pm_sky_view ? sky : sky + (dst.rgb - k.fog.rgb), 0.0);\n"
      "    o.color.rgb = pm_sky_finite(rgb) ? rgb : dst.rgb;\n"
      "  }\n"
@@ -7508,7 +7530,7 @@ typedef struct {
     float gold[4];     // rgb = gold, w = 0
     float moonCol[4];  // rgb = moonCol, w = 0
     float lobes[4];    // pre-scaled by (1 - g)^3
-    float az[4];       // xy = unit sun azimuth, z = aurora strength, w = aurora clock (s)
+    float az[4];       // xy = unit sun azimuth, z = aurora strength (> 0) or minus the rainbow strength (< 0), w = aurora clock (s)
 } PMFastSkyU;
 
 static NSString *const SHADERS_SKY_FAST_SHADER =
@@ -7582,6 +7604,7 @@ static NSString *const SHADERS_SKY_FAST_SHADER =
      "    }\n"
      "  }\n"
      "  if (u.az.z > 0.0) c += pm_aurora(dir, u.az.z, u.az.w);\n"
+     "  else if (u.az.z < 0.0) c += pm_rainbow(dir, u.sun.xyz, -u.az.z, c);\n"
      "  return max(c, 0.0);\n"
      "}\n"
      "fragment O pm_fs_light_sky_1draw(VS in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],\n"
