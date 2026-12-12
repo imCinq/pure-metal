@@ -57,7 +57,12 @@ public final class ScaleOptions {
     }
 
     public static Component outputSizeTooltip(final ScaleConfig.OutputSize value) {
-        return withInactiveNote(Lang.text("puremetal.options.outputSize.tooltip"));
+        Component text = Lang.text("puremetal.options.outputSize.tooltip");
+        if (!ScaleConfig.outputSizeChoiceOnMonitor()) {
+            // Sodium's page always lists it (pages are built once, before a monitor change), greyed out on HiDPI displays.
+            text = Component.empty().append(Lang.text("puremetal.options.outputSize.unavailable")).append("\n").append(text);
+        }
+        return withInactiveNote(text);
     }
 
     /** Value label: "Native" or the percentage. */
@@ -167,7 +172,10 @@ public final class ScaleOptions {
                 List.of(ScaleConfig.OutputSize.HALF, ScaleConfig.OutputSize.FULL), enumCodec(ScaleConfig.OutputSize.class)
             )),
             ScaleConfig.outputSize(),
-            ScaleConfig::setOutputSize
+            value -> {
+                ScaleConfig.setOutputSize(value);
+                AutoLockedValues.relabel();
+            }
         ), outputSizeName());
         return all;
     }
@@ -204,6 +212,7 @@ public final class ScaleOptions {
                 value -> {
                     ScaleConfig.setUpscaler(value);
                     TemporalLockedValues.refresh();
+                    AutoLockedValues.relabel();
                 }
             ), upscalerName())
         };
@@ -292,6 +301,16 @@ public final class ScaleOptions {
             AbstractWidget widget = slider.get();
             if (widget != null) {
                 widget.active = !ScaleConfig.autoActive();
+            }
+        }
+
+        /** The slider caches its label and tooltip; the upscaler and output size change them ("Native + AA", the resolution line). */
+        static void relabel() {
+            AbstractWidget widget = slider.get();
+            if (widget != null) {
+                int percent = ScaleConfig.savedScale();
+                widget.setMessage(Options.genericValueLabel(scaleName(), scaleLabel(percent)));
+                widget.setTooltip(Tooltip.create(scaleTooltip(percent)));
             }
         }
 

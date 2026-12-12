@@ -145,19 +145,20 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         .setBinding(io.github.imcinq.puremetal.perf.FramePacing::setBoostEnabled, io.github.imcinq.puremetal.perf.FramePacing::boostEnabled))));
     }
 
-    /** MetalFX Output Size, only on a large 1x display or monitor (checked once, when Sodium builds its pages), greyed unless Temporal is picked. */
+    /**
+     * MetalFX Output Size. Sodium builds its pages once, so the option is always listed and the display check runs each time the screen opens:
+     * greyed unless Temporal is picked on a large 1x display or monitor (a window moved from a Retina screen to a 4K monitor gets it then).
+     */
     private static net.caffeinemc.mods.sodium.api.config.structure.OptionGroupBuilder withOutputSize(final ConfigBuilder builder,
             final net.caffeinemc.mods.sodium.api.config.structure.OptionGroupBuilder group) {
-        if (!ScaleConfig.outputSizeChoiceOnMonitor()) {
-            return group;
-        }
         return group.addOption(builder.createEnumOption(id("output_size"), ScaleConfig.OutputSize.class)
             .setName(ScaleOptions.outputSizeName())
             .setTooltip(ScaleOptions::outputSizeTooltip)
             .setImpact(OptionImpact.MEDIUM)
             .setElementNameProvider(ScaleOptions::outputSizeLabel)
             .setDefaultValue(ScaleConfig.OutputSize.HALF)
-            .setEnabledProvider(state -> state.readEnumOption(id("upscaler"), ScaleConfig.Upscaler.class) == ScaleConfig.Upscaler.TEMPORAL, id("upscaler"))
+            .setEnabledProvider(state -> ScaleConfig.outputSizeChoiceOnMonitor()
+                && state.readEnumOption(id("upscaler"), ScaleConfig.Upscaler.class) == ScaleConfig.Upscaler.TEMPORAL, id("upscaler"), ConfigState.UPDATE_ON_REBUILD)
             .setStorageHandler(() -> {
             })
             .setBinding(ScaleConfig::setOutputSize, ScaleConfig::outputSize));

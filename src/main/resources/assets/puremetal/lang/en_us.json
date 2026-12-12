@@ -55,6 +55,7 @@
   "puremetal.options.outputSize": "MetalFX Output Size",
   "puremetal.options.outputSize.half": "Half",
   "puremetal.options.outputSize.full": "Full",
+  "puremetal.options.outputSize.unavailable": "Only for large displays without HiDPI, like a 4K monitor at native resolution.",
   "puremetal.options.outputSize.tooltip": "Half: MetalFX rebuilds the image at half your screen size, then stretches it. Fastest, softer.\nFull: MetalFX rebuilds the image at your full screen size. Much sharper, but costs more GPU time. Best with Shaders on; with Shaders off it can be slower than no upscaling.\n\nFull also lets 100% Render Scale smooth jagged edges.",
   "puremetal.options.upscaler.tooltip": "Bilinear: fastest, softest.\nMetalFX Spatial: sharper, slight GPU cost.\nMetalFX Temporal: sharpest, steadiest image; highest GPU cost.",
   "puremetal.options.experimental": "Experimental.",
