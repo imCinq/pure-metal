@@ -593,10 +593,8 @@ typedef struct PMDevice {
     // (trace output and filter ping-pong) and the debug counters. Render thread only.
     // Phase 5 adds pipelines [4] trace with the AO downsample, [5] AO, [6] AO blur and the AO targets on the sun texel grid (depth, flags, value ping-pong).
     // The speed round specializes the filter and the relight with function constants: entry [which * 8 + spec] (ensure_sun_pipeline).
-    // The adaptive trace (High, Ultra) adds pipelines [9] seed, [10] seed with the AO downsample, [11] refine and the quarter grid seed targets (A and plane).
-    // The refine marks the texels it resolved from the seeds in a half resolution stencil; the full trace then runs only on the others (no idle lanes).
-    void *shSunLibrary, *shSunPipe[104], *shSunT0, *shSunT1, *shSunD, *shRain, *shSunSA, *shSunSD, *shSunSS, *shSunDsMark, *shSunDsTest;
-    int shSunLibraryFailed, shSunFailed[104];
+    void *shSunLibrary, *shSunPipe[72], *shSunT0, *shSunT1, *shSunD, *shRain;
+    int shSunLibraryFailed, shSunFailed[72];
     void *shAoZ, *shAoF, *shAoA, *shAoB;
     NSUInteger shAoW, shAoH, shAoFailW, shAoFailH;
     NSUInteger shSunW, shSunH, shSunFailW, shSunFailH;
@@ -4298,9 +4296,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         for (int f = 0; f < 2; f++) { pm_release(d->shVoxPipeline[f]); d->shVoxPipeline[f] = NULL; }
         pm_release(d->shVoxLibrary);
         d->shVoxLibrary = NULL;
-        for (int f = 0; f < 104; f++) { pm_release(d->shSunPipe[f]); d->shSunPipe[f] = NULL; }
-        pm_release(d->shSunDsMark); pm_release(d->shSunDsTest);
-        d->shSunDsMark = d->shSunDsTest = NULL;
+        for (int f = 0; f < 72; f++) { pm_release(d->shSunPipe[f]); d->shSunPipe[f] = NULL; }
         pm_release(d->shSunLibrary);
         d->shSunLibrary = NULL;
         sun_release_textures(d);
@@ -9155,12 +9151,9 @@ uint4 sun_pack(float vis, float blocker, uint face, bool leaf, bool has, uint sk
 float sun_lin_fog(float d, float a, float b) { return d <= a ? 0.0 : (d >= b ? 1.0 : (d - a) / (b - a)); }
 struct SunTraceOut { uint4 a [[color(0)]]; float2 d [[color(1)]]; };
 // The trace of shadow texel h. c0o, clo, ldo return the traced pixel's surface, class and light (c0o.ok false: no geometry) for the AO variant below.
-// REF (High and Ultra, the adaptive trace): sa and sd are the quarter grid seed (this trace at every second shadow texel); where the 2 x 2 seeds around h agree with
-// this texel's class and plane and with each other, their visibility is taken and no ray is traced. Without REF they are placeholders that are never read.
-template <bool REF>
 SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture2d<uint, access::read> light, texture3d<uint, access::read> vol,
                            texture3d<uint, access::read> coarse, texture2d<uint, access::read> hmap, constant VoxP &p, constant SunP &s,
-                           thread Surf &c0o, thread SunCls &clo, thread uint2 &ldo, texture2d<uint, access::read> sa, texture2d<float, access::read> sd) {
+                           thread Surf &c0o, thread SunCls &clo, thread uint2 &ldo) {
     int2 f = min(h * int(s.res.x), int2(int(s.dims.x), int(s.dims.y)) - 1);
     SunTraceOut res; res.a = uint4(0u); res.d = float2(0.0);
     Surf c0 = sun_surf(s, depth, f);
@@ -9193,45 +9186,7 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
     float vis = (!receives && (flags & 1u) != 0u && (!has || ld.x > 4u)) ? 0.0 : 1.0;
     float blocker = 0.0;
     float occ = 0.0;
-    bool seeded = false;
-    if (REF && receives) {
-        // The seed texel q holds this very trace at shadow texel 2q (full pixel 4q); h lies between the seeds (h >> 1) and ((h + 1) >> 1) on each axis.
-        // Plants and far foliage trace one ray per block: any seed of the same block (key and distance) gives this texel's exact result. Faces: the seeds on
-        // this texel's plane (same face, foliage flag and plane coordinate; face 7, no plane: the view depth), at least two of them, must agree; anything else traces.
-        int2 qm = int2(int(sa.get_width()), int(sa.get_height())) - 1;
-        int2 q0 = min(h >> 1, qm);
-        int2 q1 = min((h + 1) >> 1, qm);
-        bool perBlock = farOnly || (cl.face == 6u && tFar <= 0.0); // in the far foliage fade band a texel is matched like a face
-        uint ax0 = cl.face >> 1;
-        float own = farOnly ? sun_far_key(fblk) : (cl.face >= 6u ? (perBlock ? sun_pid(vb) : c0.w) : (ax0 == 0u ? c0.p.x : (ax0 == 1u ? c0.p.y : c0.p.z)));
-        float ownD = farOnly ? sun_far_dist(fblk, vb - c0.p) : c0.w;
-        float tol = perBlock ? 0.0 : (cl.face >= 6u ? 0.05 + 0.02 * c0.w : 0.02 + 0.004 * c0.w);
-        uint want = (farOnly ? 14u : (cl.face | (cl.leaf ? 8u : 0u))) | (has ? 32u : 0u) | 64u;
-        uint n = 0u, vmin = 255u, vmax = 0u, bmin = 255u, bmax = 0u, bsum = 0u;
-        for (uint k = 0u; k < 4u; k++) {
-            uint2 q = uint2((k & 1u) != 0u ? q1.x : q0.x, (k & 2u) != 0u ? q1.y : q0.y);
-            uint4 a = sa.read(q);
-            float2 dd = sd.read(q).xy;
-            if ((a.z & 111u) != want || (a.w & 15u) <= 4u || abs(dd.x - own) > tol) continue;
-            if (perBlock && abs(dd.y - ownD) > 2.0) continue;
-            n++;
-            vmin = min(vmin, a.x); vmax = max(vmax, a.x);
-            bmin = min(bmin, a.y); bmax = max(bmax, a.y);
-            bsum += a.y;
-            if (perBlock) break;
-        }
-        if (n >= (perBlock ? 1u : 2u) && vmax - vmin <= 3u && bmax - bmin <= 2u + (bmax >> 2)) {
-            seeded = true;
-            vis = float(vmin + vmax) * (0.5 / 255.0);
-            uint bq = (bsum + n / 2u) / n;
-            blocker = bq == 0u ? 0.0 : float(bq) * (16.0 / 255.0);
-        }
-    }
-    if (REF && receives && !seeded) {
-        res.a.w = 1000u; // rays needed: the refine discards, the full trace behind the stencil test writes this texel
-        return res;
-    }
-    if (receives && !seeded) {
+    if (receives) {
         // A plant (cross model, face 6) takes ONE visibility per block, traced from the block's base centre: all its pixels agree (no smudges, no shimmer).
         float3 vbS;
         float3 nS = cl.n;
@@ -9281,9 +9236,6 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
             occ = sun_contact(s, p, depth, light, vol, c0.p, cl.n, L, vb) * (1.0 - smoothstep(16.0, 24.0, c0.w));
         }
     }
-    if (REF && seeded && (flags & 2u) != 0u && cl.face != 6u && !cl.leaf && c0.w < 24.0) {
-        occ = sun_contact(s, p, depth, light, vol, c0.p, cl.n, L, vb) * (1.0 - smoothstep(16.0, 24.0, c0.w)); // screen space: always per texel
-    }
     if (farOnly) {
         res.a = sun_pack(vis, blocker, 6u, true, has, ld.x, 0.0);
         res.d = float2(sun_far_key(fblk), sun_far_dist(fblk, vb - c0.p));
@@ -9298,32 +9250,7 @@ fragment SunTraceOut pm_sh_sun_trace_fs(SunV in [[stage_in]], texture2d<float, a
                                   texture3d<uint, access::read> vol [[texture(2)]], texture3d<uint, access::read> coarse [[texture(3)]],
                                   texture2d<uint, access::read> hmap [[texture(4)]], constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]]) {
     Surf c0; SunCls cl; uint2 ld;
-    return sun_trace_core<false>(int2(in.pos.xy), depth, light, vol, coarse, hmap, p, s, c0, cl, ld, light, depth);
-}
-// The adaptive trace of High and Ultra. Seed: this trace on the quarter grid (shadow texel 2q of the half resolution map, so a seed equals the full trace there).
-fragment SunTraceOut pm_sh_sun_seed_fs(SunV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
-                                  texture3d<uint, access::read> vol [[texture(2)]], texture3d<uint, access::read> coarse [[texture(3)]],
-                                  texture2d<uint, access::read> hmap [[texture(4)]], constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]]) {
-    Surf c0; SunCls cl; uint2 ld;
-    return sun_trace_core<false>(int2(in.pos.xy) * 2, depth, light, vol, coarse, hmap, p, s, c0, cl, ld, light, depth);
-}
-// Refine: the half resolution map; rays only where the seeds around a texel disagree (shadow edges, foliage, plants, other planes), elsewhere the seeds' visibility.
-fragment SunTraceOut pm_sh_sun_refine_fs(SunV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
-                                  texture3d<uint, access::read> vol [[texture(2)]], texture3d<uint, access::read> coarse [[texture(3)]],
-                                  texture2d<uint, access::read> hmap [[texture(4)]], texture2d<uint, access::read> sa [[texture(5)]],
-                                  texture2d<float, access::read> sd [[texture(6)]], constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]]) {
-    int2 h = int2(in.pos.xy);
-    if (((h.x | h.y) & 1) == 0) {
-        // Shadow texel 2q is the seed texel q, the same trace of the same pixel (bit exact): no second classification.
-        SunTraceOut o;
-        o.a = sa.read(uint2(h >> 1));
-        o.d = sd.read(uint2(h >> 1)).xy;
-        return o;
-    }
-    Surf c0; SunCls cl; uint2 ld;
-    SunTraceOut o = sun_trace_core<true>(h, depth, light, vol, coarse, hmap, p, s, c0, cl, ld, sa, sd);
-    if (o.a.w == 1000u) discard_fragment();
-    return o;
+    return sun_trace_core(int2(in.pos.xy), depth, light, vol, coarse, hmap, p, s, c0, cl, ld);
 }
 float sun_radius_px(constant SunP &s, uint bq, float dist) {
     if (bq == 0u) return 0.0;
@@ -9495,22 +9422,9 @@ fragment SunTraceAoOut pm_sh_sun_trace_ao_fs(SunV in [[stage_in]], texture2d<flo
     int2 h = int2(in.pos.xy);
     Surf c0; SunCls cl; uint2 ld = uint2(255u, 0u);
     c0.ok = false;
-    SunTraceOut t = sun_trace_core<false>(h, depth, light, vol, coarse, hmap, p, s, c0, cl, ld, light, depth);
+    SunTraceOut t = sun_trace_core(h, depth, light, vol, coarse, hmap, p, s, c0, cl, ld);
     SunTraceAoOut o; o.a = t.a; o.d = t.d;
     SunAoDownOut a = sun_ao_down(h, int(s.res.x), c0, cl, ld, depth, light, vol, p, s);
-    o.z = a.z; o.f = a.f;
-    return o;
-}
-// The seed of the adaptive trace with the AO downsample (High and Ultra: AO and the seed share the quarter grid, so the separate downsample pass is not needed).
-fragment SunTraceAoOut pm_sh_sun_seed_ao_fs(SunV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
-                                  texture3d<uint, access::read> vol [[texture(2)]], texture3d<uint, access::read> coarse [[texture(3)]],
-                                  texture2d<uint, access::read> hmap [[texture(4)]], constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]]) {
-    int2 h = int2(in.pos.xy);
-    Surf c0; SunCls cl; uint2 ld = uint2(255u, 0u);
-    c0.ok = false;
-    SunTraceOut t = sun_trace_core<false>(h * 2, depth, light, vol, coarse, hmap, p, s, c0, cl, ld, light, depth);
-    SunTraceAoOut o; o.a = t.a; o.d = t.d;
-    SunAoDownOut a = sun_ao_down(h, 4, c0, cl, ld, depth, light, vol, p, s);
     o.z = a.z; o.f = a.f;
     return o;
 }
@@ -10371,8 +10285,8 @@ static void ao_release_textures(PMDevice *d) {
 
 static void sun_release_textures(PMDevice *d) {
     pm_release(d->shRain); d->shRain = NULL;
-    pm_release(d->shSunT0); pm_release(d->shSunT1); pm_release(d->shSunD); pm_release(d->shSunSA); pm_release(d->shSunSD); pm_release(d->shSunSS);
-    d->shSunT0 = d->shSunT1 = d->shSunD = d->shSunSA = d->shSunSD = d->shSunSS = NULL;
+    pm_release(d->shSunT0); pm_release(d->shSunT1); pm_release(d->shSunD);
+    d->shSunT0 = d->shSunT1 = d->shSunD = NULL;
     d->shSunW = d->shSunH = 0;
 }
 
@@ -10389,24 +10303,12 @@ static id<MTLTexture> sun_target(PMDevice *d, MTLPixelFormat format, NSUInteger 
 // the plane coordinate along the face axis and the view depth of the traced pixel), (re)allocated with the world size. False on failure (not retried at that size).
 static int ensure_sun_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH, NSUInteger div) {
     NSUInteger hw = (fullW + div - 1) / div, hh = (fullH + div - 1) / div;
-    bool seed = div == 2; // the adaptive trace: the quarter grid seed targets
-    if (d->shSunT0 && d->shSunW == hw && d->shSunH == hh && (d->shSunSA != NULL) == seed) return 1;
+    if (d->shSunT0 && d->shSunW == hw && d->shSunH == hh) return 1;
     if (d->shSunFailW == hw && d->shSunFailH == hh) return 0;
     id<MTLTexture> a = sun_target(d, MTLPixelFormatRGBA8Uint, hw, hh, @"Pure Metal sun shadow A");
     id<MTLTexture> b = sun_target(d, MTLPixelFormatRGBA8Uint, hw, hh, @"Pure Metal sun shadow B");
     id<MTLTexture> g = sun_target(d, MTLPixelFormatRG16Float, hw, hh, @"Pure Metal sun plane");
-    NSUInteger qw = (fullW + 3) / 4, qh = (fullH + 3) / 4;
-    id<MTLTexture> sa = seed ? sun_target(d, MTLPixelFormatRGBA8Uint, qw, qh, @"Pure Metal sun seed") : nil;
-    id<MTLTexture> sg = seed ? sun_target(d, MTLPixelFormatRG16Float, qw, qh, @"Pure Metal sun seed plane") : nil;
-    id<MTLTexture> ss = nil;
-    if (seed) {
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatStencil8 width:hw height:hh mipmapped:NO];
-        td.storageMode = MTLStorageModePrivate;
-        td.usage = MTLTextureUsageRenderTarget;
-        ss = [DEV_MTL(d) newTextureWithDescriptor:td];
-        ss.label = @"Pure Metal sun refine stencil";
-    }
-    if (!a || !b || !g || (seed && (!sa || !sg || !ss))) {
+    if (!a || !b || !g) {
         d->shSunFailW = hw;
         d->shSunFailH = hh;
         NSLog(@"Pure Metal: could not allocate the shaders sun targets (%lux%lu); the sun pass is skipped at this size", (unsigned long)hw, (unsigned long)hh);
@@ -10414,7 +10316,6 @@ static int ensure_sun_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH, N
     }
     sun_release_textures(d);
     d->shSunT0 = pm_retain(a); d->shSunT1 = pm_retain(b); d->shSunD = pm_retain(g);
-    if (seed) { d->shSunSA = pm_retain(sa); d->shSunSD = pm_retain(sg); d->shSunSS = pm_retain(ss); }
     d->shSunW = hw; d->shSunH = hh;
     d->shSunFailW = d->shSunFailH = 0;
     return 1;
@@ -10461,7 +10362,7 @@ static id<MTLFunction> sun_function(id<MTLLibrary> lib, NSString *name, int whic
         uint32_t taps = spec == 1 ? 12u : 16u;
         [v setConstantValue:&taps type:MTLDataTypeUInt atIndex:11];
     }
-    if (spec == 3 && (which == 0 || which == 4 || which == 8 || which >= 9)) {
+    if (spec == 3 && (which == 0 || which == 4 || which == 8)) {
         bool dbg = true; // the debug trace: reads flag 8 (the isolation key's leaf face fixes off)
         [v setConstantValue:&dbg type:MTLDataTypeBool atIndex:13];
     }
@@ -10502,19 +10403,6 @@ static id<MTLRenderPipelineState> ensure_sun_pipeline(PMDevice *d, int which, in
         p.colorAttachments[1].pixelFormat = MTLPixelFormatRG16Float;
         p.colorAttachments[2].pixelFormat = MTLPixelFormatR32Float;
         p.colorAttachments[3].pixelFormat = MTLPixelFormatR8Uint;
-    } else if (which == 9 || which == 11 || which == 12) {
-        p.label = which == 9 ? @"Pure Metal sun seed" : (which == 11 ? @"Pure Metal sun refine" : @"Pure Metal sun trace (stencil)");
-        p.fragmentFunction = sun_function(lib, which == 9 ? @"pm_sh_sun_seed_fs" : (which == 11 ? @"pm_sh_sun_refine_fs" : @"pm_sh_sun_trace_fs"), which, spec, &error);
-        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Uint;
-        p.colorAttachments[1].pixelFormat = MTLPixelFormatRG16Float;
-        if (which != 9) p.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
-    } else if (which == 10) {
-        p.label = @"Pure Metal sun seed (ao)";
-        p.fragmentFunction = sun_function(lib, @"pm_sh_sun_seed_ao_fs", which, spec, &error);
-        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Uint;
-        p.colorAttachments[1].pixelFormat = MTLPixelFormatRG16Float;
-        p.colorAttachments[2].pixelFormat = MTLPixelFormatR32Float;
-        p.colorAttachments[3].pixelFormat = MTLPixelFormatR8Uint;
     } else if (which == 8) {
         p.label = @"Pure Metal ao downsample";
         p.fragmentFunction = sun_function(lib, @"pm_sh_ao_down_fs", which, spec, &error);
@@ -10538,7 +10426,7 @@ static id<MTLRenderPipelineState> ensure_sun_pipeline(PMDevice *d, int which, in
     if (!state) {
         d->shSunFailed[slot] = 1;
         NSLog(@"Pure Metal: the shaders sun pipeline %d.%d failed to build (%@); %s", which, spec, error.localizedDescription,
-              spec != 0 ? "the generic one is used" : (which >= 9 ? "the full half resolution trace is used" : (which >= 4 ? "AO is off" : "sun shadows are off")));
+              spec != 0 ? "the generic one is used" : (which >= 4 ? "AO is off" : "sun shadows are off"));
         return nil;
     }
     d->shSunPipe[slot] = pm_retain(state);
@@ -10547,15 +10435,9 @@ static id<MTLRenderPipelineState> ensure_sun_pipeline(PMDevice *d, int which, in
 
 // One fullscreen pass of the sun pass: descriptor with the given attachment, timed under `label`, viewport and state set. Returns the open encoder or nil
 // (nothing encoded then). `loadColor`: the attachment is loaded (the world color), otherwise it is fully written.
-static id<MTLRenderCommandEncoder> sun_open_pass5(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> a0, id<MTLTexture> a1, id<MTLTexture> a2, id<MTLTexture> a3,
-                                                   id<MTLTexture> stencil, bool loadFirst, const char *label, id<MTLRenderPipelineState> pipe) {
+static id<MTLRenderCommandEncoder> sun_open_pass4(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> a0, id<MTLTexture> a1, id<MTLTexture> a2, id<MTLTexture> a3,
+                                                   bool loadFirst, const char *label, id<MTLRenderPipelineState> pipe) {
     MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
-    if (stencil) { // cleared to 0, never stored
-        rp.stencilAttachment.texture = stencil;
-        rp.stencilAttachment.loadAction = MTLLoadActionClear;
-        rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
-        rp.stencilAttachment.clearStencil = 0;
-    }
     rp.colorAttachments[0].texture = a0;
     rp.colorAttachments[0].loadAction = loadFirst ? MTLLoadActionLoad : MTLLoadActionDontCare;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -10581,11 +10463,6 @@ static id<MTLRenderCommandEncoder> sun_open_pass5(PMDevice *d, id<MTLCommandBuff
     [e setScissorRect:(MTLScissorRect){ 0, 0, w, h }];
     [e setCullMode:MTLCullModeNone];
     return e;
-}
-
-static id<MTLRenderCommandEncoder> sun_open_pass4(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> a0, id<MTLTexture> a1, id<MTLTexture> a2, id<MTLTexture> a3,
-                                                   bool loadFirst, const char *label, id<MTLRenderPipelineState> pipe) {
-    return sun_open_pass5(d, cb, a0, a1, a2, a3, nil, loadFirst, label, pipe);
 }
 
 static id<MTLRenderCommandEncoder> sun_open_pass(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> a0, id<MTLTexture> a1, bool loadFirst, const char *label,
@@ -10659,25 +10536,6 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
         bool gameCfg = (int)(sp->cfg[3] + 0.5f) == 0 && ((int)(sp->cfg[0] + 0.5f) & ~16) == 7;
         int traceSpec = ((int)(sp->cfg[0] + 0.5f) & 8) != 0 ? 3 : 0; // flag 8 (debug only) needs the debug trace
         id<MTLRenderPipelineState> trace = ensure_sun_pipeline(d, 0, traceSpec);
-        // High and Ultra (half resolution): the adaptive trace, a quarter grid seed and a half resolution refine that traces only where the seeds disagree.
-        id<MTLRenderPipelineState> seedP = div == 2 ? ensure_sun_pipeline(d, 9, traceSpec) : nil;
-        id<MTLRenderPipelineState> refineP = seedP ? ensure_sun_pipeline(d, 11, traceSpec) : nil;
-        id<MTLRenderPipelineState> restP = refineP ? ensure_sun_pipeline(d, 12, traceSpec) : nil;
-        if (restP && !d->shSunDsMark) {
-            MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
-            MTLStencilDescriptor *st = [MTLStencilDescriptor new];
-            st.stencilCompareFunction = MTLCompareFunctionAlways;
-            st.depthStencilPassOperation = MTLStencilOperationReplace;
-            ds.frontFaceStencil = st; ds.backFaceStencil = st;
-            d->shSunDsMark = pm_retain([DEV_MTL(d) newDepthStencilStateWithDescriptor:ds]);
-            MTLDepthStencilDescriptor *dt = [MTLDepthStencilDescriptor new];
-            MTLStencilDescriptor *tt = [MTLStencilDescriptor new];
-            tt.stencilCompareFunction = MTLCompareFunctionNotEqual;
-            tt.writeMask = 0;
-            dt.frontFaceStencil = tt; dt.backFaceStencil = tt;
-            d->shSunDsTest = pm_retain([DEV_MTL(d) newDepthStencilStateWithDescriptor:dt]);
-        }
-        bool adaptive = seedP && refineP && restP && d->shSunDsMark && d->shSunDsTest;
         id<MTLRenderPipelineState> filter = ensure_sun_pipeline(d, 1, 0);
         id<MTLRenderPipelineState> relight = ensure_sun_pipeline(d, relightIdx, 0);
         d->shSunSpecUsed = 0;
@@ -10710,11 +10568,7 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
         NSUInteger aoDiv = div < 4 ? 4 : div;
         bool aoOwnDown = aoDiv != div;
         if (aoOn) {
-            if (adaptive && aoOwnDown) { // the seed shares the AO grid and writes its downsample
-                aoTrace = ensure_sun_pipeline(d, 10, traceSpec);
-                if (aoTrace) aoOwnDown = false;
-            }
-            if (!aoTrace) aoTrace = ensure_sun_pipeline(d, aoOwnDown ? 8 : 4, traceSpec);
+            aoTrace = ensure_sun_pipeline(d, aoOwnDown ? 8 : 4, traceSpec);
             aoPipe = ensure_sun_pipeline(d, 5, 0);
             aoBlur = ensure_sun_pipeline(d, 6, 0);
             aoOn = aoTrace && aoPipe && aoBlur && ensure_ao_targets(d, depth.width, depth.height, aoDiv)
@@ -10729,40 +10583,7 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
         // 1. trace (half or quarter resolution) into A; with AO also the AO downsample (nearest depth of four and its class)
         id<MTLTexture> aoZ = aoOn ? PM_OBJ(id<MTLTexture>, d->shAoZ) : nil;
         id<MTLTexture> aoF = aoOn ? PM_OBJ(id<MTLTexture>, d->shAoF) : nil;
-        if (adaptive) {
-            bool fused = aoOn && !aoOwnDown;
-            id<MTLTexture> sa = PM_OBJ(id<MTLTexture>, d->shSunSA);
-            id<MTLTexture> sg = PM_OBJ(id<MTLTexture>, d->shSunSD);
-            id<MTLRenderCommandEncoder> e = sun_open_pass4(d, cb, sa, sg, fused ? aoZ : nil, fused ? aoF : nil, false, "Pure Metal sun seed", fused ? aoTrace : seedP);
-            if (!e) return 0;
-            bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
-            bind_texture(d, e, PM_STAGE_FRAGMENT, light, 1);
-            bind_texture(d, e, PM_STAGE_FRAGMENT, vol, 2);
-            bind_texture(d, e, PM_STAGE_FRAGMENT, crs, 3);
-            bind_texture(d, e, PM_STAGE_FRAGMENT, hgt, 4);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, voxParams, sizeof(PMVoxDebugParams), 0);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 1);
-            sun_close_pass(d, e);
-            // Refine: one pass, two draws. The first writes every texel the seeds resolve (and every texel without rays) and marks it in the stencil; texels that
-            // need rays discard. The second is the full trace behind a stencil test, so only the unmarked texels are shaded, packed together.
-            e = sun_open_pass5(d, cb, ta, tp, nil, nil, PM_OBJ(id<MTLTexture>, d->shSunSS), false, "Pure Metal sun trace", refineP);
-            if (!e) return 0;
-            bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
-            bind_texture(d, e, PM_STAGE_FRAGMENT, light, 1);
-            bind_texture(d, e, PM_STAGE_FRAGMENT, vol, 2);
-            bind_texture(d, e, PM_STAGE_FRAGMENT, crs, 3);
-            bind_texture(d, e, PM_STAGE_FRAGMENT, hgt, 4);
-            bind_texture(d, e, PM_STAGE_FRAGMENT, sa, 5);
-            bind_texture(d, e, PM_STAGE_FRAGMENT, sg, 6);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, voxParams, sizeof(PMVoxDebugParams), 0);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 1);
-            [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shSunDsMark)];
-            [e setStencilReferenceValue:1];
-            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [e setRenderPipelineState:restP];
-            [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shSunDsTest)];
-            sun_close_pass(d, e);
-        } else {
+        {
             bool fused = aoOn && !aoOwnDown;
             id<MTLRenderCommandEncoder> e = sun_open_pass4(d, cb, ta, tp, fused ? aoZ : nil, fused ? aoF : nil, false, "Pure Metal sun trace", fused ? aoTrace : trace);
             if (!e) return 0;

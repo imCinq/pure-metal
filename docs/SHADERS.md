@@ -216,13 +216,6 @@ the reference repo do with their own renderer); voxels give block-exact, camera-
 - Trace: half resolution, camera-relative integer voxel + fractional coordinates (no precision loss at large coordinates),
   receiver bias ~0.015 along the normal + ~0.005 toward the sun, deterministic DDA tie rules, unlit/back-facing receivers
   skipped. Output visibility + blocker distance.
-- Adaptive trace (High, Ultra): a seed pass runs the trace on the quarter grid (shadow texel 2q of the half resolution map, so a seed equals the full trace there),
-  then the refine pass, one encoder with two draws: the first copies the seed to texels 2q, classifies the other texels and takes the seeds' visibility where
-  the 2x2 seeds around a texel agree (faces: at least two seeds on the texel's plane, same face and foliage flag; plants and far foliage: any seed of the same
-  block, exact) and marks them in a half resolution stencil; texels that need rays discard. The second draw is the unchanged trace behind a stencil test, so
-  only the unmarked texels are shaded, packed (a per texel early out alone saved little: every SIMD group waited for its slowest lane). The seed also writes the
-  AO downsample (no separate pass). Offline 2940x1846: trace plus downsample 2.65 to 2.29 ms (High, Metal 3), 2.71 to 2.27 (High, Metal 4), 2.66 to 2.29 and
-  2.76 to 2.29 (Ultra). Known loss: shadows thinner than about 4 pixels between agreeing seeds can drop out (as on Medium). Medium is unchanged (bit identical).
 - Soft penumbra: edge-stopping A-trous (2 passes; depth, normal, sky light weights), radius from blocker distance x sun
   angular size (contact hardening), joint-bilateral upsample.
 - Entities and fine detail: screen-space contact shadows (short depth-buffer march toward the sun). Off-screen entity casters
@@ -347,8 +340,8 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   Entities, block entities and anything else without light data get no AO of their own (their depth normals are noise and vanilla shades them) but do occlude terrain
   (contact AO under mobs). Plants do not occlude (grass fields would otherwise flicker); plants and leaves receive at half strength. The hand is drawn after P1.
 - GTAO: horizon based, cosine weighted (the GTAO slice integral), normalized by the unoccluded integral per slice so open ground is exactly 1. 2 slices, 4 steps per side
-  (all presets; High and Ultra ran 3 steps on a half resolution grid before 1.1.x perf work, now the quarter grid, its downsample written by the adaptive trace's quarter grid seed (a separate
-  downsample pass only if that pipeline fails); Medium's downsample stays fused into the quarter grid sun trace), linear step spacing (block scale occluders sit near the radius). Directions and step offsets come from a 3x3 screen pattern (3 rotations x 3 offsets)
+  (all presets; High and Ultra ran 3 steps on a half resolution grid before 1.1.x perf work, now the quarter grid with its own downsample pass since the sun runs at
+  half resolution there; Medium's downsample stays fused into the quarter grid sun trace), linear step spacing (block scale occluders sit near the radius). Directions and step offsets come from a 3x3 screen pattern (3 rotations x 3 offsets)
   and the blur is exactly 3x3, so every blurred texel is a complete stratified estimate wherever the pattern sits: no noise to crawl, no temporal accumulation needed.
   Constants: radius 1.25 blocks with the falloff over its outer 25 % (a roof one block away keeps 80 %); radius at most 192 full pixels (below about 8.6 blocks at 2940 x 1846
   the world radius shrinks); a sample must rise above the receiver's tangent plane by 0.03 x distance + 0.0005 x w (no self occlusion on flat ground at any angle);
