@@ -391,11 +391,6 @@ public final class TemporalUpscaler {
     }
 
     /** This frame's clip-space jitter of the level projection (x), or 0 when the level was not drawn jittered. The sun pass traces from the unjittered point. */
-    /** True while the level is drawn with the MetalFX Temporal sub-pixel jitter this frame. */
-    public static boolean levelJittered() {
-        return active && sawCurrent && inputWidth > 0;
-    }
-
     public static float levelJitterClipX() {
         return active && sawCurrent && inputWidth > 0 ? 2.0F * jitterX / inputWidth : 0.0F;
     }
