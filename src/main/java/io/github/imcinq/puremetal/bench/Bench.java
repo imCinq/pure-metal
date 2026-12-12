@@ -46,6 +46,8 @@ public final class Bench {
     /** -Dpuremetal.benchShot=name: hide the HUD and save screenshots/name.png 3 s into the recording (gallery images). */
     private static final String SHOT = System.getProperty("puremetal.benchShot");
     private static boolean shotTaken;
+    private static final int SHOT_FRAMES = Math.max(1, Integer.getInteger("puremetal.benchShotFrames", 1));
+    private static int shotIndex;
     /**
      * -Dpuremetal.benchScales=100,75,50: cycle the render scale every {@link #SLICE_NS} during the one recording and report
      * each separately. Interleaving keeps heat build-up (the fanless Air slows down over minutes) out of the comparison.
@@ -507,8 +509,10 @@ public final class Bench {
         }
         io.github.imcinq.puremetal.backend.EncodeProfile.frame(gpuNs);
         if (SHOT != null && !shotTaken && now - recordStart >= 3_000_000_000L) {
-            shotTaken = true;
-            net.minecraft.client.Screenshot.grab(minecraft.gameDirectory, SHOT + ".png", minecraft.gameRenderer.mainRenderTarget(), 1, message -> LOGGER.info("BENCH-SHOT {}", message.getString()));
+            // -Dpuremetal.benchShotFrames=N: N consecutive frames (name_0.png ...), for frame to frame flicker checks; default one shot.
+            String file = SHOT_FRAMES > 1 ? SHOT + "_" + shotIndex + ".png" : SHOT + ".png";
+            shotTaken = ++shotIndex >= SHOT_FRAMES;
+            net.minecraft.client.Screenshot.grab(minecraft.gameDirectory, file, minecraft.gameRenderer.mainRenderTarget(), 1, message -> LOGGER.info("BENCH-SHOT {}", message.getString()));
         }
         if (abHook != null) {
             double load = stats[4] - prevLoad, store = stats[5] - prevStore;

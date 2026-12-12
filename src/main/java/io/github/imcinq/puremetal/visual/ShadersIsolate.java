@@ -30,7 +30,7 @@ public final class ShadersIsolate {
     private static final int MODE_BLOOM_OFF = 18;
     private static final int MODE_VIEW_BLOOM = 19;
     private static final int MODE_WATER_BODY = 20;
-    private static volatile int mode;
+    private static volatile int mode = ENABLED ? Integer.getInteger("puremetal.shadersIsolateMode", 0) : 0; // start mode for hands-free bench captures
     /** -Dpuremetal.shadersDebug=ssr: the key only cycles the water SSR step count (48, 64, the old 96) for a look check. */
     private static final boolean SSR_STEPS = "ssr".equals(System.getProperty("puremetal.shadersDebug"));
 
