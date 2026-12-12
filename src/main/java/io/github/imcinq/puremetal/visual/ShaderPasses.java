@@ -479,7 +479,9 @@ public final class ShaderPasses {
         // Ultra); Ultra half resolution, 16 taps, 2 passes. The AO is the high one from High up.
         int quality = Shaders.quality();
         boolean high = quality >= 2;
-        p.divisor = high ? 2 : 4;
+        // MetalFX Temporal: Medium traces on the half resolution grid too. On the quarter grid the per frame jitter moves each texel's traced pixel by up
+        // to a quarter texel and Medium shadows flickered even with a still camera (owner check in game, 2026-12-12); High and Ultra were calm.
+        p.divisor = high || io.github.imcinq.puremetal.scale.TemporalUpscaler.levelJittered() ? 2 : 4;
         p.jitterClipX = io.github.imcinq.puremetal.scale.TemporalUpscaler.levelJitterClipX();
         p.jitterClipY = io.github.imcinq.puremetal.scale.TemporalUpscaler.levelJitterClipY();
         p.taps = quality >= 3 ? 16 : 12;
