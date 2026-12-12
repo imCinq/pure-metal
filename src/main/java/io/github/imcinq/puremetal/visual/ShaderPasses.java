@@ -480,8 +480,6 @@ public final class ShaderPasses {
         int quality = Shaders.quality();
         boolean high = quality >= 2;
         p.divisor = high ? 2 : 4;
-        p.jitterClipX = io.github.imcinq.puremetal.scale.TemporalUpscaler.levelJitterClipX();
-        p.jitterClipY = io.github.imcinq.puremetal.scale.TemporalUpscaler.levelJitterClipY();
         p.taps = quality >= 3 ? 16 : 12;
         p.passes = quality >= 3 ? 2 : 1;
         p.aoMode = !Shaders.gtao() ? SunPass.AO_OFF : high ? SunPass.AO_HIGH : SunPass.AO_MEDIUM;
@@ -1207,6 +1205,10 @@ public final class ShaderPasses {
         p.heightTop = top <= 0 ? 384 : Math.min(384, top + 2);
         int htop = io.github.imcinq.puremetal.visual.voxel.VoxelFeed.heightTopY();
         p.heightmapTop = htop <= 0 ? 384 : Math.min(4096, htop + 2);
+        // The MetalFX Temporal jitter of this frame: read here, after the level projection was captured (earlier in the frame it is still 0, and the
+        // trace then never removed the jitter: Temporal shadows popped at some jitter phases even with a still camera).
+        p.jitterClipX = io.github.imcinq.puremetal.scale.TemporalUpscaler.levelJitterClipX();
+        p.jitterClipY = io.github.imcinq.puremetal.scale.TemporalUpscaler.levelJitterClipY();
         boolean ok = p.fill(sunBlock);
         sunAllocated |= ok;
         if (ok && !loggedSun) {
