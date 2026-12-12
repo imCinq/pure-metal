@@ -9270,7 +9270,11 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
                 // Kept only when the moved origin is open air in front of the face: at a wall foot or an inner corner the plane point can sit inside the
                 // neighbouring block, and a trace from there would read a jitter dependent dark line.
                 float3 vbU = vb + sun_unjitter(s, depth.read(uint2(f)).x, f, c0.p, cl.n);
-                if (vox_read(vol, p, int3(floor(vbU + cl.n * 0.02))) != 1u) vbS = vbU;
+                // Only inside the voxel window: vox_read wraps x/z and does not clamp y, so a point past the window edge or the build height read an
+                // unrelated block (or out of range) and the moved origin could be wrongly kept or dropped.
+                int3 cU = int3(floor(vbU + cl.n * 0.02));
+                bool inWin = all(cU >= int3(0)) && cU.x < 256 && cU.z < 256 && cU.y < int(vol.get_depth());
+                if (inWin && vox_read(vol, p, cU) != 1u) vbS = vbU;
             }
         }
         // A noisy depth normal at a distant solid edge can also give face 6. Only a confirmed

@@ -167,8 +167,10 @@ public final class Shaders {
 
     static int waveStrengthFrom(final Properties p) {
         if (p == null) return DEFAULT_WAVE_STRENGTH;
-        // The old toggle could disable wind while retaining a nonzero slider value.
-        if ("off".equalsIgnoreCase(p.getProperty(LEGACY_WAVE_KEY, "").trim())) return 0;
+        // The old toggle could disable wind while retaining a nonzero slider value. Only a player's own choice counts: up to 1.1.2 the Shaders
+        // preset Off also saved the toggle as off, and that must not leave wind at 0% once a higher preset is picked.
+        boolean presetOff = "off".equalsIgnoreCase(p.getProperty("shaders", "off").trim());
+        if (!presetOff && "off".equalsIgnoreCase(p.getProperty(LEGACY_WAVE_KEY, "").trim())) return 0;
         String saved = p.getProperty(WAVE_STRENGTH_KEY);
         if (saved != null) {
             try {

@@ -83,7 +83,7 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         }
         var toggles = new ArrayList<OptionInstance<Boolean>>();
         for (var toggle : io.github.imcinq.puremetal.visual.Shaders.Toggle.values()) {
-            toggles.add(io.github.imcinq.puremetal.visual.ShadersOptions.toggleVanilla(toggle));
+            toggles.add(io.github.imcinq.puremetal.visual.ShadersOptions.toggleVanilla(toggle, this::refreshShaderControls));
         }
         this.shaderToggles = toggles;
         this.list.addSmall(toggles.get(0), toggles.get(1));

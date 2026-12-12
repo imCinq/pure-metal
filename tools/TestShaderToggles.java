@@ -348,6 +348,8 @@ public final class TestShaderToggles {
                 check(mode + " keeps strength", Shaders.waveStrengthFrom(saved) == 135);
             }
             saved.setProperty("shadersWaving", " OFF ");
+            check("legacy off from preset Off keeps strength", Shaders.waveStrengthFrom(saved) == 135);
+            saved.setProperty("shaders", "high");
             check("legacy off overrides strength", Shaders.waveStrengthFrom(saved) == 0);
             Shaders.storeWaveStrength(saved, 1);
             check("reenabling clears legacy off", !saved.containsKey("shadersWaving") && Shaders.waveStrengthFrom(saved) == 1);

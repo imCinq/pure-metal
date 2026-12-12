@@ -53,12 +53,20 @@ public final class ShadersOptions {
 
     /** Built on each call so the initial value is read from the live setting. */
     public static OptionInstance<Boolean> toggleVanilla(final Shaders.Toggle toggle) {
+        return toggleVanilla(toggle, () -> { });
+    }
+
+    /** As {@link #toggleVanilla(Shaders.Toggle)}; {@code onChange} runs after the toggle is set (screens refresh dependent controls). */
+    public static OptionInstance<Boolean> toggleVanilla(final Shaders.Toggle toggle, final Runnable onChange) {
         return Lang.withCaption(OptionInstance.createBoolean(
             "puremetal.options.shaders." + key(toggle),
             value -> Tooltip.create(toggleTooltipWithReason(toggle)),
             (caption, value) -> value ? CommonComponents.OPTION_ON : CommonComponents.OPTION_OFF,
             Shaders.isOn(toggle),
-            value -> Shaders.setToggle(toggle, value)
+            value -> {
+                Shaders.setToggle(toggle, value);
+                onChange.run();
+            }
         ), toggleName(toggle));
     }
 
