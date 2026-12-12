@@ -13,6 +13,36 @@ No shimmer, crawling noise, halos, banding, ghosting, light leaks, acne or peter
 weather and time of day; stable at every Render Scale and with MetalFX Temporal; Off is byte-identical to today with zero
 cost. The old "textures and colors stay vanilla" tooltip is dropped; the final tooltip is written from what ships.
 
+## 1.2.0 work in progress
+
+With Shader Shadows enabled, High and Ultra add a thin wet film and impact rings to exposed full-block tops.
+The sun pass traces short screen-space reflections against opaque depth and color before relighting.
+High uses six steps at 1/6 width and height, Ultra eleven at 1/4. The film fades toward fog-colored sky
+at screen edges and for distant or uncertain hits. Offscreen objects cannot appear. Falling rain stays vanilla.
+
+VoxelFeed checks the biome and both motion-blocking heights at the surface. Bit 15 of the R16 height
+texture marks a rain-exposed column. All shadow readers mask it. Rain onset refreshes loaded columns
+within the normal upload budget. The film softens inward near cover and around block lights. The full
+resolution pass checks the exact receiving height again to keep covered ground and walls dry.
+
+Run the sun test with `PM_SUN_RAIN_ONLY=1` for both tiers on Metal 3 and 4. Check dry-column isolation,
+roof cover, reflection of colored geometry, emissive lighting and animated rings. Further in-game checks
+include biome edges, rain onset during chunk loading and camera motion with MetalFX Temporal.
+
+### Colored Block Lighting
+
+Vanilla and Sodium share `shadersColoredLight` (0 to 100, default 60). Zero disables the effect.
+It requires Shader Shadows on High or Ultra. Other presets retain the saved value without applying it.
+High uses a 24-block cube with shorter light reach and 68% intensity. Ultra uses a 32-block cube.
+The relight fades out at 8.5 and 11 blocks respectively. This is purely visual and leaves game light levels alone.
+
+ColoredLight scans loaded sections near the camera on movement or a nearby edit. It floods RGB through
+open cells, stopping at solid blocks. Each channel keeps its strongest contribution. Named emitters have
+a palette, other emitting blocks use warm light, and selected ores get weaker light and a saturation mask
+for the vein highlights. MetalVoxels uploads stacked XY slices using the existing staging ring. The sun
+relight samples the layer outside the surface and reads the material marker inside. Sky light reduces the
+effect in daylight. The grid approximates partial blocks and uses no resource-pack color data.
+
 ## Cost bench
 
 On the target M5, keep Minecraft focused and windowed on a 2x Retina display. Loom requests a 1470 x 923 point window and the benchmark checks for a
@@ -950,14 +980,13 @@ visibility 0.6 to 1.1 (of which the four texel reads of the 2 x 2 shadow neighbo
 no trees or plants costs 1.6 to 1.95 ms: the common path, not the foliage, dominates. The LUT lookup, the `pow`, the plane check read and the fog terms are each below
 0.04 ms. High sun trace 2.46 ms: the voxel walk 1.48, contact shadows 0.26, classification and the AO downsample 0.7.
 
-## Waving Leaves
+## Wind Strength
 
-One option under Shaders: **Waving Leaves**, Off / Leaves / Leaves + Plants (`shadersWaving=off|leaves|plants`). Leaves: leaf blocks sway. Leaves + Plants: also
-grass, ferns, flowers, saplings, crops, berry bushes and tall plants (tops sway, the base stays anchored). No strength option: one tuned strength. Greyed out with
-Shaders Off ("Needs Shaders on"), available from Low up. A preset pick (Low, Medium, High, Ultra) sets it to Leaves + Plants, the player can change it, the
-choice persists, and picking a preset again resets it, like the four toggles (`Shaders.stageWave`/`commitStaged`, `ShaderToggleLive`, vanilla screen
-`ShadersOptions.waveVanilla`). `-Dpuremetal.shadersWaving=false` forces it off (A/B). Off, or Shaders Off, builds and binds nothing: no variant is ever asked for,
-the stock pipelines draw (test_shaders_off_identity: the dumps equal 1048d47 bit for bit).
+**Wind Strength** controls leaves, vines and plants together from Low through Ultra. The slider runs from Off (0%) to 200%, with 100% as the default.
+Changing presets preserves the value. Legacy `shadersWaving=off` maps to zero. Both former enabled modes keep their saved strength.
+Editing the slider saves `shadersWindStrength` and removes the legacy key. At zero, with Shaders Off or with `-Dpuremetal.shadersWaving=false`,
+the renderer skips wind setup and uses the stock terrain pipelines.
+
 
 - **Patch** (`WavePatch`, text patch of the SPIRV-Cross MSL, like `WaterMarkPatch`, so the GLSL Fast Terrain and canonical-shader proofs still see stock shaders):
   the vertex stage gets two buffers (the sprite class grid at 30, the per frame block at 27) and only the clip position changes,

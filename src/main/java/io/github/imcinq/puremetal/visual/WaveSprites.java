@@ -24,7 +24,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Waving Leaves, runtime side (render thread): finds the leaf and plant sprites of the block atlas, rasterizes their rectangles into the class grid the wave
- * vertex variants read (see {@link WavePatch}) and stages the per frame wind block. Nothing here runs while {@link Shaders#waveMode()} is Off.
+ * vertex variants read (see {@link WavePatch}) and stages the per frame wind block. Nothing here runs while {@link Shaders#waveStrengthScale()} is zero.
  *
  * <p>Identification: every state of every registered block, through the model's particle sprite (the sprite the block is drawn with, found at runtime like the
  * water sprites; a resource pack that retextures a block just moves the rectangle). A leaf is a block in the {@code minecraft:leaves} tag, so modded leaves that
@@ -62,8 +62,8 @@ public final class WaveSprites {
      * Off: clears the flag and does nothing else.
      */
     public static void update(final double seconds, final double camX, final double camZ, final float rain, final float thunder) {
-        Shaders.Wave mode = Shaders.waveMode();
-        if (mode == Shaders.Wave.OFF) {
+        float strength = Shaders.waveStrengthScale();
+        if (strength == 0.0F) {
             ready = false;
             return;
         }
@@ -82,7 +82,7 @@ public final class WaveSprites {
             ready = false;
             return;
         }
-        WaveWind.fill(BLOCK, seconds, camX, camZ, rain, thunder, mode == Shaders.Wave.PLANTS, Shaders.waveStrengthScale());
+        WaveWind.fill(BLOCK, seconds, camX, camZ, rain, thunder, true, strength);
         if (blockBuffer == null) {
             blockBuffer = ByteBuffer.allocateDirect(WaveWind.FLOATS * 4).order(ByteOrder.nativeOrder());
         }

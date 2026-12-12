@@ -19,7 +19,7 @@ New in 1.0.0. Video Settings → **Shaders**. Built into Pure Metal, no shader p
 | <strong>Ultra</strong>  | Max quality everywhere                                                     | Highest  |
 
 *   **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
-*   **Waving Leaves:** leaves, or leaves and plants, sway gently in the wind (any preset from Low). Snow lying on leaves sways with them.
+*   **Wind Strength** adjusts how much leaves, vines and plants sway on Low through Ultra. Set it to 0% for Off, 100% for default movement or up to 200% for stronger wind.
 *   Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
 
 **[Pure Metal](https://github.com/imCinq/Pure-Metal) vs [Metal Shaders](https://github.com/GaelQuinta/minecraft-metal-shaders) (M5 Air, 2940x1846)**

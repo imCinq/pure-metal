@@ -17,8 +17,8 @@ import net.minecraft.network.chat.Component;
 /** Pure Metal's own screen, opened from Video Settings: Resolution, Terrain, Visuals, Miscellaneous and Experimental (Sodium's page groups the same options). */
 public final class PureMetalOptionsScreen extends OptionsSubScreen {
     private List<OptionInstance<Boolean>> shaderToggles = List.of();
-    private OptionInstance<io.github.imcinq.puremetal.visual.Shaders.Wave> wavingOption;
-    private OptionInstance<Integer> windStrengthOption;
+    private OptionInstance<Integer> windStrengthOption, colorOption;
+    private OptionInstance<Boolean> auroraOption;
 
     public PureMetalOptionsScreen(final Screen lastScreen, final Options options) {
         super(lastScreen, options, Component.literal("Pure Metal"));
@@ -29,22 +29,23 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         if (this.list == null) {
             return;
         }
-        if (this.wavingOption != null) {
-            var wave = io.github.imcinq.puremetal.visual.Shaders.wave();
-            this.wavingOption.set(wave);
-            var w = this.list.findOption(this.wavingOption);
+        if (this.colorOption != null) {
+            var w = this.list.findOption(this.colorOption);
             if (w != null) {
-                if (w instanceof CycleButton<?> cb) {
-                    ((CycleButton<io.github.imcinq.puremetal.visual.Shaders.Wave>) cb).setValue(wave);
-                }
-                w.active = io.github.imcinq.puremetal.visual.Shaders.waveBlocked() == io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE;
-                w.setTooltip(Tooltip.create(io.github.imcinq.puremetal.visual.ShadersOptions.waveTooltipWithReason()));
+                w.active = io.github.imcinq.puremetal.visual.Shaders.coloredLightEnabled(
+                    io.github.imcinq.puremetal.visual.Shaders.preset(), io.github.imcinq.puremetal.visual.Shaders.shadows());
+            }
+        }
+        if (this.auroraOption != null) {
+            var w = this.list.findOption(this.auroraOption);
+            if (w != null) {
+                w.active = io.github.imcinq.puremetal.visual.Shaders.auroraEnabled(io.github.imcinq.puremetal.visual.Shaders.preset());
             }
         }
         if (this.windStrengthOption != null) {
             var w = this.list.findOption(this.windStrengthOption);
             if (w != null) {
-                w.active = io.github.imcinq.puremetal.visual.Shaders.waveStrengthEnabled();
+                w.active = io.github.imcinq.puremetal.visual.Shaders.waveBlocked() == io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE;
                 w.setTooltip(Tooltip.create(io.github.imcinq.puremetal.visual.ShadersOptions.windStrengthTooltipWithReason()));
             }
         }
@@ -94,12 +95,12 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         this.shaderToggles = toggles;
         this.list.addSmall(toggles.get(0), toggles.get(1));
         this.list.addSmall(toggles.get(2), toggles.get(3));
-        var waving = io.github.imcinq.puremetal.visual.ShadersOptions.waveVanilla(this::refreshShaderControls);
-        this.wavingOption = waving;
-        this.list.addSmall(waving);
         var windStrength = io.github.imcinq.puremetal.visual.ShadersOptions.windStrengthVanilla();
         this.windStrengthOption = windStrength;
-        this.list.addSmall(windStrength);
+        this.colorOption = io.github.imcinq.puremetal.visual.ShadersOptions.colorVanilla();
+        this.list.addSmall(windStrength, this.colorOption);
+        this.auroraOption = io.github.imcinq.puremetal.visual.ShadersOptions.auroraVanilla();
+        this.list.addSmall(this.auroraOption, null);
         this.refreshShaderControls();
         this.list.addHeader(Lang.text("puremetal.options.section.misc"));
         this.list.addSmall(GenerationCapOptions.vanilla(), io.github.imcinq.puremetal.perf.BatterySaverOptions.vanilla());

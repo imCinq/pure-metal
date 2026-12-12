@@ -361,6 +361,8 @@ public final class ShaderPasses {
             fillSkyModel(sky, camera, rain, thunder, tilt);
             SKY.viewSky = ShadersIsolate.viewSky();
             SKY.compute();
+            SKY.aurora = Aurora.update(level, camera.pos.x, camera.pos.y, camera.pos.z, gradeSunElevation, rain);
+            SKY.auroraSeconds = animatedSeconds();
             skyFogData = camera.fogData;
             skyWanted = true;
             // Phase 7: our clouds replace vanilla's (Medium and High, the vanilla cloud option not Off unless Distant Horizons disabled vanilla clouds, and a cloud
@@ -392,6 +394,7 @@ public final class ShaderPasses {
             fillSkyModel(sky, camera, rain, thunder, tilt);
             SKY.viewSky = false;
             SKY.compute();
+            SKY.aurora = 0.0;
             waterUnder = true;
         }
         // Phase 8: the water needs this frame's sky block (the analytic sky runs: overworld, not in a fluid, no blindness) and the temporal camera rule.
@@ -433,6 +436,8 @@ public final class ShaderPasses {
             return;
         }
         SunPass p = SUN_PASS;
+        p.rain = aoOnly || Shaders.quality() < 2 ? 0.0F : rain;
+        p.rainSeconds = p.rain > 0.0F ? (float)(animatedSeconds() % 1024.0) : 0.0F;
         if (aoOnly) {
             p.lightDir[0] = 0.0F;
             p.lightDir[1] = 1.0F;
@@ -444,7 +449,7 @@ public final class ShaderPasses {
             if (!sunComputed) {
                 SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), rain, thunder);
             }
-            if (!SUN_LIGHT.active && SUN_DEBUG == SunPass.DEBUG_NONE && !ShadersIsolate.viewActive()) {
+            if (!SUN_LIGHT.active && p.rain <= 0.0F && !MetalVoxels.hasColoredLight() && SUN_DEBUG == SunPass.DEBUG_NONE && !ShadersIsolate.viewActive()) {
                 return;
             }
             for (int i = 0; i < 3; i++) {

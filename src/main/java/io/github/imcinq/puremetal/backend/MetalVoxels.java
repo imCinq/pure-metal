@@ -44,6 +44,9 @@ public final class MetalVoxels {
     private static long volume;
     private static long coarse;
     private static long height;
+    private static long colored;
+    private static int colorSize, colorX, colorY, colorZ;
+    private static boolean colorReady;
     private static long zeroBuffer;
     private static final long[] staging = new long[SLOTS];
     private static final ByteBuffer[] stagingView = new ByteBuffer[SLOTS];
@@ -136,7 +139,9 @@ public final class MetalVoxels {
                 pendingCount[t][s] = 0;
             }
         }
-        long[] handles = {volume, coarse, height, zeroBuffer};
+        long[] handles = {volume, coarse, height, zeroBuffer, colored};
+        colored = 0L;
+        colorReady = false;
         volume = coarse = height = zeroBuffer = 0L;
         for (long h : handles) {
             if (h != 0L) {
@@ -241,6 +246,36 @@ public final class MetalVoxels {
 
     // ---- copies ----------------------------------------------------------------------------------------------------------
 
+    public static void disableColoredLight() {
+        colorReady = false;
+    }
+
+    public static boolean hasColoredLight() {
+        return colorReady && io.github.imcinq.puremetal.visual.Shaders.coloredLightStrength() > 0;
+    }
+
+    /** One tightly packed XY slice per group of n rows. Use the existing frame-owned staging ring. */
+    public static boolean uploadColoredLight(byte[] rgba, int n, int x, int y, int z) {
+        if (colored == 0L || colorSize != n) {
+            if (colored != 0L) MetalNative.release(colored);
+            colored = MetalNative.texture3dCreate(device, 3, n, n * n, 0);
+            colorSize = n;
+        }
+        if (colored == 0L) return false;
+        int offset = stage(rgba, 0, n*n*n*4);
+        if (offset < 0) return false;
+        try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
+            long record = stack.nmalloc(8, COPY_BYTES);
+            writeCopy(record, offset, n*4, n*n*n*4, 0, 0, 0, n, n*n, 1);
+            if (MetalNative.copyBufferToTexture3dBatch(device, staging[open], record, 1, colored) != 1) return false;
+        }
+        colorX = x;
+        colorY = y;
+        colorZ = z;
+        colorReady = true;
+        return true;
+    }
+
     private static long texture(final int target) {
         return target == TARGET_VOLUME ? volume : target == TARGET_COARSE ? coarse : height;
     }
@@ -271,6 +306,11 @@ public final class MetalVoxels {
             bits[k >> 6] |= 1L << (k & 63);
         }
         long record = pending[target][src] + (long)pendingCount[target][src]++ * COPY_BYTES;
+        writeCopy(record, srcOffset, bytesPerRow, bytesPerImage, x, y, z, w, h, d);
+    }
+
+    private static void writeCopy(long record, long srcOffset, int bytesPerRow, int bytesPerImage,
+                                  int x, int y, int z, int w, int h, int d) {
         MemoryUtil.memPutLong(record, srcOffset);
         MemoryUtil.memPutInt(record + 8, bytesPerRow);
         MemoryUtil.memPutInt(record + 12, bytesPerImage);
@@ -356,7 +396,8 @@ public final class MetalVoxels {
     static boolean sunPass(final long deviceHandle, final long colorView, final long depthView) {
         return active() && debugParams != 0L && sunParams != 0L
             && MetalNative.shadersSunPass(deviceHandle, colorView, depthView, volume, coarse, height, debugParams, DEBUG_PARAM_BYTES, sunParams,
-                io.github.imcinq.puremetal.visual.SunPass.PARAM_BYTES) != 0;
+                io.github.imcinq.puremetal.visual.SunPass.PARAM_BYTES, colorReady ? colored : 0L, colorX, colorY, colorZ,
+                colorReady ? io.github.imcinq.puremetal.visual.Shaders.coloredLightStrength() : 0) != 0;
     }
 
     /** Standalone debug pass for the OIT path (no render pass open): the color is loaded and stored. */

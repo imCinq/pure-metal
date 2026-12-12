@@ -428,6 +428,9 @@ typedef struct {
     float fogEnd;
     float penumbraScale;
     int taps, passes, top, div, htop;
+    float rain, rainSeconds;
+    void *blockGrid;
+    int blockStrength;
     float tangent;
 } SunCfg;
 static SunCfg default_cfg(void) {
@@ -513,6 +516,7 @@ static int g_aoMode = 0;
 static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, PMSunParams *sp) {
     memset(vp, 0, sizeof(*vp));
     memset(sp, 0, sizeof(*sp));
+    sp->jit[2] = c->rain; sp->jit[3] = c->rainSeconds;
     memcpy(vp->invProj, f->inv, sizeof(f->inv));
     if (!getenv("PM_SUN_NOJIT")) { sp->jit[0] = f->jit[0]; sp->jit[1] = f->jit[1]; } // PM_SUN_NOJIT: the pass is not told (the old behavior)
     double cfl = floor(f->cam.pos[0]), cfy = floor(f->cam.pos[1]), cfz = floor(f->cam.pos[2]);
@@ -591,7 +595,8 @@ static Out run_sun(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f, con
     PMVoxDebugParams *vp = calloc(1, sizeof(PMVoxDebugParams));
     PMSunParams *sp = calloc(1, sizeof(PMSunParams));
     fill_params(f, c, vp, sp);
-    int r = pm_shaders_sun_pass(d, color, depth, scene->vol, scene->crs, scene->hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp));
+    int r = pm_shaders_sun_pass_lit(d, color, depth, scene->vol, scene->crs, scene->hgt, vp, (int)sizeof(*vp),
+        sp, (int)sizeof(*sp), c->blockGrid, -12, 56, -12, c->blockStrength);
     if (sunResult) *sunResult = r;
     if (pm_device_failed(d)) printf("device failed: %s\n", d->error);
     assert(!pm_device_failed(d));
@@ -925,6 +930,113 @@ static void test_jitter(PMDevice *d, uint64_t *seq, Scene *scene) {
     CHECK(flips * 1000 <= floorPx, "%d of %d floor pixels flip under jitter (Temporal flicker)", flips, floorPx);
     free(base);
     CHECK(fabs(mean[0] - analytic) < 0.3, "the shadow edge is %.3f blocks from the analytic position", fabs(mean[0] - analytic));
+}
+
+// A red light in otherwise neutral cave air. Off and Medium must ignore even a bound grid.
+static void test_block_light(PMDevice *d, uint64_t *seq, Scene *scene) {
+    Cam cam = { { -4.5, 66.5, 3.5 }, 0.0, -23.0, 85.0 };
+    Frame f;
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    memset(f.sky, 0, f.W * f.H);
+    memset(f.blk, 8, f.W * f.H);
+    for (int n = 24; n <= 32; n += 8) {
+        SunCfg c = default_cfg();
+        c.taps = n == 32 ? 16 : 12;
+        int r = 0;
+        Out base = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        c.blockGrid = pm_texture3d_create(d, 3, n, n*n, 0);
+        void *src = pm_buffer_create(d, n*n*n*4);
+        uint32_t *cells = pm_buffer_contents(src);
+        for (int i = 0; i < n*n*n; i++) cells[i] = 0xffu;
+        PMCopy3D desc = copy3d(0, n*4, n*n*n*4, 0, 0, 0, n, n*n, 1);
+        CHECK(pm_copy_buffer_to_texture3d_batch(d, src, &desc, 1, c.blockGrid) == 1, "color upload");
+        Out off = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        CHECK(!memcmp(base.rgba, off.rgba, f.W*f.H*4*sizeof(float)), "color off changed cave");
+        c.blockStrength = 60;
+        Out on = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        assert_finite(&on, "colored light");
+        int tinted = 0;
+        for (int i = 0; i < f.W*f.H; i++) {
+            if (f.depth[i] > 0 && on.rgba[4*i] > base.rgba[4*i] + 0.02 && on.rgba[4*i+1] < base.rgba[4*i+1]) tinted++;
+        }
+        CHECK(tinted > 1000, "red light did not tint nearby cave surfaces (%d)", tinted);
+        c.div = 4;
+        Out medium = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        CHECK(!memcmp(base.rgba, medium.rgba, f.W*f.H*4*sizeof(float)), "Medium accepted colored light");
+        printf("  %s block light %d: %d tinted, Off and Medium unchanged\n", mode_name(d), n, tinted);
+        free_out(&base); free_out(&off); free_out(&on); free_out(&medium);
+        pm_release(src); pm_release(c.blockGrid);
+    }
+    free_frame(&f);
+}
+
+static void test_rain_tier(PMDevice *d, uint64_t *seq, Scene *scene, int taps) {
+    Frame f; Cam cam = { { -4.5, 66.5, 3.5 }, 0.0, -23.0, 85.0 };
+    make_frame(&f, 960, 640, &cam, 0, 0);
+    SunCfg c = default_cfg(); c.taps = taps;
+    int r = 0;
+    Out dry = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+    // Mark only the negative X half as rainy. Shadow heights must survive the extra bit.
+    for (int z = 0; z < 512; z++) for (int x = 256; x < 512; x++) {
+        if (g_height[z * 512 + x]) g_height[z * 512 + x] |= 0x8000;
+    }
+    Scene marked = upload_scene(d, seq);
+    for (int i = 0; i < 512 * 512; i++) g_height[i] &= 0x7fff;
+    Out clear = run_sun(d, seq, &marked, &f, &c, NULL, &r, NULL);
+    CHECK(!memcmp(clear.rgba, dry.rgba, f.W * f.H * 4 * sizeof(float)), "rain bit changed clear weather");
+    c.rain = 1;
+    Out wet = run_sun(d, seq, &marked, &f, &c, NULL, &r, NULL);
+    c.rainSeconds = 0.19f;
+    Out later = run_sun(d, seq, &marked, &f, &c, NULL, &r, NULL);
+    assert_finite(&wet, "rain");
+    int changed = 0, animated = 0, leaks = 0, covered = 0;
+    for (int i = 0; i < f.W * f.H; i++) {
+        if (!is_floor(&f, i)) continue;
+        double *q = &f.hit[i * 3];
+        int x = (int)floor(q[0]) + g_win[0], z = (int)floor(q[2]) + g_win[2];
+        double top = g_height[(z & 511) * 512 + (x & 511)] - 1.0;
+        int diff = memcmp(wet.rgba + 4*i, dry.rgba + 4*i, 3 * sizeof(float)) != 0;
+        if (x >= 0 || top > q[1] + 0.1) {
+            covered += x < 0;
+            leaks += diff;
+        } else {
+            changed += diff;
+            animated += memcmp(wet.rgba + 4*i, later.rgba + 4*i, 3 * sizeof(float)) != 0;
+        }
+    }
+    printf("  %s rain (%d taps): %d wet, %d animated, %d covered, %d leaks\n", mode_name(d), taps, changed, animated, covered, leaks);
+    CHECK(r && changed > 100 && animated > 0 && covered > 0 && !leaks, "rain exposure or animation");
+    // Change only the colour of the geometry above the floor. A sky tint
+    // alone cannot carry that change to the floor, a reflected ray can.
+    size_t count = (size_t)f.W * f.H;
+    float *rgb = malloc(count * 3 * sizeof(float));
+    for (size_t i = 0; i < count; ++i) {
+        bool above = f.depth[i] > 0 && f.hit[i * 3 + 1] > 64.05;
+        rgb[3*i] = above ? 1.0f : 0.5f;
+        rgb[3*i+1] = rgb[3*i+2] = above ? 0.0f : 0.5f;
+    }
+    Out red = run_sun(d, seq, &marked, &f, &c, rgb, &r, NULL);
+    free(rgb);
+    int reflected = 0;
+    for (int i = 0; i < f.W * f.H; ++i) {
+        if (is_floor(&f, i) && red.rgba[4*i] > later.rgba[4*i] + 0.004f && red.rgba[4*i+1] < later.rgba[4*i+1] - 0.004f) reflected++;
+    }
+    CHECK(reflected > 50, "missing scene reflection: %d floor pixels", reflected);
+    free_out(&red);
+    // Emissive texels must not darken or acquire a cold highlight.
+    memset(f.blk, 15, count);
+    Out brightWet = run_sun(d, seq, &marked, &f, &c, NULL, &r, NULL);
+    c.rain = 0;
+    Out brightDry = run_sun(d, seq, &marked, &f, &c, NULL, &r, NULL);
+    CHECK(!memcmp(brightDry.rgba, brightWet.rgba, count * 4 * sizeof(float)), "rain changed emissive lighting");
+    free_out(&brightWet); free_out(&brightDry);
+    free_out(&dry); free_out(&clear); free_out(&wet); free_out(&later);
+    free_scene(&marked); free_frame(&f);
+}
+
+static void test_rain(PMDevice *d, uint64_t *seq, Scene *scene) {
+    test_rain_tier(d, seq, scene, 12);
+    test_rain_tier(d, seq, scene, 16);
 }
 
 static void test_relight(PMDevice *d, uint64_t *seq, Scene *scene) {
@@ -1769,6 +1881,15 @@ int main(void) {
             if (m4 && !d->m4) { printf("SKIP Metal 4 (%s)\n", d->m4Reason); pm_device_destroy(d); continue; }
             uint64_t seq = 0;
             if (getenv("PM_SUN_PERF_ONLY")) { test_perf(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_RAIN_ONLY")) {
+                build_stage();
+                Scene rainy = upload_scene(d, &seq);
+                test_block_light(d, &seq, &rainy);
+                test_rain(d, &seq, &rainy);
+                free_scene(&rainy);
+                pm_device_destroy(d);
+                continue;
+            }
             test_waving_leaf_edges(d, &seq);
             test_waving_leaf_layers(d, &seq);
             build_stage();
@@ -1782,7 +1903,9 @@ int main(void) {
             free_scene(&scene);
             scene = upload_scene(d, &seq);
             test_jitter(d, &seq, &scene);
+            test_block_light(d, &seq, &scene);
             test_relight(d, &seq, &scene);
+            test_rain(d, &seq, &scene);
 #ifdef PM_HAS_CLOUDS
             if (!getenv("PM_SKIP_CLOUD_SHADOW")) test_cloud_shadow(d, &seq, &scene);
 #endif

@@ -186,6 +186,9 @@ public final class TestSunModel {
         check(p.fill(b) && b.getFloat(300) == 0.0F, "unknown AO mode is not sent as off");
         p.aoMode = SunPass.AO_OFF;
         check(p.fill(b) && b.getFloat(300) == 0.0F, "AO off in res.w");
+        p.rain = 0.75F;
+        p.rainSeconds = 12.5F;
+        check(p.fill(b) && b.getFloat(312) == 0.75F && b.getFloat(316) == 12.5F, "rain strength and time in jit.zw");
         check(b.getInt(1344) == 0x12345678 && b.getInt(1344 + 255 * 4) == 0x0FEDCBA9, "masks");
         // The light table: no block light means no block dominance, full block light at sky 0 means all block, the old luma grows with the light.
         int[] lut = p.lut();

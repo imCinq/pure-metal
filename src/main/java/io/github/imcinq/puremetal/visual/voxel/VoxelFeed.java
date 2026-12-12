@@ -13,6 +13,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -88,6 +89,7 @@ public final class VoxelFeed {
         }
         ChunkPos pos = chunk.getPos();
         s.window.chunkLoaded(pos.x(), pos.z());
+        if (s.colored != null) s.colored.invalidate(pos.x(), pos.z());
         s.heights.chunkLoaded(pos.x(), pos.z());
     }
 
@@ -101,6 +103,7 @@ public final class VoxelFeed {
             return;
         }
         s.window.chunkUnloaded(pos.x(), pos.z());
+        if (s.colored != null) s.colored.invalidate(pos.x(), pos.z());
         s.heights.chunkUnloaded(pos.x(), pos.z());
     }
 
@@ -127,6 +130,7 @@ public final class VoxelFeed {
             s.window.blockChanged(cx, cz, sec);
         }
         s.heights.columnChanged(cx, cz);
+        if (s.colored != null) s.colored.blockChanged(pos.getX(), pos.getY(), pos.getZ());
     }
 
     // ---- per frame (render thread, outside any pass) ----------------------------------------------------------------------------
@@ -185,6 +189,17 @@ public final class VoxelFeed {
         VoxelWindow.ChunkProbe probe = (x, z) -> level.getChunkSource().getChunkNow(x, z) != null;
         int moved = s.window.moveTo(cx, cz, probe);
         s.heights.moveTo(cx, cz, probe);
+        // Refresh loaded columns nearest first within the usual upload budget. Clear weather ignores
+        // the rain bit, so drying out needs no uploads and ordinary dry chunk loads skip biome queries.
+        boolean raining = Shaders.quality() >= 2 && level.getRainLevel(1.0F) > 0.0F;
+        if (raining && !s.raining) {
+            for (int i = 0; i < VoxelMath.HEIGHT_SLOTS; i++) {
+                if (s.heights.dataNonZero[i] && !s.heights.zeroPending[i]) {
+                    s.heights.dirty[i] = true;
+                }
+            }
+        }
+        s.raining = raining;
         if (moved > 0) {
             s.sortOrder(cx, cz);
             if (moved >= 32) {
@@ -204,6 +219,13 @@ public final class VoxelFeed {
         s.lastUploadNs = 0L;
         boolean staging = MetalVoxels.beginFrame();
         try {
+            if (Shaders.coloredLightStrength() == 0) {
+                s.colored = null;
+                MetalVoxels.disableColoredLight();
+            } else if (staging) {
+                if (s.colored == null) s.colored = new ColoredLight();
+                s.colored.update(level, s.centerBlockX, s.centerBlockY, s.centerBlockZ, Shaders.quality() == 3, t0);
+            }
             s.uploadZeros(burst);
             if (staging) {
                 s.uploadResults(deadline);
@@ -342,6 +364,9 @@ public final class VoxelFeed {
         volatile int cacheGeneration;
         int inFlight;
         final byte[] heightScratch = new byte[512];
+        final BlockPos.MutableBlockPos rainPos = new BlockPos.MutableBlockPos();
+        boolean raining;
+        @Nullable ColoredLight colored;
         long lastFrameNs;
         long lastUploadNs;
         long secondStart;
@@ -383,6 +408,8 @@ public final class VoxelFeed {
         }
 
         void resetContent() {
+            this.colored = null;
+            MetalVoxels.disableColoredLight();
             this.window.reset(false);
             this.heights.reset(false);
             this.liveEpoch.set(this.window.epoch());
@@ -622,8 +649,16 @@ public final class VoxelFeed {
                         // getHeight is the highest OCCUPIED block (first available - 1). Stored: the first free layer + 1, so 0 stays the unknown sentinel and an
                         // empty loaded column reads 1; the shader subtracts 1 and gets the top face of the highest block.
                         int h = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) + 2 - this.volumeMinY;
-                        int v = Math.max(1, Math.min(65535, h));
+                        int v = Math.max(1, Math.min(0x7fff, h));
                         slotTop = Math.max(slotTop, v);
+                        // R16 bit 15 marks a rain-exposed top. The shadow height ignores leaves, but
+                        // precipitation stops at the canopy. Sample the biome at the actual surface.
+                        if (this.raining && h > 1 && chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z) == h + this.volumeMinY - 2) {
+                            this.rainPos.set((cx << 4) + x, h + this.volumeMinY - 1, (cz << 4) + z);
+                            if (lvl.getBiome(this.rainPos).value().getPrecipitationAt(this.rainPos, lvl.getSeaLevel()) == Biome.Precipitation.RAIN) {
+                                v |= 0x8000;
+                            }
+                        }
                         any = true;
                         int o = (z * 16 + x) * 2;
                         b[o] = (byte)v;

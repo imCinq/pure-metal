@@ -92,8 +92,9 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.CLOUDS, "shaders_clouds"))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.WATER, "shaders_water"))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.GLOW, "shaders_glow"))
-                    .addOption(wavingOption(builder))
-                    .addOption(windStrengthOption(builder)))
+                    .addOption(windStrengthOption(builder))
+                    .addOption(coloredLightOption(builder))
+                    .addOption(auroraOption(builder)))
                 .addOptionGroup(builder.createOptionGroup()
                     .setName(Lang.text("puremetal.options.section.misc"))
                     .addOption(builder.createBooleanOption(id("generation_fps_cap"))
@@ -185,28 +186,39 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                 () -> io.github.imcinq.puremetal.visual.Shaders.isOn(toggle));
     }
 
-    /** Waving Leaves: Off, Leaves or Leaves + Plants. Its default follows the preset; greyed out while the preset is Off. */
-    private static net.caffeinemc.mods.sodium.api.config.structure.EnumOptionBuilder<io.github.imcinq.puremetal.visual.Shaders.Wave> wavingOption(
-        final ConfigBuilder builder) {
-        final var presetId = id("shaders");
-        return builder.createEnumOption(id(ShaderToggleLive.WAVE_PATH), io.github.imcinq.puremetal.visual.Shaders.Wave.class)
-            .setName(io.github.imcinq.puremetal.visual.ShadersOptions.waveName())
-            .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.waveTooltip())
+    private static BooleanOptionBuilder auroraOption(final ConfigBuilder builder) {
+        var preset = id("shaders");
+        return builder.createBooleanOption(id("shaders_aurora"))
+            .setName(io.github.imcinq.puremetal.visual.ShadersOptions.auroraName())
+            .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.auroraTooltip())
             .setImpact(OptionImpact.LOW)
-            .setElementNameProvider(io.github.imcinq.puremetal.visual.ShadersOptions::waveLabel)
-            .setDefaultProvider(state -> io.github.imcinq.puremetal.visual.Shaders.waveDefault(
-                state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)), presetId)
-            .setEnabledProvider(state -> io.github.imcinq.puremetal.visual.Shaders.waveBlocked(
-                state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)) == io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE,
-                presetId, ConfigState.UPDATE_ON_REBUILD)
+            .setDefaultValue(true)
+            .setEnabledProvider(state -> io.github.imcinq.puremetal.visual.Shaders.auroraEnabled(
+                state.readEnumOption(preset, io.github.imcinq.puremetal.visual.Shaders.Preset.class)), preset, ConfigState.UPDATE_ON_REBUILD)
             .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
-            .setBinding(io.github.imcinq.puremetal.visual.Shaders::stageWave, io.github.imcinq.puremetal.visual.Shaders::wave);
+            .setBinding(io.github.imcinq.puremetal.visual.Shaders::stageAurora, io.github.imcinq.puremetal.visual.Shaders::auroraOn);
     }
 
-    /** Wind Strength for Waving Leaves (25%..200%, default 100%). Greyed out while Shaders or Waving Leaves is Off. */
+    private static net.caffeinemc.mods.sodium.api.config.structure.IntegerOptionBuilder coloredLightOption(final ConfigBuilder builder) {
+        var preset = id("shaders");
+        var shadows = id("shaders_shadows");
+        return builder.createIntegerOption(id("shaders_colored_light"))
+            .setName(io.github.imcinq.puremetal.visual.ShadersOptions.colorName())
+            .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.colorTooltip())
+            .setImpact(OptionImpact.LOW)
+            .setRange(0, 100, 1)
+            .setValueFormatter(io.github.imcinq.puremetal.visual.ShadersOptions::colorLabel)
+            .setDefaultValue(io.github.imcinq.puremetal.visual.Shaders.DEFAULT_COLORED_LIGHT)
+            .setEnabledProvider(state -> io.github.imcinq.puremetal.visual.Shaders.coloredLightEnabled(
+                state.readEnumOption(preset, io.github.imcinq.puremetal.visual.Shaders.Preset.class), state.readBooleanOption(shadows)),
+                preset, shadows, ConfigState.UPDATE_ON_REBUILD)
+            .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
+            .setBinding(io.github.imcinq.puremetal.visual.Shaders::stageColoredLight,
+                io.github.imcinq.puremetal.visual.Shaders::coloredLightPercent);
+    }
+
     private static net.caffeinemc.mods.sodium.api.config.structure.IntegerOptionBuilder windStrengthOption(final ConfigBuilder builder) {
         final var presetId = id("shaders");
-        final var waveId = id(ShaderToggleLive.WAVE_PATH);
         return builder.createIntegerOption(id("shaders_wind_strength"))
             .setName(io.github.imcinq.puremetal.visual.ShadersOptions.windStrengthName())
             .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.windStrengthTooltip())
@@ -216,10 +228,9 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                 io.github.imcinq.puremetal.visual.Shaders.WAVE_STRENGTH_STEP)
             .setValueFormatter(io.github.imcinq.puremetal.visual.ShadersOptions::windStrengthLabel)
             .setDefaultValue(io.github.imcinq.puremetal.visual.Shaders.DEFAULT_WAVE_STRENGTH)
-            .setEnabledProvider(state -> io.github.imcinq.puremetal.visual.Shaders.waveStrengthEnabled(
-                state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class),
-                state.readEnumOption(waveId, io.github.imcinq.puremetal.visual.Shaders.Wave.class)),
-                presetId, waveId, ConfigState.UPDATE_ON_REBUILD)
+            .setEnabledProvider(state -> io.github.imcinq.puremetal.visual.Shaders.waveBlocked(
+                state.readEnumOption(presetId, io.github.imcinq.puremetal.visual.Shaders.Preset.class)) == io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE,
+                presetId, ConfigState.UPDATE_ON_REBUILD)
             .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
             .setBinding(io.github.imcinq.puremetal.visual.Shaders::stageWaveStrength,
                 io.github.imcinq.puremetal.visual.Shaders::waveStrengthPercent);
