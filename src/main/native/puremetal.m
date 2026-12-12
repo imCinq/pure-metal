@@ -9341,7 +9341,9 @@ fragment uint4 pm_sh_sun_filter_fs(SunV in [[stage_in]], texture2d<uint, access:
     int2 lim = int2(int(s.dims.z), int(s.dims.w));
     uint tapsP = uint(s.pen.w + 0.5);
     uint taps = sun_taps_c != 0u ? sun_taps_c : tapsP; // equal (the native side specializes only on the value it sends)
-    uint rotIdx = uint(sun_ign(float2(h) + float(passIndex) * 37.0) * 8.0) & 7u;
+    // The same tap pattern for every texel (per pass only): a pattern rotated by screen position slid over the world as the camera moved and made
+    // penumbrae crawl and flicker (moving shadow flicker test: near ground flips at 0.05 on High 5.57 -> 2.17 %).
+    uint rotIdx = (passIndex * 3u) & 7u;
     float invTaps = 1.0 / float(tapsP);
     for (uint k = 0u; k < taps; k++) {
         float rk = sqrt((float(k) + 0.5) * invTaps);
