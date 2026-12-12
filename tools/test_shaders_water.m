@@ -11,6 +11,7 @@
 //   3. the OIT path (marks with discard, P1.5 with the depth attachment) gives the classic path's water;
 //   4. waves: sub-pixel camera moves and one frame of time change the water little, and no more far away than near (no shimmer);
 //   5. SSR (High): nothing in front of the water leaks into its reflection, and the reflection is never brighter than what it reflects;
+//      the Hi-Z gate: a frame without water skips the next frame's pyramid, the first frame with water again reflects the sky only, the second is the steady frame;
 //   6. Fresnel: the reflected fraction equals Schlick's at steep and grazing angles;
 //   7. glint: zero under a cloud shadow, zero at new moon night, present at noon and under a full moon;
 //   8. absorption: the water body darkens monotonically as the water gets deeper;
@@ -748,6 +749,106 @@ static void test_stability(PMDevice *d, uint64_t *seq, Ctx *x) {
 }
 
 // ---- 5: SSR -------------------------------------------------------------------------------------------------------------------------------------------------
+// The water Hi-Z gate (the countdown full, the indirect block at 3 vertices: the next frame builds the pyramid), for benches whose frames do not shade every prep.
+static void gate_open(PMDevice *d) {
+    if (!d->shWaterGate) return;
+    uint32_t *g = (uint32_t *)[PM_OBJ(id<MTLBuffer>, d->shWaterGate) contents];
+    g[0] = 3u;
+    g[9] = PM_WATER_GATE_HOLD;
+}
+
+static void take_ms(PMDevice *d, char *buf, double out[5]);
+static long img_diff(const Img *a, const Img *b) {
+    long n = 0;
+    for (size_t i = 0; i < (size_t)a->w * a->h * 4; i++) n += a->px[i] != b->px[i];
+    return n;
+}
+
+// The Hi-Z gate (High): water flickering at the screen edge (every other frame without water) keeps the pyramid, every frame with water is the steady water frame;
+// fewer than PM_WATER_GATE_HOLD frames without water keep it too; after more the pyramid is skipped, the first frame with water again reflects the sky only (no
+// SSR hits, no stale pyramid) and the frame after it is bit for bit the steady water frame.
+static void test_gate(PMDevice *d, uint64_t *seq, Ctx *x) {
+    const int W = 640, H = 360;
+    Img a, b;
+    img_init(d, &a, W, H); img_init(d, &b, W, H);
+    Look L = BASE;
+    L.glass = 0; L.floater = 1; L.pitch = -0.22f; L.yaw = 0.6f; L.high = 2;
+    Look U = L;
+    U.pitch = 1.0f; // looking up: no water on screen
+    Frame f, fu;
+    setup(&L, W, H, 0, 0, 1234.5, &f);
+    setup(&U, W, H, 0, 0, 1234.5, &fu);
+    frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 2, 0, NULL, NULL, false, false);
+    img_read(d, seq, &a);
+    CHECK(d->shWaterGate != NULL, "no gate");
+    const uint32_t *g = (const uint32_t *)[PM_OBJ(id<MTLBuffer>, d->shWaterGate) contents];
+    CHECK(g[8] == 1u, "a frame with water did not report it");
+    long flick = 0;
+    for (int i = 0; i < 12; i++) {
+        frame(d, seq, x, &U, &fu, b.color, b.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
+        CHECK(g[8] == 0u, "a frame without water reported water");
+        frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
+        img_read(d, seq, &b);
+        flick += img_diff(&a, &b);
+    }
+    CHECK(flick == 0, "water flickering at the edge lost its reflections: %ld channels differ from the steady frame", flick);
+    frame(d, seq, x, &U, &fu, b.color, b.depth, W, H, MODE_CLASSIC, PM_WATER_GATE_HOLD - 5, 0, NULL, NULL, false, false);
+    CHECK(g[0] == 3u && g[9] > 0u, "the gate closed before %d frames without water", PM_WATER_GATE_HOLD);
+    frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
+    img_read(d, seq, &b);
+    long held = img_diff(&a, &b);
+    CHECK(held == 0, "water back within the hold is not the steady frame (%ld channels)", held);
+    frame(d, seq, x, &U, &fu, b.color, b.depth, W, H, MODE_CLASSIC, PM_WATER_GATE_HOLD + 10, 0, NULL, NULL, false, false);
+    CHECK(g[0] == 0u && g[9] == 0u, "the gate is still open after %d frames without water", PM_WATER_GATE_HOLD + 10);
+    frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
+    img_read(d, seq, &b);
+    long first = img_diff(&a, &b);
+    // That first frame is the sky-only reflection: the same frame on Medium (no SSR), up to float rounding of the other pipeline.
+    Img m;
+    img_init(d, &m, W, H);
+    Look M = L; M.high = 0;
+    Frame fm;
+    setup(&M, W, H, 0, 0, 1234.5, &fm);
+    frame(d, seq, x, &M, &fm, m.color, m.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
+    img_read(d, seq, &m);
+    float skyErr = 0.0f;
+    for (size_t i = 0; i < (size_t)W * H * 4; i++) skyErr = fmaxf(skyErr, fabsf(m.px[i] - b.px[i]));
+    img_free(&m);
+    gate_open(d); // the Medium frame shaded water but built no pyramid: start the last check from a steady High state
+    frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
+    frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
+    img_read(d, seq, &b);
+    long second = img_diff(&a, &b);
+    printf("  %s Hi-Z gate: water at the edge every other frame keeps SSR (12 frames identical), %d frames without water keep it, after %d the pyramid is skipped; the "
+           "first frame with water again differs in %ld channels (sky only, max %.6f from the Medium frame), the second in %ld\n", d->m4 ? "Metal 4" : "Metal 3",
+           PM_WATER_GATE_HOLD - 5, PM_WATER_GATE_HOLD + 10, first, skyErr, second);
+    // Cost of the Hi-Z per frame at 2940 x 1846 without water on screen (gate closed: empty passes) and with water (built).
+    if (pm_pass_timing_enable(d)) {
+        enum { BW = 2940, BH = 1846, FR = 30 };
+        Img big;
+        img_init(d, &big, BW, BH);
+        char *buf = malloc(1 << 16);
+        double ms[2][5];
+        for (int k = 0; k < 2; k++) {
+            Look Lk = k == 0 ? U : L;
+            Frame fk;
+            setup(&Lk, BW, BH, 0, 0, 1234.5, &fk);
+            frame(d, seq, x, &Lk, &fk, big.color, big.depth, BW, BH, MODE_CLASSIC, PM_WATER_GATE_HOLD + 2, 0, NULL, NULL, false, false);
+            pm_pass_timing_reset(d);
+            frame(d, seq, x, &Lk, &fk, big.color, big.depth, BW, BH, MODE_CLASSIC, FR, 0, NULL, NULL, false, false);
+            take_ms(d, buf, ms[k]);
+        }
+        printf("  %s Hi-Z gate cost at %dx%d: water ssr (Hi-Z) %.3f ms per frame without water on screen, %.3f ms with water\n", d->m4 ? "Metal 4" : "Metal 3",
+               BW, BH, ms[0][2] / FR, ms[1][2] / FR);
+        free(buf);
+        img_free(&big);
+    }
+    CHECK(first > 0, "the first frame after the gate closed still had SSR hits (stale pyramid?)");
+    CHECK(skyErr < 1e-3f, "the first frame after the gate closed is not the sky-only reflection (max %.6f from Medium)", skyErr);
+    CHECK(second == 0, "the second frame with water is not the steady water frame");
+    img_free(&a); img_free(&b);
+}
+
 static void test_ssr(PMDevice *d, uint64_t *seq, Ctx *x) {
     const int W = 640, H = 360;
     Img m, s;
@@ -993,6 +1094,7 @@ static void bench(PMDevice *d, uint64_t *seq, Ctx *x) {
             frame(d, seq, x, &L, &f, m.color, m.depth, BW, BH, MODE_MARKONLY, 1, 0, NULL, NULL, false, false);
             d->shWaterPrepared = 0; // the mark-only frame leaves its marks: the bench does not want the next prep's clear in its numbers
             d->shWaterDirty = 0;
+            gate_open(d); // nor its unshaded frame closing the next frame's Hi-Z gate (the game shades every frame it prepares)
         }
         double ms[5];
         take_ms(d, buf, ms);
@@ -1631,6 +1733,7 @@ int main(void) {
             if (!only || strstr(only, "front")) test_front(d, &seq, &x);
             if (!only || strstr(only, "stab")) test_stability(d, &seq, &x);
             if (!only || strstr(only, "ssr")) test_ssr(d, &seq, &x);
+            if (!only || strstr(only, "gate")) test_gate(d, &seq, &x);
             if (!only || strstr(only, "fresnel")) test_fresnel(d, &seq, &x);
             if (!only || strstr(only, "glint")) test_glint(d, &seq, &x);
             if (!only || strstr(only, "absorb")) test_absorption(d, &seq, &x);

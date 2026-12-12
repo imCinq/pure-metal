@@ -631,6 +631,7 @@ typedef struct PMDevice {
     int shWaterLibFailed, shWaterPipeFailed[28];
     void *shWaterMark, *shWaterSnapC, *shWaterSnapD, *shWaterHiz, *shWaterHiz2, *shWaterHizView[14], *shWaterHemi, *shWaterTile;
     int shWaterHizLevels, shWaterTileFailed;
+    void *shWaterGate;    // the water Hi-Z gate, written by the GPU only (pm_wa_hemi_fs): the pyramid is built only within PM_WATER_GATE_HOLD frames of shaded water
     NSUInteger shWaterW, shWaterH, shWaterFailW, shWaterFailH;
     // Waving Leaves (WavePatch): the sprite class grid (one byte per block atlas texel, shared buffer) and the per frame block (three float4: phases, config, camera).
     void *waveGrid;
@@ -12137,7 +12138,17 @@ float3 wa_hemi_dir(float2 uv) {
 // Sky and clouds of the hemisphere: pm_sky_color, and with clouds a short fixed march through the slab (24 steps at fixed positions, no detail noise, 3 light steps;
 // the same phase, ambient and haze as the trace). rgb: radiance, a: cloud transmittance (1 without clouds).
 fragment float4 pm_wa_hemi_fs(ClV in [[stage_in]], texture3d<float> shape [[texture(0)]], texture2d<float> weather [[texture(1)]],
-                              constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant WaterP &w [[buffer(2)]]) {
+                              constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant WaterP &w [[buffer(2)]],
+                              device uint *gate [[buffer(3)]]) {
+    // The water Hi-Z gate (one texel does it; this pass runs every prepared frame, after the last frame's shading and before this frame's Hi-Z): gate[8] is set by
+    // a shading pass that shaded water; it restarts a countdown of PM_WATER_GATE_HOLD frames (gate[9]), and the Hi-Z of this frame draws 3 vertices (gate[0],
+    // an indirect draw block) while the countdown runs, else none. The countdown keeps a sliver of water flickering at the screen edge from toggling the pyramid.
+    if (in.pos.x < 1.0 && in.pos.y < 1.0) {
+        uint n = gate[8] != 0u ? 30u : (gate[9] > 0u ? gate[9] - 1u : 0u); // PM_WATER_GATE_HOLD
+        gate[8] = 0u;
+        gate[9] = n;
+        gate[0] = n > 0u ? 3u : 0u;
+    }
     float2 uv = in.pos.xy * (1.0 / 256.0); // PM_WATER_HEMI
     float3 dir = wa_hemi_dir(uv);
     float3 sky = pm_sky_color(dir, k);
@@ -12680,7 +12691,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         hm.rgb *= 0.2;
     }
     float3 refl = max(hm.rgb, 0.0) * skyVis;
-    if (wa_ssr_c && flat && w.misc.w != 0.0) {
+    if (wa_ssr_c && flat && w.misc.w != 0.0 && hizLevels != 0u) {
         float4 ss = wa_ssr(w, hzOdd, hzEven, hizLevels, snapD, snapC, P, R);
         refl = mix(refl, ss.rgb, saturate(ss.a));
     }
@@ -12845,8 +12856,14 @@ fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], devi
                               texture2d<float> hemi [[texture(3)]], texture2d<float> tile [[texture(4)]], texture2d<float> cloudSh [[texture(5)]],
                               texture2d<float, access::read> hzOdd [[texture(6)]], texture2d<float, access::read> hzEven [[texture(9)]], texture2d<float> hc [[texture(7)]],
                               texture2d<float, access::read> hdep [[texture(8)]],
-                              constant WaterP &w [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant CloudP &c [[buffer(2)]], constant uint4 &lv [[buffer(4)]]) {
-    WaShade s = wa_shade(w, k, in.pos.xy, dst, mark, snapC, snapD, hemi, tile, cloudSh, hzOdd, hzEven, lv.x, c, hc, hdep, in.skyAmb, in.cloudT);
+                              constant WaterP &w [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant CloudP &c [[buffer(2)]], constant uint4 &lv [[buffer(4)]],
+                              device uint *gate [[buffer(5)]]) {
+    // SSR only when this frame's Hi-Z was built (the gate's indirect block drew 3 vertices); otherwise the sky reflection alone, never an older pyramid (the
+    // first frame as water comes back into view after the gate closed).
+    uint levels = wa_ssr_c && gate[0] == 0u ? 0u : lv.x;
+    WaShade s = wa_shade(w, k, in.pos.xy, dst, mark, snapC, snapD, hemi, tile, cloudSh, hzOdd, hzEven, levels, c, hc, hdep, in.skyAmb, in.cloudT);
+    // Water shaded: restart the gate's countdown at the next frame's hemisphere pass (one lane per SIMD group writes).
+    if (s.keep && simd_is_first()) gate[8] = 1u;
     if (!s.keep) discard_fragment();
     WaOut o;
     o.color = s.color;
@@ -12858,6 +12875,7 @@ fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], devi
 #define PM_WATER_HEMI 256
 #define PM_WATER_TILE 256
 #define PM_WATER_HIZ_LEVELS 7
+#define PM_WATER_GATE_HOLD 30 // frames the water Hi-Z keeps being built after the last frame that shaded water (also in pm_wa_hemi_fs)
 // Pipelines: [0] hemisphere, [1] hemisphere with clouds, [2] prep, [3] prep with the mark clear, [4] Hi-Z, [5..20] the shading, drawn inside the open world pass:
 // 5 + (depth Depth32Float_Stencil8 ? 8 : 0) + (RGBA16F ? 4 : 0) + (SSR ? 2 : 0) + (clouds ? 1 : 0); [21..24] the shading under water (phase 9, no SSR, no
 // clouds): 21 + (depth Depth32Float_Stencil8 ? 2 : 0) + (RGBA16F ? 1 : 0).
@@ -12930,7 +12948,7 @@ static id<MTLRenderPipelineState> ensure_water_pipeline(PMDevice *d, int which) 
 }
 
 static void water_release_targets(PMDevice *d) {
-    void **all[] = { &d->shWaterMark, &d->shWaterSnapC, &d->shWaterSnapD, &d->shWaterHiz, &d->shWaterHiz2, &d->shWaterHemi };
+    void **all[] = { &d->shWaterMark, &d->shWaterSnapC, &d->shWaterSnapD, &d->shWaterHiz, &d->shWaterHiz2, &d->shWaterHemi, &d->shWaterGate };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) { pm_release(*all[i]); *all[i] = NULL; }
     for (int i = 0; i < 14; i++) { pm_release(d->shWaterHizView[i]); d->shWaterHizView[i] = NULL; }
     d->shWaterHizLevels = 0;
@@ -13051,7 +13069,11 @@ static int ensure_water_targets(PMDevice *d, NSUInteger w, NSUInteger h, bool ss
         id<MTLTexture> sc = sun_target(d, MTLPixelFormatRGBA16Float, w, h, @"Pure Metal water snapshot");
         id<MTLTexture> sd = sun_target(d, MTLPixelFormatR32Float, w, h, @"Pure Metal water snapshot depth");
         id<MTLTexture> hm = sun_target(d, MTLPixelFormatRGBA16Float, PM_WATER_HEMI, PM_WATER_HEMI, @"Pure Metal water sky");
-        if (!mark || !sc || !sd || !hm) {
+        // The gate (see pm_wa_hemi_fs): the indirect draw block of the Hi-Z (3 vertices, 1 instance), the "water shaded" word and the countdown, which starts full:
+        // the first frames build the Hi-Z (water is assumed on screen until the shading finds none for PM_WATER_GATE_HOLD frames).
+        const uint32_t gateInit[12] = { 3, 1, 0, 0, 0, 0, 0, 0, 0, PM_WATER_GATE_HOLD, 0, 0 };
+        id<MTLBuffer> gate = [DEV_MTL(d) newBufferWithBytes:gateInit length:sizeof(gateInit) options:MTLResourceStorageModeShared];
+        if (!mark || !sc || !sd || !hm || !gate) {
             d->shWaterFailW = w; d->shWaterFailH = h;
             NSLog(@"Pure Metal: could not allocate the water targets (%lux%lu); the shaders water is skipped at this size", (unsigned long)w, (unsigned long)h);
             return 0;
@@ -13061,6 +13083,8 @@ static int ensure_water_targets(PMDevice *d, NSUInteger w, NSUInteger h, bool ss
         d->shWaterSnapC = pm_retain(sc);
         d->shWaterSnapD = pm_retain(sd);
         d->shWaterHemi = pm_retain(hm);
+        gate.label = @"Pure Metal water gate";
+        d->shWaterGate = pm_retain(gate);
         d->shWaterW = w; d->shWaterH = h;
         d->shWaterDirty = 1;
     }
@@ -13320,6 +13344,8 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
         if (!cb) return 0;
         PMWaterParams wp = d->shWater;
         wp.misc[2] = hemiClouds ? 1.0f : 0.0f;
+        id<MTLBuffer> gate = PM_OBJ(id<MTLBuffer>, d->shWaterGate);
+        if (!gate) return 0;
         {
             id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, PM_OBJ(id<MTLTexture>, d->shWaterHemi), nil, false, "Pure Metal water sky", hemiPipe);
             if (!e) return 0;
@@ -13335,10 +13361,19 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &hc, sizeof(PMCloudParams), 0);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shWaterSky, sizeof(PMSkyParams), 1);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &wp, sizeof(wp), 2);
+            bool m4Gate = false;
+            PM_IF_M4(d) {
+                m4_use(d, (id<MTL4CommandEncoder>)e, d->shWaterGate, MTLStageFragment, true, true, "water gate");
+                m4_set_buffer(d, 3, gate, 0);
+                m4Gate = true;
+            }
+            if (!m4Gate) [e setFragmentBuffer:gate offset:0 atIndex:3];
             sun_close_pass(d, e);
         }
         d->shWaterHizBuilt = 0;
         if (ssr) {
+            // The Hi-Z draws through the gate's indirect block (3 vertices within PM_WATER_GATE_HOLD frames of shaded water, else none: no fragment work, and the
+            // shading then reflects the sky only, never this stale pyramid).
             id<MTLTexture> snapD = PM_OBJ(id<MTLTexture>, d->shWaterSnapD);
             int n = 1;
             for (; n < d->shWaterHizLevels; n++) {
@@ -13349,7 +13384,16 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
                 uint32_t lv[4] = { (uint32_t)dst.width, (uint32_t)dst.height, 0, 0 };
                 bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
                 bind_bytes(d, e, PM_STAGE_FRAGMENT, lv, sizeof(lv), 0);
-                sun_close_pass(d, e);
+                uint64_t off = 0;
+                bool m4Drawn = false;
+                PM_IF_M4(d) {
+                    m4_use(d, (id<MTL4CommandEncoder>)e, d->shWaterGate, MTLStageVertex | MTLStageFragment, true, false, "water gate");
+                    [(id<MTL4RenderCommandEncoder>)e drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:gate.gpuAddress + off];
+                    m4Drawn = true;
+                }
+                if (!m4Drawn) [e drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:gate indirectBufferOffset:(NSUInteger)off];
+                PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
+                [e endEncoding];
             }
             d->shWaterHizBuilt = n == d->shWaterHizLevels;
         }
@@ -13447,6 +13491,14 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         }
         if (!m4Bound) [e setFragmentBuffer:mark offset:0 atIndex:3];
         uint32_t lv[4] = { (uint32_t)(ssr ? d->shWaterHizLevels : 1), 0, 0, 0 };
+        id<MTLBuffer> gate = PM_OBJ(id<MTLBuffer>, d->shWaterGate);
+        bool m4Gate = false;
+        PM_IF_M4(d) {
+            m4_use(d, (id<MTL4CommandEncoder>)e, d->shWaterGate, MTLStageFragment, true, true, "water gate");
+            m4_set_buffer(d, 5, gate, 0);
+            m4Gate = true;
+        }
+        if (!m4Gate) [e setFragmentBuffer:gate offset:0 atIndex:5];
         bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &wp, sizeof(wp), 0);
         bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &d->shWaterSky, sizeof(PMSkyParams), 1);
         bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloud, sizeof(PMCloudParams), 2);

@@ -553,7 +553,11 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   water plain for one frame while the others discard.
 - P1 (classic segment and OIT standalone): after the sun pass a snapshot of color and depth (seabed and SSR source, without the clouds) and the mark clear when
   needed ("water mark"); after the clouds the 256x256 sky and cloud hemisphere map ("water sky", 24 cloud steps) and on High the Hi-Z max pyramid at half size in
-  two alternating R32F textures, up to 7 levels ("water ssr").
+  two alternating R32F textures, up to 7 levels ("water ssr"). The Hi-Z passes draw through a GPU written gate (an indirect draw block, no CPU readback): the
+  hemisphere pass updates it from the last frame's shading (any water shaded restarts a 30 frame countdown); with the countdown at 0 the passes draw nothing
+  (2940 x 1846: 0.24 to 0.01 ms with no water on screen) and the shading reflects the sky only, never the stale pyramid. Water coming back into view after 30
+  frames without any gets one sky-only frame, a sliver flickering at the screen edge keeps the pyramid. The snapshot and the hemisphere map still run every
+  prepared frame: the first frame with water needs both (refraction, sky reflection), and nothing tells the prep before the terrain draws whether water comes.
 - P1.5 is drawn inside the open world pass (classic: right after the translucent terrain and the reactive alpha clear; OIT: first in the composite pass), as a
   fullscreen triangle with programmable blending, depth out = the water's depth and test greater-or-equal, so glass, boats and anything nearer keep their pixel
   with no depth texture read. It clears the mark words it reads. The pass state is replayed afterwards (MetalRenderPass.inPass). A separate pass cost 0.75 ms of
