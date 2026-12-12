@@ -289,6 +289,14 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
   Trunk foot visibility at most 0.012 (previously 0.017 to 0.069). Absolute mean visibility bias below 0.009 in both views.
   2940 x 1846 sun bench, summed GPU spans including light and AO, two 45-frame runs each in baseline, change, change, baseline order.
   Metal 3 / 4 added time was 0.05 / 0.11 ms on High and 0.09 / 0.09 ms on Medium. Offline only.
+- Without projection jitter, the relight also checks equal partial samples and, from 32 blocks, fully shaded cells that can miss a sunlit tread.
+  The minimum ray length grows to 14 blocks at 64 blocks of view depth. A clear ray can restore light beyond the brightest tap.
+  This sharpens solid canopy edges. The correction fades out for blockers 12 to 15 blocks away. No history is stored.
+  Against 10a8bf3, 17-frame visibility flips (%) for the whole hillside / 72+ blocks / near ground fell from
+  0.4279 / 0.8288 / 0.0138 to 0.1622 / 0.4021 / 0.0018 on Medium and from 0.3927 / 0.8115 / 0.0573 to
+  0.1617 / 0.4267 / 0.0018 on High. Halton results were unchanged. Offline 2940 x 1846 summed GPU spans, Metal 3 / 4,
+  averaged over two 160-frame runs per build with four-frame batches in ABBA then BAAB order, added 0.105 / 0.080 ms
+  on Medium and 0.070 / 0.115 ms on High.
 - Moving camera shadow flicker (2026-12-12, not applied): a 3 x 3 ring always in the filter (separable tent over max(penumbra, 1 texel) + 1 or + 0.5 texels, same
   face, plane, class, tuft and sky light gates; the disc taps only beyond the ring) did not help. tools/test_shaders_sun.m moving shadow flicker (terraces and tree
   casters, camera forward and back in 0.07 block steps, PM_SUN_SFLICKER_ONLY=1, PM_SUN_SFLICKER_DIAG=1, PM_SUN_SFLICKER_MAP=file.ppm), share of same world point

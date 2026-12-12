@@ -9868,13 +9868,14 @@ float3 sun_colored_light(texture2d<float> grid, constant int4 &origin, float3 q,
     return max(lit, 0.0);
 }
 
-// A narrow tread and its riser can share a shadow texel. At a mixed edge, check the actual pixel's ray up to the
+// A narrow tread and its riser can share a shadow texel. Check the actual pixel's ray up to the
 // local blocker range. Keep the filtered result for other geometry, missing data, entity contacts and distant blockers.
 float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture2d<float, access::read> depth,
                       int2 f, Surf c0, float3 vb, float3 n, float vis, uint4 u0, uint4 u1, uint4 u2, uint4 u3) {
     // sun_pack: valid with light data (96), solid faces 0..5, no contact in the upper nibble.
     uint b = max(max(u0.y, u1.y), max(u2.y, u3.y));
-    if (b >= 128u || (u0.z & u1.z & u2.z & u3.z & 96u) != 96u || max(max(u0.z, u1.z), max(u2.z, u3.z)) >= 102u ||
+    bool noJitter = all(s.jit.xy == 0.0);
+    if (b >= (noJitter ? 240u : 128u) || (u0.z & u1.z & u2.z & u3.z & 96u) != 96u || max(max(u0.z, u1.z), max(u2.z, u3.z)) >= 102u ||
         (u0.w | u1.w | u2.w | u3.w) >= 16u) return vis;
     float plane = dot(round(vb) - vb, n);
     if (abs(plane) >= 0.003) return vis;
@@ -9883,20 +9884,32 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     float3 st = sign(ray);
     float3 dt = 1.0 / max(abs(ray), 1.0e-6);
     float3 next = (0.5 + st * (0.5 - fract(origin))) * dt;
-    float3 q = floor(origin) + 0.5;
+    int3 q = int3(floor(origin));
+    int3 stepDir = int3(st);
     // Allow for the adjacent texel hitting a different part of a cube. Keep more of a wide penumbra as the blocker recedes.
     float limit = max(2.0, float(b) * (16.0 / 255.0) + 0.75);
     float blend = 1.0 - 0.8 * smoothstep(32.0, 128.0, float(b));
-    for (int k = 0; k < 19; k++) {
-        if (min(next.x, min(next.y, next.z)) >= limit) {
-            // A clear local ray cannot rule out a more distant caster. Only recover light seen by the filter.
+    if (noJitter) {
+        // A thin receiver can lose its blocker estimate altogether. Grow a minimum search distance as
+        // the shadow grid gets coarser, then fade back to the filter before the packed range saturates.
+        limit = 2.0 + max(12.0 * smoothstep(32.0, 64.0, c0.w), float(b) * (16.0 / 255.0));
+        blend = (1.0 - smoothstep(192.0, 240.0, float(b))) * (1.0 - 0.20 * smoothstep(32.0, 144.0, float(b)));
+    }
+    for (int k = 0; k < 32; k++) {
+        float t = min(next.x, min(next.y, next.z));
+        if (t >= limit) {
+            // Jittered pixels keep the original limit on recovered light. Without jitter, even the
+            // brightest tap can be on the wrong side of an edge, so use the clear ray itself.
             float lit = float(max(max(u0.x, u1.x), max(u2.x, u3.x))) / 255.0;
-            return mix(vis, lit, blend);
+            return mix(vis, noJitter ? 1.0 : lit, blend);
         }
-        if (next.x < min(next.y, next.z)) { q.x += st.x; next.x += dt.x; }
-        else if (next.y < next.z) { q.y += st.y; next.y += dt.y; }
-        else { q.z += st.z; next.z += dt.z; }
-        uint id = sun_probe(p, vol, q);
+        bool x = next.x < min(next.y, next.z);
+        bool y = !x && next.y < next.z;
+        bool3 axis = bool3(x, y, !(x || y));
+        q += select(int3(0), stepDir, axis);
+        next += select(float3(0.0), dt, axis);
+        if (any(uint3(q) >= uint3(256, 384, 256)) || !vox_filled(p, q.x, q.z)) return vis;
+        uint id = vox_read(vol, p, q);
         if (id == 1u) return vis * (1.0 - blend);
         if (id != 0u && id != 26u && id != 27u) return vis;
     }
@@ -10190,7 +10203,15 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     if (has && !leafPix && face < 6u && (flags & 1u) != 0u && ld.x > 4u) {
         float3 n = sun_face_n(face);
         if (dot(n, s.light.xyz) <= 0.0) vis = 0.0;
-        else if (u0.x != u1.x || u0.x != u2.x || u0.x != u3.x) {
+        // Equal partial values can still be in a penumbra. Farther away, even four black samples can
+        // all miss a narrow sunlit face. Skip the interiors of nearby solid shadows.
+        else if (u0.x != u1.x || u0.x != u2.x || u0.x != u3.x ||
+                 (all(s.jit.xy == 0.0) && u0.x < 255u && (u0.x > 0u || c0.w >= 32.0))) {
+            if (all(s.jit.xy == 0.0)) {
+                // The last incomplete cell has no right or bottom sample. Only test available texels.
+                if (h0.x + 1 == lim.x) { u1 = u0; u3 = u2; }
+                if (h0.y + 1 == lim.y) { u2 = u0; u3 = u1; }
+            }
             vis = sun_refine_edge(p, s, vol, depth, f, c0, vb, n, vis, u0, u1, u2, u3);
         }
     }
