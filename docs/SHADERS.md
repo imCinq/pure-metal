@@ -518,7 +518,7 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   between two steps 0.098 -> 0.010. Sun 18 degrees: beyond 0.032 -> 0.013 (exact 0.012).
 - Cost (realistic bench, High, 2940 x 1846, PM_SUN_FAR=1: every receiver beyond the window, the upper bound): trace 1.17 -> 1.27 ms on Metal 3 and 4; nothing changes
   for receivers inside the window (the normal bench).
-- Shimmer on the same far terraces (moving stripes, not fixed yet): the lit strip on each tread is narrower than a shadow texel, so the half resolution grid point
+- Shimmer on the same far terraces (moving stripes; fixed by the sun temporal history below): the lit strip on each tread is narrower than a shadow texel, so the half resolution grid point
   samples it, and the relight then gives a tread pixel the face and visibility of whichever texel lies near (often the riser). Measured (sun 30 degrees, 128 steps,
   Metal 3 and 4 equal): the visibility of the same world point changes by more than 0.25 between half block steps on 5.2 % of hill pixels (exact point samples
   1.6 %; tops 9.6 %), the final luminance by more than 10 % on 9.1 %, 4 x 4 block patch means by 0.022 (exact 0.013). Tried and rejected: world locked trace
@@ -526,6 +526,31 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   pixel's exact cube face from the voxels in the relight with texels of that face (5.2 % unchanged alone), a wider far filter across parallel planes (radius x 4,
   plane tolerance 3 blocks, from 0.1 to 0.2 block texels; free: per pixel 5.2 -> 3.5 %, luminance 9.1 -> 5.9 %, but the patch moire stays 0.021 and the hill mean
   rises to 0.136 / 0.150). The patch level moire needs more samples of each tread (area coverage of the near steps), which costs more than 0.1 ms; not built.
+- Sun temporal history (the fix; Low has no trace): after the filter, a pass on the shadow texel grid (pm_sh_sun_temporal_fs) blends each texel's filtered
+  visibility with its reprojected history (weight 0.15 for the current value), so over frames a texel averages many sample points of the tread instead of
+  one: the area coverage the paragraph above asked for, with no extra rays. Only the visibility is accumulated, never the color. History: R32Uint ping-pong on
+  the texel grid (visibility 11 bits, class key, view depth as a half). The texel's point is rebuilt from the view depth the trace stored on the unjittered
+  ray of its pixel centre, projected with the previous frame's view-projection and camera position (native state, no Java change) and moved back by the
+  previous jitter; bilinear over the four history texels with the same class and a view depth within 2 % + 0.1 block; clamped to the min/max of the current
+  visibility of the same class in the 3 x 3 neighbourhood plus 0.02 (skipped when the history is already that close: most texels). Entities (no light data)
+  keep the current value. Reset on resize (divisor, Render Scale, Auto Scale), flags, filter passes or taps, debug view, a light turn above 1 degree, a camera
+  jump above 16 blocks, half a second without a pass. sun_temporal_encode.
+  - First try read the history at q = pixel / div - 0.5 instead of (pixel - 0.5) / div: a constant quarter texel offset that diffused the thin lit strips into
+    the treads (hill mean 0.130 -> 0.082 against exact 0.116; a still camera drifted too). Nearest or best depth history texels instead of bilinear: worse.
+  - MetalFX Temporal: reprojecting the jittered point read the history at a fractional position that changed with the jitter (changes above 0.05 on a still
+    jittered camera 0.08 -> 0.58 % of pixels); with the unjittered ray point the history is read at whole texels: 0.075 % (alone 0.084 %).
+- Test (tools/test_shaders_sun.m far terraces, 128 steps, each measured step the last of 4 frames over the half block; PM_SUN_TEMPORAL=0 is the before):
+  Ultra sun 30 degrees: per pixel flips above 0.25 5.19 -> 2.48 % (exact point samples 1.62 %, tops 9.95 -> 3.64 %), final luminance above 10 % 9.14 ->
+  6.04 %, 4 x 4 block patch moire 0.0217 -> 0.0151 (exact 0.0132), hill mean 0.130 / 0.136 -> 0.127 / 0.128 (exact 0.116). Jittered: 6.45 -> 3.16 %, luminance
+  10.45 -> 7.93 %, patches 0.0301 -> 0.0260. Medium (quarter grid, one filter pass): 14.15 -> 9.26 %, luminance 22.1 -> 17.7 %, patches 0.0545 -> 0.0398,
+  hill mean 0.122 -> 0.100 (exact 0.116). Metal 3 and 4 equal.
+- Trail test (test_temporal_ghost, every frame against the same frame without history, pixels off by more than 0.25): a pillar walking a block per frame at
+  most 0.020 %, 3 frames after it stops 0 %; camera turning 1.5 degrees per frame 0.062 %; still camera with 8 jitter offsets 0.009 %, and its frame to frame
+  changes above 0.05 / 0.25 drop from 0.084 / 0.061 % (no history) to 0.075 / 0.058 %. Every other test renders each frame without a history.
+- Cost (realistic bench, High, 2940 x 1846): 0.145 ms on Metal 3 and 4 with a still camera; 0.19 ms when every texel takes the neighbourhood clamp (the upper
+  bound while moving).
+- Not verified without the game: the far bamboo and far terrain flicker of the report (thin stalks are plants and leaves: same pass, not in a test), moving
+  entities, and the look under MetalFX Temporal (jitter checked offline only).
 
 ## Volumetric clouds (P1)
 
