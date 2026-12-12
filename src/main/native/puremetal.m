@@ -9070,6 +9070,41 @@ float sun_height(constant VoxP &p, constant SunP &s, texture2d<uint, access::rea
     }
     return -1.0;
 }
+// The near part of the heightmap walk for a receiver beyond the volume: every column the ray crosses (the first 12), tested at the ray's lowest point in it, so a
+// terraced hillside beyond the voxel window shades like the same hillside inside it (the coarse walk above skips its first 2.5 + 0.02 x distance blocks and lets
+// rays pass 1.35 below a column's top, which lit every tread of a far stair-stepped slope once the camera window moved past it). tol: how far below a column's
+// top the ray may pass, the receiver's own depth below its column's top (slabs, paths and snow layers: the stored top is the whole block). Returns the hit t or
+// -1; tReach is where the walk stopped.
+float sun_height_near(constant VoxP &p, constant SunP &s, texture2d<uint, access::read> hmap, float3 o, float3 d, float t1, float tol, thread float &tReach) {
+    int cx = int(floor(o.x));
+    int cz = int(floor(o.z));
+    float dx = abs(d.x) < 1.0e-6 ? 1.0e-6 : d.x;
+    float dz = abs(d.z) < 1.0e-6 ? 1.0e-6 : d.z;
+    int sx = dx > 0.0 ? 1 : -1;
+    int sz = dz > 0.0 ? 1 : -1;
+    float tx = (float(cx + (sx > 0 ? 1 : 0)) - o.x) / dx;
+    float tz = (float(cz + (sz > 0 ? 1 : 0)) - o.z) / dz;
+    float ddx = abs(1.0 / dx);
+    float ddz = abs(1.0 / dz);
+    float t = 0.0;
+    tReach = t1;
+    for (int i = 0; i < 12; i++) {
+        if (t >= t1) return -1.0;
+        float tOut = min(tx, tz);
+        float y = o.y + d.y * (d.y >= 0.0 ? t : min(tOut, t1));
+        int bx = cx + p.winMin.x;
+        int bz = cz + p.winMin.z;
+        int ix = bx - s.hMin.x;
+        int iz = bz - s.hMin.z;
+        if (ix < 0 || ix >= 512 || iz < 0 || iz >= 512) return -1.0;
+        uint raw = hmap.read(uint2(as_type<uint>(bx) & 511u, as_type<uint>(bz) & 511u)).x & 0x7fffu;
+        if (raw > 0u && y < float(raw) - 1.0 - tol) return t;
+        t = tOut;
+        if (tx < tz) { cx += sx; tx += ddx; } else { cz += sz; tz += ddz; }
+    }
+    tReach = t;
+    return -1.0;
+}
 float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse, texture2d<uint, access::read> hmap,
                   float3 vb, float3 N, float3 L, float dist, bool leaf) {
     float3 inside = vb - N * 0.02;
@@ -9102,7 +9137,25 @@ float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::re
         float ts = 2.5 + 0.02 * dist;
         bool crosses = tBeg < tEnd;
         float hT = -1.0;
-        if (!crosses) {
+        // A receiver beyond the volume (or whose ray reaches it later) at or near its column's top: the exact column walk first, then the coarse one.
+        float nearTol = 2.0;
+        if (!crosses || tBeg > 0.0) {
+            int bx = int(floor(o0.x)) + p.winMin.x;
+            int bz = int(floor(o0.z)) + p.winMin.z;
+            int ix = bx - s.hMin.x;
+            int iz = bz - s.hMin.z;
+            if (ix >= 0 && ix < 512 && iz >= 0 && iz < 512) {
+                uint raw0 = hmap.read(uint2(as_type<uint>(bx) & 511u, as_type<uint>(bz) & 511u)).x & 0x7fffu;
+                if (raw0 > 0u) nearTol = max(float(raw0) - 1.0 - o0.y, 0.0) + 0.01;
+            }
+        }
+        if (nearTol <= 1.02) {
+            float tR = 0.0;
+            float tLim = crosses ? min(tBeg, tMaxH) : tMaxH;
+            hT = sun_height_near(p, s, hmap, o0, L, tLim, nearTol, tR);
+            if (hT < 0.0 && tR < tLim) hT = sun_height(p, s, hmap, o0, L, tR, tLim);
+            if (hT < 0.0 && crosses) hT = sun_height(p, s, hmap, o0, L, max(tEnd, ts), tMaxH);
+        } else if (!crosses) {
             hT = sun_height(p, s, hmap, o0, L, ts, tMaxH);
         } else {
             if (tBeg > ts) hT = sun_height(p, s, hmap, o0, L, ts, min(tBeg, tMaxH));

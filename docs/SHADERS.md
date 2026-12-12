@@ -504,6 +504,21 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   0.0073 / 0.0068. The checks fail on the code before the fix.
 - Not verified without the game: the look of far grass (real quads and mipmapped cutouts).
 
+### Far terrain beyond the voxel window (1.2.0)
+
+- Report (Ultra, 2026-12-12): a terraced hillside lost and regained its shadows as the camera flew toward and away from it. Cause: the receivers beyond the voxel
+  window (8 chunks around the camera chunk) took only the coarse heightmap walk, which starts 2.5 + 0.02 x distance blocks out and lets a ray pass 1.35 below a
+  column's top: the riser right behind a tread never shaded it, so a stair-stepped slope under a low sun was lit beyond the window and shadowed inside it, and the
+  boundary moved over the hill a chunk at a time with the camera.
+- Fix: a receiver beyond the window at or near its column's top (at most a block below it) first walks the first 12 columns its ray crosses exactly, each tested at
+  the ray's lowest point in it, with a tolerance equal to the receiver's own depth below its column's top (slabs, paths and snow layers, whose stored top is the
+  whole block) plus 0.01; then the old coarse walk. Receivers deeper under their column (overhangs, caves) keep the old walk. sun_height_near.
+- Test (tools/test_shaders_sun.m far terraces: 960 x 600 at the pixel angle of 2940 x 1846 at fovy 70, Ultra, sun 30 degrees from behind the hill, camera flying back
+  32 blocks in half block steps while the window leaves the hill): hill mean visibility in the volume 0.130 (exact 0.116), beyond it 0.239 -> 0.136, worst jump
+  between two steps 0.098 -> 0.010. Sun 18 degrees: beyond 0.032 -> 0.013 (exact 0.012).
+- Cost (realistic bench, High, 2940 x 1846, PM_SUN_FAR=1: every receiver beyond the window, the upper bound): trace 1.17 -> 1.27 ms on Metal 3 and 4; nothing changes
+  for receivers inside the window (the normal bench).
+
 ## Volumetric clouds (P1)
 
 - Rendered in P1 so water, glass, particles and rain draw in front naturally and water reflections see them. Vanilla cloud
