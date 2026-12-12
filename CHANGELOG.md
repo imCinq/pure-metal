@@ -2,21 +2,29 @@
 
 ## 1.2.0
 
-**Pure Metal Shaders: sky, weather and lighting update.**
+**Sky & Weather**
+- Added Aurora Nights on High and Ultra: some clear nights light up with a soft aurora, more often and brighter in snowy biomes. Client only; players on the same server see the same aurora nights.
+- Added rainbows after rain on High and Ultra, opposite the sun, with a faint secondary bow.
+- Added wet ground in rain on High and Ultra, with soft reflections and smooth dry edges under overhangs.
+- Strengthened the Overworld atmospheric haze: distant terrain now fades into the sky, thinning with height.
 
-- New: Aurora Nights (High and Ultra). Some clear nights light up with a soft aurora, more often and brighter in snowy biomes. Client only: in multiplayer every player on the same server sees the same nights.
-- New: a rainbow can appear after rain (High and Ultra), opposite the sun, with a faint second bow.
-- New: rain makes the ground wet, with soft reflections and smooth dry edges under overhangs (High and Ultra).
-- New: Colored Block Lighting (High and Ultra, default 60%): torches, lava and other light sources tint the world around them.
-- New: Wind Strength slider replaces Waving Leaves (0% turns it off).
-- Stronger atmospheric haze in the Overworld: distant terrain fades into the sky, thinner with height.
-- Faster Shaders: ambient occlusion on High and Ultra costs about a fifth less, and water reflections skip their extra work when no water is on screen.
-- New: MetalFX Output Size (Half or Full) for large displays without HiDPI (for example 4K at native resolution). Half (default) keeps MetalFX Temporal below 100% faster than native there.
-- Render Scale shows "Native + AA" when MetalFX Temporal runs at 100%.
-- Fixed: sun shadows popping and flickering with MetalFX Temporal, standing still and while moving.
-- Fixed: shadow edges crawling and flickering while moving without MetalFX Temporal (much calmer, not fully gone on far terraces).
-- Fixed: lighting at block edges on far terraces taking the wrong face, which made distant hillsides flicker.
-- Fixed: small plants (dead bushes, grass, flowers) looking lighter from far away than up close.
+**Lighting**
+- Added Colored Block Lighting on High and Ultra (default 60%): torches, lava and other light sources tint the blocks around them.
+- Merged Waving Leaves into Wind Strength: set the slider to 0% to turn swaying off.
+
+**Shader Optimizations**
+- Ambient occlusion on High and Ultra now runs on a quarter-resolution grid, about a fifth cheaper.
+- Water reflections skip their Hi-Z build when no water has been on screen for a moment.
+
+**MetalFX**
+- Added MetalFX Output Size (Half or Full) for large displays without HiDPI, such as 4K at native resolution. Half (default) keeps MetalFX Temporal below 100% faster than native there.
+- Render Scale now shows "Native + AA" when MetalFX Temporal runs at 100%.
+
+**Fixes**
+- Fixed sun shadows popping and flickering with MetalFX Temporal, both standing still and while moving.
+- Reduced shadow edges crawling and flickering while moving without MetalFX Temporal (much calmer, not fully gone on far terraces).
+- Fixed block edges on far terraces taking the lighting of the wrong face, which made distant hillsides flicker.
+- Fixed small plants (dead bushes, grass, flowers) looking lighter from far away than up close.
 
 Thanks to [minecraft-metal-shaders](https://github.com/GaelQuinta/minecraft-metal-shaders), an amazing mod and the inspiration for many of these shader features.
 
