@@ -521,9 +521,12 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
 
 ### Far plants (Medium and High)
 
-- Same symptom as the old far leaves (grass, flowers and leaf litter flickering a little when moving at distance): a far plant pixel took its class from the noisy depth
-  normal and its light from the face it showed. Fix: sun_far_leaf_block also accepts the plant ids 26 (upright) and 27 (flat cover) as the block right behind the surface, so
-  far plants take the whole far foliage path: one visibility per block from its camera facing anchor, face independent light, faded in with sun_far_t. Beyond the voxel
+- Known upright plants (26) now keep both base rays at a fixed bias. Increasing the bias with view depth let one ray clear a terrace or start inside its wall.
+  In the offline dead bush test at 72 and 48 blocks, mean luminance changed from 0.354 and 0.204 to 0.204 at both distances. The two rays still give one
+  shared shadow per plant. Near contact AO can still darken the base slightly. Flat cover (27) follows the ground.
+- Earlier far foliage treatment (grass, flowers and leaf litter flickering a little when moving at distance): a far plant pixel took its class from the noisy depth
+  normal and its light from the face it showed. At that time sun_far_leaf_block also accepted the plant ids 26 (upright) and 27 (flat cover) as the block right behind the surface, so
+  far plants took the whole far foliage path: one visibility per block from its camera facing anchor, face independent light, faded in with sun_far_t. Beyond the voxel
   window (unknown columns, the far hillsides in the second report) the heightmap fallback only counted surfaces more than a block above the ground, so every plant there kept
   the per face light (block change 0.043 on the test field); it now counts everything above the ground surface (a ground pixel's own point lies below the top face): 0.0014.
   The test field has grass, sparse flowers and crop rows, and runs known and unknown.

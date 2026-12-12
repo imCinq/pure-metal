@@ -9106,9 +9106,12 @@ float sun_height_near(constant VoxP &p, constant SunP &s, texture2d<uint, access
     return -1.0;
 }
 float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse, texture2d<uint, access::read> hmap,
-                  float3 vb, float3 N, float3 L, float dist, bool leaf) {
+                  float3 vb, float3 N, float3 L, float dist, bool leaf, bool plant) {
     float3 inside = vb - N * 0.02;
-    float3 o0 = vb + N * (0.015 + 0.0006 * dist) + L * (0.005 + 0.0003 * dist);
+    // Both plant rays start at fixed block coordinates. A depth-dependent bias lifts the first ray
+    // over a terrace or pushes the second into the wall, changing the whole tuft by half a shadow.
+    float biasDist = plant ? 0.0 : dist;
+    float3 o0 = vb + N * (0.015 + 0.0006 * biasDist) + L * (0.005 + 0.0003 * biasDist);
     float tMin = 0.004;
     if (leaf) {
         if (!sun_is_leaf(sun_probe(p, vol, inside))) {
@@ -9270,16 +9273,20 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
                 if (vox_read(vol, p, int3(floor(vbU + cl.n * 0.02))) != 1u) vbS = vbU;
             }
         }
-        float2 sh = sun_shadow(p, s, vol, coarse, hmap, vbS, nS, L, c0.w, cl.leaf || tFar > 0.0);
+        // A noisy depth normal at a distant solid edge can also give face 6. Only a confirmed
+        // upright plant has an empty cell with a reliable base for the fixed bias.
+        bool tuft = cl.face == 6u && tFar <= 0.0;
+        bool plant = tuft && sun_probe(p, vol, vbS) == 26u;
+        float2 sh = sun_shadow(p, s, vol, coarse, hmap, vbS, nS, L, c0.w, cl.leaf || tFar > 0.0, plant);
         vis = sh.x;
         blocker = sh.y;
-        if (cl.face == 6u && tFar <= 0.0) {
+        if (tuft) {
             // Tufts must not flip as a shadow edge crosses the block centre: the second trace sits half a block toward the sun, the pair gives a three level soft edge.
             float3 vbS2 = vbS + float3(L.x, 0.0, L.z) * (0.5 / max(length(L.xz), 0.3));
             int3 cell2 = int3(floor(vbS2));
             // The second origin must not start inside a solid block (a wall beside the tuft toward the sun): that ray would walk out of it and read 50 % at the wall foot.
             if (cell2.y >= 0 && cell2.y < 384 && vox_read(vol, p, cell2) != 1u) {
-                float2 sh2 = sun_shadow(p, s, vol, coarse, hmap, vbS2, cl.n, L, c0.w, false);
+                float2 sh2 = sun_shadow(p, s, vol, coarse, hmap, vbS2, cl.n, L, c0.w, false, plant);
                 vis = 0.5 * (vis + sh2.x);
                 blocker = max(blocker, sh2.y);
             }

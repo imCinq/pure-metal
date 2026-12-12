@@ -2394,6 +2394,51 @@ static void test_moving_shadow_flicker(PMDevice *d, uint64_t *seq) {
     }
 }
 
+// A crossed tuft at the foot of a one-block step. The first light grazes the top from the
+// centre anchor, the second puts the offset anchor just short of the wall. Both rays should
+// stay blocked. A slightly higher first light clears the step from the centre only.
+static void test_plant_distance(PMDevice *d, uint64_t *seq) {
+    memset(g_vox, 0, VOL_BYTES);
+    for (int z = -8; z <= 8; z++) for (int x = -8; x <= 8; x++) {
+        put(x, 63, z, 1);
+        if (z < 0) put(x, 64, z, 1);
+    }
+    put(0, 64, 0, 26);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    g_plantQuads = 1;
+    const int size = 192;
+    double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * size / 1846.0) * 180.0 / M_PI;
+    double pitch = 20.0 * M_PI / 180.0;
+    SunCfg c = default_cfg();
+    c.debug = 1; c.taps = 12; c.top = c.htop = 90;
+    for (int dist = 10; dist <= 100; dist += 45) {
+        Cam cam = { { 0.5, 64.4 + sin(pitch) * dist, 0.5 + cos(pitch) * dist }, 0, -20, fovy };
+        Frame f;
+        make_frame(&f, size, size, &cam, 0, 0);
+        for (c.div = 2; c.div <= 4; c.div += 2) for (int k = 0; k < 3; k++) {
+            set_light_elevation(&c, k == 0 ? 56.4 : 58.0, k == 1 ? 170.0 : 150.0);
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "plant sun pass result %d", r);
+            double sum = 0.0;
+            int n = 0;
+            for (int i = 0; i < size * size; i++) {
+                if (f.depth[i] <= 0 || fabs(f.nrm[3*i]) < 0.6 || fabs(f.nrm[3*i+2]) < 0.6) continue;
+                sum += o.rgba[4*i];
+                n++;
+            }
+            CHECK(n > 10 && fabs(sum / n - (k == 2 ? 0.5 : 0.0)) < 0.08,
+                  "plant visibility %.3f over %d pixels at %d blocks, light %d, divisor %d", n ? sum / n : 0.0, n, dist, k, c.div);
+            free_out(&o);
+        }
+        free_frame(&f);
+    }
+    g_plantQuads = 0;
+    free_scene(&scene);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
@@ -2420,6 +2465,7 @@ int main(void) {
                 pm_device_destroy(d);
                 continue;
             }
+            test_plant_distance(d, &seq);
             test_waving_leaf_edges(d, &seq);
             test_waving_leaf_layers(d, &seq);
             build_stage();
