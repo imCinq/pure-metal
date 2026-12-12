@@ -6,7 +6,7 @@ A native Metal renderer for Minecraft on Apple Silicon Macs with built-in shader
 
 ![Pure Metal Shaders: cherry grove at sunset with light shafts](docs/gallery/0-shaders-cherry.webp)
 
-- **[Shaders](#shaders):** Built in and optional, from Low to Ultra: real sun shadows, a real sky with sunsets, volumetric clouds with cloud shadows, reflective water, glow and light shafts. Plus **Waving Leaves**. Off costs nothing.
+- **[Shaders](#shaders):** Built in and optional, from Low to Ultra: real sun shadows, a real sky with sunsets, volumetric clouds with cloud shadows, reflective water, glow and light shafts. High and Ultra add aurora nights, rainbows after rain, wet ground and colored block lighting. Off costs nothing.
 - **Faster terrain:** [Fast Terrain](#fast-terrain) (macOS 15+) and [Terrain LOD](#more-options) at render distance 16+, on by default. Fast Terrain cuts terrain GPU work roughly in half with the same visuals, and Terrain LOD simplifies distant blocks and foliage.
 - **[Smoother chunk loading](#smoother-chunk-loading):** Cuts stutter while exploring and flying, plus optional **Faster World Generation** for singleplayer. Paces background chunk builds and finishes terrain uploads between frames.
 - **MetalFX:** Optional [Render Scale](#render-scale) with MetalFX Temporal upscaling, an Auto mode, and MetalFX anti-aliasing at 100%.
@@ -24,10 +24,11 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 | **Off** | Vanilla | None |
 | **Low** | A real sky with sunrise and sunset glow, plus color grading | Tiny |
 | **Medium** | + sun shadows and AO, volumetric clouds with cloud shadows, shaded water | Moderate |
-| **High** | + sharper shadows, glow, haze and light shafts, the land reflects in water | Bigger |
+| **High** | + sharper shadows, glow, haze and light shafts, the land reflects in water, aurora nights, rainbows, wet ground in rain, colored block lighting | Bigger |
 | **Ultra** | Maximum quality everywhere | Highest |
 
 - **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
+- **Colored Block Lighting** (High and Ultra with Shader Shadows on, 60% by default): torches, lava and other light sources tint the blocks around them. Set it to 0% to turn it off.
 - **Wind Strength** adjusts how much leaves, vines and plants sway on Low through Ultra. Set it to 0% for Off, 100% for default movement or up to 200% for stronger wind.
 - **Lighting, clouds and water:** Soft lighting, natural colors and volumetric clouds that cast shadows. Water has ripples, reflections and lighting that responds to the surface, from calm pools to flowing streams and waterfalls.
 - Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
@@ -102,7 +103,8 @@ Optional, off by default. Draws the 3D world at fewer pixels and scales it up. M
 
 - **Render Scale:** Native, or 50 to 100%. Upscaling runs as part of the next render pass.
 - **Auto Render Scale:** off by default. Lowers the scale when your GPU can't reach your FPS target and raises it when it can (100, 85, 70 or 60%). If a lower step doesn't make the game faster, it goes back up and waits before trying again.
-- **Upscaler:** Bilinear (fastest), MetalFX Spatial (sharper) or MetalFX Temporal (sharpest, steadiest image below 100%).
+- **Upscaler:** Bilinear (fastest), MetalFX Spatial (sharper) or MetalFX Temporal (sharpest, steadiest image below 100%). At 100%, MetalFX Temporal shows as "Native + AA".
+- **MetalFX Output Size:** Half (default) or Full, for large displays without HiDPI, like a 4K monitor at native resolution. Half keeps MetalFX Temporal below 100% faster than native there.
 
 ## More options
 
