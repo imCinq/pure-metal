@@ -77,6 +77,8 @@ public final class SunPass {
     /** MetalFX Temporal: this frame's clip-space jitter of the level (0 without it); solid faces trace from the unjittered pixel centre so shadow edges hold still. */
     public float jitterClipX;
     public float jitterClipY;
+    public float rain;
+    public float rainSeconds;
     public int taps = 12;
     public int passes = 1;
     /** Vanilla fog: environmental start and end, render distance start and end (blocks), and the fog color alpha. */
@@ -146,7 +148,7 @@ public final class SunPass {
         o += 16;
         o = vec4(out, o, this.fogColor[0], this.fogColor[1], this.fogColor[2], CANOPY_LIFT);
         o = vec4(out, o, div, 1.0F, Math.max(this.heightTop, this.heightmapTop), this.aoMode == AO_HIGH || this.aoMode == AO_MEDIUM ? this.aoMode : AO_OFF);
-        o = vec4(out, o, finiteOr0(this.jitterClipX), finiteOr0(this.jitterClipY), 0.0F, 0.0F);
+        o = vec4(out, o, finiteOr0(this.jitterClipX), finiteOr0(this.jitterClipY), this.rain, this.rainSeconds);
         buildLut();
         for (int i = 0; i < 256; i++) {
             out.putInt(o + i * 4, this.lut[i]);

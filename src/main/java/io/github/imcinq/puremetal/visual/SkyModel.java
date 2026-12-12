@@ -83,6 +83,10 @@ public final class SkyModel {
     public double skyEnd = 192.0;
     /** The F3+K "view sky" mode: the bare sky on every pixel. */
     public boolean viewSky;
+    /** misc.zw: the aurora strength (0 off) and its animation clock in seconds (wrapped to keep float precision). */
+    public double aurora, auroraSeconds;
+    /** The rainbow strength after rain (0 off, Rainbow.java): written into misc.z negated (the aurora and the rainbow never share a frame: night vs day). */
+    public double rainbow;
 
     // ---- outputs ----
     /** Per bin: the sky profile rgb and the Mie (corona) profile rgb. */
@@ -373,7 +377,8 @@ public final class SkyModel {
         o = vec4(out, o, this.sunLobes[0], this.sunLobes[1], this.sunLobes[2], this.sunLobes[3]);
         // misc.xy: the sun's azimuth as a unit vector (x, z) for the sunrise glow, once per frame instead of per pixel; 0 with the sun at the zenith.
         double az = Math.hypot(this.sunDir[0], this.sunDir[2]);
-        o = vec4(out, o, az > 1e-6 ? this.sunDir[0] / az : 0.0, az > 1e-6 ? this.sunDir[2] / az : 0.0, 0.0, 0.0);
+        o = vec4(out, o, az > 1e-6 ? this.sunDir[0] / az : 0.0, az > 1e-6 ? this.sunDir[2] / az : 0.0, this.rainbow > 0.0 ? -this.rainbow : this.aurora,
+            this.auroraSeconds % 4096.0);
         boolean ok = true;
         for (int i = 0; i < this.lut.length; i++) {
             out.putFloat(o + i * 4, this.lut[i]);

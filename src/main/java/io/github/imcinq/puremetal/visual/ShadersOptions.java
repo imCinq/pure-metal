@@ -53,56 +53,43 @@ public final class ShadersOptions {
 
     /** Built on each call so the initial value is read from the live setting. */
     public static OptionInstance<Boolean> toggleVanilla(final Shaders.Toggle toggle) {
+        return toggleVanilla(toggle, () -> { });
+    }
+
+    /** As {@link #toggleVanilla(Shaders.Toggle)}; {@code onChange} runs after the toggle is set (screens refresh dependent controls). */
+    public static OptionInstance<Boolean> toggleVanilla(final Shaders.Toggle toggle, final Runnable onChange) {
         return Lang.withCaption(OptionInstance.createBoolean(
             "puremetal.options.shaders." + key(toggle),
             value -> Tooltip.create(toggleTooltipWithReason(toggle)),
             (caption, value) -> value ? CommonComponents.OPTION_ON : CommonComponents.OPTION_OFF,
             Shaders.isOn(toggle),
-            value -> Shaders.setToggle(toggle, value)
+            value -> {
+                Shaders.setToggle(toggle, value);
+                onChange.run();
+            }
         ), toggleName(toggle));
     }
 
-    public static Component waveName() {
-        return Lang.text("puremetal.options.shaders.waving");
+    public static Component colorName() {
+        return Lang.text("puremetal.options.shaders.coloredLight");
     }
 
-    /** The one-line tooltip only (Sodium's tooltip cannot see its pending preset, so it never shows a reason). */
-    public static Component waveTooltip() {
-        return Lang.text("puremetal.options.shaders.waving.tooltip");
+    public static Component colorTooltip() {
+        return Lang.text("puremetal.options.shaders.coloredLight.tooltip");
     }
 
-    public static Component waveLabel(final Shaders.Wave value) {
-        return Lang.text("puremetal.options.shaders.waving." + value.name().toLowerCase(Locale.ROOT));
+    public static Component colorLabel(int value) {
+        return value == 0 ? CommonComponents.OPTION_OFF : Component.literal(value + "%");
     }
 
-    /** The one-line tooltip, plus the reason when Waving Leaves is greyed out, for the live preset (vanilla screen). */
-    public static Component waveTooltipWithReason() {
-        Component base = waveTooltip();
-        Shaders.Blocked reason = Shaders.waveBlocked();
-        if (reason == Shaders.Blocked.NONE) {
-            return base;
-        }
-        String key = reason == Shaders.Blocked.PRESET ? "wave" : reason.name().toLowerCase(Locale.ROOT);
-        return Component.empty().append(base).append("\n").append(Lang.text("puremetal.options.shaders.blocked." + key));
+    public static OptionInstance<Integer> colorVanilla() {
+        return new OptionInstance<>("puremetal.options.shaders.coloredLight",
+            value -> Tooltip.create(colorTooltip()),
+            (caption, value) -> Options.genericValueLabel(colorName(), colorLabel(value)),
+            new OptionInstance.IntRange(0, 100, false), Shaders.coloredLightPercent(), Shaders::setColoredLightPercent);
     }
 
-    /** Built on each call so the initial value is read from the live setting. */
-    public static OptionInstance<Shaders.Wave> waveVanilla(final Runnable afterChange) {
-        return Lang.withCaption(new OptionInstance<>(
-            "puremetal.options.shaders.waving",
-            value -> Tooltip.create(waveTooltipWithReason()),
-            (caption, value) -> waveLabel(value),
-            new OptionInstance.Enum<>(
-                List.of(Shaders.Wave.OFF, Shaders.Wave.LEAVES, Shaders.Wave.PLANTS),
-                Codec.STRING.xmap(name -> Shaders.Wave.valueOf(name), Shaders.Wave::name)
-            ),
-            Shaders.wave(),
-            value -> {
-                Shaders.setWave(value);
-                afterChange.run();
-            }
-        ), waveName());
-    }
+
 
     public static Component windStrengthName() {
         return Lang.text("puremetal.options.shaders.windStrength");
@@ -113,19 +100,16 @@ public final class ShadersOptions {
     }
 
     public static Component windStrengthLabel(final int percent) {
-        return Component.literal(percent + "%");
+        return percent == 0 ? CommonComponents.OPTION_OFF : Component.literal(percent + "%");
     }
 
-    /** The one-line tooltip, plus the reason when Wind Strength is greyed out, for the live preset/wave mode (vanilla screen). */
+    /** The one-line tooltip, plus the reason when Wind Strength is greyed out, for the live preset (vanilla screen). */
     public static Component windStrengthTooltipWithReason() {
         Component base = windStrengthTooltip();
         Shaders.Blocked reason = Shaders.waveBlocked();
         if (reason != Shaders.Blocked.NONE) {
             String key = reason == Shaders.Blocked.PRESET ? "wave" : reason.name().toLowerCase(Locale.ROOT);
             return Component.empty().append(base).append("\n").append(Lang.text("puremetal.options.shaders.blocked." + key));
-        }
-        if (Shaders.wave() == Shaders.Wave.OFF) {
-            return Component.empty().append(base).append("\n").append(Lang.text("puremetal.options.shaders.blocked.windStrength"));
         }
         return base;
     }

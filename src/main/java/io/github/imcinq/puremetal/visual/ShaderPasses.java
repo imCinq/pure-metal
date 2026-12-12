@@ -361,6 +361,9 @@ public final class ShaderPasses {
             fillSkyModel(sky, camera, rain, thunder, tilt);
             SKY.viewSky = ShadersIsolate.viewSky();
             SKY.compute();
+            SKY.aurora = Aurora.update(level, camera.pos.x, camera.pos.y, camera.pos.z, gradeSunElevation, rain);
+            SKY.auroraSeconds = animatedSeconds();
+            SKY.rainbow = Rainbow.update(level, gradeSunElevation, rain);
             skyFogData = camera.fogData;
             skyWanted = true;
             // Phase 7: our clouds replace vanilla's (Medium and High, the vanilla cloud option not Off unless Distant Horizons disabled vanilla clouds, and a cloud
@@ -392,6 +395,8 @@ public final class ShaderPasses {
             fillSkyModel(sky, camera, rain, thunder, tilt);
             SKY.viewSky = false;
             SKY.compute();
+            SKY.aurora = 0.0;
+            SKY.rainbow = 0.0;
             waterUnder = true;
         }
         // Phase 8: the water needs this frame's sky block (the analytic sky runs: overworld, not in a fluid, no blindness) and the temporal camera rule.
@@ -433,6 +438,8 @@ public final class ShaderPasses {
             return;
         }
         SunPass p = SUN_PASS;
+        p.rain = aoOnly || Shaders.quality() < 2 ? 0.0F : rain;
+        p.rainSeconds = p.rain > 0.0F ? (float)(animatedSeconds() % 1024.0) : 0.0F;
         if (aoOnly) {
             p.lightDir[0] = 0.0F;
             p.lightDir[1] = 1.0F;
@@ -444,7 +451,7 @@ public final class ShaderPasses {
             if (!sunComputed) {
                 SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), rain, thunder);
             }
-            if (!SUN_LIGHT.active && SUN_DEBUG == SunPass.DEBUG_NONE && !ShadersIsolate.viewActive()) {
+            if (!SUN_LIGHT.active && p.rain <= 0.0F && !MetalVoxels.hasColoredLight() && SUN_DEBUG == SunPass.DEBUG_NONE && !ShadersIsolate.viewActive()) {
                 return;
             }
             for (int i = 0; i < 3; i++) {
@@ -473,8 +480,6 @@ public final class ShaderPasses {
         int quality = Shaders.quality();
         boolean high = quality >= 2;
         p.divisor = high ? 2 : 4;
-        p.jitterClipX = io.github.imcinq.puremetal.scale.TemporalUpscaler.levelJitterClipX();
-        p.jitterClipY = io.github.imcinq.puremetal.scale.TemporalUpscaler.levelJitterClipY();
         p.taps = quality >= 3 ? 16 : 12;
         p.passes = quality >= 3 ? 2 : 1;
         p.aoMode = !Shaders.gtao() ? SunPass.AO_OFF : high ? SunPass.AO_HIGH : SunPass.AO_MEDIUM;
@@ -723,6 +728,7 @@ public final class ShaderPasses {
         m.flags = flags;
         m.debugView = ShadersIsolate.viewBloom() ? AtmosModel.DEBUG_BLOOM : DEBUG_SHAFTS ? AtmosModel.DEBUG_SHAFTS : AtmosModel.DEBUG_NONE;
         m.high = Shaders.quality() >= 2;
+        m.hazeLevel = AtmosModel.HAZE_LEVEL_DEFAULT;
         m.shaftTaps = Shaders.quality() >= 3 ? 12 : 8;
         m.rain = rain;
         m.thunder = thunder;
@@ -1199,6 +1205,10 @@ public final class ShaderPasses {
         p.heightTop = top <= 0 ? 384 : Math.min(384, top + 2);
         int htop = io.github.imcinq.puremetal.visual.voxel.VoxelFeed.heightTopY();
         p.heightmapTop = htop <= 0 ? 384 : Math.min(4096, htop + 2);
+        // The MetalFX Temporal jitter of this frame: read here, after the level projection was captured (earlier in the frame it is still 0, and the
+        // trace then never removed the jitter: Temporal shadows popped at some jitter phases even with a still camera).
+        p.jitterClipX = io.github.imcinq.puremetal.scale.TemporalUpscaler.levelJitterClipX();
+        p.jitterClipY = io.github.imcinq.puremetal.scale.TemporalUpscaler.levelJitterClipY();
         boolean ok = p.fill(sunBlock);
         sunAllocated |= ok;
         if (ok && !loggedSun) {

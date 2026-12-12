@@ -14,8 +14,12 @@
 //   9. Off and Low: pm_shaders_sun_pass is never called there (Java), the native entry refuses mismatched sizes and wrong textures and encodes nothing;
 //  10. GPU time of the whole sun pass at 2560 x 1440 on a random terrain (printed). The terrain is realistic by default: ground at volume y 128, shapes, trees,
 //      grass drawn as crossed cutout quads and cutout leaves in the depth buffer (silhouettes), light data in 40 x 40 pixel patches; PM_SUN_PRESET=medium, high or ultra
-//      sets the game's settings and AO, PM_SUN_BIG=1 the 2940 x 1846 render size, PM_SUN_CAVE=1 sky light 0..4. PM_SUN_DUMP / PM_SUN_REF write and compare the
+//      sets the game's settings and AO, PM_SUN_BIG=1 the 2940 x 1846 render size, PM_SUN_CAVE=1 sky light 0..4, PM_SUN_FAR=1 every receiver beyond the volume. PM_SUN_DUMP / PM_SUN_REF write and compare the
 //      final color, visibility and AO views of one frame (tools/test_shaders_speed_compare.sh: a base revision against the working tree).
+//  11. far terraces: a stair-stepped hillside under a low sun keeps its shading while the camera flies away and the voxel window leaves it (heightmap walk), with
+//      the frame to frame change printed (PM_SUN_TERRACE_ONLY=1 runs only this, PM_SUN_TERRACE_VERBOSE=1 prints every step).
+//  12. relight face flicker: the terraces with thin stalks under a still camera with the MetalFX Halton jitter and under sub-pixel camera motion, Medium and High: the
+//      same block face keeps its luminance from frame to frame (PM_SUN_JFLICKER_ONLY=1 runs only this).
 // clang -fobjc-arc -O2 -mmacosx-version-min=14.0 -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface tools/test_shaders_sun.m -o /tmp/pm-shaders-sun
 // MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog /tmp/pm-shaders-sun
 #include "../src/main/native/puremetal.m"
@@ -392,29 +396,34 @@ static void make_frame(Frame *f, int W, int H, const Cam *cam, double jx, double
     build_camera_matrices(f, jx, jy, vpD, invD);
     for (int i = 0; i < 16; i++) { f->vp[i] = (float)vpD[i]; f->inv[i] = (float)invD[i]; }
     double o[3] = { cam->pos[0] - g_win[0], cam->pos[1] - g_win[1], cam->pos[2] - g_win[2] };
-    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+    // Rows in parallel (the CPU ray cast only reads the scene).
+    const double *invP = invD, *vpP = vpD, *oP = o;
+    dispatch_apply((size_t)H, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t yy) {
+    int y = (int)yy;
+    for (int x = 0; x < W; x++) {
         double ndcx = (x + 0.5) / W * 2.0 - 1.0, ndcy = (y + 0.5) / H * 2.0 - 1.0;
         double a[4], b[4], ha[4] = { ndcx, ndcy, 1.0, 1.0 }, hb[4] = { ndcx, ndcy, 0.5, 1.0 };
         for (int r = 0; r < 4; r++) {
-            a[r] = invD[0 * 4 + r] * ha[0] + invD[1 * 4 + r] * ha[1] + invD[2 * 4 + r] * ha[2] + invD[3 * 4 + r] * ha[3];
-            b[r] = invD[0 * 4 + r] * hb[0] + invD[1 * 4 + r] * hb[1] + invD[2 * 4 + r] * hb[2] + invD[3 * 4 + r] * hb[3];
+            a[r] = invP[0 * 4 + r] * ha[0] + invP[1 * 4 + r] * ha[1] + invP[2 * 4 + r] * ha[2] + invP[3 * 4 + r] * ha[3];
+            b[r] = invP[0 * 4 + r] * hb[0] + invP[1 * 4 + r] * hb[1] + invP[2 * 4 + r] * hb[2] + invP[3 * 4 + r] * hb[3];
         }
         double pa[3] = { a[0] / a[3], a[1] / a[3], a[2] / a[3] }, pb[3] = { b[0] / b[3], b[1] / b[3], b[2] / b[3] };
         double dir[3] = { pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2] };
         double dl = sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
         for (int k = 0; k < 3; k++) dir[k] /= dl;
-        double org[3] = { o[0] + pa[0], o[1] + pa[1], o[2] + pa[2] };
+        double org[3] = { oP[0] + pa[0], oP[1] + pa[1], oP[2] + pa[2] };
         RefHit r = ref_trace(org, dir, 1000.0);
         size_t i = (size_t)y * W + x;
         if (!r.hit) { f->sky[i] = 0; continue; }
         double hp[3] = { org[0] + dir[0] * r.t, org[1] + dir[1] * r.t, org[2] + dir[2] * r.t };
-        double cr[4] = { hp[0] - o[0], hp[1] - o[1], hp[2] - o[2], 1.0 };
+        double cr[4] = { hp[0] - oP[0], hp[1] - oP[1], hp[2] - oP[2], 1.0 };
         double clip[4];
-        for (int rr = 0; rr < 4; rr++) clip[rr] = vpD[0 * 4 + rr] * cr[0] + vpD[1 * 4 + rr] * cr[1] + vpD[2 * 4 + rr] * cr[2] + vpD[3 * 4 + rr] * cr[3];
+        for (int rr = 0; rr < 4; rr++) clip[rr] = vpP[0 * 4 + rr] * cr[0] + vpP[1 * 4 + rr] * cr[1] + vpP[2 * 4 + rr] * cr[2] + vpP[3 * 4 + rr] * cr[3];
         f->depth[i] = (float)(clip[2] / clip[3]);
         f->view[i] = clip[3];
         for (int k = 0; k < 3; k++) { f->hit[i * 3 + k] = hp[k]; f->nrm[i * 3 + k] = r.n[k]; }
     }
+    });
 }
 static void free_frame(Frame *f) { free(f->depth); free(f->hit); free(f->nrm); free(f->view); free(f->sky); free(f->blk); }
 
@@ -428,6 +437,9 @@ typedef struct {
     float fogEnd;
     float penumbraScale;
     int taps, passes, top, div, htop;
+    float rain, rainSeconds;
+    void *blockGrid;
+    int blockStrength;
     float tangent;
 } SunCfg;
 static SunCfg default_cfg(void) {
@@ -513,6 +525,7 @@ static int g_aoMode = 0;
 static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, PMSunParams *sp) {
     memset(vp, 0, sizeof(*vp));
     memset(sp, 0, sizeof(*sp));
+    sp->jit[2] = c->rain; sp->jit[3] = c->rainSeconds;
     memcpy(vp->invProj, f->inv, sizeof(f->inv));
     if (!getenv("PM_SUN_NOJIT")) { sp->jit[0] = f->jit[0]; sp->jit[1] = f->jit[1]; } // PM_SUN_NOJIT: the pass is not told (the old behavior)
     double cfl = floor(f->cam.pos[0]), cfy = floor(f->cam.pos[1]), cfz = floor(f->cam.pos[2]);
@@ -591,7 +604,8 @@ static Out run_sun(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f, con
     PMVoxDebugParams *vp = calloc(1, sizeof(PMVoxDebugParams));
     PMSunParams *sp = calloc(1, sizeof(PMSunParams));
     fill_params(f, c, vp, sp);
-    int r = pm_shaders_sun_pass(d, color, depth, scene->vol, scene->crs, scene->hgt, vp, (int)sizeof(*vp), sp, (int)sizeof(*sp));
+    int r = pm_shaders_sun_pass_lit(d, color, depth, scene->vol, scene->crs, scene->hgt, vp, (int)sizeof(*vp),
+        sp, (int)sizeof(*sp), c->blockGrid, -12, 56, -12, c->blockStrength);
     if (sunResult) *sunResult = r;
     if (pm_device_failed(d)) printf("device failed: %s\n", d->error);
     assert(!pm_device_failed(d));
@@ -925,6 +939,113 @@ static void test_jitter(PMDevice *d, uint64_t *seq, Scene *scene) {
     CHECK(flips * 1000 <= floorPx, "%d of %d floor pixels flip under jitter (Temporal flicker)", flips, floorPx);
     free(base);
     CHECK(fabs(mean[0] - analytic) < 0.3, "the shadow edge is %.3f blocks from the analytic position", fabs(mean[0] - analytic));
+}
+
+// A red light in otherwise neutral cave air. Off and Medium must ignore even a bound grid.
+static void test_block_light(PMDevice *d, uint64_t *seq, Scene *scene) {
+    Cam cam = { { -4.5, 66.5, 3.5 }, 0.0, -23.0, 85.0 };
+    Frame f;
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    memset(f.sky, 0, f.W * f.H);
+    memset(f.blk, 8, f.W * f.H);
+    for (int n = 24; n <= 32; n += 8) {
+        SunCfg c = default_cfg();
+        c.taps = n == 32 ? 16 : 12;
+        int r = 0;
+        Out base = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        c.blockGrid = pm_texture3d_create(d, 3, n, n*n, 0);
+        void *src = pm_buffer_create(d, n*n*n*4);
+        uint32_t *cells = pm_buffer_contents(src);
+        for (int i = 0; i < n*n*n; i++) cells[i] = 0xffu;
+        PMCopy3D desc = copy3d(0, n*4, n*n*n*4, 0, 0, 0, n, n*n, 1);
+        CHECK(pm_copy_buffer_to_texture3d_batch(d, src, &desc, 1, c.blockGrid) == 1, "color upload");
+        Out off = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        CHECK(!memcmp(base.rgba, off.rgba, f.W*f.H*4*sizeof(float)), "color off changed cave");
+        c.blockStrength = 60;
+        Out on = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        assert_finite(&on, "colored light");
+        int tinted = 0;
+        for (int i = 0; i < f.W*f.H; i++) {
+            if (f.depth[i] > 0 && on.rgba[4*i] > base.rgba[4*i] + 0.02 && on.rgba[4*i+1] < base.rgba[4*i+1]) tinted++;
+        }
+        CHECK(tinted > 1000, "red light did not tint nearby cave surfaces (%d)", tinted);
+        c.div = 4;
+        Out medium = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        CHECK(!memcmp(base.rgba, medium.rgba, f.W*f.H*4*sizeof(float)), "Medium accepted colored light");
+        printf("  %s block light %d: %d tinted, Off and Medium unchanged\n", mode_name(d), n, tinted);
+        free_out(&base); free_out(&off); free_out(&on); free_out(&medium);
+        pm_release(src); pm_release(c.blockGrid);
+    }
+    free_frame(&f);
+}
+
+static void test_rain_tier(PMDevice *d, uint64_t *seq, Scene *scene, int taps) {
+    Frame f; Cam cam = { { -4.5, 66.5, 3.5 }, 0.0, -23.0, 85.0 };
+    make_frame(&f, 960, 640, &cam, 0, 0);
+    SunCfg c = default_cfg(); c.taps = taps;
+    int r = 0;
+    Out dry = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+    // Mark only the negative X half as rainy. Shadow heights must survive the extra bit.
+    for (int z = 0; z < 512; z++) for (int x = 256; x < 512; x++) {
+        if (g_height[z * 512 + x]) g_height[z * 512 + x] |= 0x8000;
+    }
+    Scene marked = upload_scene(d, seq);
+    for (int i = 0; i < 512 * 512; i++) g_height[i] &= 0x7fff;
+    Out clear = run_sun(d, seq, &marked, &f, &c, NULL, &r, NULL);
+    CHECK(!memcmp(clear.rgba, dry.rgba, f.W * f.H * 4 * sizeof(float)), "rain bit changed clear weather");
+    c.rain = 1;
+    Out wet = run_sun(d, seq, &marked, &f, &c, NULL, &r, NULL);
+    c.rainSeconds = 0.19f;
+    Out later = run_sun(d, seq, &marked, &f, &c, NULL, &r, NULL);
+    assert_finite(&wet, "rain");
+    int changed = 0, animated = 0, leaks = 0, covered = 0;
+    for (int i = 0; i < f.W * f.H; i++) {
+        if (!is_floor(&f, i)) continue;
+        double *q = &f.hit[i * 3];
+        int x = (int)floor(q[0]) + g_win[0], z = (int)floor(q[2]) + g_win[2];
+        double top = g_height[(z & 511) * 512 + (x & 511)] - 1.0;
+        int diff = memcmp(wet.rgba + 4*i, dry.rgba + 4*i, 3 * sizeof(float)) != 0;
+        if (x >= 0 || top > q[1] + 0.1) {
+            covered += x < 0;
+            leaks += diff;
+        } else {
+            changed += diff;
+            animated += memcmp(wet.rgba + 4*i, later.rgba + 4*i, 3 * sizeof(float)) != 0;
+        }
+    }
+    printf("  %s rain (%d taps): %d wet, %d animated, %d covered, %d leaks\n", mode_name(d), taps, changed, animated, covered, leaks);
+    CHECK(r && changed > 100 && animated > 0 && covered > 0 && !leaks, "rain exposure or animation");
+    // Change only the colour of the geometry above the floor. A sky tint
+    // alone cannot carry that change to the floor, a reflected ray can.
+    size_t count = (size_t)f.W * f.H;
+    float *rgb = malloc(count * 3 * sizeof(float));
+    for (size_t i = 0; i < count; ++i) {
+        bool above = f.depth[i] > 0 && f.hit[i * 3 + 1] > 64.05;
+        rgb[3*i] = above ? 1.0f : 0.5f;
+        rgb[3*i+1] = rgb[3*i+2] = above ? 0.0f : 0.5f;
+    }
+    Out red = run_sun(d, seq, &marked, &f, &c, rgb, &r, NULL);
+    free(rgb);
+    int reflected = 0;
+    for (int i = 0; i < f.W * f.H; ++i) {
+        if (is_floor(&f, i) && red.rgba[4*i] > later.rgba[4*i] + 0.004f && red.rgba[4*i+1] < later.rgba[4*i+1] - 0.004f) reflected++;
+    }
+    CHECK(reflected > 50, "missing scene reflection: %d floor pixels", reflected);
+    free_out(&red);
+    // Emissive texels must not darken or acquire a cold highlight.
+    memset(f.blk, 15, count);
+    Out brightWet = run_sun(d, seq, &marked, &f, &c, NULL, &r, NULL);
+    c.rain = 0;
+    Out brightDry = run_sun(d, seq, &marked, &f, &c, NULL, &r, NULL);
+    CHECK(!memcmp(brightDry.rgba, brightWet.rgba, count * 4 * sizeof(float)), "rain changed emissive lighting");
+    free_out(&brightWet); free_out(&brightDry);
+    free_out(&dry); free_out(&clear); free_out(&wet); free_out(&later);
+    free_scene(&marked); free_frame(&f);
+}
+
+static void test_rain(PMDevice *d, uint64_t *seq, Scene *scene) {
+    test_rain_tier(d, seq, scene, 12);
+    test_rain_tier(d, seq, scene, 16);
 }
 
 static void test_relight(PMDevice *d, uint64_t *seq, Scene *scene) {
@@ -1420,6 +1541,21 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
         build_camera_matrices(&f, 0, 0, vpD, invD);
         for (int i = 0; i < 16; i++) { f.vp[i] = (float)vpD[i]; f.inv[i] = (float)invD[i]; }
     }
+    if (getenv("PM_SUN_FAR")) {
+        // PM_SUN_FAR=1: the same frame with the voxel window moved to z 0..256, so every visible receiver lies beyond the volume and takes the heightmap walk
+        // (an upper bound of the cost of far terrain; the heightmap holds the terrain everywhere, trees and shapes only inside the window).
+        free_scene(&scene);
+        memset(g_vox, 0, VOL_BYTES);
+        g_win[2] = 0;
+        for (int wz = 0; wz < 125; wz++) for (int wx = -125; wx < 125; wx++) {
+            int h = (int)terrain_h(wx, wz);
+            for (int y = (int)g_base - 24; y <= h; y++) put(wx, y, wz, 1);
+        }
+        finish_scene();
+        for (int wz = g_win[2] - 128; wz < g_win[2] - 128 + 512; wz++) for (int wx = g_win[0] - 128; wx < g_win[0] - 128 + 512; wx++)
+            g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)((int)terrain_h(wx, wz) + 2);
+        scene = upload_scene(d, seq);
+    }
     SunCfg c = default_cfg();
     const char *preset = getenv("PM_SUN_PRESET"); // medium or high: the game's settings (and AO mode) for that preset
     if (preset && !strcmp(preset, "medium")) { c.div = 4; c.taps = 12; c.passes = 1; }
@@ -1612,6 +1748,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     free_frame(&small);
     if (realistic) free_frame(&f); else { free(f.depth); free(f.sky); free(f.blk); }
     free_scene(&scene);
+    g_win[2] = -128;
     g_plantQuads = 0; // the other tests (and the next device's) ray cast plain voxels
 }
 
@@ -1756,6 +1893,552 @@ static void test_waving_leaf_layers(PMDevice *d, uint64_t *seq) {
     free_frame(&f);
 }
 
+// ---- far terraces: shadow stability with camera distance -------------------------------------------------------------------------------
+// A terraced hillside (1 block risers, 2 block treads, curving along x) rises away from the camera toward the sun, which stands low behind it: every tread is mostly
+// in the shadow of the riser above it with a thin lit strip at its front edge (the in-game report: moving stripes while flying toward and away, and shadows that come
+// and go with distance). The camera flies back along +z with the game's voxel window (8 chunks around the camera chunk), so the hill leaves the volume on the way
+// and only the heightmap knows it. The frame is 960 x 600 at the pixel angle of 2940 x 1846 at fovy 70. Measured on the visibility view (after the filter):
+// the mean visibility of the hill against the exact average of the same pixels (a CPU column walk of the heightfield) and the largest jump of that mean between
+// two steps (the volume and heightmap handoff, checked). Shimmer (printed, not checked yet): the change of the visibility of the same world point between steps
+// (the previous frame's pixel that saw it), the share that changes by more than 0.25 against exact point samples, the same for the final luminance of a grey
+// world, and the change of the means of 4 x 4 block world patches (slow moire bands) against the exact patch means. PM_SUN_TERRACE_PGM=prefix writes the
+// visibility view of the first two steps; PM_SUN_DIV and PM_SUN_PASSES override the Ultra settings.
+static int g_terrZ0 = -40;
+static int terrace_stalk(int wx, int wz);
+static int terrace_h(int wx, int wz) {
+    double s = (double)(g_terrZ0 - wz) + 5.0 * sin(wx * 0.06) + 3.0 * sin(wx * 0.17 + 1.0);
+    int st = terrace_stalk(wx, wz) ? 4 : 0;
+    if (s < 0.0) return 128 + st;
+    if (s > 50.0) s = 50.0;
+    return 128 + (int)floor(s / 2.0) + st;
+}
+// Exact visibility of a world point on the heightfield (top block of column (x, z) is terrace_h): the ray toward the sun is blocked when it enters a column below its top.
+static int terrace_lit(const double P[3], const double N[3], const double L[3]) {
+    double o[3] = { P[0] + N[0] * 1e-4 + L[0] * 1e-4, P[1] + N[1] * 1e-4 + L[1] * 1e-4, P[2] + N[2] * 1e-4 + L[2] * 1e-4 };
+    if (N[0] * L[0] + N[1] * L[1] + N[2] * L[2] <= 0.0) return 0;
+    int cx = (int)floor(o[0]), cz = (int)floor(o[2]);
+    if (o[1] < terrace_h(cx, cz) + 1.0) return 0;
+    double dx = fabs(L[0]) < 1e-9 ? 1e-9 : L[0], dz = fabs(L[2]) < 1e-9 ? 1e-9 : L[2];
+    int sx = dx > 0 ? 1 : -1, sz = dz > 0 ? 1 : -1;
+    double tx = ((cx + (sx > 0)) - o[0]) / dx, tz = ((cz + (sz > 0)) - o[2]) / dz, ddx = fabs(1.0 / dx), ddz = fabs(1.0 / dz);
+    for (int i = 0; i < 4000; i++) {
+        double t;
+        if (tx < tz) { t = tx; cx += sx; tx += ddx; } else { t = tz; cz += sz; tz += ddz; }
+        double y = o[1] + L[1] * t;
+        if (y > 200.0) return 1;
+        if (y < terrace_h(cx, cz) + 1.0) return 0;
+    }
+    return 1;
+}
+// Tree shaped casters (solid trunk 5 tall, a 5 x 5 x 2 crown and a 3 x 3 top) on the flat ground in front of the hill and on its lower steps (moving shadow flicker).
+static int g_terrTrees = 0;
+static const int g_treeX[5] = { -26, -14, -2, 10, 22 }, g_treeZ[4] = { -30, -12, 6, -52 };
+static void terrace_trees(int winX, int winZ) {
+    for (int a = 0; a < 5; a++) for (int b = 0; b < 4; b++) {
+        int tx = g_treeX[a] + (b & 1) * 5, tz = g_treeZ[b], base = terrace_h(tx, tz) + 1;
+        if (tx < winX || tx >= winX + 256 || tz < winZ || tz >= winZ + 256) continue;
+        for (int y = 0; y < 5; y++) put(tx, base + y, tz, 1);
+        for (int y = 4; y <= 6; y++) for (int dz = -2; dz <= 2; dz++) for (int dx = -2; dx <= 2; dx++) {
+            if (y == 6 && (abs(dx) > 1 || abs(dz) > 1)) continue;
+            if (y < 6 && abs(dx) == 2 && abs(dz) == 2) continue;
+            put(tx + dx, base + y, tz + dz, 1);
+        }
+    }
+    finish_scene();
+}
+static void terrace_volume(int winX, int winZ) {
+    g_win[0] = winX; g_win[2] = winZ;
+    memset(g_vox, 0, VOL_BYTES);
+    for (int wz = winZ; wz < winZ + 256; wz++) for (int wx = winX; wx < winX + 256; wx++) {
+        int h = terrace_h(wx, wz);
+        for (int y = 104; y <= h; y++) put(wx, y, wz, 1);
+    }
+    finish_scene();
+    for (int wz = winZ - 128; wz < winZ - 128 + 512; wz++) for (int wx = winX - 128; wx < winX - 128 + 512; wx++)
+        g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)(terrace_h(wx, wz) + 2); // first free layer + 1
+    if (g_terrTrees) terrace_trees(winX, winZ);
+}
+typedef struct { double avgBlock, worstJump, worstBias, meanIn, meanOut, truthIn, truthOut; long flips, samples, topN, topFlips, truthFlips, lumFlips, patchN; double lumChange, lumMean, patchVis, patchLum, patchTruth; } TerraceStats;
+static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int jitter, int verbose) {
+    TerraceStats st; memset(&st, 0, sizeof(st));
+    const int W = 960, H = 600;
+    const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
+    SunCfg c = default_cfg();
+    c.div = 2; c.taps = 16; c.passes = 2; // Ultra
+    if (getenv("PM_SUN_DIV")) c.div = atoi(getenv("PM_SUN_DIV"));
+    if (getenv("PM_SUN_PASSES")) c.passes = atoi(getenv("PM_SUN_PASSES"));
+    c.debug = 1; c.flags = 3; c.top = 180; c.htop = 180;
+    set_light_elevation(&c, elev, 150.0);
+    double L[3] = { c.light[0], c.light[1], c.light[2] };
+    const int steps = getenv("PM_SUN_TERRACE_STEPS") ? atoi(getenv("PM_SUN_TERRACE_STEPS")) : 128;
+    const double z0 = g_terrZ0 + 70.0, dz = 0.5; // camera from 70 to 134 blocks before the hill's foot: the hill leaves the volume window by window on the way
+    float *prev = NULL, *prevHit = NULL, *prevT = NULL, *prevL = NULL, prevVp[16];
+    double prevPV[260], prevPN[260], prevPL[260], prevPT[260];
+    double prevCam[3] = { 0, 0, 0 };
+    double sumBlock = 0.0; long nBlock = 0;
+    double prevMean = -1.0, sIn = 0, tIn = 0, sOut = 0, tOut = 0; int nIn = 0, nOut = 0;
+    int curWin = 1 << 30;
+    Scene scene; memset(&scene, 0, sizeof(scene));
+    uint8_t *gameVox0 = g_vox;
+    uint8_t *renderVox = malloc(VOL_BYTES);
+    g_vox = renderVox;
+    terrace_volume(-128, g_terrZ0 - 56);
+    g_vox = gameVox0;
+    for (int k = 0; k < steps; k++) {
+        double camZ = z0 + dz * k;
+        Cam cam = { { 0.5, 196.5, camZ }, 0.0, -20.0, fovy };
+        int winZ = (((int)floor(camZ) >> 4) - 8) * 16;
+        // The depth comes from a window holding the whole hill and the camera (built once); the sun pass then sees the game's window.
+        uint8_t *gameVox = g_vox;
+        g_vox = renderVox; g_win[0] = -128; g_win[2] = g_terrZ0 - 56;
+        Frame f;
+        double jx = 0.0, jy = 0.0;
+        if (jitter) { jx = ((k * 5) % 8) / 8.0 - 0.4375; jy = ((k * 3) % 8) / 8.0 - 0.4375; }
+        make_frame(&f, W, H, &cam, jx, jy);
+        int rwz = g_win[2];
+        g_vox = gameVox; g_win[2] = curWin;
+        if (winZ != curWin) { terrace_volume(-128, winZ); if (scene.vol) free_scene(&scene); scene = upload_scene(d, seq); curWin = winZ; }
+        int r = 0;
+        Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+        CHECK(r == 1, "sun pass result %d", r);
+        // The final color (the relight of a uniform grey world) for the luminance change.
+        SunCfg cc = c; cc.debug = 0; cc.flags = 7;
+        Out oc = run_sun(d, seq, &scene, &f, &cc, NULL, &r, NULL);
+        float *lum = malloc((size_t)W * H * sizeof(float));
+        for (int i = 0; i < W * H; i++) lum[i] = 0.299f * oc.rgba[i * 4] + 0.587f * oc.rgba[i * 4 + 1] + 0.114f * oc.rgba[i * 4 + 2];
+        free_out(&oc);
+        float *vis = malloc((size_t)W * H * sizeof(float)), *tv = malloc((size_t)W * H * sizeof(float));
+        double sumV = 0, sumT = 0; long n = 0;
+        double patchV[260] = { 0 }, patchN[260] = { 0 }, patchL[260] = { 0 }, patchT[260] = { 0 };
+        int farEdge = g_terrZ0 - 50;
+        for (int i = 0; i < W * H; i++) {
+            vis[i] = -1.0f; tv[i] = -1.0f;
+            if (f.depth[i] <= 0.0f) continue;
+            double P[3] = { f.hit[i * 3] - 128.0, f.hit[i * 3 + 1], f.hit[i * 3 + 2] + rwz };
+            if (P[2] > g_terrZ0 + 0.5 || P[2] < farEdge || fabs(P[0]) > 40.0) continue;
+            if (P[1] < 128.5) continue;
+            vis[i] = o.rgba[i * 4];
+            const double Nn[3] = { f.nrm[i * 3], f.nrm[i * 3 + 1], f.nrm[i * 3 + 2] };
+            tv[i] = (float)terrace_lit(P, Nn, L);
+            { int bx = (int)floor((P[0] + 40.0) / 4.0), bz = (int)floor((P[2] - farEdge) / 4.0); if (bx >= 0 && bx < 20 && bz >= 0 && bz < 13) { int b = bz * 20 + bx; patchV[b] += vis[i]; patchN[b] += 1.0; patchL[b] += lum[i]; patchT[b] += tv[i]; } }
+            sumV += vis[i]; sumT += tv[i]; n++;
+        }
+        if (getenv("PM_SUN_TERRACE_PGM") && k < 2 && !jitter && elev > 25.0) { // PM_SUN_TERRACE_PGM=prefix: the visibility view of the first two steps as PGM files
+            char path[512];
+            snprintf(path, sizeof(path), "%s%d.pgm", getenv("PM_SUN_TERRACE_PGM"), k);
+            FILE *pf = fopen(path, "wb");
+            if (pf) {
+                fprintf(pf, "P5 %d %d 255\n", W, H);
+                for (int y = H - 1; y >= 0; y--) for (int x = 0; x < W; x++) { float v = o.rgba[(y * W + x) * 4]; fputc((int)(fminf(fmaxf(v, 0.0f), 1.0f) * 255.0f + 0.5f), pf); }
+                fclose(pf);
+            }
+        }
+        double mean = n ? sumV / n : 0, truth = n ? sumT / n : 0;
+        // which part of the hill is in the volume
+        int hillIn = (g_terrZ0 - 50) >= winZ;
+        if (hillIn) { sIn += mean; tIn += truth; nIn++; } else { sOut += mean; tOut += truth; nOut++; }
+        st.worstBias = fmax(st.worstBias, fabs(mean - truth));
+        if (prevMean >= 0) st.worstJump = fmax(st.worstJump, fabs(mean - prevMean));
+        if (verbose) printf("    cam z %.1f win z %d hill px %ld mean %.3f exact %.3f%s\n", camZ, winZ, n, mean, truth, hillIn ? "" : " (hill partly beyond the volume)");
+        prevMean = mean;
+        // Shimmer: the change of the visibility of the same world point (the previous frame's pixel that saw it, reprojected) from one step to the next.
+        float *hitW = malloc((size_t)W * H * 3 * sizeof(float));
+        for (int i = 0; i < W * H; i++) { hitW[i * 3] = (float)(f.hit[i * 3] - 128.0); hitW[i * 3 + 1] = (float)f.hit[i * 3 + 1]; hitW[i * 3 + 2] = (float)(f.hit[i * 3 + 2] + rwz); }
+        if (prev) {
+            for (int i = 0; i < W * H; i++) {
+                if (vis[i] < 0) continue;
+                double Pr[3] = { hitW[i * 3] - prevCam[0], hitW[i * 3 + 1] - prevCam[1], hitW[i * 3 + 2] - prevCam[2] }, cl[4];
+                for (int r2 = 0; r2 < 4; r2++) cl[r2] = prevVp[r2] * Pr[0] + prevVp[4 + r2] * Pr[1] + prevVp[8 + r2] * Pr[2] + prevVp[12 + r2];
+                if (cl[3] <= 0.0) continue;
+                int px = (int)floor((cl[0] / cl[3] + 1.0) * 0.5 * W), py = (int)floor((cl[1] / cl[3] + 1.0) * 0.5 * H);
+                if (px < 0 || py < 0 || px >= W || py >= H) continue;
+                int j = py * W + px;
+                if (prev[j] < 0) continue;
+                double e0 = prevHit[j * 3] - hitW[i * 3], e1 = prevHit[j * 3 + 1] - hitW[i * 3 + 1], e2 = prevHit[j * 3 + 2] - hitW[i * 3 + 2];
+                if (e0 * e0 + e1 * e1 + e2 * e2 > 0.1 * 0.1) continue;
+                double dv = fabs(vis[i] - prev[j]);
+                double dl = fabs(lum[i] - prevL[j]);
+                st.lumChange += dl; st.lumMean += lum[i];
+                if (dl > 0.1 * fmax(lum[i], 0.05)) st.lumFlips++;
+                sumBlock += dv; nBlock++;
+                if (dv > 0.25) st.flips++;
+                if (fabs(tv[i] - prevT[j]) > 0.25) st.truthFlips++;
+                if (f.nrm[i * 3 + 1] > 0.5) { st.topN++; if (dv > 0.25) st.topFlips++; }
+            }
+            free(prev);
+            free(prevHit);
+            free(prevT);
+            free(prevL);
+        }
+        // World patches of 4 x 4 blocks: the change of their mean visibility and luminance between steps (moire is a slow pattern moving over the hill).
+        if (k > 0) for (int b = 0; b < 260; b++) {
+            if (patchN[b] < 30 || prevPN[b] < 30) continue;
+            st.patchVis += fabs(patchV[b] / patchN[b] - prevPV[b] / prevPN[b]);
+            st.patchLum += fabs(patchL[b] / patchN[b] - prevPL[b] / prevPN[b]);
+            st.patchTruth += fabs(patchT[b] / patchN[b] - prevPT[b] / prevPN[b]);
+            st.patchN++;
+        }
+        memcpy(prevPV, patchV, sizeof(patchV)); memcpy(prevPN, patchN, sizeof(patchN)); memcpy(prevPL, patchL, sizeof(patchL)); memcpy(prevPT, patchT, sizeof(patchT));
+        prevHit = hitW;
+        prevT = tv;
+        prevL = lum;
+        for (int q = 0; q < 16; q++) prevVp[q] = f.vp[q];
+        for (int q = 0; q < 3; q++) prevCam[q] = f.cam.pos[q];
+        prev = vis;
+        free_out(&o);
+        free_frame(&f);
+    }
+    free(prev);
+    free(prevHit);
+    free(prevT);
+    free(prevL);
+    free(renderVox);
+    free_scene(&scene);
+    st.avgBlock = nBlock ? sumBlock / nBlock : 0;
+    st.samples = nBlock;
+    st.meanIn = nIn ? sIn / nIn : -1; st.truthIn = nIn ? tIn / nIn : -1;
+    st.meanOut = nOut ? sOut / nOut : -1; st.truthOut = nOut ? tOut / nOut : -1;
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+    return st;
+}
+// Before the fix (7bbd71e), sun 30 degrees: in the volume 0.130, beyond it 0.239 (exact 0.116), worst step jump 0.098 (the hill brightened by about 0.1 each time
+// the window moved past another chunk of it: the heightmap walk skipped the first 2.5 + 0.02 x distance blocks and let rays pass 1.35 below a column's top).
+static void test_far_terraces(PMDevice *d, uint64_t *seq) {
+    const double elevs[3] = { 30.0, 30.0, 18.0 };
+    const int jit[3] = { 0, 1, 0 };
+    for (int k = 0; k < 3; k++) {
+        TerraceStats s = run_terraces(d, seq, elevs[k], jit[k], getenv("PM_SUN_TERRACE_VERBOSE") != NULL);
+        printf("  %s far terraces, sun %.0f deg%s: world point change per step %.4f, %.2f %% flip by more than 0.25 (tops %.2f %% of %ld; exact point samples %.2f %%); hill mean in the volume %.3f (exact %.3f), beyond it %.3f (exact %.3f); worst step jump %.3f, worst bias %.3f; final luminance change %.4f of mean %.3f, %.2f %% change by more than 10 %%; 4x4 block patches: visibility change %.4f (exact %.4f), luminance change %.4f\n",
+               mode_name(d), elevs[k], jit[k] ? ", jittered" : "", s.avgBlock, s.samples ? 100.0 * s.flips / s.samples : 0.0, s.topN ? 100.0 * s.topFlips / s.topN : 0.0, s.topN, s.samples ? 100.0 * s.truthFlips / s.samples : 0.0, s.meanIn, s.truthIn, s.meanOut, s.truthOut, s.worstJump, s.worstBias,
+               s.samples ? s.lumChange / s.samples : 0.0, s.samples ? s.lumMean / s.samples : 0.0, s.samples ? 100.0 * s.lumFlips / s.samples : 0.0,
+               s.patchN ? s.patchVis / s.patchN : 0.0, s.patchN ? s.patchTruth / s.patchN : 0.0, s.patchN ? s.patchLum / s.patchN : 0.0);
+        // The same hill shades the same inside the volume and beyond it (heightmap), and does not jump when the window moves.
+        CHECK(fabs(s.meanOut - s.meanIn) < 0.03 && s.worstBias < 0.06, "far terraces: hill mean %.3f in the volume, %.3f beyond it (exact %.3f / %.3f)", s.meanIn, s.meanOut, s.truthIn, s.truthOut);
+        if (!jit[k]) CHECK(s.worstJump < 0.03, "far terraces: the hill's mean visibility jumps by %.3f between two camera steps", s.worstJump);
+    }
+}
+
+// Still camera jitter flicker (MetalFX Temporal) and sub-pixel camera motion (Bilinear) over the stair-stepped hill with 1 x 1 stalks 4 blocks tall on it: the same
+// block face seen in two consecutive frames (reprojected, within one pixel footprint) must keep its final luminance. Relight only (flags 4, like the in-game isolate
+// mode 2: no trace, visibility 1, so any change is a face or texel decision flip) and full (flags 7; pixels whose exact visibility differs are skipped).
+// Printed: the share of matched pixels whose luminance changes by more than 10 %. PM_SUN_JFLICKER_ONLY=1 runs only this.
+static int g_terrStalks = 0;
+static int terrace_stalk(int wx, int wz) { return g_terrStalks && wx >= -40 && wx <= 40 && ((wx % 5) + 5) % 5 == 0 && ((wz % 7) + 7) % 7 == 0 && wz < g_terrZ0 + 4; }
+static double halton_d(int i, int b) { double f = 1.0, r = 0.0; while (i > 0) { f /= b; r += f * (i % b); i /= b; } return r; }
+typedef struct { long n, flips; } JfStats;
+static JfStats run_jflicker(PMDevice *d, uint64_t *seq, int div, int flags, int moving) {
+    JfStats st = { 0, 0 };
+    const int W = 960, H = 600, N = 9;
+    const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
+    const double pxAng = 2.0 * tan(fovy * M_PI / 360.0) / H;
+    SunCfg c = default_cfg();
+    c.div = div; c.taps = 12; c.passes = 1; c.top = 190; c.htop = 190;
+    c.debug = 0; c.flags = flags;
+    set_light_elevation(&c, 35.0, 150.0);
+    double L[3] = { c.light[0], c.light[1], c.light[2] };
+    g_terrStalks = 1;
+    // PM_SUN_JFLICKER_WINZ=z: the sun pass sees the voxel window starting at z (the hill partly beyond it: heightmap only), the depth comes from the whole hill.
+    int winZ = getenv("PM_SUN_JFLICKER_WINZ") ? atoi(getenv("PM_SUN_JFLICKER_WINZ")) : -200;
+    uint8_t *gameVox = g_vox, *renderVox = malloc(VOL_BYTES);
+    g_vox = renderVox;
+    terrace_volume(-128, -200);
+    g_vox = gameVox;
+    terrace_volume(-128, winZ);
+    Scene scene = upload_scene(d, seq);
+    float *prevL = NULL; double *prevP = NULL, *prevN = NULL; int *prevT = NULL; float prevVp[16]; double prevCam[3] = { 0, 0, 0 };
+    for (int k = 0; k < N; k++) {
+        Cam cam = { { 0.5 + (moving ? 0.03 * k : 0.0), 170.5, 40.0 }, 0.0, -18.0, fovy };
+        double jx = 0.0, jy = 0.0;
+        if (!moving) { jx = halton_d(k % 8 + 1, 2) - 0.5; jy = halton_d(k % 8 + 1, 3) - 0.5; }
+        Frame f;
+        g_vox = renderVox; g_win[2] = -200;
+        make_frame(&f, W, H, &cam, jx, jy);
+        g_vox = gameVox; g_win[2] = winZ;
+        int r = 0;
+        Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+        CHECK(r == 1, "sun pass result %d", r);
+        float *lum = malloc((size_t)W * H * sizeof(float));
+        double *P = malloc((size_t)W * H * 3 * sizeof(double)), *Nn = malloc((size_t)W * H * 3 * sizeof(double));
+        int *tl = malloc((size_t)W * H * sizeof(int));
+        for (int i = 0; i < W * H; i++) {
+            lum[i] = -1.0f;
+            if (f.depth[i] <= 0.0f) continue;
+            lum[i] = 0.299f * o.rgba[i * 4] + 0.587f * o.rgba[i * 4 + 1] + 0.114f * o.rgba[i * 4 + 2];
+            for (int a = 0; a < 3; a++) { P[i * 3 + a] = f.hit[i * 3 + a] + (a == 2 ? -200 : g_win[a]); Nn[i * 3 + a] = f.nrm[i * 3 + a]; }
+            tl[i] = (flags & 1) ? terrace_lit(&P[i * 3], &Nn[i * 3], L) : 1;
+        }
+        if (prevL) {
+            for (int i = 0; i < W * H; i++) {
+                if (lum[i] < 0.0f) continue;
+                double Pr[3] = { P[i * 3] - prevCam[0], P[i * 3 + 1] - prevCam[1], P[i * 3 + 2] - prevCam[2] }, cl[4];
+                for (int r2 = 0; r2 < 4; r2++) cl[r2] = prevVp[r2] * Pr[0] + prevVp[4 + r2] * Pr[1] + prevVp[8 + r2] * Pr[2] + prevVp[12 + r2];
+                if (cl[3] <= 0.0) continue;
+                int px = (int)floor((cl[0] / cl[3] + 1.0) * 0.5 * W), py = (int)floor((cl[1] / cl[3] + 1.0) * 0.5 * H);
+                if (px < 0 || py < 0 || px >= W || py >= H) continue;
+                int j = py * W + px;
+                if (prevL[j] < 0.0f) continue;
+                int same = 1;
+                for (int a = 0; a < 3; a++) {
+                    if (fabs(prevN[j * 3 + a] - Nn[i * 3 + a]) > 1e-6) same = 0;
+                    if ((int)floor(prevP[j * 3 + a] - prevN[j * 3 + a] * 1e-3) != (int)floor(P[i * 3 + a] - Nn[i * 3 + a] * 1e-3)) same = 0;
+                }
+                double e0 = prevP[j * 3] - P[i * 3], e1 = prevP[j * 3 + 1] - P[i * 3 + 1], e2 = prevP[j * 3 + 2] - P[i * 3 + 2];
+                if (!same || sqrt(e0 * e0 + e1 * e1 + e2 * e2) > 1.5 * pxAng * f.view[i] + 0.01) continue;
+                if (tl[i] != prevT[j]) continue;
+                st.n++;
+                if (fabsf(lum[i] - prevL[j]) > 0.1f * fmaxf(fmaxf(lum[i], prevL[j]), 0.05f)) st.flips++;
+            }
+            free(prevL); free(prevP); free(prevN); free(prevT);
+        }
+        prevL = lum; prevP = P; prevN = Nn; prevT = tl;
+        for (int q = 0; q < 16; q++) prevVp[q] = f.vp[q];
+        for (int q = 0; q < 3; q++) prevCam[q] = f.cam.pos[q];
+        free_out(&o);
+        free_frame(&f);
+    }
+    free(prevL); free(prevP); free(prevN); free(prevT);
+    free_scene(&scene);
+    free(renderVox);
+    g_terrStalks = 0;
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+    return st;
+}
+static void test_jitter_flicker(PMDevice *d, uint64_t *seq) {
+    const int divs[2] = { 4, 2 }, fl[2] = { 4, 7 };
+    for (int m = 0; m < 2; m++) for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {
+        if (getenv("PM_SUN_JFLICKER_CASE") && atoi(getenv("PM_SUN_JFLICKER_CASE")) != m * 4 + a * 2 + b) continue;
+        JfStats s = run_jflicker(d, seq, divs[a], fl[b], m);
+        printf("  %s flicker, %s, %s, %s: %.2f %% of %ld matched pixels change luminance by more than 10 %%\n", mode_name(d), m ? "camera moving, no jitter" : "still camera, Halton jitter",
+               divs[a] == 4 ? "Medium" : "High", fl[b] == 4 ? "relight only" : "full", s.n ? 100.0 * s.flips / s.n : 0.0, s.n);
+        // Before the fix (texel face at block edges) the relight alone flipped 2.36 % (Medium, jitter), 1.82 % (High), 0.51 % / 0.27 % (moving); after it 0.09 % or less.
+        if (fl[b] == 4) CHECK(s.flips * 200 < s.n, "relight face flicker: %.2f %% of %ld pixels", 100.0 * s.flips / s.n, s.n);
+    }
+}
+
+// Moving sun shadow flicker (the camera flies forward and back in small steps, with or without the MetalFX Halton jitter) over the terraces with tree shaped casters on
+// the flat ground in front of them, Medium (divisor 4) and High (divisor 2), visibility view. The same world point on the same face seen in two consecutive frames
+// (reprojected, within 1.5 pixel footprints) whose exact visibility (a CPU voxel walk) did not change must keep its visibility: printed is the share that changes by more
+// than 0.25, the mean change of 4 x 4 block world patches (against the exact patches), the mean bias against exact, and the contact darkness (the mean visibility of floor
+// pixels in exact shadow within 0.6 blocks of a trunk). Report the 72+ block band separately. Repeat 4.5 blocks above the ground,
+// isolating the flat floor under the tree shadows. PM_SUN_SFLICKER_ONLY=1 runs only this.
+static int sf_lit(const double P[3], const double N[3], const double L[3]) {
+    if (N[0] * L[0] + N[1] * L[1] + N[2] * L[2] <= 0.0) return 0;
+    double o[3] = { P[0] + N[0] * 1e-4, P[1] + N[1] * 1e-4, P[2] + N[2] * 1e-4 };
+    int v[3], st[3]; double tm[3], td[3];
+    for (int a = 0; a < 3; a++) {
+        v[a] = (int)floor(o[a]);
+        double dd = fabs(L[a]) < 1e-12 ? 1e-12 : L[a];
+        st[a] = dd > 0 ? 1 : -1;
+        tm[a] = ((v[a] + (st[a] > 0)) - o[a]) / dd; td[a] = fabs(1.0 / dd);
+    }
+    for (int i = 0; i < 4000; i++) {
+        int a = tm[0] < tm[1] ? (tm[0] < tm[2] ? 0 : 2) : (tm[1] < tm[2] ? 1 : 2);
+        v[a] += st[a]; tm[a] += td[a];
+        if (v[1] >= 190 || v[0] < 0 || v[0] > 255 || v[2] < 0 || v[2] > 255) return 1; // above this scene's highest caster
+        if (v[1] >= 0 && g_vox[tex_index(v[0], v[1], v[2])]) return 0;
+    }
+    return 1;
+}
+typedef struct { long n, flips, nb, bandN, bandFlips, small, diag[6]; double diagDv; double bias, patch, patchTruth, contact; long patchN, contactN; } SfStats;
+static SfStats run_sflicker(PMDevice *d, uint64_t *seq, int div, int jitter, int low) {
+    SfStats st; memset(&st, 0, sizeof(st));
+    const int W = 960, H = 600, N = getenv("PM_SUN_SFLICKER_N") ? atoi(getenv("PM_SUN_SFLICKER_N")) : 17;
+    const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
+    const double pxAng = 2.0 * tan(fovy * M_PI / 360.0) / H;
+    SunCfg c = default_cfg();
+    c.div = div; c.taps = 12; c.passes = 1; c.top = 190; c.htop = 190;
+    c.debug = 1; c.flags = 3;
+    set_light_elevation(&c, 35.0, 150.0);
+    double L[3] = { c.light[0], c.light[1], c.light[2] };
+    g_terrTrees = 1;
+    terrace_volume(-128, -200);
+    Scene scene = upload_scene(d, seq);
+    float *prevV = NULL; double *prevP = NULL, *prevN = NULL; int *prevT = NULL; float prevVp[16]; double prevCam[3] = { 0, 0, 0 };
+    double prevPV[400], prevPN[400], prevPT[400];
+    for (int k = 0; k < N; k++) {
+        int kk = k <= N / 2 ? k : N - 1 - k; // forward, then back over the same positions
+        Cam cam = { { 0.5, 150.5, 30.0 - 0.07 * kk + (k > N / 2 ? 0.013 : 0.0) }, 0.0, -20.0, fovy };
+        if (low) { cam.pos[0] = -5.0; cam.pos[1] = 133.5; cam.pos[2] -= 6.0; }
+        double jx = 0.0, jy = 0.0;
+        if (jitter) { jx = halton_d(k % 8 + 1, 2) - 0.5; jy = halton_d(k % 8 + 1, 3) - 0.5; }
+        Frame f;
+        g_win[2] = -200;
+        make_frame(&f, W, H, &cam, jx, jy);
+        int r = 0;
+        Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+        CHECK(r == 1, "sun pass result %d", r);
+        float *vis = malloc((size_t)W * H * sizeof(float));
+        double *P = malloc((size_t)W * H * 3 * sizeof(double)), *Nn = malloc((size_t)W * H * 3 * sizeof(double));
+        int *tl = malloc((size_t)W * H * sizeof(int));
+        double pV[400] = { 0 }, pN[400] = { 0 }, pT[400] = { 0 };
+        const double *sunDir = L;
+        dispatch_apply((size_t)H, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t y) {
+            for (int i = (int)y * W; i < (int)(y + 1) * W; i++) {
+                if (f.depth[i] > 0.0f) tl[i] = sf_lit(&f.hit[i * 3], &f.nrm[i * 3], sunDir);
+            }
+        });
+        for (int i = 0; i < W * H; i++) {
+            vis[i] = -1.0f;
+            if (f.depth[i] <= 0.0f) continue;
+            vis[i] = o.rgba[i * 4];
+            for (int a = 0; a < 3; a++) { P[i * 3 + a] = f.hit[i * 3 + a]; Nn[i * 3 + a] = f.nrm[i * 3 + a]; }
+            st.bias += vis[i] - tl[i]; st.nb++;
+            double wx = P[i * 3] - 128.0, wz = P[i * 3 + 2] - 200.0;
+            int bx = (int)floor((wx + 40.0) / 4.0), bz = (int)floor((wz + 60.0) / 4.0);
+            if (bx >= 0 && bx < 20 && bz >= 0 && bz < 20) { int b = bz * 20 + bx; pV[b] += vis[i]; pN[b] += 1.0; pT[b] += tl[i]; }
+            if (!tl[i] && Nn[i * 3 + 1] > 0.5) {
+                for (int a = 0; a < 5; a++) for (int b = 0; b < 4; b++) {
+                    double ex = wx - (g_treeX[a] + (b & 1) * 5 + 0.5), ez = wz - (g_treeZ[b] + 0.5);
+                    if (fabs(ex) < 1.1 && fabs(ez) < 1.1 && (fabs(ex) > 0.5 || fabs(ez) > 0.5)) { st.contact += vis[i]; st.contactN++; }
+                }
+            }
+        }
+        uint8_t *diagMap = (getenv("PM_SUN_SFLICKER_MAP") && k == 3) ? calloc((size_t)W * H, 1) : NULL;
+        if (prevV) {
+            for (int i = 0; i < W * H; i++) {
+                if (vis[i] < 0.0f) continue;
+                double Pr[3] = { P[i * 3] + g_win[0] - prevCam[0], P[i * 3 + 1] - prevCam[1], P[i * 3 + 2] + g_win[2] - prevCam[2] }, cl[4];
+                for (int r2 = 0; r2 < 4; r2++) cl[r2] = prevVp[r2] * Pr[0] + prevVp[4 + r2] * Pr[1] + prevVp[8 + r2] * Pr[2] + prevVp[12 + r2];
+                if (cl[3] <= 0.0) continue;
+                int px = (int)floor((cl[0] / cl[3] + 1.0) * 0.5 * W), py = (int)floor((cl[1] / cl[3] + 1.0) * 0.5 * H);
+                if (px < 0 || py < 0 || px >= W || py >= H) continue;
+                int j = py * W + px;
+                if (prevV[j] < 0.0f) continue;
+                int same = 1;
+                for (int a = 0; a < 3; a++) {
+                    if (fabs(prevN[j * 3 + a] - Nn[i * 3 + a]) > 1e-6) same = 0;
+                    if ((int)floor(prevP[j * 3 + a] - prevN[j * 3 + a] * 1e-3) != (int)floor(P[i * 3 + a] - Nn[i * 3 + a] * 1e-3)) same = 0;
+                }
+                double e0 = prevP[j * 3] - P[i * 3], e1 = prevP[j * 3 + 1] - P[i * 3 + 1], e2 = prevP[j * 3 + 2] - P[i * 3 + 2];
+                if (!same || sqrt(e0 * e0 + e1 * e1 + e2 * e2) > 1.5 * pxAng * f.view[i] + 0.01) continue;
+                if (tl[i] != prevT[j]) continue;
+                st.n++;
+                float change = fabsf(vis[i] - prevV[j]);
+                if (change > 0.05f) st.small++;
+                if (low ? (Nn[i * 3 + 1] > 0.5 && fabs(P[i * 3 + 1] - 129.0) < 0.001) : f.view[i] >= 72.0) {
+                    st.bandN++;
+                    if (change > 0.25f) st.bandFlips++;
+                }
+                if (change > 0.25f) {
+                    st.flips++;
+                    if (getenv("PM_SUN_SFLICKER_DIAG")) { // distance class to the exact shadow edge in the receiver plane, and the receiver kind
+                        int ax = fabs(Nn[i * 3]) > 0.5 ? 0 : (fabs(Nn[i * 3 + 1]) > 0.5 ? 1 : 2), u = (ax + 1) % 3, v = (ax + 2) % 3, cls = 3;
+                        const double ds[3] = { 0.15, 0.4, 1.0 };
+                        for (int q = 0; q < 3 && cls == 3; q++) for (int e = 0; e < 4; e++) {
+                            double Q[3] = { P[i * 3], P[i * 3 + 1], P[i * 3 + 2] };
+                            Q[e < 2 ? u : v] += (e & 1) ? ds[q] : -ds[q];
+                            if (sf_lit(Q, &Nn[i * 3], L) != tl[i]) { cls = q; break; }
+                        }
+                        st.diag[cls]++;
+                        if (diagMap) diagMap[i] = (uint8_t)(1 + cls);
+                        if (Nn[i * 3 + 1] > 0.5) st.diag[4]++;
+                        if (tl[i]) st.diag[5]++;
+                        st.diagDv += vis[i] - tl[i];
+                    }
+                }
+            }
+            for (int b = 0; b < 400; b++) {
+                if (pN[b] < 30 || prevPN[b] < 30) continue;
+                st.patch += fabs(pV[b] / pN[b] - prevPV[b] / prevPN[b]);
+                st.patchTruth += fabs(pT[b] / pN[b] - prevPT[b] / prevPN[b]);
+                st.patchN++;
+            }
+            free(prevV); free(prevP); free(prevN); free(prevT);
+        }
+        if (diagMap) { // PM_SUN_SFLICKER_MAP=path.ppm: visibility in grey, flips at < 0.4 blocks from the exact edge green, < 1 yellow, farther red
+            FILE *pf = fopen(getenv("PM_SUN_SFLICKER_MAP"), "wb");
+            if (pf) {
+                fprintf(pf, "P6 %d %d 255\n", W, H);
+                for (int y = H - 1; y >= 0; y--) for (int x = 0; x < W; x++) {
+                    int i = y * W + x, g = vis[i] < 0 ? 0 : (int)(fminf(fmaxf(vis[i], 0.0f), 1.0f) * 200.0f) + 30, m = diagMap[i];
+                    int rgb[3] = { g, g, g };
+                    if (m == 1 || m == 2) { rgb[0] = 0; rgb[1] = 255; rgb[2] = 0; } else if (m == 3) { rgb[0] = 255; rgb[1] = 255; rgb[2] = 0; } else if (m == 4) { rgb[0] = 255; rgb[1] = 0; rgb[2] = 0; }
+                    for (int q = 0; q < 3; q++) fputc(rgb[q], pf);
+                }
+                fclose(pf);
+            }
+            free(diagMap);
+        }
+        memcpy(prevPV, pV, sizeof(pV)); memcpy(prevPN, pN, sizeof(pN)); memcpy(prevPT, pT, sizeof(pT));
+        prevV = vis; prevP = P; prevN = Nn; prevT = tl;
+        for (int q = 0; q < 16; q++) prevVp[q] = f.vp[q];
+        for (int q = 0; q < 3; q++) prevCam[q] = f.cam.pos[q];
+        free_out(&o);
+        free_frame(&f);
+    }
+    free(prevV); free(prevP); free(prevN); free(prevT);
+    free_scene(&scene);
+    g_terrTrees = 0;
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+    return st;
+}
+static void test_moving_shadow_flicker(PMDevice *d, uint64_t *seq) {
+    const int divs[2] = { 4, 2 };
+    // Baseline percentages at 9387817 for the 17-frame paths, ordered by camera, preset and jitter.
+    const double overall[2][2][2] = { { { 1.1050, 1.2423 }, { 0.8389, 1.2545 } }, { { 0.3019, 0.3699 }, { 0.1363, 0.2138 } } };
+    const double band[2][2][2] = { { { 2.1674, 2.6114 }, { 1.7300, 2.7468 } }, { { 0.3109, 0.3789 }, { 0.1402, 0.2188 } } };
+    for (int low = 0; low < 2; low++) for (int a = 0; a < 2; a++) for (int j = 0; j < 2; j++) {
+        SfStats s = run_sflicker(d, seq, divs[a], j, low);
+        printf("  %s moving shadow flicker, %s, %s: %.4f %% flip, %s %.4f %% of %ld, >0.05 %.3f %% of %ld; 4x4 patch change %.4f (exact %.4f); bias %+.4f; contact %.3f of %ld\n",
+               mode_name(d), divs[a] == 4 ? "Medium" : "High", j ? "Halton jitter" : "no jitter", s.n ? 100.0 * s.flips / s.n : 0.0,
+               low ? "near ground" : "72+ blocks", s.bandN ? 100.0 * s.bandFlips / s.bandN : 0.0, s.bandN, s.n ? 100.0 * s.small / s.n : 0.0, s.n,
+               s.patchN ? s.patch / s.patchN : 0.0, s.patchN ? s.patchTruth / s.patchN : 0.0, s.nb ? s.bias / s.nb : 0.0, s.contactN ? s.contact / s.contactN : 0.0, s.contactN);
+        if (!getenv("PM_SUN_SFLICKER_N") || atoi(getenv("PM_SUN_SFLICKER_N")) == 17) {
+            CHECK(s.n && s.bandN && s.contactN, "moving shadow scene has no matched, band or contact pixels");
+            CHECK(100.0 * s.flips / s.n <= 0.6 * overall[low][a][j], "moving shadow flip reduction below 40 %%");
+            CHECK(100.0 * s.bandFlips / s.bandN <= 0.6 * band[low][a][j], "moving shadow band flip reduction below 40 %%");
+            CHECK(s.contact / s.contactN < 0.017 && fabs(s.bias / s.nb) < 0.01, "trunk contact or mean visibility regressed");
+        }
+        if (getenv("PM_SUN_SFLICKER_DIAG") && s.flips) printf("    flips by distance to the exact edge: <0.15 %.1f %%, <0.4 %.1f %%, <1 %.1f %%, farther %.1f %%; tops %.1f %%, exact lit %.1f %%, mean vis-exact %+.3f\n",
+            100.0 * s.diag[0] / s.flips, 100.0 * s.diag[1] / s.flips, 100.0 * s.diag[2] / s.flips, 100.0 * s.diag[3] / s.flips, 100.0 * s.diag[4] / s.flips, 100.0 * s.diag[5] / s.flips, s.diagDv / s.flips);
+    }
+}
+
+// A crossed tuft at the foot of a one-block step. The first light grazes the top from the
+// centre anchor, the second puts the offset anchor just short of the wall. Both rays should
+// stay blocked. A slightly higher first light clears the step from the centre only.
+static void test_plant_distance(PMDevice *d, uint64_t *seq) {
+    memset(g_vox, 0, VOL_BYTES);
+    for (int z = -8; z <= 8; z++) for (int x = -8; x <= 8; x++) {
+        put(x, 63, z, 1);
+        if (z < 0) put(x, 64, z, 1);
+    }
+    put(0, 64, 0, 26);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    g_plantQuads = 1;
+    const int size = 192;
+    double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * size / 1846.0) * 180.0 / M_PI;
+    double pitch = 20.0 * M_PI / 180.0;
+    SunCfg c = default_cfg();
+    c.debug = 1; c.taps = 12; c.top = c.htop = 90;
+    for (int dist = 10; dist <= 100; dist += 45) {
+        Cam cam = { { 0.5, 64.4 + sin(pitch) * dist, 0.5 + cos(pitch) * dist }, 0, -20, fovy };
+        Frame f;
+        make_frame(&f, size, size, &cam, 0, 0);
+        for (c.div = 2; c.div <= 4; c.div += 2) for (int k = 0; k < 3; k++) {
+            set_light_elevation(&c, k == 0 ? 56.4 : 58.0, k == 1 ? 170.0 : 150.0);
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "plant sun pass result %d", r);
+            double sum = 0.0;
+            int n = 0;
+            for (int i = 0; i < size * size; i++) {
+                if (f.depth[i] <= 0 || fabs(f.nrm[3*i]) < 0.6 || fabs(f.nrm[3*i+2]) < 0.6) continue;
+                sum += o.rgba[4*i];
+                n++;
+            }
+            CHECK(n > 10 && fabs(sum / n - (k == 2 ? 0.5 : 0.0)) < 0.08,
+                  "plant visibility %.3f over %d pixels at %d blocks, light %d, divisor %d", n ? sum / n : 0.0, n, dist, k, c.div);
+            free_out(&o);
+        }
+        free_frame(&f);
+    }
+    g_plantQuads = 0;
+    free_scene(&scene);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
@@ -1766,9 +2449,23 @@ int main(void) {
         for (int m4 = 0; m4 <= 1; m4++) {
             PMDevice *d = pm_device_create(1, m4);
             if (!d) { printf("SKIP %s (Metal unavailable)\n", m4 ? "Metal 4" : "Metal 3"); continue; }
+            if (m4 && getenv("PM_SUN_M3_ONLY")) { pm_device_destroy(d); continue; }
             if (m4 && !d->m4) { printf("SKIP Metal 4 (%s)\n", d->m4Reason); pm_device_destroy(d); continue; }
             uint64_t seq = 0;
+            if (getenv("PM_SUN_SFLICKER_ONLY")) { test_moving_shadow_flicker(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_JFLICKER_ONLY")) { test_jitter_flicker(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_TERRACE_ONLY")) { test_far_terraces(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_PERF_ONLY")) { test_perf(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_RAIN_ONLY")) {
+                build_stage();
+                Scene rainy = upload_scene(d, &seq);
+                test_block_light(d, &seq, &rainy);
+                test_rain(d, &seq, &rainy);
+                free_scene(&rainy);
+                pm_device_destroy(d);
+                continue;
+            }
+            test_plant_distance(d, &seq);
             test_waving_leaf_edges(d, &seq);
             test_waving_leaf_layers(d, &seq);
             build_stage();
@@ -1778,11 +2475,16 @@ int main(void) {
             test_unknown(d, &seq);
             test_heightmap(d, &seq);
             test_heightmap_top(d, &seq);
+            test_far_terraces(d, &seq);
+            test_jitter_flicker(d, &seq);
+            test_moving_shadow_flicker(d, &seq);
             build_stage();
             free_scene(&scene);
             scene = upload_scene(d, &seq);
             test_jitter(d, &seq, &scene);
+            test_block_light(d, &seq, &scene);
             test_relight(d, &seq, &scene);
+            test_rain(d, &seq, &scene);
 #ifdef PM_HAS_CLOUDS
             if (!getenv("PM_SKIP_CLOUD_SHADOW")) test_cloud_shadow(d, &seq, &scene);
 #endif

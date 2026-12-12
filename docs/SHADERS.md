@@ -13,6 +13,36 @@ No shimmer, crawling noise, halos, banding, ghosting, light leaks, acne or peter
 weather and time of day; stable at every Render Scale and with MetalFX Temporal; Off is byte-identical to today with zero
 cost. The old "textures and colors stay vanilla" tooltip is dropped; the final tooltip is written from what ships.
 
+## 1.2.0 work in progress
+
+With Shader Shadows enabled, High and Ultra add a thin wet film and impact rings to exposed full-block tops.
+The sun pass traces short screen-space reflections against opaque depth and color before relighting.
+High uses six steps at 1/6 width and height, Ultra eleven at 1/4. The film fades toward fog-colored sky
+at screen edges and for distant or uncertain hits. Offscreen objects cannot appear. Falling rain stays vanilla.
+
+VoxelFeed checks the biome and both motion-blocking heights at the surface. Bit 15 of the R16 height
+texture marks a rain-exposed column. All shadow readers mask it. Rain onset refreshes loaded columns
+within the normal upload budget. The film softens inward near cover and around block lights. The full
+resolution pass checks the exact receiving height again to keep covered ground and walls dry.
+
+Run the sun test with `PM_SUN_RAIN_ONLY=1` for both tiers on Metal 3 and 4. Check dry-column isolation,
+roof cover, reflection of colored geometry, emissive lighting and animated rings. Further in-game checks
+include biome edges, rain onset during chunk loading and camera motion with MetalFX Temporal.
+
+### Colored Block Lighting
+
+Vanilla and Sodium share `shadersColoredLight` (0 to 100, default 60). Zero disables the effect.
+It requires Shader Shadows on High or Ultra. Other presets retain the saved value without applying it.
+High uses a 24-block cube with shorter light reach and 68% intensity. Ultra uses a 32-block cube.
+The relight fades out at 8.5 and 11 blocks respectively. This is purely visual and leaves game light levels alone.
+
+ColoredLight scans loaded sections near the camera on movement or a nearby edit. It floods RGB through
+open cells, stopping at solid blocks. Each channel keeps its strongest contribution. Named emitters have
+a palette, other emitting blocks use warm light, and selected ores get weaker light and a saturation mask
+for the vein highlights. MetalVoxels uploads stacked XY slices using the existing staging ring. The sun
+relight samples the layer outside the surface and reads the material marker inside. Sky light reduces the
+effect in daylight. The grid approximates partial blocks and uses no resource-pack color data.
+
 ## Cost bench
 
 On the target M5, keep Minecraft focused and windowed on a 2x Retina display. Loom requests a 1470 x 923 point window and the benchmark checks for a
@@ -243,8 +273,36 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
   only when every blocker is foliage; then the heightmap beyond the volume (a ray starting above SunPass.heightTop, now the volume top 384, exits at once). Unknown columns are empty and flagged, never a hard switch. Contact shadows: 8 depth steps
   over 1 block toward the sun, soft (penetration smoothstep), faded out between 16 and 24 blocks, strength 0.85, no binary drop.
 - Penumbra and filter: radius from the blocker distance (world units) x tangent 0.033 x pixels per unit / distance, clamped to 0.5..12 half resolution pixels (24 full
-  pixels at any resolution divisor), a golden angle disc of 12 (Medium) or 16 (High) taps rotated per pixel by interleaved gradient noise and weighted by plane
-  distance, face and sky light. Medium runs one pass at quarter resolution, High two passes at half resolution.
+  pixels at any resolution divisor), a golden angle disc rotated once per pass and weighted by plane distance, face and sky light. Medium and High use
+  12 taps in one pass at quarter and half resolution respectively. Ultra uses 16 taps in two passes at half resolution.
+- Moving shadows (2026-12-12). When the four filtered solid texels disagree, sun_refine_edge checks a short voxel ray from the pixel's own unjittered
+  block plane. Nearby blockers keep sharp contact. The correction weakens with distance and leaves blockers beyond eight blocks to the filter.
+  No visibility history. The filter estimates missing lit samples on the bright side of a penumbra and skips offscreen taps. Clamping them to the
+  last row had made a shadow crossing the screen edge flip a whole strip at once.
+  PM_SUN_SFLICKER_ONLY=1, 17 frames forward and back, percentages of matched pixels changing visibility by more than 0.25 (no jitter / Halton jitter)
+
+  | Preset | Whole hillside view | 72+ blocks | Near ground under trees |
+  | --- | --- | --- | --- |
+  | Medium | 1.105 / 1.242 to 0.428 / 0.628 | 2.167 / 2.611 to 0.829 / 1.199 | 0.311 / 0.379 to 0.014 / 0.080 |
+  | High | 0.839 / 1.255 to 0.393 / 0.563 | 1.730 / 2.747 to 0.812 / 1.136 | 0.140 / 0.219 to 0.057 / 0.120 |
+
+  Trunk foot visibility at most 0.012 (previously 0.017 to 0.069). Absolute mean visibility bias below 0.009 in both views.
+  2940 x 1846 sun bench, summed GPU spans including light and AO, two 45-frame runs each in baseline, change, change, baseline order.
+  Metal 3 / 4 added time was 0.05 / 0.11 ms on High and 0.09 / 0.09 ms on Medium. Offline only.
+- Without projection jitter, the relight also checks equal partial samples and, from 32 blocks, fully shaded cells that can miss a sunlit tread.
+  The minimum ray length grows to 14 blocks at 64 blocks of view depth. A clear ray can restore light beyond the brightest tap.
+  This sharpens solid canopy edges. The correction fades out for blockers 12 to 15 blocks away. No history is stored.
+  Against 10a8bf3, 17-frame visibility flips (%) for the whole hillside / 72+ blocks / near ground fell from
+  0.4279 / 0.8288 / 0.0138 to 0.1622 / 0.4021 / 0.0018 on Medium and from 0.3927 / 0.8115 / 0.0573 to
+  0.1617 / 0.4267 / 0.0018 on High. Halton results were unchanged. Offline 2940 x 1846 summed GPU spans, Metal 3 / 4,
+  averaged over two 160-frame runs per build with four-frame batches in ABBA then BAAB order, added 0.105 / 0.080 ms
+  on Medium and 0.070 / 0.115 ms on High.
+- Moving camera shadow flicker (2026-12-12, not applied): a 3 x 3 ring always in the filter (separable tent over max(penumbra, 1 texel) + 1 or + 0.5 texels, same
+  face, plane, class, tuft and sky light gates; the disc taps only beyond the ring) did not help. tools/test_shaders_sun.m moving shadow flicker (terraces and tree
+  casters, camera forward and back in 0.07 block steps, PM_SUN_SFLICKER_ONLY=1, PM_SUN_SFLICKER_DIAG=1, PM_SUN_SFLICKER_MAP=file.ppm), share of same world point
+  flips by more than 0.25 where the exact visibility did not change, 9 frames: Medium 1.16 / 1.36 % (no jitter / Halton) -> 1.32 / 1.44, High 1.04 / 1.55 ->
+  0.99 / 1.39, and the contact darkness at trunk feet went 0.070 -> 0.107 (lighter). The flips sit on the far terrace steps: lit or shaded strips thinner than one
+  shadow texel within their own plane, so a post filter has no in-plane neighbours to reconstruct from; it is trace sampling (aliasing), not the filter.
 - Relight (no lightmap evaluation; a ratio on the framebuffer), phase 4c look: sky ambient up (0.78, 1.0, 1.35) x 0.34 at noon, (0.85, 0.90, 1.35) x 0.24 at golden
   hour (luminance neutral blue tint, the strong blue comes with the phase 6 grading), side 0.85 and down 0.60 of it, warm bounce (1, 0.9, 0.7) x 0.11, sun (1.0, 0.93,
   0.80) x 0.80 at noon to (1.0, 0.55, 0.25) x 0.70 low (blend over 4..40 degrees). Exposure gain k = clamp(1 / (ambient + sun x sin(elevation)), 1, 1.6) multiplies
@@ -288,7 +346,7 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
 
 ## Ambient occlusion
 
-GTAO at half resolution on Medium and High, coverage-aware (nearest depth per 2x2, depth + normal rejection, full-res fallback
+GTAO on the quarter grid (4x4 pixels per texel) on every preset, coverage-aware (nearest depth per 2x2, depth + normal rejection, full-res fallback
 at discontinuities), radius 1.25 blocks, thickness heuristic, depth- and normal-aware blur, strength 0.6, never below 60 % of
 the pixel (vanilla AO is already baked). Not on sky, emissive (block light 7) or far pixels.
 
@@ -310,7 +368,8 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   Entities, block entities and anything else without light data get no AO of their own (their depth normals are noise and vanilla shades them) but do occlude terrain
   (contact AO under mobs). Plants do not occlude (grass fields would otherwise flicker); plants and leaves receive at half strength. The hand is drawn after P1.
 - GTAO: horizon based, cosine weighted (the GTAO slice integral), normalized by the unoccluded integral per slice so open ground is exactly 1. 2 slices, 4 steps per side
-  (Medium) or 3 (High), linear step spacing (block scale occluders sit near the radius). Directions and step offsets come from a 3x3 screen pattern (3 rotations x 3 offsets)
+  (all presets; High and Ultra ran 3 steps on a half resolution grid before 1.1.x perf work, now the quarter grid with its own downsample pass since the sun runs at
+  half resolution there; Medium's downsample stays fused into the quarter grid sun trace), linear step spacing (block scale occluders sit near the radius). Directions and step offsets come from a 3x3 screen pattern (3 rotations x 3 offsets)
   and the blur is exactly 3x3, so every blurred texel is a complete stratified estimate wherever the pattern sits: no noise to crawl, no temporal accumulation needed.
   Constants: radius 1.25 blocks with the falloff over its outer 25 % (a roof one block away keeps 80 %); radius at most 192 full pixels (below about 8.6 blocks at 2940 x 1846
   the world radius shrinks); a sample must rise above the receiver's tangent plane by 0.03 x distance + 0.0005 x w (no self occlusion on flat ground at any angle);
@@ -462,9 +521,12 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
 
 ### Far plants (Medium and High)
 
-- Same symptom as the old far leaves (grass, flowers and leaf litter flickering a little when moving at distance): a far plant pixel took its class from the noisy depth
-  normal and its light from the face it showed. Fix: sun_far_leaf_block also accepts the plant ids 26 (upright) and 27 (flat cover) as the block right behind the surface, so
-  far plants take the whole far foliage path: one visibility per block from its camera facing anchor, face independent light, faded in with sun_far_t. Beyond the voxel
+- Known upright plants (26) now keep both base rays at a fixed bias. Increasing the bias with view depth let one ray clear a terrace or start inside its wall.
+  In the offline dead bush test at 72 and 48 blocks, mean luminance changed from 0.354 and 0.204 to 0.204 at both distances. The two rays still give one
+  shared shadow per plant. Near contact AO can still darken the base slightly. Flat cover (27) follows the ground.
+- Earlier far foliage treatment (grass, flowers and leaf litter flickering a little when moving at distance): a far plant pixel took its class from the noisy depth
+  normal and its light from the face it showed. At that time sun_far_leaf_block also accepted the plant ids 26 (upright) and 27 (flat cover) as the block right behind the surface, so
+  far plants took the whole far foliage path: one visibility per block from its camera facing anchor, face independent light, faded in with sun_far_t. Beyond the voxel
   window (unknown columns, the far hillsides in the second report) the heightmap fallback only counted surfaces more than a block above the ground, so every plant there kept
   the per face light (block change 0.043 on the test field); it now counts everything above the ground surface (a ground pixel's own point lies below the top face): 0.0014.
   The test field has grass, sparse flowers and crop rows, and runs known and unknown.
@@ -472,6 +534,37 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   0.0031 / 0.0015 -> 0.0006 / 0.0006, final luminance 0.0041 / 0.0026 -> 0.0014 / 0.0013, blocks above 0.02 5.4 / 2.1 % -> 0.8 / 0.7 %, visibility 0.0123 / 0.0104 ->
   0.0073 / 0.0068. The checks fail on the code before the fix.
 - Not verified without the game: the look of far grass (real quads and mipmapped cutouts).
+
+### Far terrain beyond the voxel window (1.2.0)
+
+- Report (Ultra, 2026-12-12): a terraced hillside lost and regained its shadows as the camera flew toward and away from it. Cause: the receivers beyond the voxel
+  window (8 chunks around the camera chunk) took only the coarse heightmap walk, which starts 2.5 + 0.02 x distance blocks out and lets a ray pass 1.35 below a
+  column's top: the riser right behind a tread never shaded it, so a stair-stepped slope under a low sun was lit beyond the window and shadowed inside it, and the
+  boundary moved over the hill a chunk at a time with the camera.
+- Fix: a receiver beyond the window at or near its column's top (at most a block below it) first walks the first 12 columns its ray crosses exactly, each tested at
+  the ray's lowest point in it, with a tolerance equal to the receiver's own depth below its column's top (slabs, paths and snow layers, whose stored top is the
+  whole block) plus 0.01; then the old coarse walk. Receivers deeper under their column (overhangs, caves) keep the old walk. sun_height_near.
+- Test (tools/test_shaders_sun.m far terraces: 960 x 600 at the pixel angle of 2940 x 1846 at fovy 70, Ultra, sun 30 degrees from behind the hill, camera flying back
+  32 blocks in half block steps while the window leaves the hill): hill mean visibility in the volume 0.130 (exact 0.116), beyond it 0.239 -> 0.136, worst jump
+  between two steps 0.098 -> 0.010. Sun 18 degrees: beyond 0.032 -> 0.013 (exact 0.012).
+- Cost (realistic bench, High, 2940 x 1846, PM_SUN_FAR=1: every receiver beyond the window, the upper bound): trace 1.17 -> 1.27 ms on Metal 3 and 4; nothing changes
+  for receivers inside the window (the normal bench).
+- Shimmer on the same far terraces (before sun_refine_edge above): the lit strip on each tread is narrower than a shadow texel, so the half resolution grid point
+  samples it, and the relight then gives a tread pixel the face and visibility of whichever texel lies near (often the riser). Measured (sun 30 degrees, 128 steps,
+  Metal 3 and 4 equal): the visibility of the same world point changes by more than 0.25 between half block steps on 5.2 % of hill pixels (exact point samples
+  1.6 %; tops 9.6 %), the final luminance by more than 10 % on 9.1 %, 4 x 4 block patch means by 0.022 (exact 0.013). Tried and rejected: world locked trace
+  origins on far solid faces (cell centres, anisotropic footprint, cells capped at a block: 5.2 -> 4.9 %, hill mean 0.130 -> 0.188 against exact 0.116), the
+  pixel's exact cube face from the voxels in the relight with texels of that face (5.2 % unchanged alone), a wider far filter across parallel planes (radius x 4,
+  plane tolerance 3 blocks, from 0.1 to 0.2 block texels; free: per pixel 5.2 -> 3.5 %, luminance 9.1 -> 5.9 %, but the patch moire stays 0.021 and the hill mean
+  rises to 0.136 / 0.150). The patch level moire needs more samples of each tread (area coverage of the near steps), which costs more than 0.1 ms; not built.
+- Relight face flicker (Medium+, MetalFX Temporal still camera, Bilinear while moving; stayed with the sun trace off): at a block edge the relight took the face
+  of whichever nearby shadow texel matched best, often the perpendicular face (a riser texel for a tread pixel), and which texel won flipped with the jitter and
+  sub-pixel motion. Fix: a pixel off its texel face's block planes, or nearer another block plane, takes the face of the block plane it lies on (its own
+  position; a shape off the whole planes keeps the texel's face). Test (tools/test_shaders_sun.m relight face flicker, terraces with 1 x 1 stalks, 960 x 600 at
+  the 2940 x 1846 pixel angle, same block face matched between frames, share changing luminance by more than 10 %): relight only, Halton jitter, Medium 2.36 ->
+  0.09 %, High 1.82 -> 0.12 %; moving 0.51 -> 0.04 % and 0.27 -> 0.06 %; full (trace on) 3.69 -> 1.66 % and 3.68 -> 2.12 % (the rest is shadow sampling).
+  Hill beyond the voxel window: 2.50 -> 0.25 %. Cost about +0.085 ms relight at 2940 x 1846 Medium. Rejected: an exact voxel walk along the view ray (0.01 %,
+  but +0.1 ms and blind beyond the window without a heightmap path).
 
 ## Volumetric clouds (P1)
 
@@ -522,7 +615,11 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   water plain for one frame while the others discard.
 - P1 (classic segment and OIT standalone): after the sun pass a snapshot of color and depth (seabed and SSR source, without the clouds) and the mark clear when
   needed ("water mark"); after the clouds the 256x256 sky and cloud hemisphere map ("water sky", 24 cloud steps) and on High the Hi-Z max pyramid at half size in
-  two alternating R32F textures, up to 7 levels ("water ssr").
+  two alternating R32F textures, up to 7 levels ("water ssr"). The Hi-Z passes draw through a GPU written gate (an indirect draw block, no CPU readback): the
+  hemisphere pass updates it from the last frame's shading (any water shaded restarts a 30 frame countdown); with the countdown at 0 the passes draw nothing
+  (2940 x 1846: 0.24 to 0.01 ms with no water on screen) and the shading reflects the sky only, never the stale pyramid. Water coming back into view after 30
+  frames without any gets one sky-only frame, a sliver flickering at the screen edge keeps the pyramid. The snapshot and the hemisphere map still run every
+  prepared frame: the first frame with water needs both (refraction, sky reflection), and nothing tells the prep before the terrain draws whether water comes.
 - P1.5 is drawn inside the open world pass (classic: right after the translucent terrain and the reactive alpha clear; OIT: first in the composite pass), as a
   fullscreen triangle with programmable blending, depth out = the water's depth and test greater-or-equal, so glass, boats and anything nearer keep their pixel
   with no depth texture read. It clears the mark words it reads. The pass state is replayed afterwards (MetalRenderPass.inPass). A separate pass cost 0.75 ms of
@@ -950,14 +1047,13 @@ visibility 0.6 to 1.1 (of which the four texel reads of the 2 x 2 shadow neighbo
 no trees or plants costs 1.6 to 1.95 ms: the common path, not the foliage, dominates. The LUT lookup, the `pow`, the plane check read and the fog terms are each below
 0.04 ms. High sun trace 2.46 ms: the voxel walk 1.48, contact shadows 0.26, classification and the AO downsample 0.7.
 
-## Waving Leaves
+## Wind Strength
 
-One option under Shaders: **Waving Leaves**, Off / Leaves / Leaves + Plants (`shadersWaving=off|leaves|plants`). Leaves: leaf blocks sway. Leaves + Plants: also
-grass, ferns, flowers, saplings, crops, berry bushes and tall plants (tops sway, the base stays anchored). No strength option: one tuned strength. Greyed out with
-Shaders Off ("Needs Shaders on"), available from Low up. A preset pick (Low, Medium, High, Ultra) sets it to Leaves + Plants, the player can change it, the
-choice persists, and picking a preset again resets it, like the four toggles (`Shaders.stageWave`/`commitStaged`, `ShaderToggleLive`, vanilla screen
-`ShadersOptions.waveVanilla`). `-Dpuremetal.shadersWaving=false` forces it off (A/B). Off, or Shaders Off, builds and binds nothing: no variant is ever asked for,
-the stock pipelines draw (test_shaders_off_identity: the dumps equal 1048d47 bit for bit).
+**Wind Strength** controls leaves, vines and plants together from Low through Ultra. The slider runs from Off (0%) to 200%, with 100% as the default.
+Changing presets preserves the value. Legacy `shadersWaving=off` maps to zero. Both former enabled modes keep their saved strength.
+Editing the slider saves `shadersWindStrength` and removes the legacy key. At zero, with Shaders Off or with `-Dpuremetal.shadersWaving=false`,
+the renderer skips wind setup and uses the stock terrain pipelines.
+
 
 - **Patch** (`WavePatch`, text patch of the SPIRV-Cross MSL, like `WaterMarkPatch`, so the GLSL Fast Terrain and canonical-shader proofs still see stock shaders):
   the vertex stage gets two buffers (the sprite class grid at 30, the per frame block at 27) and only the clip position changes,

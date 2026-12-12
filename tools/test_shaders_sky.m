@@ -10,7 +10,7 @@
 //      the 8-bit resolve has a local mean that steps by at most 1 LSB and follows the exact ramp within 0.15 LSB with dither (0.5 without), grading
 //      off is byte identical to the ungraded resolve, the HDR Highlights weight is the pre-tonemap one on both the folded and the separate path;
 //   4. GPU cost at 2940 x 1846 (PM_SKY_BENCH=0 skips): light pass with and without the sky, resolve with and without grading, interleaved, medians;
-//   5. PM_SKY_DIR/<scene>_view.png and <scene>_panorama.png: the graded look images.
+//   5. PM_SKY_DIR/<scene>_view.png and <scene>_panorama.png: the graded look images (plus rainbow_view.png, the golden hour rainbow, check 2b).
 // clang -fobjc-arc -O2 -mmacosx-version-min=14.0 -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface -framework CoreGraphics -framework ImageIO tools/test_shaders_sky.m -o /tmp/pm-shaders-sky
 // MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog PM_SKY_DIR=/path/to/sky /tmp/pm-shaders-sky
 #include "../src/main/native/puremetal.m"
@@ -337,6 +337,111 @@ static void test_view(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, int scene,
     pm_release(ds);
 }
 
+// ---- 2b: the rainbow (misc.z < 0), fast and slow sky paths ---------------------------------------------------------------------------------------------
+// Golden hour, looking away from the sun: with misc.z = -1 the sky gains a bow at 42 degrees from the antisolar point (red outside, violet inside) and a
+// fainter one at 51 degrees; nothing changes outside 37..56 degrees, below the horizon or on the ground; the fast path (production) and the slow path (the
+// sky view) add the same bow.
+static void rainbow_ray(const PMSkyParams *k, float x, float y, int w, int h, simd_float3 *dir) {
+    simd_float4x4 inv; memcpy(&inv, k->invViewProj, 64);
+    float nx = (x + 0.5f) / w * 2.0f - 1.0f, ny = (y + 0.5f) / h * 2.0f - 1.0f;
+    simd_float4 a = simd_mul(inv, (simd_float4){ nx, ny, 1.0f, 1.0f }), b = simd_mul(inv, (simd_float4){ nx, ny, 0.5f, 1.0f });
+    simd_float3 dd = (b.xyz * a.w - a.xyz * b.w) * (a.w * b.w < 0.0f ? -1.0f : 1.0f);
+    *dir = simd_normalize(dd);
+}
+
+static void test_rainbow(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, const char *dir) {
+    enum { VW = 960, VH = 540 };
+    id<MTLRenderPipelineState> pipe = pipeline(d, lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
+    void *ds = pm_depth_state_create(d, 1, 0, 1);
+    void *color = pm_retain(make_tex(d, MTLPixelFormatRGBA16Float, VW, VH));
+    void *depth = pm_retain(make_tex(d, MTLPixelFormatDepth32Float, VW, VH));
+    void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, VW, VH));
+    size_t n = (size_t)VW * VH;
+    void *rb[4], *rbDepth = pm_buffer_create(d, n * 4), *rb8 = pm_buffer_create(d, n * 4);
+    Cam cam; PMSkyParams k = blocks[GOLDEN].sky;
+    scene_camera(GOLDEN, VW, VH, &cam, &k);
+    simd_float3 sun = simd_normalize((simd_float3){ k.sun[0], k.sun[1], k.sun[2] });
+    simd_float3 fwd = simd_normalize(simd_normalize((simd_float3){ -sun.x, 0, -sun.z }) + (simd_float3){ 0, 0.30f, 0 });
+    cam.vp = camera_vp(fwd, 70.0f * (float)M_PI / 180.0f, (float)VW / VH);
+    simd_float4x4 inv = simd_inverse(cam.vp);
+    memcpy(k.invViewProj, &inv, 64);
+    float clear[4] = { k.fog[0], k.fog[1], k.fog[2], 0.0f };
+    // 0: fast without, 1: fast with, 2: slow (sky view) without, 3: slow with.
+    for (int i = 0; i < 4; i++) {
+        rb[i] = pm_buffer_create(d, n * 8);
+        PMSkyParams kk = k;
+        kk.misc[2] = (i & 1) ? -1.0f : 0.0f;
+        draw_full(d, pipe, ds, color, depth, VW, VH, clear, &kk, (int)sizeof(kk), &cam, (int)sizeof(cam));
+        assert(pm_shaders_sky_params(d, &kk, (int)sizeof(kk)) == 1);
+        assert(pm_shaders_light_pass(d, color, depth, i < 2 ? 2 : 6) == 1 && d->shSkyDrawn == 1);
+        pm_copy_texture_to_buffer(d, color, 0, 0, 0, 0, VW, VH, rb[i], 0, VW * 8);
+        if (i == 0) pm_copy_texture_to_buffer(d, depth, 0, 0, 0, 0, VW, VH, rbDepth, 0, VW * 4);
+        if (i == 1) {
+            float frame[40] = { 0 };
+            assert(pm_shaders_resolve_graded(d, color, out8, frame, 11, 1.0f / 255.0f, 0, blocks[GOLDEN].grade) == 1);
+            pm_copy_texture_to_buffer(d, out8, 0, 0, 0, 0, VW, VH, rb8, 0, VW * 4);
+        }
+        submit_and_wait(d, seq);
+    }
+    const uint16_t *p[4];
+    for (int i = 0; i < 4; i++) p[i] = pm_buffer_contents(rb[i]);
+    const float *z = pm_buffer_contents(rbDepth);
+    double outerR = 0, outerB = 0, innerR = 0, innerB = 0, prim = 0, sec = 0, gap = 0, in = 0;
+    int nOuter = 0, nInner = 0, nPrim = 0, nSec = 0, nGap = 0, nIn = 0, sky = 0;
+    float worstPath = 0.0f;
+    for (int y = 0; y < VH; y++) {
+        for (int x = 0; x < VW; x++) {
+            size_t i = (size_t)y * VW + x;
+            if (z[i] > 0.0f) {
+                CHECK(memcmp(p[0] + i * 4, p[1] + i * 4, 8) == 0, "rainbow: ground pixel %zu changed", i);
+                continue;
+            }
+            sky++;
+            simd_float3 dv; rainbow_ray(&k, x, y, VW, VH, &dv);
+            float ang = acosf(fminf(fmaxf(-simd_dot(dv, sun), -1.0f), 1.0f)) * 57.29578f;
+            float df[3], ds2[3];
+            for (int j = 0; j < 3; j++) {
+                df[j] = h2f(p[1][i * 4 + j]) - h2f(p[0][i * 4 + j]);
+                ds2[j] = h2f(p[3][i * 4 + j]) - h2f(p[2][i * 4 + j]);
+                CHECK(isfinite(df[j]) && isfinite(ds2[j]), "rainbow: non-finite at %zu", i);
+                worstPath = fmaxf(worstPath, fabsf(df[j] - ds2[j]));
+            }
+            // Away from the bows (with a margin for the ray rounding) and below the horizon nothing changes, on both paths.
+            if (dv.y < -0.002f || ang < 21.8f || ang > 57.2f) {
+                CHECK(df[0] == 0.0f && df[1] == 0.0f && df[2] == 0.0f, "rainbow: fast path changed pixel %d,%d at %.2f degrees", x, y, ang);
+                CHECK(ds2[0] == 0.0f && ds2[1] == 0.0f && ds2[2] == 0.0f, "rainbow: slow path changed pixel %d,%d at %.2f degrees", x, y, ang);
+            }
+            if (dv.y < 0.12f) continue;
+            float sum = df[0] + df[1] + df[2];
+            if (ang > 42.0f && ang < 42.6f) { outerR += df[0]; outerB += df[2]; nOuter++; }
+            if (ang > 40.3f && ang < 40.9f) { innerR += df[0]; innerB += df[2]; nInner++; }
+            if (ang > 40.0f && ang < 43.0f) { prim += sum; nPrim++; }
+            if (ang > 50.0f && ang < 54.0f) { sec += sum; nSec++; }
+            if (ang > 45.0f && ang < 48.0f) { gap += sum; nGap++; }
+            if (ang > 30.0f && ang < 37.0f) { in += sum; nIn++; }
+        }
+    }
+    CHECK(nOuter > 50 && nInner > 50 && nPrim > 200 && nSec > 200 && nGap > 100, "rainbow: the view holds both bows (%d %d %d %d %d)", nOuter, nInner, nPrim, nSec, nGap);
+    outerR /= nOuter; outerB /= nOuter; innerR /= nInner; innerB /= nInner; prim /= nPrim; sec /= nSec; gap /= nGap;
+    CHECK(outerR > 2.0 * outerB && outerR > 0.02, "rainbow: red outside (r %.4f b %.4f)", outerR, outerB);
+    CHECK(innerB > 2.0 * innerR && innerB > 0.02, "rainbow: violet inside (r %.4f b %.4f)", innerR, innerB);
+    CHECK(sec > 0.0 && sec < 0.5 * prim, "rainbow: secondary fainter (%.4f vs %.4f)", sec, prim);
+    CHECK(gap < 0.0, "rainbow: darker band between the bows (%.5f)", gap);
+    in /= nIn;
+    CHECK(nIn > 100 && in > 0.0 && in < prim, "rainbow: sky inside the bow a little brighter (%.5f vs primary %.5f)", in, prim);
+    CHECK(prim < 1.2, "rainbow: not glowing (primary adds %.4f)", prim);
+    CHECK(worstPath < 0.02f, "rainbow: fast and slow paths differ by %.4f", worstPath);
+    printf("  %s rainbow: %d sky pixels, primary +%.4f (outer r %.4f b %.4f, inner r %.4f b %.4f), secondary +%.4f, fast vs slow %.5f\n",
+           d->m4 ? "Metal 4" : "Metal 3", sky, prim, outerR, outerB, innerR, innerB, sec, worstPath);
+    if (dir) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/rainbow_view.png", dir);
+        write_png(path, pm_buffer_contents(rb8), VW, VH);
+    }
+    for (int i = 0; i < 4; i++) pm_release(rb[i]);
+    pm_release(color); pm_release(depth); pm_release(out8); pm_release(rbDepth); pm_release(rb8); pm_release(ds);
+}
+
 // ---- 3: grading ------------------------------------------------------------------------------------------------------------------------------------
 enum { GW = 1024, GH = 64 };
 
@@ -616,6 +721,7 @@ int main(void) {
             CHECK(lib, "scene library: %s", err.localizedDescription.UTF8String);
             for (int s = 0; s < NSCENES; s++) test_panorama(d, &seq, lib, s, m4 ? NULL : dir);
             for (int s = 0; s < NSCENES; s++) test_view(d, &seq, lib, s, m4 ? NULL : dir);
+            test_rainbow(d, &seq, lib, m4 ? NULL : dir);
             test_grading(d, &seq);
             test_hdr_weight(d, &seq);
             if (!getenv("PM_SKY_BENCH") || strcmp(getenv("PM_SKY_BENCH"), "0") != 0) bench(d, &seq, lib);

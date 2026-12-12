@@ -37,18 +37,10 @@ public final class Shaders {
         }
     }
 
-    /**
-     * Waving Leaves (Shaders 1.0.0): Off, Leaves (leaf blocks and vines sway) or Leaves + Plants (also grass, flowers, crops, saplings, ferns and tall plants, tops
-     * only). Persisted as {@code shadersWaving=off|leaves|plants} and {@code shadersWindStrength=25..200}. Needs Shaders Low or higher.
-     */
-    public enum Wave {
-        OFF, LEAVES, PLANTS
-    }
-
-    public static final int MIN_WAVE_STRENGTH = 25;
+    public static final int MIN_WAVE_STRENGTH = 0;
     public static final int MAX_WAVE_STRENGTH = 200;
     public static final int DEFAULT_WAVE_STRENGTH = 100;
-    public static final int WAVE_STRENGTH_STEP = 5;
+    public static final int WAVE_STRENGTH_STEP = 1;
 
     /** Why a toggle is greyed out: the preset is Off or Low, a -Dpuremetal.shaders* flag forces it off, or water needs the Metal renderer. */
     public enum Blocked {
@@ -57,9 +49,55 @@ public final class Shaders {
 
     private static volatile Preset preset = readPreset();
     private static volatile int toggleBits = bitsFrom(ScaleConfig.readProperties(), preset);
-    private static volatile Wave wave = waveFrom(ScaleConfig.readProperties(), preset);
     private static volatile int waveStrength = waveStrengthFrom(ScaleConfig.readProperties());
+    public static final int DEFAULT_COLORED_LIGHT = 60;
+    private static final String COLOR_KEY = "shadersColoredLight";
+    private static volatile int coloredLight = readColoredLight(ScaleConfig.readProperties());
     private static volatile long generation;
+
+    static int readColoredLight(Properties props) {
+        if (props == null) return DEFAULT_COLORED_LIGHT;
+        try {
+            return Math.clamp(Integer.parseInt(props.getProperty(COLOR_KEY, "").trim()), 0, 100);
+        } catch (NumberFormatException ignored) {
+            return DEFAULT_COLORED_LIGHT;
+        }
+    }
+
+    public static int coloredLightPercent() {
+        return coloredLight;
+    }
+
+    public static boolean coloredLightEnabled(Preset value, boolean shadows) {
+        return shadows && !SHADOWS_FORCED_OFF && (value == Preset.HIGH || value == Preset.ULTRA);
+    }
+
+    public static int coloredLightStrength() {
+        return coloredLightEnabled(preset, shadows()) ? coloredLight : 0;
+    }
+
+    public static void setColoredLightPercent(int percent) {
+        int value = Math.clamp(percent, 0, 100);
+        if (ScaleConfig.benchLocked() || coloredLight == value) return;
+        synchronized (Shaders.class) {
+            coloredLight = value;
+            generation++;
+        }
+        writer.accept(p -> p.setProperty(COLOR_KEY, Integer.toString(value)));
+    }
+
+    /** Aurora nights: always on for High and Ultra (no option; the analytic sky runs on every preset but Off). */
+    public static boolean auroraEnabled(Preset value) {
+        return value == Preset.HIGH || value == Preset.ULTRA;
+    }
+
+    public static boolean auroraActive() {
+        return sky() && auroraEnabled(preset);
+    }
+
+    public static synchronized void stageColoredLight(int value) {
+        stagedColor = value;
+    }
 
     /** The runtime water gate (ShaderPasses): MetalUpscaler.active(). A seam so the offline test can stub it. */
     static java.util.function.BooleanSupplier metalActive = () -> io.github.imcinq.puremetal.backend.MetalUpscaler.active();
@@ -120,39 +158,20 @@ public final class Shaders {
         return (bits & bit(toggle)) != 0;
     }
 
-    /** What a preset sets Waving Leaves to: Leaves + Plants from Low upward, Off with Shaders Off (where the option is greyed out). */
-    public static Wave waveDefault(final Preset value) {
-        return value == Preset.OFF ? Wave.OFF : Wave.PLANTS;
-    }
-
-    /** The Waving Leaves value saved in {@code p} for {@code value}; a missing or bad key takes the preset default. */
-    static Wave waveFrom(final Properties p, final Preset value) {
-        Wave result = waveDefault(value);
-        String saved = p == null ? null : p.getProperty(WAVE_KEY);
-        if (saved != null) {
-            String v = saved.trim().toLowerCase(Locale.ROOT);
-            for (Wave candidate : Wave.values()) {
-                if (candidate.name().toLowerCase(Locale.ROOT).equals(v)) {
-                    result = candidate;
-                }
-            }
-        }
-        return result;
-    }
-
-    static final String WAVE_KEY = "shadersWaving";
+    private static final String LEGACY_WAVE_KEY = "shadersWaving";
     static final String WAVE_STRENGTH_KEY = "shadersWindStrength";
-
-    static void storeWave(final Properties p, final Wave value) {
-        p.setProperty(WAVE_KEY, value.name().toLowerCase(Locale.ROOT));
-    }
 
     static int clampWaveStrength(final int percent) {
         return Math.min(Math.max(percent, MIN_WAVE_STRENGTH), MAX_WAVE_STRENGTH);
     }
 
     static int waveStrengthFrom(final Properties p) {
-        String saved = p == null ? null : p.getProperty(WAVE_STRENGTH_KEY);
+        if (p == null) return DEFAULT_WAVE_STRENGTH;
+        // The old toggle could disable wind while retaining a nonzero slider value. Only a player's own choice counts: up to 1.1.2 the Shaders
+        // preset Off also saved the toggle as off, and that must not leave wind at 0% once a higher preset is picked.
+        boolean presetOff = "off".equalsIgnoreCase(p.getProperty("shaders", "off").trim());
+        if (!presetOff && "off".equalsIgnoreCase(p.getProperty(LEGACY_WAVE_KEY, "").trim())) return 0;
+        String saved = p.getProperty(WAVE_STRENGTH_KEY);
         if (saved != null) {
             try {
                 return clampWaveStrength(Integer.parseInt(saved.trim()));
@@ -163,11 +182,14 @@ public final class Shaders {
     }
 
     static void storeWaveStrength(final Properties p, final int percent) {
+        p.remove(LEGACY_WAVE_KEY);
         p.setProperty(WAVE_STRENGTH_KEY, Integer.toString(percent));
     }
 
     /** Writes the preset and the four toggles into {@code p}, the way the settings file keeps them. */
     static void store(final Properties p, final Preset value, final int bits) {
+        // Settle the legacy wind toggle against the old preset before it changes, or a saved Off preset's toggle would zero wind on the next load.
+        if (p.getProperty(LEGACY_WAVE_KEY) != null) storeWaveStrength(p, waveStrengthFrom(p));
         p.setProperty("shaders", value.name().toLowerCase(Locale.ROOT));
         storeToggles(p, bits);
     }
@@ -179,18 +201,10 @@ public final class Shaders {
         }
     }
 
-    private static void persist(final Preset value, final int bits, final Wave waving) {
-        writer.accept(p -> {
-            store(p, value, bits);
-            storeWave(p, waving);
-        });
-    }
-
     /** Sodium Apply: the preset and toggle edits of one Apply, saved together by {@link #commitStaged()} after every setter has run. */
     private static Preset stagedPreset;
     private static final Boolean[] STAGED_TOGGLES = new Boolean[Toggle.values().length];
-    private static Wave stagedWave;
-    private static Integer stagedWaveStrength;
+    private static Integer stagedWaveStrength, stagedColor;
 
     /** Sodium's preset setter: staged until {@link #commitStaged()}. */
     public static void stagePreset(final Preset value) {
@@ -203,13 +217,6 @@ public final class Shaders {
     public static void stageToggle(final Toggle toggle, final boolean on) {
         synchronized (Shaders.class) {
             STAGED_TOGGLES[toggle.ordinal()] = on;
-        }
-    }
-
-    /** Sodium's Waving Leaves setter: staged until {@link #commitStaged()}. */
-    public static void stageWave(final Wave value) {
-        synchronized (Shaders.class) {
-            stagedWave = value;
         }
     }
 
@@ -227,11 +234,10 @@ public final class Shaders {
     public static void commitStaged() {
         final Preset preset;
         final Boolean[] toggles;
-        final Wave waving;
-        final Integer strength;
+        final Integer strength, color;
         synchronized (Shaders.class) {
-            waving = stagedWave;
-            stagedWave = null;
+            color = stagedColor;
+            stagedColor = null;
             strength = stagedWaveStrength;
             stagedWaveStrength = null;
             preset = stagedPreset;
@@ -248,9 +254,7 @@ public final class Shaders {
                 setToggle(toggle, on);
             }
         }
-        if (waving != null) {
-            setWave(waving);
-        }
+        if (color != null) setColoredLightPercent(color);
         if (strength != null) {
             setWaveStrengthPercent(strength);
         }
@@ -286,19 +290,16 @@ public final class Shaders {
             return;
         }
         final int bits;
-        final Wave waving;
         synchronized (Shaders.class) {
             if (value == preset) {
                 return;
             }
             preset = value;
             toggleBits = defaultBits(value);
-            wave = waveDefault(value);
             generation++;
             bits = toggleBits;
-            waving = wave;
         }
-        persist(value, bits, waving);
+        writer.accept(p -> store(p, value, bits));
     }
 
     /** Replaces the preset and toggle bits for the isolated cost benchmark without saving any value. */
@@ -307,7 +308,6 @@ public final class Shaders {
         if (disabled != null) bits &= ~bit(disabled);
         preset = value;
         toggleBits = bits;
-        wave = waveDefault(value);
         generation++;
     }
 
@@ -359,19 +359,14 @@ public final class Shaders {
         writer.accept(p -> storeToggles(p, bits));
     }
 
-    /** The saved Waving Leaves value (what the option shows). The effect reads {@link #waveMode()}. */
-    public static Wave wave() {
-        return wave;
-    }
-
-    /** Saved wind strength percentage (25..200; 100 = default sway). */
+    /** Saved wind strength percentage (0..200; 100 = default sway). */
     public static int waveStrengthPercent() {
         return waveStrength;
     }
 
-    /** Wind strength multiplier applied to WaveWind (0.25..2.0; 1.0 = default). */
+    /** Wind strength multiplier applied to WaveWind (0..2.0; 1.0 = default). */
     public static float waveStrengthScale() {
-        return waveStrength * 0.01F;
+        return preset == Preset.OFF || WAVE_FORCED_OFF ? 0.0F : waveStrength * 0.01F;
     }
 
     /** Sets Wind Strength percentage, saves it and bumps {@link #generation()}. */
@@ -390,34 +385,9 @@ public final class Shaders {
         writer.accept(p -> storeWaveStrength(p, clamped));
     }
 
-    /** True when the Wind Strength option is usable for {@code presetValue} and {@code waveValue}. */
-    public static boolean waveStrengthEnabled(final Preset presetValue, final Wave waveValue) {
-        return waveBlocked(presetValue) == Blocked.NONE && waveValue != Wave.OFF;
-    }
-
-    /** {@link #waveStrengthEnabled(Preset, Wave)} for the live preset and Waving Leaves mode. */
-    public static boolean waveStrengthEnabled() {
-        return waveStrengthEnabled(preset, wave);
-    }
-
-    /** Sets Waving Leaves, saves it and bumps {@link #generation()}. Ignored while Shaders is Off (the option is greyed out there). */
-    public static void setWave(final Wave value) {
-        if (value == null || ScaleConfig.benchLocked()) {
-            return;
-        }
-        synchronized (Shaders.class) {
-            if (value == wave) {
-                return;
-            }
-            wave = value;
-            generation++;
-        }
-        writer.accept(p -> storeWave(p, value));
-    }
-
     private static final boolean WAVE_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersWaving"));
 
-    /** Why Waving Leaves is greyed out with {@code value} as the preset: Shaders Off, a -Dpuremetal.shadersWaving=false flag, or no Metal renderer. */
+    /** Why Wind Strength is greyed out with {@code value} as the preset: Shaders Off, a -Dpuremetal.shadersWaving=false flag, or no Metal renderer. */
     public static Blocked waveBlocked(final Preset value) {
         if (value == Preset.OFF) {
             return Blocked.PRESET;
@@ -431,23 +401,6 @@ public final class Shaders {
     /** {@link #waveBlocked(Preset)} for the live preset. */
     public static Blocked waveBlocked() {
         return waveBlocked(preset);
-    }
-
-    /**
-     * The Waving Leaves mode the terrain draws with: Off with Shaders Off (no variant is ever asked for, nothing runs), with the debug flag, or when the player
-     * chose Off. Two volatile reads.
-     */
-    public static Wave waveMode() {
-        return preset == Preset.OFF || WAVE_FORCED_OFF ? Wave.OFF : wave;
-    }
-
-    /** The label of one Waving Leaves value (Sodium page and vanilla screen). */
-    public static String waveLabel(final Wave value) {
-        return switch (value) {
-            case OFF -> "Off";
-            case LEAVES -> "Leaves";
-            case PLANTS -> "Leaves + Plants";
-        };
     }
 
     /** Why the toggle is greyed out with {@code value} as the preset, or NONE. */

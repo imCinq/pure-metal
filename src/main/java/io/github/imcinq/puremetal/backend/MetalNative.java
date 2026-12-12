@@ -232,7 +232,7 @@ public final class MetalNative {
         H_texture3dCreate = fn("pm_texture3d_create", false, L, L, I, I, I, I);
         H_copy3dBatch = fn("pm_copy_buffer_to_texture3d_batch", false, I, L, L, L, I, L);
         H_shadersVoxelDebug = fn("pm_shaders_voxel_debug", false, I, L, L, L, L, L, L, I);
-        H_shadersSunPass = fn("pm_shaders_sun_pass", false, I, L, L, L, L, L, L, L, I, L, I);
+        H_shadersSunPass = fn("pm_shaders_sun_pass_lit", false, I, L, L, L, L, L, L, L, I, L, I, L, I, I, I, I);
         H_shadersSkyParams = fn("pm_shaders_sky_params", false, I, L, L, I);
         H_shadersResolveGraded = fn("pm_shaders_resolve_graded", false, I, L, L, L, L, I, F, I, L);
         H_clearAlphaGraded = fn("pm_clear_alpha_graded", false, null, L, L, I);
@@ -1034,10 +1034,10 @@ public final class MetalNative {
     /** The Shaders phase 4 sun pass (trace, filter, relight) over the world color; 1 = encoded, 0 = skipped. Block sizes are checked against the native structs. */
     static int shadersSunPass(
         final long device, final long colorView, final long depthView, final long volume, final long coarse, final long height, final long voxParams, final int voxBytes,
-        final long sunParams, final int sunBytes
+        final long sunParams, final int sunBytes, final long colored, final int x, final int y, final int z, final int strength
     ) {
         try {
-            return (int) H_shadersSunPass.invokeExact(device, colorView, depthView, volume, coarse, height, voxParams, voxBytes, sunParams, sunBytes);
+            return (int) H_shadersSunPass.invokeExact(device, colorView, depthView, volume, coarse, height, voxParams, voxBytes, sunParams, sunBytes, colored, x, y, z, strength);
         } catch (Throwable t) {
             throw rethrow(t);
         }
