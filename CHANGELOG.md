@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.2.0
+
+**Pure Metal Shaders: sky, weather and lighting update.**
+
+- New: Aurora Nights (High and Ultra). Some clear nights light up with a soft aurora, more often and brighter in snowy biomes. Client only: in multiplayer every player on the same server sees the same nights.
+- New: a rainbow can appear after rain (High and Ultra), opposite the sun, with a faint second bow.
+- New: rain makes the ground wet, with soft reflections and smooth dry edges under overhangs (High and Ultra).
+- New: Colored Block Lighting (High and Ultra, default 60%): torches, lava and other light sources tint the world around them.
+- New: Wind Strength slider replaces Waving Leaves (0% turns it off).
+- Stronger atmospheric haze in the Overworld: distant terrain fades into the sky, thinner with height.
+- Faster Shaders: ambient occlusion on High and Ultra costs about a fifth less, and water reflections skip their extra work when no water is on screen.
+- New: MetalFX Output Size (Half or Full) for large displays without HiDPI (for example 4K at native resolution). Half (default) keeps MetalFX Temporal below 100% faster than native there.
+- Render Scale shows "Native + AA" when MetalFX Temporal runs at 100%.
+- Fixed: sun shadows popping and flickering with MetalFX Temporal, standing still and while moving.
+- Fixed: shadow edges crawling and flickering while moving without MetalFX Temporal (much calmer, not fully gone on far terraces).
+- Fixed: lighting at block edges on far terraces taking the wrong face, which made distant hillsides flicker.
+- Fixed: small plants (dead bushes, grass, flowers) looking lighter from far away than up close.
+
+Thanks to [minecraft-metal-shaders](https://github.com/GaelQuinta/minecraft-metal-shaders), an amazing mod and the inspiration for many of these shader features.
+
 ## 1.1.2
 
 **First release for Minecraft 26.4**, for Fabric and NeoForge (NeoForge 26.4.0.2-beta or newer; NeoForge 26.4 is still in beta).
