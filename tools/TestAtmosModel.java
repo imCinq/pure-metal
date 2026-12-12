@@ -128,6 +128,37 @@ public final class TestAtmosModel {
         atmos(SCENES[6], sun).fill(b);
         float sr = b.getFloat(192 + 10 * 16), sg = b.getFloat(192 + 10 * 16 + 4), sb = b.getFloat(192 + 10 * 16 + 8);
         check(sr > sg && sg > sb && sb > 0.0F, "underwater extinction red > green > blue: " + sr + " " + sg + " " + sb);
+        // Haze levels: Current is the default; Stronger and Strongest are denser, thinner with height, bluer in clear daylight only; other modes untouched.
+        check(AtmosModel.HAZE_LEVEL_DEFAULT == AtmosModel.HAZE_CURRENT, "Current is the default haze level");
+        ByteBuffer lb = ByteBuffer.allocate(AtmosModel.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (Scene s : SCENES) {
+            AtmosModel c0 = atmos(s, sun);
+            c0.fill(b);
+            for (int level = AtmosModel.HAZE_STRONGER; level <= AtmosModel.HAZE_STRONGEST; level++) {
+                AtmosModel c1 = atmos(s, sun);
+                c1.hazeLevel = level;
+                check(c1.fill(lb), "fill level " + level + " " + s.name);
+                int changed = 0;
+                for (int i = 0; i < AtmosModel.PARAM_BYTES; i++) {
+                    changed += b.get(i) != lb.get(i) ? 1 : 0;
+                }
+                if (s.mode != AtmosModel.MODE_OVERWORLD) {
+                    check(changed == 0, "haze level leaves " + s.name + " unchanged");
+                    continue;
+                }
+                int h = 192 + 3 * 16, col = 192 + 4 * 16;
+                double mult = level == AtmosModel.HAZE_STRONGER ? 1.5 : 2.5;
+                check(Math.abs(lb.getFloat(h) - mult * b.getFloat(h)) < 1.0e-6 * mult * b.getFloat(h) + 1.0e-9, "level " + level + " density x" + mult + " " + s.name);
+                check(lb.getFloat(h + 4) > b.getFloat(h + 4), "level " + level + " thinner with height " + s.name);
+                double r0 = b.getFloat(col + 8) / Math.max(b.getFloat(col), 1.0e-6F), r1 = lb.getFloat(col + 8) / Math.max(lb.getFloat(col), 1.0e-6F);
+                if (s.name.equals("noon")) {
+                    check(r1 > r0 * 1.15, "level " + level + " bluer at noon: " + r1 + " vs " + r0);
+                } else if (s.name.equals("rain")) {
+                    check(Math.abs(r1 - r0) < 1.0e-6, "level " + level + " keeps the " + s.name + " haze color");
+                }
+                check(lb.getFloat(192 + 5 * 16) == b.getFloat(192 + 5 * 16), "level " + level + " keeps the sun glow " + s.name);
+            }
+        }
         // Shafts off (flag) gives strength 0.
         AtmosModel off = atmos(SCENES[1], sun);
         off.flags &= ~AtmosModel.FLAG_SHAFTS;

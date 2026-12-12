@@ -37,6 +37,19 @@ public final class AtmosModel {
     /** Rain multiplies the density by 1 + 3 rain (+ 1.5 thunder). */
     public static final double HAZE_RAIN = 3.0;
     public static final double HAZE_THUNDER = 1.5;
+    /** Overworld haze strength levels: Current (the phase 9 look), Stronger (+50 % density), Strongest (+150 % density). */
+    public static final int HAZE_CURRENT = 0;
+    public static final int HAZE_STRONGER = 1;
+    public static final int HAZE_STRONGEST = 2;
+    /** The level used in play (-Dpuremetal.hazeReview=true cycles the others with F7 for a side by side look). */
+    public static final int HAZE_LEVEL_DEFAULT = HAZE_CURRENT;
+    public static final String[] HAZE_LEVEL_NAMES = {"Current", "Stronger", "Strongest"};
+    /** Per level: density multiplier and scale height (a lower scale height thins the haze with height: peaks poke out, valleys stay misty). */
+    private static final double[] HAZE_LEVEL_DENSITY = {1.0, 1.5, 2.5};
+    private static final double[] HAZE_LEVEL_HEIGHT = {HAZE_HEIGHT, 44.0, 40.0};
+    /** Stronger levels: share of the clear daylight haze tinted toward {@link #HAZE_BLUE} (x the fog color's luminance). */
+    private static final double[] HAZE_LEVEL_TINT = {0.0, 0.55, 0.65};
+    private static final double[] HAZE_BLUE = {0.58, 0.80, 1.25};
     /** Ground mist on clear mornings: density per block at {@link #MIST_BASE}, scale height. */
     public static final double MIST_DENSITY = 0.018;
     public static final double MIST_BASE = 62.0;
@@ -79,6 +92,8 @@ public final class AtmosModel {
     public int flags;
     public int debugView;
     public boolean high;
+    /** Overworld haze level ({@link #HAZE_CURRENT}, {@link #HAZE_STRONGER}, {@link #HAZE_STRONGEST}). */
+    public int hazeLevel = HAZE_LEVEL_DEFAULT;
     /** Taps of each of the three radial shaft blur passes: 8 (Medium and High), 12 (Ultra). */
     public int shaftTaps = 8;
     public final float[] inverseViewProjection = new float[16];
@@ -215,6 +230,18 @@ public final class AtmosModel {
                     glow[i] = sunColor[i] * g;
                 }
                 dim2[0] = MIST_BASE;
+                int level = Math.max(HAZE_CURRENT, Math.min(HAZE_STRONGEST, hazeLevel));
+                if (level != HAZE_CURRENT) {
+                    density *= HAZE_LEVEL_DENSITY[level];
+                    invHeight = 1.0 / HAZE_LEVEL_HEIGHT[level];
+                    // Clear daylight: tint toward a sky blue of the same luminance; rain, thunder and a low or set sun keep the fog color (grey, warm).
+                    double day = smoothstep(4.0, 20.0, sunElevation) * (1.0 - rr) * (1.0 - th);
+                    double t = HAZE_LEVEL_TINT[level] * day;
+                    double lum = 0.2126 * fc[0] + 0.7152 * fc[1] + 0.0722 * fc[2];
+                    for (int i = 0; i < 3; i++) {
+                        hazeColor[i] = fc[i] + (lum * HAZE_BLUE[i] - fc[i]) * t;
+                    }
+                }
             }
         }
         double mist = mist();
