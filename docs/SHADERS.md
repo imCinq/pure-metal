@@ -318,7 +318,7 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
 
 ## Ambient occlusion
 
-GTAO at half resolution on Medium and High, coverage-aware (nearest depth per 2x2, depth + normal rejection, full-res fallback
+GTAO on the quarter grid (4x4 pixels per texel) on every preset, coverage-aware (nearest depth per 2x2, depth + normal rejection, full-res fallback
 at discontinuities), radius 1.25 blocks, thickness heuristic, depth- and normal-aware blur, strength 0.6, never below 60 % of
 the pixel (vanilla AO is already baked). Not on sky, emissive (block light 7) or far pixels.
 
@@ -340,7 +340,8 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   Entities, block entities and anything else without light data get no AO of their own (their depth normals are noise and vanilla shades them) but do occlude terrain
   (contact AO under mobs). Plants do not occlude (grass fields would otherwise flicker); plants and leaves receive at half strength. The hand is drawn after P1.
 - GTAO: horizon based, cosine weighted (the GTAO slice integral), normalized by the unoccluded integral per slice so open ground is exactly 1. 2 slices, 4 steps per side
-  (Medium) or 3 (High), linear step spacing (block scale occluders sit near the radius). Directions and step offsets come from a 3x3 screen pattern (3 rotations x 3 offsets)
+  (all presets; High and Ultra ran 3 steps on a half resolution grid before 1.1.x perf work, now the quarter grid with its own downsample pass since the sun runs at
+  half resolution there; Medium's downsample stays fused into the quarter grid sun trace), linear step spacing (block scale occluders sit near the radius). Directions and step offsets come from a 3x3 screen pattern (3 rotations x 3 offsets)
   and the blur is exactly 3x3, so every blurred texel is a complete stratified estimate wherever the pattern sits: no noise to crawl, no temporal accumulation needed.
   Constants: radius 1.25 blocks with the falloff over its outer 25 % (a roof one block away keeps 80 %); radius at most 192 full pixels (below about 8.6 blocks at 2940 x 1846
   the world radius shrinks); a sample must rise above the receiver's tangent plane by 0.03 x distance + 0.0005 x w (no self occlusion on flat ground at any angle);

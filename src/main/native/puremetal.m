@@ -593,8 +593,8 @@ typedef struct PMDevice {
     // (trace output and filter ping-pong) and the debug counters. Render thread only.
     // Phase 5 adds pipelines [4] trace with the AO downsample, [5] AO, [6] AO blur and the AO targets on the sun texel grid (depth, flags, value ping-pong).
     // The speed round specializes the filter and the relight with function constants: entry [which * 8 + spec] (ensure_sun_pipeline).
-    void *shSunLibrary, *shSunPipe[64], *shSunT0, *shSunT1, *shSunD, *shRain;
-    int shSunLibraryFailed, shSunFailed[64];
+    void *shSunLibrary, *shSunPipe[72], *shSunT0, *shSunT1, *shSunD, *shRain;
+    int shSunLibraryFailed, shSunFailed[72];
     void *shAoZ, *shAoF, *shAoA, *shAoB;
     NSUInteger shAoW, shAoH, shAoFailW, shAoFailH;
     NSUInteger shSunW, shSunH, shSunFailW, shSunFailH;
@@ -4295,7 +4295,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         for (int f = 0; f < 2; f++) { pm_release(d->shVoxPipeline[f]); d->shVoxPipeline[f] = NULL; }
         pm_release(d->shVoxLibrary);
         d->shVoxLibrary = NULL;
-        for (int f = 0; f < 64; f++) { pm_release(d->shSunPipe[f]); d->shSunPipe[f] = NULL; }
+        for (int f = 0; f < 72; f++) { pm_release(d->shSunPipe[f]); d->shSunPipe[f] = NULL; }
         pm_release(d->shSunLibrary);
         d->shSunLibrary = NULL;
         sun_release_textures(d);
@@ -9341,15 +9341,11 @@ float ao_key(float3 P, float w, uint fl) {
 // normal, plant and leaf from the voxel behind the surface; the trace's own class is reused when the nearest is the traced pixel). Receivers: terrain with light data,
 // not emissive (block light 15); caves included.
 struct SunTraceAoOut { uint4 a [[color(0)]]; float2 d [[color(1)]]; float z [[color(2)]]; uint f [[color(3)]]; };
-fragment SunTraceAoOut pm_sh_sun_trace_ao_fs(SunV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
-                                  texture3d<uint, access::read> vol [[texture(2)]], texture3d<uint, access::read> coarse [[texture(3)]],
-                                  texture2d<uint, access::read> hmap [[texture(4)]], constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]]) {
-    int2 h = int2(in.pos.xy);
-    Surf c0; SunCls cl; uint2 ld = uint2(255u, 0u);
-    c0.ok = false;
-    SunTraceOut t = sun_trace_core(h, depth, light, vol, coarse, hmap, p, s, c0, cl, ld);
-    SunTraceAoOut o; o.a = t.a; o.d = t.d; o.z = 0.0; o.f = 0u;
-    int D = int(s.res.x);
+struct SunAoDownOut { float z [[color(0)]]; uint f [[color(1)]]; };
+// The AO downsample of texel h on a grid of D full pixels: c0, cl and ld describe the pixel h x D (clamped like the trace) and are replaced when another of the four wins.
+SunAoDownOut sun_ao_down(int2 h, int D, Surf c0, SunCls cl, uint2 ld, texture2d<float, access::read> depth, texture2d<uint, access::read> light,
+                         texture3d<uint, access::read> vol, constant VoxP &p, constant SunP &s) {
+    SunAoDownOut o; o.z = 0.0; o.f = 0u;
     int hs = D >> 1;
     float bw = 3.0e38;
     uint bi = 4u;
@@ -9396,6 +9392,35 @@ fragment SunTraceAoOut pm_sh_sun_trace_ao_fs(SunV in [[stage_in]], texture2d<flo
     o.z = as_type<float>((as_type<uint>(max(c0.w, 1.0e-3)) & ~7u) | bi | (plant ? 4u : 0u));
     o.f = cl.face | (cl.leaf ? 8u : 0u) | (recv ? 16u : 0u) | 32u;
     return o;
+}
+fragment SunTraceAoOut pm_sh_sun_trace_ao_fs(SunV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
+                                  texture3d<uint, access::read> vol [[texture(2)]], texture3d<uint, access::read> coarse [[texture(3)]],
+                                  texture2d<uint, access::read> hmap [[texture(4)]], constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]]) {
+    int2 h = int2(in.pos.xy);
+    Surf c0; SunCls cl; uint2 ld = uint2(255u, 0u);
+    c0.ok = false;
+    SunTraceOut t = sun_trace_core(h, depth, light, vol, coarse, hmap, p, s, c0, cl, ld);
+    SunTraceAoOut o; o.a = t.a; o.d = t.d;
+    SunAoDownOut a = sun_ao_down(h, int(s.res.x), c0, cl, ld, depth, light, vol, p, s);
+    o.z = a.z; o.f = a.f;
+    return o;
+}
+// The AO downsample as its own pass, for an AO grid coarser than the sun's (High and Ultra: sun on half resolution, AO on the quarter grid). `D` is the AO divisor;
+// the representative pixel h x D is classified here (the trace does not visit it).
+fragment SunAoDownOut pm_sh_ao_down_fs(SunV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
+                                       texture3d<uint, access::read> vol [[texture(2)]], constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]],
+                                       constant uint &D [[buffer(2)]]) {
+    int2 h = int2(in.pos.xy);
+    int2 f = min(h * int(D), int2(int(s.dims.x), int(s.dims.y)) - 1);
+    Surf c0 = sun_surf(s, depth, f);
+    SunCls cl; cl.n = float3(0.0, 1.0, 0.0); cl.face = 7u; cl.leaf = false;
+    uint2 ld = uint2(255u, 0u);
+    if (c0.ok) {
+        ld = light.read(uint2(f)).xy;
+        float3 vb = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + c0.p;
+        cl = sun_classify(p, s, depth, vol, f, c0, ld.x != 255u, vb, !sun_dbg_c || (uint(s.cfg.x + 0.5) & 8u) == 0u);
+    }
+    return sun_ao_down(h, int(D), c0, cl, ld, depth, light, vol, p, s);
 }
 // GTAO (horizon based, cosine weighted, normalized by the unoccluded integral so open ground is exactly 1). Fixed directions and step offsets from a 3x3 screen pattern:
 // the 3x3 box of the blur holds every pattern element exactly once wherever it sits, so the blurred result is a full stratified estimate with no noise to crawl.
@@ -10182,8 +10207,9 @@ typedef struct {
 } PMAoParams;
 
 // Fills `a` for an AO grid of aw x ah; 0 when the projection cannot be solved for positions (AO off for the frame).
-static int ao_params(const PMSunParams *sp, int mode, NSUInteger aw, NSUInteger ah, PMAoParams *a) {
+static int ao_params(const PMSunParams *sp, int mode, NSUInteger aoDiv, NSUInteger aw, NSUInteger ah, PMAoParams *a) {
     memset(a, 0, sizeof(*a));
+    (void)mode;
     const float *m = sp->viewProj; // column-major: element (row r, column c) = m[c * 4 + r]
     double A[3][3], t[3];
     const int rows[3] = { 0, 1, 3 };
@@ -10205,19 +10231,19 @@ static int ao_params(const PMSunParams *sp, int mode, NSUInteger aw, NSUInteger 
         a->c[i] = (float)(Ai[i][0] * t[0] + Ai[i][1] * t[1] + Ai[i][2] * t[2]);
     }
     a->c[3] = PM_AO_RADIUS;
-    a->k[0] = sp->pen[1];
-    a->k[1] = PM_AO_MAX_PX / sp->res[0];
+    a->k[0] = sp->pen[1] * sp->res[0] / (float)aoDiv; // pen[1] is in sun texels; the AO grid may be coarser
+    a->k[1] = PM_AO_MAX_PX / (float)aoDiv;
     a->k[2] = PM_AO_STRENGTH;
     a->k[3] = PM_AO_FLOOR;
     a->q[0] = 2.0f / (float)sp->dims[0];
     a->q[1] = 2.0f / (float)sp->dims[1];
     a->q[2] = 2.0f;                    // slices (fixed directions, rotated by the 3x3 pattern)
-    a->q[3] = mode >= 2 ? 3.0f : 4.0f; // steps per side: High has 4x the texels (half resolution), Medium more steps on the quarter grid
+    a->q[3] = aoDiv <= 2 ? 3.0f : 4.0f; // steps per side: 3 on a half resolution grid, 4 on the quarter grid (every preset since High moved AO there)
     a->dims[0] = sp->dims[0]; a->dims[1] = sp->dims[1]; a->dims[2] = (uint32_t)aw; a->dims[3] = (uint32_t)ah;
     a->e[0] = 1.0f;
     a->e[1] = PM_AO_FOLIAGE;
     a->e[2] = PM_AO_THICKNESS;
-    a->e[3] = sp->res[0];
+    a->e[3] = (float)aoDiv;
     for (int i = 0; i < (int)(sizeof(*a) / 4); i++) {
         if (i >= 24 && i < 28) continue; // dims
         if (!isfinite(((const float *)a)[i])) return 0;
@@ -10313,7 +10339,7 @@ static id<MTLFunction> sun_function(id<MTLLibrary> lib, NSString *name, int whic
         uint32_t taps = spec == 1 ? 12u : 16u;
         [v setConstantValue:&taps type:MTLDataTypeUInt atIndex:11];
     }
-    if (spec == 3 && (which == 0 || which == 4)) {
+    if (spec == 3 && (which == 0 || which == 4 || which == 8)) {
         bool dbg = true; // the debug trace: reads flag 8 (the isolation key's leaf face fixes off)
         [v setConstantValue:&dbg type:MTLDataTypeBool atIndex:13];
     }
@@ -10354,6 +10380,11 @@ static id<MTLRenderPipelineState> ensure_sun_pipeline(PMDevice *d, int which, in
         p.colorAttachments[1].pixelFormat = MTLPixelFormatRG16Float;
         p.colorAttachments[2].pixelFormat = MTLPixelFormatR32Float;
         p.colorAttachments[3].pixelFormat = MTLPixelFormatR8Uint;
+    } else if (which == 8) {
+        p.label = @"Pure Metal ao downsample";
+        p.fragmentFunction = sun_function(lib, @"pm_sh_ao_down_fs", which, spec, &error);
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+        p.colorAttachments[1].pixelFormat = MTLPixelFormatR8Uint;
     } else if (which == 7) {
         p.label = @"Pure Metal wet ground";
         p.fragmentFunction = [lib newFunctionWithName:@"pm_sh_rain_fs"];
@@ -10509,12 +10540,16 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
         memset(&ap, 0, sizeof(ap));
         bool aoOn = aoMode != 0 && ((int)sp->cfg[0] & 4) != 0;
         id<MTLRenderPipelineState> aoTrace = nil, aoPipe = nil, aoBlur = nil;
+        // AO always runs on the quarter grid: with the sun on the quarter grid too (Medium) the trace writes the AO downsample, otherwise (High, Ultra: sun on half
+        // resolution) a separate downsample pass does.
+        NSUInteger aoDiv = div < 4 ? 4 : div;
+        bool aoOwnDown = aoDiv != div;
         if (aoOn) {
-            aoTrace = ensure_sun_pipeline(d, 4, traceSpec);
+            aoTrace = ensure_sun_pipeline(d, aoOwnDown ? 8 : 4, traceSpec);
             aoPipe = ensure_sun_pipeline(d, 5, 0);
             aoBlur = ensure_sun_pipeline(d, 6, 0);
-            aoOn = aoTrace && aoPipe && aoBlur && ensure_ao_targets(d, depth.width, depth.height, div)
-                && ao_params(sp, aoMode, (depth.width + div - 1) / div, (depth.height + div - 1) / div, &ap);
+            aoOn = aoTrace && aoPipe && aoBlur && ensure_ao_targets(d, depth.width, depth.height, aoDiv)
+                && ao_params(sp, aoMode, aoDiv, (depth.width + aoDiv - 1) / aoDiv, (depth.height + aoDiv - 1) / aoDiv, &ap);
         } else if (aoMode == 0 && (d->shAoZ || d->shAoFailW)) {
             ao_release_textures(d); // AO turned off while the sun stays on
         }
@@ -10526,7 +10561,8 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
         id<MTLTexture> aoZ = aoOn ? PM_OBJ(id<MTLTexture>, d->shAoZ) : nil;
         id<MTLTexture> aoF = aoOn ? PM_OBJ(id<MTLTexture>, d->shAoF) : nil;
         {
-            id<MTLRenderCommandEncoder> e = sun_open_pass4(d, cb, ta, tp, aoZ, aoF, false, "Pure Metal sun trace", aoOn ? aoTrace : trace);
+            bool fused = aoOn && !aoOwnDown;
+            id<MTLRenderCommandEncoder> e = sun_open_pass4(d, cb, ta, tp, fused ? aoZ : nil, fused ? aoF : nil, false, "Pure Metal sun trace", fused ? aoTrace : trace);
             if (!e) return 0;
             bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
             bind_texture(d, e, PM_STAGE_FRAGMENT, light, 1);
@@ -10536,6 +10572,21 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
             bind_bytes(d, e, PM_STAGE_FRAGMENT, voxParams, sizeof(PMVoxDebugParams), 0);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 1);
             sun_close_pass(d, e);
+        }
+        if (aoOn && aoOwnDown) {
+            id<MTLRenderCommandEncoder> e = sun_open_pass4(d, cb, aoZ, aoF, nil, nil, false, "Pure Metal ao downsample", aoTrace);
+            if (e) {
+                uint32_t D = (uint32_t)aoDiv;
+                bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+                bind_texture(d, e, PM_STAGE_FRAGMENT, light, 1);
+                bind_texture(d, e, PM_STAGE_FRAGMENT, vol, 2);
+                bind_bytes(d, e, PM_STAGE_FRAGMENT, voxParams, sizeof(PMVoxDebugParams), 0);
+                bind_bytes(d, e, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 1);
+                bind_bytes(d, e, PM_STAGE_FRAGMENT, &D, sizeof(D), 2);
+                sun_close_pass(d, e);
+            } else {
+                aoOn = false;
+            }
         }
         // 2. contact hardening filter: A -> B, and for two passes B -> A. `result` is the texture the relight reads.
         id<MTLTexture> result = ta;
