@@ -273,8 +273,22 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
   only when every blocker is foliage; then the heightmap beyond the volume (a ray starting above SunPass.heightTop, now the volume top 384, exits at once). Unknown columns are empty and flagged, never a hard switch. Contact shadows: 8 depth steps
   over 1 block toward the sun, soft (penetration smoothstep), faded out between 16 and 24 blocks, strength 0.85, no binary drop.
 - Penumbra and filter: radius from the blocker distance (world units) x tangent 0.033 x pixels per unit / distance, clamped to 0.5..12 half resolution pixels (24 full
-  pixels at any resolution divisor), a golden angle disc of 12 (Medium) or 16 (High) taps rotated per pixel by interleaved gradient noise and weighted by plane
-  distance, face and sky light. Medium runs one pass at quarter resolution, High two passes at half resolution.
+  pixels at any resolution divisor), a golden angle disc rotated once per pass and weighted by plane distance, face and sky light. Medium and High use
+  12 taps in one pass at quarter and half resolution respectively. Ultra uses 16 taps in two passes at half resolution.
+- Moving shadows (2026-12-12). When the four filtered solid texels disagree, sun_refine_edge checks a short voxel ray from the pixel's own unjittered
+  block plane. Nearby blockers keep sharp contact. The correction weakens with distance and leaves blockers beyond eight blocks to the filter.
+  No visibility history. The filter estimates missing lit samples on the bright side of a penumbra and skips offscreen taps. Clamping them to the
+  last row had made a shadow crossing the screen edge flip a whole strip at once.
+  PM_SUN_SFLICKER_ONLY=1, 17 frames forward and back, percentages of matched pixels changing visibility by more than 0.25 (no jitter / Halton jitter)
+
+  | Preset | Whole hillside view | 72+ blocks | Near ground under trees |
+  | --- | --- | --- | --- |
+  | Medium | 1.105 / 1.242 to 0.428 / 0.628 | 2.167 / 2.611 to 0.829 / 1.199 | 0.311 / 0.379 to 0.014 / 0.080 |
+  | High | 0.839 / 1.255 to 0.393 / 0.563 | 1.730 / 2.747 to 0.812 / 1.136 | 0.140 / 0.219 to 0.057 / 0.120 |
+
+  Trunk foot visibility at most 0.012 (previously 0.017 to 0.069). Absolute mean visibility bias below 0.009 in both views.
+  2940 x 1846 sun bench, summed GPU spans including light and AO, two 45-frame runs each in baseline, change, change, baseline order.
+  Metal 3 / 4 added time was 0.05 / 0.11 ms on High and 0.09 / 0.09 ms on Medium. Offline only.
 - Moving camera shadow flicker (2026-12-12, not applied): a 3 x 3 ring always in the filter (separable tent over max(penumbra, 1 texel) + 1 or + 0.5 texels, same
   face, plane, class, tuft and sky light gates; the disc taps only beyond the ring) did not help. tools/test_shaders_sun.m moving shadow flicker (terraces and tree
   casters, camera forward and back in 0.07 block steps, PM_SUN_SFLICKER_ONLY=1, PM_SUN_SFLICKER_DIAG=1, PM_SUN_SFLICKER_MAP=file.ppm), share of same world point
@@ -524,7 +538,7 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   between two steps 0.098 -> 0.010. Sun 18 degrees: beyond 0.032 -> 0.013 (exact 0.012).
 - Cost (realistic bench, High, 2940 x 1846, PM_SUN_FAR=1: every receiver beyond the window, the upper bound): trace 1.17 -> 1.27 ms on Metal 3 and 4; nothing changes
   for receivers inside the window (the normal bench).
-- Shimmer on the same far terraces (moving stripes, not fixed yet): the lit strip on each tread is narrower than a shadow texel, so the half resolution grid point
+- Shimmer on the same far terraces (before sun_refine_edge above): the lit strip on each tread is narrower than a shadow texel, so the half resolution grid point
   samples it, and the relight then gives a tread pixel the face and visibility of whichever texel lies near (often the riser). Measured (sun 30 degrees, 128 steps,
   Metal 3 and 4 equal): the visibility of the same world point changes by more than 0.25 between half block steps on 5.2 % of hill pixels (exact point samples
   1.6 %; tops 9.6 %), the final luminance by more than 10 % on 9.1 %, 4 x 4 block patch means by 0.022 (exact 0.013). Tried and rejected: world locked trace

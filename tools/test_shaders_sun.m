@@ -2219,7 +2219,8 @@ static void test_jitter_flicker(PMDevice *d, uint64_t *seq) {
 // the flat ground in front of them, Medium (divisor 4) and High (divisor 2), visibility view. The same world point on the same face seen in two consecutive frames
 // (reprojected, within 1.5 pixel footprints) whose exact visibility (a CPU voxel walk) did not change must keep its visibility: printed is the share that changes by more
 // than 0.25, the mean change of 4 x 4 block world patches (against the exact patches), the mean bias against exact, and the contact darkness (the mean visibility of floor
-// pixels in exact shadow within 0.6 blocks of a trunk). PM_SUN_SFLICKER_ONLY=1 runs only this.
+// pixels in exact shadow within 0.6 blocks of a trunk). Report the 72+ block band separately. Repeat 4.5 blocks above the ground,
+// isolating the flat floor under the tree shadows. PM_SUN_SFLICKER_ONLY=1 runs only this.
 static int sf_lit(const double P[3], const double N[3], const double L[3]) {
     if (N[0] * L[0] + N[1] * L[1] + N[2] * L[2] <= 0.0) return 0;
     double o[3] = { P[0] + N[0] * 1e-4, P[1] + N[1] * 1e-4, P[2] + N[2] * 1e-4 };
@@ -2233,13 +2234,13 @@ static int sf_lit(const double P[3], const double N[3], const double L[3]) {
     for (int i = 0; i < 4000; i++) {
         int a = tm[0] < tm[1] ? (tm[0] < tm[2] ? 0 : 2) : (tm[1] < tm[2] ? 1 : 2);
         v[a] += st[a]; tm[a] += td[a];
-        if (v[1] >= 383 || v[0] < 0 || v[0] > 255 || v[2] < 0 || v[2] > 255) return 1;
+        if (v[1] >= 190 || v[0] < 0 || v[0] > 255 || v[2] < 0 || v[2] > 255) return 1; // above this scene's highest caster
         if (v[1] >= 0 && g_vox[tex_index(v[0], v[1], v[2])]) return 0;
     }
     return 1;
 }
-typedef struct { long n, flips, nb, diag[6]; double diagDv; double bias, patch, patchTruth, contact; long patchN, contactN; } SfStats;
-static SfStats run_sflicker(PMDevice *d, uint64_t *seq, int div, int jitter) {
+typedef struct { long n, flips, nb, bandN, bandFlips, small, diag[6]; double diagDv; double bias, patch, patchTruth, contact; long patchN, contactN; } SfStats;
+static SfStats run_sflicker(PMDevice *d, uint64_t *seq, int div, int jitter, int low) {
     SfStats st; memset(&st, 0, sizeof(st));
     const int W = 960, H = 600, N = getenv("PM_SUN_SFLICKER_N") ? atoi(getenv("PM_SUN_SFLICKER_N")) : 17;
     const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
@@ -2257,6 +2258,7 @@ static SfStats run_sflicker(PMDevice *d, uint64_t *seq, int div, int jitter) {
     for (int k = 0; k < N; k++) {
         int kk = k <= N / 2 ? k : N - 1 - k; // forward, then back over the same positions
         Cam cam = { { 0.5, 150.5, 30.0 - 0.07 * kk + (k > N / 2 ? 0.013 : 0.0) }, 0.0, -20.0, fovy };
+        if (low) { cam.pos[0] = -5.0; cam.pos[1] = 133.5; cam.pos[2] -= 6.0; }
         double jx = 0.0, jy = 0.0;
         if (jitter) { jx = halton_d(k % 8 + 1, 2) - 0.5; jy = halton_d(k % 8 + 1, 3) - 0.5; }
         Frame f;
@@ -2269,12 +2271,17 @@ static SfStats run_sflicker(PMDevice *d, uint64_t *seq, int div, int jitter) {
         double *P = malloc((size_t)W * H * 3 * sizeof(double)), *Nn = malloc((size_t)W * H * 3 * sizeof(double));
         int *tl = malloc((size_t)W * H * sizeof(int));
         double pV[400] = { 0 }, pN[400] = { 0 }, pT[400] = { 0 };
+        const double *sunDir = L;
+        dispatch_apply((size_t)H, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t y) {
+            for (int i = (int)y * W; i < (int)(y + 1) * W; i++) {
+                if (f.depth[i] > 0.0f) tl[i] = sf_lit(&f.hit[i * 3], &f.nrm[i * 3], sunDir);
+            }
+        });
         for (int i = 0; i < W * H; i++) {
             vis[i] = -1.0f;
             if (f.depth[i] <= 0.0f) continue;
             vis[i] = o.rgba[i * 4];
             for (int a = 0; a < 3; a++) { P[i * 3 + a] = f.hit[i * 3 + a]; Nn[i * 3 + a] = f.nrm[i * 3 + a]; }
-            tl[i] = sf_lit(&P[i * 3], &Nn[i * 3], L);
             st.bias += vis[i] - tl[i]; st.nb++;
             double wx = P[i * 3] - 128.0, wz = P[i * 3 + 2] - 200.0;
             int bx = (int)floor((wx + 40.0) / 4.0), bz = (int)floor((wz + 60.0) / 4.0);
@@ -2306,7 +2313,13 @@ static SfStats run_sflicker(PMDevice *d, uint64_t *seq, int div, int jitter) {
                 if (!same || sqrt(e0 * e0 + e1 * e1 + e2 * e2) > 1.5 * pxAng * f.view[i] + 0.01) continue;
                 if (tl[i] != prevT[j]) continue;
                 st.n++;
-                if (fabsf(vis[i] - prevV[j]) > 0.25f) {
+                float change = fabsf(vis[i] - prevV[j]);
+                if (change > 0.05f) st.small++;
+                if (low ? (Nn[i * 3 + 1] > 0.5 && fabs(P[i * 3 + 1] - 129.0) < 0.001) : f.view[i] >= 72.0) {
+                    st.bandN++;
+                    if (change > 0.25f) st.bandFlips++;
+                }
+                if (change > 0.25f) {
                     st.flips++;
                     if (getenv("PM_SUN_SFLICKER_DIAG")) { // distance class to the exact shadow edge in the receiver plane, and the receiver kind
                         int ax = fabs(Nn[i * 3]) > 0.5 ? 0 : (fabs(Nn[i * 3 + 1]) > 0.5 ? 1 : 2), u = (ax + 1) % 3, v = (ax + 2) % 3, cls = 3;
@@ -2361,11 +2374,21 @@ static SfStats run_sflicker(PMDevice *d, uint64_t *seq, int div, int jitter) {
 }
 static void test_moving_shadow_flicker(PMDevice *d, uint64_t *seq) {
     const int divs[2] = { 4, 2 };
-    for (int a = 0; a < 2; a++) for (int j = 0; j < 2; j++) {
-        SfStats s = run_sflicker(d, seq, divs[a], j);
-        printf("  %s moving shadow flicker, %s, %s: %.2f %% of %ld matched pixels flip by more than 0.25; 4x4 patch change %.4f (exact %.4f); bias %+.4f; contact %.3f of %ld\n",
-               mode_name(d), divs[a] == 4 ? "Medium" : "High", j ? "Halton jitter" : "no jitter", s.n ? 100.0 * s.flips / s.n : 0.0, s.n,
+    // Baseline percentages at 9387817 for the 17-frame paths, ordered by camera, preset and jitter.
+    const double overall[2][2][2] = { { { 1.1050, 1.2423 }, { 0.8389, 1.2545 } }, { { 0.3019, 0.3699 }, { 0.1363, 0.2138 } } };
+    const double band[2][2][2] = { { { 2.1674, 2.6114 }, { 1.7300, 2.7468 } }, { { 0.3109, 0.3789 }, { 0.1402, 0.2188 } } };
+    for (int low = 0; low < 2; low++) for (int a = 0; a < 2; a++) for (int j = 0; j < 2; j++) {
+        SfStats s = run_sflicker(d, seq, divs[a], j, low);
+        printf("  %s moving shadow flicker, %s, %s: %.4f %% flip, %s %.4f %% of %ld, >0.05 %.3f %% of %ld; 4x4 patch change %.4f (exact %.4f); bias %+.4f; contact %.3f of %ld\n",
+               mode_name(d), divs[a] == 4 ? "Medium" : "High", j ? "Halton jitter" : "no jitter", s.n ? 100.0 * s.flips / s.n : 0.0,
+               low ? "near ground" : "72+ blocks", s.bandN ? 100.0 * s.bandFlips / s.bandN : 0.0, s.bandN, s.n ? 100.0 * s.small / s.n : 0.0, s.n,
                s.patchN ? s.patch / s.patchN : 0.0, s.patchN ? s.patchTruth / s.patchN : 0.0, s.nb ? s.bias / s.nb : 0.0, s.contactN ? s.contact / s.contactN : 0.0, s.contactN);
+        if (!getenv("PM_SUN_SFLICKER_N") || atoi(getenv("PM_SUN_SFLICKER_N")) == 17) {
+            CHECK(s.n && s.bandN && s.contactN, "moving shadow scene has no matched, band or contact pixels");
+            CHECK(100.0 * s.flips / s.n <= 0.6 * overall[low][a][j], "moving shadow flip reduction below 40 %%");
+            CHECK(100.0 * s.bandFlips / s.bandN <= 0.6 * band[low][a][j], "moving shadow band flip reduction below 40 %%");
+            CHECK(s.contact / s.contactN < 0.017 && fabs(s.bias / s.nb) < 0.01, "trunk contact or mean visibility regressed");
+        }
         if (getenv("PM_SUN_SFLICKER_DIAG") && s.flips) printf("    flips by distance to the exact edge: <0.15 %.1f %%, <0.4 %.1f %%, <1 %.1f %%, farther %.1f %%; tops %.1f %%, exact lit %.1f %%, mean vis-exact %+.3f\n",
             100.0 * s.diag[0] / s.flips, 100.0 * s.diag[1] / s.flips, 100.0 * s.diag[2] / s.flips, 100.0 * s.diag[3] / s.flips, 100.0 * s.diag[4] / s.flips, 100.0 * s.diag[5] / s.flips, s.diagDv / s.flips);
     }

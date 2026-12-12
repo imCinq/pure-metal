@@ -9349,8 +9349,9 @@ fragment uint4 pm_sh_sun_filter_fs(SunV in [[stage_in]], texture2d<uint, access:
         float rk = sqrt((float(k) + 0.5) * invTaps);
         float2 offf = sun_golden[rotIdx * 32u + (k & 31u)] * (rk * rSearch);
         int2 off = int2(round(offf));
-        int2 t = clamp(h + off, int2(0), lim - 1);
-        if (off.x == 0 && off.y == 0) continue;
+        // Clamping repeats the last row or column across the disc. A single entering shadow then flips the whole strip.
+        int2 t = h + off;
+        if ((off.x == 0 && off.y == 0) || any(uint2(t) >= uint2(lim))) continue;
         uint4 u = src.read(uint2(t));
         if ((u.z & 64u) == 0u) continue;
         float d = rk * rSearch;
@@ -9369,6 +9370,14 @@ fragment uint4 pm_sh_sun_filter_fs(SunV in [[stage_in]], texture2d<uint, access:
         sumV += float(u.x) * w;
         sumW += w;
         if (w > 0.02) maxB = max(maxB, u.y);
+    }
+    // A lit centre has no radius: the gate counts nearby shadow taps but drops the corresponding lit taps.
+    // Estimate their support from the blocker disc area, half weighted since not all taps share the surface.
+    if ((c.z & 15u) < 6u && c.y == 0u && maxB > 0u) {
+        float rr = sun_radius_px(s, maxB, dist) * rScale / rSearch;
+        float denom = mix(sumW, max(1.0 + float(tapsP) * rr * rr, sumW), 0.5);
+        sumV += (denom - sumW) * float(c.x);
+        sumW = denom;
     }
     uint4 o = c;
     o.x = uint(clamp(sumV / sumW, 0.0, 255.0) + 0.5);
@@ -9859,6 +9868,41 @@ float3 sun_colored_light(texture2d<float> grid, constant int4 &origin, float3 q,
     return max(lit, 0.0);
 }
 
+// A narrow tread and its riser can share a shadow texel. At a mixed edge, check the actual pixel's ray up to the
+// local blocker range. Keep the filtered result for other geometry, missing data, entity contacts and distant blockers.
+float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture2d<float, access::read> depth,
+                      int2 f, Surf c0, float3 vb, float3 n, float vis, uint4 u0, uint4 u1, uint4 u2, uint4 u3) {
+    // sun_pack: valid with light data (96), solid faces 0..5, no contact in the upper nibble.
+    uint b = max(max(u0.y, u1.y), max(u2.y, u3.y));
+    if (b >= 128u || (u0.z & u1.z & u2.z & u3.z & 96u) != 96u || max(max(u0.z, u1.z), max(u2.z, u3.z)) >= 102u ||
+        (u0.w | u1.w | u2.w | u3.w) >= 16u) return vis;
+    float plane = dot(round(vb) - vb, n);
+    if (abs(plane) >= 0.003) return vis;
+    float3 origin = vb + n * (plane + 0.0002) + sun_unjitter(s, depth.read(uint2(f)).x, f, c0.p, n);
+    float3 ray = s.light.xyz;
+    float3 st = sign(ray);
+    float3 dt = 1.0 / max(abs(ray), 1.0e-6);
+    float3 next = (0.5 + st * (0.5 - fract(origin))) * dt;
+    float3 q = floor(origin) + 0.5;
+    // Allow for the adjacent texel hitting a different part of a cube. Keep more of a wide penumbra as the blocker recedes.
+    float limit = max(2.0, float(b) * (16.0 / 255.0) + 0.75);
+    float blend = 1.0 - 0.8 * smoothstep(32.0, 128.0, float(b));
+    for (int k = 0; k < 19; k++) {
+        if (min(next.x, min(next.y, next.z)) >= limit) {
+            // A clear local ray cannot rule out a more distant caster. Only recover light seen by the filter.
+            float lit = float(max(max(u0.x, u1.x), max(u2.x, u3.x))) / 255.0;
+            return mix(vis, lit, blend);
+        }
+        if (next.x < min(next.y, next.z)) { q.x += st.x; next.x += dt.x; }
+        else if (next.y < next.z) { q.y += st.y; next.y += dt.y; }
+        else { q.z += st.z; next.z += dt.z; }
+        uint id = sun_probe(p, vol, q);
+        if (id == 1u) return vis * (1.0 - blend);
+        if (id != 0u && id != 26u && id != 27u) return vis;
+    }
+    return vis;
+}
+
 fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
                                      texture2d<uint, access::read> light [[texture(1)]], texture2d<uint, access::read> pk [[texture(2)]],
                                      texture2d<float, access::read> td [[texture(3)]], texture3d<uint, access::read> vol [[texture(5)]], texture2d<uint, access::read> hmap [[texture(6)]],
@@ -10142,6 +10186,13 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         leafPix = cn.leaf;
     }
     if (tFar > 0.0) leafPix = true; // the view ray says leaf block: foliage lighting, faded toward the face independent response below
+    }
+    if (has && !leafPix && face < 6u && (flags & 1u) != 0u && ld.x > 4u) {
+        float3 n = sun_face_n(face);
+        if (dot(n, s.light.xyz) <= 0.0) vis = 0.0;
+        else if (u0.x != u1.x || u0.x != u2.x || u0.x != u3.x) {
+            vis = sun_refine_edge(p, s, vol, depth, f, c0, vb, n, vis, u0, u1, u2, u3);
+        }
     }
     }
     if (bandT > 0.0 && leafPix) tFar = bandT;
