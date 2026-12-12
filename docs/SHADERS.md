@@ -275,6 +275,12 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
 - Penumbra and filter: radius from the blocker distance (world units) x tangent 0.033 x pixels per unit / distance, clamped to 0.5..12 half resolution pixels (24 full
   pixels at any resolution divisor), a golden angle disc of 12 (Medium) or 16 (High) taps rotated per pixel by interleaved gradient noise and weighted by plane
   distance, face and sky light. Medium runs one pass at quarter resolution, High two passes at half resolution.
+- Moving camera shadow flicker (2026-12-12, not applied): a 3 x 3 ring always in the filter (separable tent over max(penumbra, 1 texel) + 1 or + 0.5 texels, same
+  face, plane, class, tuft and sky light gates; the disc taps only beyond the ring) did not help. tools/test_shaders_sun.m moving shadow flicker (terraces and tree
+  casters, camera forward and back in 0.07 block steps, PM_SUN_SFLICKER_ONLY=1, PM_SUN_SFLICKER_DIAG=1, PM_SUN_SFLICKER_MAP=file.ppm), share of same world point
+  flips by more than 0.25 where the exact visibility did not change, 9 frames: Medium 1.16 / 1.36 % (no jitter / Halton) -> 1.32 / 1.44, High 1.04 / 1.55 ->
+  0.99 / 1.39, and the contact darkness at trunk feet went 0.070 -> 0.107 (lighter). The flips sit on the far terrace steps: lit or shaded strips thinner than one
+  shadow texel within their own plane, so a post filter has no in-plane neighbours to reconstruct from; it is trace sampling (aliasing), not the filter.
 - Relight (no lightmap evaluation; a ratio on the framebuffer), phase 4c look: sky ambient up (0.78, 1.0, 1.35) x 0.34 at noon, (0.85, 0.90, 1.35) x 0.24 at golden
   hour (luminance neutral blue tint, the strong blue comes with the phase 6 grading), side 0.85 and down 0.60 of it, warm bounce (1, 0.9, 0.7) x 0.11, sun (1.0, 0.93,
   0.80) x 0.80 at noon to (1.0, 0.55, 0.25) x 0.70 low (blend over 4..40 degrees). Exposure gain k = clamp(1 / (ambient + sun x sin(elevation)), 1, 1.6) multiplies
