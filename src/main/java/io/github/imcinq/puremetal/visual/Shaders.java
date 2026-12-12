@@ -188,6 +188,8 @@ public final class Shaders {
 
     /** Writes the preset and the four toggles into {@code p}, the way the settings file keeps them. */
     static void store(final Properties p, final Preset value, final int bits) {
+        // Settle the legacy wind toggle against the old preset before it changes, or a saved Off preset's toggle would zero wind on the next load.
+        if (p.getProperty(LEGACY_WAVE_KEY) != null) storeWaveStrength(p, waveStrengthFrom(p));
         p.setProperty("shaders", value.name().toLowerCase(Locale.ROOT));
         storeToggles(p, bits);
     }
