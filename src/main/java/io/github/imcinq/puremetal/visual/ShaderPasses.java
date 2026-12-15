@@ -524,7 +524,6 @@ public final class ShaderPasses {
     private static double gradeRain;
     private static double gradeThunder;
     private static double gradeSunElevation;
-    private static boolean gradedFrame;
     private static final float[] GRADE = new float[SkyModel.GRADE_FLOATS];
 
     /**
@@ -803,6 +802,12 @@ public final class ShaderPasses {
          .putFloat((float) fogEnd);
         // 6: skyCol (sRGB zenith sky color for DH water reflection), waterOn flag (w)
         b.putFloat((float) SKY.zenith[0]).putFloat((float) SKY.zenith[1]).putFloat((float) SKY.zenith[2]).putFloat(Shaders.water() ? 1.0F : 0.0F);
+        // 7: LOD distance haze by preset: rate (per block), cap, desaturation
+        int q = Shaders.quality();
+        float hazeRate = q >= 3 ? 1.0F / 700.0F : q == 2 ? 1.0F / 850.0F : 1.0F / 1000.0F;
+        float hazeCap = q >= 3 ? 0.68F : q == 2 ? 0.60F : 0.50F;
+        float hazeDesat = q >= 3 ? 0.40F : q == 2 ? 0.35F : 0.30F;
+        b.putFloat(hazeRate).putFloat(hazeCap).putFloat(hazeDesat).putFloat(0.0F);
         b.flip();
         dhReady = MetalShaders.dhParams(b);
     }
@@ -1158,13 +1163,6 @@ public final class ShaderPasses {
         }
     }
 
-    /** The resolve graded this frame's world (read once by HDR Highlights at the world/HUD boundary, which then takes the pre-tonemap weight). */
-    public static boolean consumeGradedFrame() {
-        boolean g = gradedFrame;
-        gradedFrame = false;
-        return g;
-    }
-
     public static boolean skyTiltActive() {
         // captureFrame stops running when Shaders is Off, so the flag alone would stay true: gate it on the current preset too.
         return skyTilt && Shaders.shadows();
@@ -1350,7 +1348,7 @@ public final class ShaderPasses {
             grade = GRADE;
         }
         boolean ok = MetalShaders.resolve(source, destination, FRAME, ++frameIndex, DITHER, keepDepth, grade);
-        gradedFrame = ok && grade != null;
+        io.github.imcinq.puremetal.perf.HdrHighlights.resolvedScene(ok && grade != null ? source : null);
         return ok;
     }
 

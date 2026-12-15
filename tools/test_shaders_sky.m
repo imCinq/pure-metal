@@ -613,8 +613,10 @@ static void test_hdr_weight(PMDevice *d, uint64_t *seq) {
     }
     printf("  %s HDR weight of a graded 1.0 (pre-tonemap white): alpha %d folded, %d separate pass, %d from the graded value (ungraded weight)\n",
            d->m4 ? "Metal 4" : "Metal 3", alpha[0], alpha[1], alpha[2]);
-    CHECK(alpha[0] <= 3 && abs((int)alpha[0] - (int)alpha[1]) <= 1, "pre-tonemap weight on both paths");
-    CHECK(alpha[2] > 100, "the ungraded weight differs (the test can fail)");
+    // Diffuse white leaves room for stronger light. The separate path
+    // reconstructs this part of the curve from quantized RGB.
+    CHECK(alpha[0] >= 173 && alpha[0] <= 177 && abs((int)alpha[0] - (int)alpha[1]) <= 2, "scene white on both paths");
+    CHECK(alpha[2] > alpha[0] + 40, "the ungraded weight differs (the test can fail)");
     // Dither on: a steady near-white pixel (pre-curve 0.9591, on the steep part of the inverted shoulder) keeps its folded weight over frames.
     for (int i = 0; i < HW * HH; i++) { p[i * 4] = p[i * 4 + 1] = p[i * 4 + 2] = f2h(0.9591f); p[i * 4 + 3] = f2h(1.0f); }
     int lo = 255, hi = 0, rgbLo = 255, rgbHi = 0;

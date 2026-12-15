@@ -37,6 +37,24 @@ public final class ScaleConfig {
         FULL
     }
 
+    public enum ColorSpace {
+        SRGB,
+        DISPLAY_P3
+    }
+
+    private static ColorSpace colorSpace = ColorSpace.SRGB;
+
+    public static ColorSpace colorSpace() {
+        return colorSpace;
+    }
+
+    public static void setColorSpace(final ColorSpace value) {
+        if (value != colorSpace) {
+            colorSpace = value;
+            writeProperties(p -> p.setProperty("colorSpace", value.name()));
+        }
+    }
+
     public enum Sharpening {
         OFF(0.0F),
         LOW(0.35F),
@@ -340,6 +358,7 @@ public final class ScaleConfig {
         sharpening = newSharpening;
         temporalOutputScale = newOutputScale;
         outputSize = newOutputSize;
+        colorSpace = parseEnum(p, "colorSpace", ColorSpace.class, ColorSpace.SRGB);
     }
 
     private static <E extends Enum<E>> E parseEnum(final Properties p, final String key, final Class<E> type, final E fallback) {

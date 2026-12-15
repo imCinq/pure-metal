@@ -37,10 +37,15 @@ High uses a 24-block cube with shorter light reach and 68% intensity. Ultra uses
 The relight fades out at 8.5 and 11 blocks respectively. This is purely visual and leaves game light levels alone.
 
 ColoredLight scans loaded sections near the camera on movement or a nearby edit. It floods RGB through
-open cells, stopping at solid blocks. Each channel keeps its strongest contribution. Named emitters have
+open cells, stopping at solid blocks. Each step reduces the peak by 55 on High or 32 on Ultra and scales
+the other channels proportionally to preserve hue. Each channel keeps its strongest contribution.
+Above 60%, the slider adds color contrast with a zero weighted brightness change, limited by available
+channel headroom. The original brightness ramp stays linear. Named emitters have
 a palette, other emitting blocks use warm light, and selected ores get weaker light and a saturation mask
 for the vein highlights. MetalVoxels uploads stacked XY slices using the existing staging ring. The sun
-relight samples the layer outside the surface and reads the material marker inside. Sky light reduces the
+relight samples the layer outside the surface and reads the material marker inside. Packed block light merges levels 14 and 15,
+so grid alpha marks non-emitting solid receivers (64) and ores (255). This keeps walls beside lava tinted while the lava
+itself retains its own color. Only RGB propagates between cells. Sky light reduces the
 effect in daylight. The grid approximates partial blocks and uses no resource-pack color data.
 
 ## Cost bench
@@ -106,7 +111,7 @@ Ultra were today's Medium and old High.
 | P2a | before render3dHud (existing Temporal prepare hook) | aerial haze, sky glow, light shafts (sun visibility volume + cloud transmittance); Temporal prepare combines the shader reactive mask |
 | | hand | unchanged |
 | P2b | after the hand, before upscale and vanilla post effects | bloom, filmic tone curve, white balance, grading, dither; HDR highlight weight from pre-tonemap luminance |
-| P3 | HdrHighlights.endWorld (after upscale) | HDR mask uses the pre-tonemap weight from P2b plus the bloom halo |
+| P3 | HdrHighlights.endWorld (after upscale) | HDR mask uses scene brightness including bloom, with the resolved image controlling upscaled edges |
 
 Any hook that does not run turns its features off and logs once. Off: no hook does anything, nothing is allocated.
 
@@ -369,8 +374,10 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   (contact AO under mobs). Plants do not occlude (grass fields would otherwise flicker); plants and leaves receive at half strength. The hand is drawn after P1.
 - GTAO: horizon based, cosine weighted (the GTAO slice integral), normalized by the unoccluded integral per slice so open ground is exactly 1. 2 slices, 4 steps per side
   (all presets; High and Ultra ran 3 steps on a half resolution grid before 1.1.x perf work, now the quarter grid with its own downsample pass since the sun runs at
-  half resolution there; Medium's downsample stays fused into the quarter grid sun trace), linear step spacing (block scale occluders sit near the radius). Directions and step offsets come from a 3x3 screen pattern (3 rotations x 3 offsets)
-  and the blur is exactly 3x3, so every blurred texel is a complete stratified estimate wherever the pattern sits: no noise to crawl, no temporal accumulation needed.
+  half resolution there; Medium's downsample stays fused into the quarter grid sun trace), linear step spacing (block scale occluders sit near the radius). Directions and step offsets come from a 3x3 screen pattern (3 rotations x 3 offsets). Nearby rows stagger their radial offsets across columns to reduce bands along horizontal block seams. The stagger fades between projected radii of 40 and 20 AO texels to keep distant posts stable.
+  The 3x3 filter expands vertically on nearby walls as the projected radius grows from 24 to 44 AO texels. The full 3x7 filter uses row weights
+  1, 2, 3, 3, 3, 2, 1 to balance the three sampling phases when a shallow floor moves between rows. Face, plane and depth checks still exclude
+  unrelated surfaces. This adds up to 12 taps on the quarter-resolution grid without changing the AO radius, strength or history.
   Constants: radius 1.25 blocks with the falloff over its outer 25 % (a roof one block away keeps 80 %); radius at most 192 full pixels (below about 8.6 blocks at 2940 x 1846
   the world radius shrinks); a sample must rise above the receiver's tangent plane by 0.03 x distance + 0.0005 x w (no self occlusion on flat ground at any angle);
   thickness: a visible surface within the radius behind an occluder decays the horizon by 0.15 per sample, samples beyond the radius never count. Fade by the radius in AO
@@ -378,7 +385,15 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   AO texel, so the fade follows the texel size, also at lower Render Scale). A second fade, smoothstep 1..2 on the radius foreshortened along the view (radius in texels
   x |N.V|), removes AO from surfaces seen at a grazing angle where it would span less than two texels: a floor 45 blocks away from eye height (one pixel row there is
   more than half a block deep) kept AO that changed by up to 0.13 at fixed world points under quarter pixel camera motion; with the fade it is stable (0.001).
-- Blur and upsample: the AO value texel (R32Uint) packs AO x 1023, the flags and a half float plane key (coordinate along the face axis, or w for plants and leaves). The 3x3
+- Indirect lighting (High and Ultra with AO and readable world color): the quarter-resolution horizon walk picks one facing terrain sample per side of each slice.
+  The irradiance estimate uses its pre-relight RGB, the two face cosines, distance falloff and filtered sun visibility. The AO targets grow from R32Uint to
+  RG32Uint (8 extra bytes per quarter-grid cell across both textures). The second word holds RGB10. The same surface-aware blur and four closest matching upsample taps
+  filter the bounce. Poor matches fade out. There is no history, extra pass or offscreen geometry. Range is limited to the AO radius, fading out at 16 to 32 blocks
+  of view depth. The relight shifts a portion of neutral fill toward the reflected hue, so it remains visible on bright receivers. High caps the fill at 0.20. Ultra keeps the same neutral fill cap,
+  raises the color component cap to 0.26 and gives the outer horizon samples more weight without extra depth reads. Both scale by occlusion, daylight,
+  skylight and the non-block light share. Very dark donors fade out below a peak channel of 0.24.
+  Medium keeps R32Uint and specializes out the color gather. The AO test changes only the wall hue and checks floor response, range, jitter, night and cave isolation.
+- Blur and upsample: the AO value texel (first 32 bits) packs AO x 1023, the flags and a half float plane key (coordinate along the face axis, or w for plants and leaves). The 3x3
   blur and the relight's upsample (one gather of the values and one of the depths) weight by class, plane key and view depth (tolerance 0.4 + 0.03 w), so AO never comes
   from another surface or from far along a grazing plane. When the 2x2 match weakens (total weight below 0.35) the 12 texels around join in through four more gathers,
   with a weight that starts at 0 (continuous onset), a Gaussian of the screen distance and half the surface tolerances; the result fades continuously to 1 as the total
@@ -480,8 +495,9 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
 - Class: a far pixel is foliage when the voxel right behind its surface along the view ray is a leaf (no normal; the exact face test only for grazing silhouettes),
   and it is lit as the FRONT block of that run of leaf blocks (up to 6 back toward the camera, sun_far_leaf_block): an inner face seen through a hole takes the
   canopy surface block in front of it. In the fade range the relight uses the pixel's own leaf class (no voxel search), the trace the view ray class.
-- Visibility: one trace per far leaf block from a world locked origin, the centre of its camera facing face with the most exposure (projected area; a face
-  against another leaf or solid block counts 5 %, so a leaf wall seen at a grazing angle traces from its open side), sun_far_anchor. Far texels are stored as
+- Visibility: one trace per far leaf block. sun_far_anchor starts at the centre and moves 0.48 blocks along each axis toward the open side when the
+  opposite side touches a leaf or solid cube. Equal sides cancel. This keeps the ray fixed when the camera crosses a diagonal and keeps the trace near
+  the surface of layered canopies. Far texels are stored as
   class 6 + leaf with the block key in td.x (negative, never a plant id); the filter only merges texels of the same block. The relight takes the texels of the
   pixel's block (bilinear, then the 12 around), else the far leaf texels of other blocks at its depth. In the fade the trace origin slides from the leaf face anchor
   to the block origin (one trace, no switch). The far classification skips sun_classify in the trace.
@@ -805,13 +821,23 @@ Grading (P2b resolve, all presets, world only; the hand is in the world target, 
 - Cool shade tint {0.86, 0.97, 1.22} x 0.55, only on dark (luma below about 0.5), not black and not warm pixels, so torch light keeps its amber.
 - Filmic shoulder: identity up to the knee 0.8 (toe and midtones untouched), then a quadratic shoulder to the white point 1.2 (curve(1.0) = 0.95).
 - No auto exposure. The existing TPDF dither (+-1 LSB, shared across channels, not at exactly 0 or 1) is the only dither.
-- HDR Highlights: the weight is taken from the pre-tonemap value (pm_grade_uncurve of the stored 8-bit value), so folded and separate alpha passes agree.
+- HDR Highlights uses the graded FP16 scene before the tone curve and dither when the resolve folds into the world/HUD boundary.
+  The brightest channel controls a smooth ramp from 0.76 to 1.30. Luminance scales its strength so saturated colors can glow without every
+  bright channel reaching the display ceiling. Scene peaks from 1.30 to 2.0 use the remaining quarter of the range. This preserves intensity
+  differences even when several lights all resolve to white. The 8-bit RGB grade stays the same. Inverse highlight weight travels in alpha,
+  so HUD coverage attenuates the effect before the final linear EDR pass. The display limit stays at 2x SDR white or the screen limit if lower.
+  With grading off the existing white and warm highlight mask remains in use.
 - -Dpuremetal.shadersGrading=false turns it off. PASS-TIMING "grading" = the whole graded resolve, which is not folded while pass timing is on.
 - Both labels time whole passes, not only the new work: "sky" includes the light pass's own 16F load and store (its label without the sky is "Pure Metal
   shaders light"), and "grading" includes the whole 16F read and 8-bit write of the resolve. The added cost is the difference to a run with
   -Dpuremetal.shadersSky=false (compare to "shaders light") or -Dpuremetal.shadersGrading=false (the plain resolve is folded and not timed on its own).
-- HDR Highlights on the folded path (pending resolve) takes the weight from the graded value before the dither: inverting the shoulder amplifies the dither
-  near white, so a steady pixel would flicker between weights. The separate alpha pass and the render scale upscale fold only see the stored, dithered value.
+- After scaling, the mask starts with the inverse tone curve of the resolved RGB. Where a channel approaches clipping (0.975 to 1.0),
+  it recovers missing brightness from a bilinear sample of this frame's FP16 world using the grade's white balance and contrast.
+  This approximates the native result because upscaling can shift edges and the recovery omits vibrance and shade tint.
+  Only clipped channels receive the correction. A bright source behind a dark output pixel leaves that pixel alone.
+  The deferred stretch retains the source until the draw or cancellation. Direct MetalFX output uses the existing alpha pass.
+  Vanilla post effects and unavailable sources fall back to the inverse curve alone, which stops at 1.30.
+  No new render target or pass is required. The 8-bit RGB path still limits color precision.
 - F3+K adds isolate modes 8 "grading off" and 9 "view sky (under relight, water, clouds)" (the sky on every pixel of the light pass; later passes still draw over it).
 
 Low gets both: the sky is ALU in a pass that already runs, and the grading is ALU in the resolve. Off is byte-identical: tools/test_shaders_off_identity.m
@@ -1088,11 +1114,17 @@ the renderer skips wind setup and uses the stock terrain pipelines.
   exists and adding one touches every terrain pipeline, so it is not done. Mitigation: the sway is slow and small. Worst error per 60 Hz frame at 1080p, 70 degrees,
   in a thunderstorm (strength 1.8): leaves 1.61, 0.77, 0.38, 0.20, 0.10 px at 2, 4, 8, 16, 32 blocks; plant tips 3.11, 1.49, 0.72, 0.38, 0.19 px (half of that in
   calm weather). At render scale 100% there is no temporal scaler and none of this applies. Below 100% a plant tip within 3 blocks may show a faint soft edge.
-- **Shadows**: sun shadows come from the voxel trace, which stays static, so a leaf's shadow does not sway (the sway is at most 0.045 blocks, below the trace's
-  resolution). The relight and far foliage paths read the depth buffer of the displaced geometry; the sway is smooth in time (no hash noise), so a leaf face
-  sitting on a voxel boundary moves through the relight's normal bias slowly rather than flickering. Not testable offline (the sun and flicker tests draw static
-  geometry): check in game (see the owner steps in the report).
-- **Cost**: vertex only. `test_shaders_wave` bench, 3 million vertices of random position and sprite, a quarter of them waving, 1 pixel scissor: stock 12.33 ms,
+- **Shadows** on Medium through Ultra use the same staged wind phases, weather strength, 1.5 leaf cap and 40 to 72 block distance fade as the vertex shader.
+  Each nearby leaf block samples the wind at its centre. Projecting the displaced mask along the light ray and interpolating the four nearest mask bits
+  moves the dapple smoothly. Mask motion fades out as the shadow footprint spans 0.9 to 2 leaf texels.
+  On nearby terrain, a separate foliage ray moves the canopy outline while solid blockers stay fixed. It estimates the wind three blocks
+  above the receiver along the light ray and fades the displacement from 20 to 32 blocks away. Individual leaf masks apply only the remaining
+  difference in wind. Both filter passes carry the moving leaf flag with each contributing blocker, so the static edge check
+  cannot sharpen just one side of the moving shadow. Leaf receivers retain their stable self-shadow sampling.
+  Flat leaf litter (voxel 27) sits 1/64 block above the floor. The trace and relight give that layer the upward face and
+  use the supporting plane for shadow tests to prevent side lighting at cutout edges when the sun is low.
+  A missing sprite grid, disabled wind or missing frame flag uses static coverage. `PM_SUN_WIND_ONLY=1` in the sun test checks both trace paths.
+- **Vertex cost** (excludes shadow tracing). `test_shaders_wave` bench, 3 million vertices of random position and sprite, a quarter of them waving, 1 pixel scissor: stock 12.33 ms,
   with Waving Leaves 12.33 ms (+0.001 to +0.009 ms, within noise), Metal 3 and Metal 4, so near zero per frame (a heavy frame is 1 to 2 million terrain vertices).
   The cost is one byte load from the class grid per vertex plus three sines for the waving ones.
 - **Tests**: `TestShaderToggles` (option, presets, persistence, greying, Apply staging), `TestWaveWind` (clock wrap, strength, camera wrap, grid rasterizer),

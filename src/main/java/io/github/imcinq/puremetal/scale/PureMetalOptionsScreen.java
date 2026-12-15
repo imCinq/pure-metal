@@ -104,6 +104,7 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
             }
         }
         this.list.addHeader(Lang.text("puremetal.options.section.experimental"));
+        this.list.addBig(ScaleOptions.vanillaColorSpace());
         // This screen is rebuilt on each open, so High Refresh Boost is only listed on a display it can act on.
         this.list.addSmall(ScaleOptions.vanillaMetal4(),
             io.github.imcinq.puremetal.perf.FramePacing.boostDisplay() ? io.github.imcinq.puremetal.perf.HighRefreshBoostOptions.vanilla() : null);

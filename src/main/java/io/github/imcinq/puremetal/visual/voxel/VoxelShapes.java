@@ -1,9 +1,11 @@
 package io.github.imcinq.puremetal.visual.voxel;
 
-import it.unimi.dsi.fastutil.objects.Reference2ByteOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Reference2ShortOpenHashMap;
 import java.util.List;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.util.CommonColors;
+import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.AmethystClusterBlock;
 import net.minecraft.world.level.block.Block;
@@ -15,6 +17,7 @@ import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.PointedDripstoneBlock;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.SnowLayerBlock;
+import net.minecraft.world.level.block.StainedGlassBlock;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.TintedGlassBlock;
 import net.minecraft.world.level.block.TransparentBlock;
@@ -49,6 +52,9 @@ import org.slf4j.LoggerFactory;
  *   62       small object: 8/16 x 8/16 wide, 8/16 high, centered (flower pots, candles, lanterns, narrow short things)
  *   63       unused
  *   64..94   leaf variants (a leaf block with its own texture mask, see LeafMasks; 2 is the generic leaf of any other leaf block)
+ *   95       Ultra tinted glass (neutral attenuation)
+ *   96..111  Ultra stained glass in dye id order
+ *   112..239 Ultra stained panes, dye id plus 16 per arm mask (west 1, east 2, north 4). South uses bit 8 in a separate bit plane.
  * </pre>
  *
  * Classification uses the state's collision shape in an empty world (EmptyBlockGetter, no context), the same query vanilla's chunk-meshing
@@ -79,11 +85,17 @@ public final class VoxelShapes {
         buildTable();
     }
 
-    private final Reference2ByteOpenHashMap<BlockState> cache = new Reference2ByteOpenHashMap<>(512);
+    private final Reference2ShortOpenHashMap<BlockState> cache = new Reference2ShortOpenHashMap<>(512);
     private int failures;
+    private final boolean glass;
+
+    VoxelShapes(final boolean glass) {
+        this.glass = glass;
+        this.cache.defaultReturnValue((short)-1);
+    }
 
     public VoxelShapes() {
-        this.cache.defaultReturnValue((byte)-1);
+        this(false);
     }
 
     /** A copy of the box table (COUNT * MAX_BOXES * 6 bytes). */
@@ -163,13 +175,13 @@ public final class VoxelShapes {
 
     /** The shape id of {@code state}, cached by identity. */
     public int idOf(final BlockState state) {
-        byte cached = this.cache.getByte(state);
-        if (cached >= 0) {
+        short cached = this.cache.getShort(state);
+        if (cached != -1) {
             return cached;
         }
         int id;
         try {
-            id = classify(state);
+            id = this.glass ? classifyGlass(state) : classify(state);
         } catch (RuntimeException | LinkageError error) {
             // A block whose shape query needs a real level (modded): the safe answer is the occlusion flag.
             id = state.canOcclude() ? FULL : EMPTY;
@@ -177,13 +189,35 @@ public final class VoxelShapes {
                 LOGGER.warn("Pure Metal: shape of {} could not be classified for the voxel volume ({}); using {}", state, error.toString(), id);
             }
         }
-        this.cache.put(state, (byte)id);
+        this.cache.put(state, (short)id);
         return id;
     }
 
     /** Drops every cached id (a data reload can change shapes). */
     public void clear() {
         this.cache.clear();
+    }
+
+    // 26.4 exposes the beam color as packed RGB. Resolve it once per cached block state.
+    private static int dyeId(final int rgb) {
+        for (DyeColor dye : DyeColor.VALUES) {
+            if (CommonColors.TEXTURE_TINT_COLORS.pick(dye) == rgb) return dye.getId();
+        }
+        return 0;
+    }
+
+    private static int classifyGlass(final BlockState state) {
+        Block block = state.getBlock();
+        if (block instanceof TintedGlassBlock) return 95;
+        if (block instanceof StainedGlassBlock stained) return 96 + dyeId(stained.getColor());
+        if (block instanceof StainedGlassPaneBlock pane) {
+            return 112 + dyeId(pane.getColor())
+                + (state.getValue(StainedGlassPaneBlock.WEST) ? 16 : 0)
+                + (state.getValue(StainedGlassPaneBlock.EAST) ? 32 : 0)
+                + (state.getValue(StainedGlassPaneBlock.NORTH) ? 64 : 0)
+                + (state.getValue(StainedGlassPaneBlock.SOUTH) ? 256 : 0);
+        }
+        return classify(state);
     }
 
     /** The uncached classification, see the class comment. */

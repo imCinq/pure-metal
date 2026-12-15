@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.2.1
+
+![Pure Metal 1.2.1 Shaders: colored sunlight through stained glass](docs/gallery/8-shaders-1.2.1.webp)
+
+**Performance**
+- Faster vanilla rendering: about 14% more FPS than 1.2.0 with shaders off. Section faces that can't face the camera are skipped before drawing (without Sodium), terrain data is read more cheaply, and redundant passes and clears are merged or skipped.
+
+**Shader Optimizations**
+- Sun shadows on Ultra are about 10% cheaper to trace, with an identical image.
+- Shadows on Ultra catch up faster after moving, teleporting or editing blocks: the shadow volume rebuilds about 6 to 8 times faster.
+- Ultra is about 11% faster overall: cheaper clouds, sky, sun shadows, ambient occlusion and water, with a near-identical image.
+- Shader variants now build in the background, so changing settings, weather or the view no longer causes brief stutters.
+
+**Lighting**
+- Added colored sunlight through stained glass on Ultra. Direct sunlight now takes the color of stained glass blocks and panes it passes through.
+- Colored Block Lighting is brighter on High and Ultra, and walls lit by lava no longer glow like light sources themselves.
+- Brighter glowing ore veins on High and Ultra.
+- Tree shadows now sway with Wind Strength on Medium, High and Ultra. Trunks and solid blocks stay still.
+- Smoother ambient occlusion at block corners on Medium, High and Ultra, with no ripple while moving.
+- Distant Horizons terrain now fades into the sky with distance haze on Medium, High and Ultra (stronger on higher presets), and catches the sun glow even with vanilla fog off.
+- HDR Highlights: every color can now glow, with more highlight range, and the HUD stays at its normal brightness. Partly fixes [#16](https://github.com/imCinq/pure-metal/issues/16).
+
+**Experimental**
+- Added a Display P3 color option. sRGB keeps Minecraft's standard colors; Display P3 can bring back the more saturated look from before 26.2 on wide-gamut screens. Fixes [#16](https://github.com/imCinq/pure-metal/issues/16).
+
+**Fixes**
+- Fixed water reflections and refraction glitching next to blocks and stepped walls.
+- Fixed leaf litter and flower beds flickering at sunset and darkening the ground in their gaps.
+- Fixed thin lit lines along the edges of shaded blocks.
+- Fixed grass on Ultra showing dark stripes and blinking bright specks where blades meet shadows, especially with wind.
+- Fixed a soft shading wave sliding across blocks when moving forward or back on Medium, High and Ultra. Nearby ambient occlusion now follows the blocks themselves.
+
 ## 1.2.0
 
 <img src="docs/gallery/6-aurora-1.2.0.webp" width="49%" alt="Pure Metal 1.2.0 Shaders: Aurora Nights"> <img src="docs/gallery/7-rainbow-1.2.0.webp" width="49%" alt="Pure Metal 1.2.0 Shaders: a rainbow after rain">

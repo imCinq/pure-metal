@@ -3,6 +3,10 @@ package io.github.imcinq.puremetal.backend;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.api.pipeline.SpvModule;
 import java.nio.IntBuffer;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -14,6 +18,7 @@ final class MetalShaderTranslator {
     private static final int MSL_VERSION_3_0 = 30000;
     private static final int EXECUTION_MODEL_VERTEX = 0;
     private static final int EXECUTION_MODEL_FRAGMENT = 4;
+    private static final Pattern HELPER_TEXEL_PARAM = Pattern.compile("texture_buffer<uint(?:,\\s*access::read)?>\\s+([A-Za-z_][A-Za-z0-9_]*)");
 
     record Result(String source, String entryPoint) {
     }
@@ -75,6 +80,140 @@ final class MetalShaderTranslator {
                 Spvc.spvc_context_destroy(context);
             }
         }
+    }
+
+    /**
+     * Promotes read-only {@code RGBA32_UINT} {@code texture_buffer<uint>} bindings (such as vanilla 26.4's
+     * {@code TerrainVertexBuffer}) to direct {@code const device uint4*} buffer pointers across all stages of a pipeline.
+     * Direct device-buffer loads bypass the Apple Silicon TMU and avoid per-pass {@code MTLTexture} buffer views while
+     * reading the exact same {@code RGBA32_UINT} bytes. If any stage has an unsupported usage (e.g. {@code get_width()}
+     * or mixed non-promoted {@code texture_buffer<uint>} parameters), leaves every stage and binding untouched.
+     */
+    static void promoteDirectTexelBuffers(final List<Result> stages, final MetalPipeline.Bindings bindings) {
+        boolean anyCandidate = false;
+        for (int i = 0; i < bindings.count(); i++) {
+            if (bindings.directTexel(i)) {
+                anyCandidate = true;
+                break;
+            }
+        }
+        if (!anyCandidate) {
+            return;
+        }
+        List<Result> rewritten = new ArrayList<>(stages.size());
+        for (Result stage : stages) {
+            String src = rewriteDirectTexelStage(stage.source(), bindings);
+            if (src == null) {
+                bindings.disableDirectTexel();
+                return;
+            }
+            rewritten.add(src.equals(stage.source()) ? stage : new Result(src, stage.entryPoint()));
+        }
+        for (int i = 0; i < stages.size(); i++) {
+            stages.set(i, rewritten.get(i));
+        }
+    }
+
+    private static @org.jspecify.annotations.Nullable String rewriteDirectTexelStage(
+        final String source, final MetalPipeline.Bindings bindings
+    ) {
+        if (!source.contains("texture_buffer<uint")) {
+            return source;
+        }
+        String src = source;
+        List<String> names = new ArrayList<>();
+        for (int i = 0; i < bindings.count(); i++) {
+            if (!bindings.directTexel(i)) {
+                continue;
+            }
+            int tex = bindings.textureIndex(i);
+            int buf = bindings.bufferIndex(i);
+            Pattern entryPattern = Pattern.compile(
+                "texture_buffer<uint(?:,\\s*access::read)?>\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+\\[\\[texture\\(" + tex + "\\)\\]\\]"
+            );
+            Matcher m = entryPattern.matcher(src);
+            if (!m.find()) {
+                if (src.contains("[[texture(" + tex + ")]]")) {
+                    return null;
+                }
+                continue;
+            }
+            String ident = m.group(1);
+            names.add(ident);
+            src = m.replaceFirst("const device uint4* " + Matcher.quoteReplacement(ident) + " [[buffer(" + buf + ")]]");
+        }
+        if (names.isEmpty()) {
+            // Stage uses texture_buffer<uint> for a non-promoted binding; abort safely.
+            return null;
+        }
+        // Also rewrite any helper function parameters passing the texture_buffer<uint> by value (e.g. decodeVertex).
+        Matcher helper = HELPER_TEXEL_PARAM.matcher(src);
+        StringBuilder sb = new StringBuilder(src.length());
+        while (helper.find()) {
+            String param = helper.group(1);
+            // Refuse if this looks like another entry-point [[texture(N)]] binding that wasn't promoted.
+            int after = helper.end();
+            while (after < src.length() && Character.isWhitespace(src.charAt(after))) {
+                after++;
+            }
+            if (after + 1 < src.length() && src.charAt(after) == '[' && src.charAt(after + 1) == '[') {
+                return null;
+            }
+            names.add(param);
+            helper.appendReplacement(sb, "const device uint4* " + Matcher.quoteReplacement(param));
+        }
+        helper.appendTail(sb);
+        src = sb.toString();
+        if (src.contains("texture_buffer<uint")) {
+            return null;
+        }
+        for (String name : names) {
+            src = rewriteReadCalls(src, name);
+            if (src == null) {
+                return null;
+            }
+        }
+        return src;
+    }
+
+    /** Rewrites every {@code <name>.read(<expr>)} into {@code <name>[<expr>]}; returns null if any other {@code <name>.} member is accessed. */
+    private static @org.jspecify.annotations.Nullable String rewriteReadCalls(final String src, final String name) {
+        String dot = name + ".";
+        String readPrefix = name + ".read(";
+        int idx = 0;
+        StringBuilder out = new StringBuilder(src.length());
+        while (true) {
+            int pos = src.indexOf(dot, idx);
+            if (pos < 0) {
+                out.append(src, idx, src.length());
+                return out.toString();
+            }
+            if (pos > 0 && isIdentChar(src.charAt(pos - 1))) {
+                out.append(src, idx, pos + dot.length());
+                idx = pos + dot.length();
+                continue;
+            }
+            if (!src.startsWith(readPrefix, pos)) {
+                return null;
+            }
+            int open = pos + readPrefix.length() - 1;
+            int depth = 1;
+            int cur = open + 1;
+            while (cur < src.length() && depth > 0) {
+                char ch = src.charAt(cur++);
+                if (ch == '(') depth++;
+                else if (ch == ')') depth--;
+            }
+            if (depth != 0) {
+                return null;
+            }
+            out.append(src, idx, pos).append(name).append('[').append(src, open + 1, cur - 1).append(']');
+            idx = cur;
+        }
+    }
+
+    private static boolean isIdentChar(final char c) {
+        return Character.isLetterOrDigit(c) || c == '_';
     }
 
     private static void check(final int result, final String what) {

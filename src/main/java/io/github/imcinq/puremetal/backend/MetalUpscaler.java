@@ -2,6 +2,7 @@ package io.github.imcinq.puremetal.backend;
 
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import java.nio.ByteBuffer;
+import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
@@ -31,14 +32,16 @@ public final class MetalUpscaler {
 
     /** HDR Highlights: zeroes the alpha channel of {@code colorView} at the world/HUD boundary before GuiRenderer draws. */
     public static void clearHdrWorldAlpha(final GpuTextureView colorView) {
-        clearHdrWorldAlpha(colorView, false);
+        clearHdrWorldAlpha(colorView, false, null);
     }
 
     /** {@code graded}: the Shaders P2b resolve graded the world this frame, so the weight is taken from the pre-tonemap value. */
-    public static void clearHdrWorldAlpha(final GpuTextureView colorView, final boolean graded) {
+    public static void clearHdrWorldAlpha(final GpuTextureView colorView, final boolean graded, final @Nullable GpuTextureView scene) {
         MetalDevice device = MetalDevice.current;
         if (device != null && colorView instanceof MetalTextureView view) {
-            if (graded) {
+            if (graded && scene instanceof MetalTextureView source && !source.isClosed() && !source.metalTexture().isClosed()) {
+                MetalNative.clearAlphaScene(device.handle(), view.handle(), source.handle());
+            } else if (graded) {
                 MetalNative.clearAlphaGraded(device.handle(), view.handle(), 1);
             } else {
                 MetalNative.clearAlpha(device.handle(), view.handle());

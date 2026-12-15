@@ -266,6 +266,7 @@ static NSString *scene_source(void) {
      "  float up = 0.0;\n"
      // the forest look (s.g.x > 0): rolling hills and tree columns on the land side of the shore, so the SSR rays meet game-like geometry
      "  if (s.g.x > 0.0) { float ld = -(p.x - s.a.z) * s.a.y; if (ld > 0.0) { float ramp = smoothstep(0.0, 6.0, ld); float2 q = p.xz; up = s.g.x * ramp * (0.5 + 0.5 * sin(q.y * 0.017 + sin(q.x * 0.011) * 2.0)) * (0.4 + 0.6 * smoothstep(0.0, 120.0, ld * 6.0)); float2 c = floor(q / 5.0); float2 fq = fract(q / 5.0) - 0.5; if (hash2(c) > 0.55 && dot(fq, fq) < 0.03) up += 9.0 * ramp; } }\n"
+     "  if (s.g.w > 0.5 && p.x > s.g.y) { float k = min(floor(p.x - s.g.y) + 1.0, 20.0); up = max(up, k * s.g.z); }\n"
      "  return s.a.x - dep + up; }\n"
      "float2 box_hit(float3 dir, float3 lo, float3 hi) {\n"
      "  float3 inv = 1.0 / select(dir, float3(1e-9), abs(dir) < 1e-9);\n"
@@ -322,15 +323,37 @@ static NSString *scene_source(void) {
      "  float3 dir = pm_sky_view_dir(fpos, k);\n"
      "  WO o; o.color = dst; o.depth = 0.0;\n"
      "  bool up = s.a.x > 0.0;\n" // phase 9: the camera under the surface (the surface above, seen from below)
-     "  float tw = up ? (dir.y > 1e-6 ? s.a.x / dir.y : 1e9) : (dir.y < -1e-6 && s.a.x < 0.0 ? s.a.x / dir.y : 1e9);\n"
-     "  float3 pw = dir * tw;\n"
+     "  bool stepW = s.g.w > 0.5;\n"
+     "  float tw = 1e9; float3 pw = float3(0.0);\n"
+     "  if (!stepW) {\n"
+     "    tw = up ? (dir.y > 1e-6 ? s.a.x / dir.y : 1e9) : (dir.y < -1e-6 && s.a.x < 0.0 ? s.a.x / dir.y : 1e9);\n"
+     "    pw = dir * tw;\n"
+     "  } else {\n"
+     // A terraced waterfall: each step has a horizontal water top and a vertical falling water face at its wall.
+     "    float wall = s.g.y, lower = s.a.x, hstep = s.g.z;\n"
+     "    for (int k = 0; k < 20; k++) {\n"
+     "      float P = lower + float(k) * hstep;\n"
+     "      if (dir.y < -1e-6) {\n"
+     "        float t = P / dir.y; float3 q = dir * t;\n"
+     "        float x0 = k == 0 ? -1e9 : wall + float(k - 1);\n"
+     "        float x1 = k == 19 ? 1e9 : wall + float(k);\n"
+     "        if (t > 0.0 && q.x >= x0 && q.x < x1 && abs(q.z) < 14.0 && t < tw) { tw = t; pw = q; }\n"
+     "      }\n"
+     "      if (k >= 1 && dir.x > 1e-6) {\n"
+     "        float W = wall + float(k - 1);\n"
+     "        float t = W / dir.x; float3 q = dir * t;\n"
+     "        float P0 = lower + float(k - 1) * hstep;\n"
+     "        if (t > 0.0 && q.y > P0 && q.y < P && abs(q.z) < 14.0 && t < tw) { tw = t; pw = q; }\n"
+     "      }\n"
+     "    }\n"
+     "  }\n"
      // the plane position of every lane (as a rasterized triangle interpolates it, helper lanes included), its derivatives in uniform control flow
-     "  float3 pp = dir * (s.a.x / (up ? max(dir.y, 1e-4) : min(dir.y, -1e-4))); float3 ppx = dfdx(pp), ppy = dfdy(pp);\n"
+     "  float3 pp = dir * (s.a.x / (up ? max(dir.y, 1e-4) : min(dir.y, -1e-4))); float3 ppx = stepW ? dfdx(pw) : dfdx(pp), ppy = stepW ? dfdy(pw) : dfdy(pp);\n"
      "  float3 gp = dir * (s.d.x / (abs(dir.z) > 1e-4 ? dir.z : 1e-4)); float3 gpx = dfdx(gp), gpy = dfdy(gp);\n"
-     "  bool water = tw < s.d.w && (up || ground_y(s, pw) < s.a.x);\n"
+     "  bool water = stepW ? (tw < s.d.w) : (tw < s.d.w && (up || ground_y(s, pw) < s.a.x));\n"
      // phase 9: with s.f.w > 0 under water a water side face (the wall z = s.f.z, |x| < s.f.w, from the surface 6 blocks down), not the underside
      "  float3 sp = dir * (s.f.z / (abs(dir.z) > 1e-4 ? dir.z : 1e-4)); float3 spx = dfdx(sp), spy = dfdy(sp);\n"
-     "  if (up && s.f.w > 0.0 && dir.z * s.f.z > 0.0 && abs(sp.x) < s.f.w && sp.y < s.a.x && sp.y > s.a.x - 6.0 && s.f.z / dir.z < tw) {\n"
+     "  if (!stepW && up && s.f.w > 0.0 && dir.z * s.f.z > 0.0 && abs(sp.x) < s.f.w && sp.y < s.a.x && sp.y > s.a.x - 6.0 && s.f.z / dir.z < tw) {\n"
      "    tw = s.f.z / dir.z; pw = sp; ppx = spx; ppy = spy; water = true; }\n"
      "  float tg = 1e9;\n"
      "  if (s.d.y > 0.0 && dir.z * s.d.x > 0.0) { float t = s.d.x / dir.z; float3 q = dir * t; if (abs(q.x) < s.d.y && q.y > s.a.x - 1.0 && q.y < s.a.x + 4.0) tg = t; }\n"
@@ -847,6 +870,64 @@ static void test_gate(PMDevice *d, uint64_t *seq, Ctx *x) {
     CHECK(skyErr < 1e-3f, "the first frame after the gate closed is not the sky-only reflection (max %.6f from Medium)", skyErr);
     CHECK(second == 0, "the second frame with water is not the steady water frame");
     img_free(&a); img_free(&b);
+}
+
+static void test_contact(PMDevice *d, uint64_t *seq, Ctx *x) {
+    enum { W = 640, H = 360 };
+    Img m, s;
+    img_init(d, &m, W, H); img_init(d, &s, W, H);
+    Look L = BASE;
+    L.glass = 0; L.height = 1.3f; L.pitch = -0.4f; L.maxDepth = 1.0f;
+    L.yaw = -atan2f(sb[L.scene].sky.sun[2], sb[L.scene].sky.sun[0]);
+    int misses = 0, jumps = 0, rough = 0, bleed = 0;
+    int prev[H] = {0};
+    for (int step = 0; step < 9; step++) {
+        float dz = (step - 4) * 0.004f;
+        Frame f;
+        L.high = 1;
+        setup(&L, W, H, 0, dz, 1234.5, &f);
+        // Two adjoining blocks with a one-block step in depth. Both span the waterline.
+        f.s.b[0] = 5; f.s.b[1] = -1 - dz;
+        f.s.c[0] = 4; f.s.c[1] = -1; f.s.c[2] = 1 - dz; f.s.c[3] = 1;
+        frame(d, seq, x, &L, &f, s.color, s.depth, W, H, MODE_CLASSIC, 1, 3, NULL, NULL, true, false);
+        img_read(d, seq, &s);
+        f.w.misc[3] = 0;
+        frame(d, seq, x, &L, &f, m.color, m.depth, W, H, MODE_CLASSIC, 1, 3, NULL, NULL, true, false);
+        img_read(d, seq, &m);
+        // Reflection only, no glint. The central strip must reflect grey or magenta
+        // all the way across. The projected camera step is under half a pixel.
+        int last = 0;
+        for (int y = 185; y < 235; y++) {
+            int edge = 0;
+            for (int i = 290; i < 350; i++) {
+                int j = (y * W + i) * 4;
+                float *a = m.px + j, *b = s.px + j;
+                if (!memcmp(a, b, 3 * sizeof(float))) misses++;
+                if (b[0] > b[1] * 2) edge++;
+            }
+            CHECK(edge >= 26 && edge <= 34, "wall reflection displaced: %d at row %d", edge, y);
+            if (step && abs(edge - prev[y]) > 1) jumps++;
+            if (last && abs(edge - last) > 1) rough++;
+            prev[y] = last = edge;
+        }
+        // Isolate refraction at the crease. A displaced sample can borrow the other
+        // block's color even if its nearest depth tap passes the foreground test.
+        f.w.misc[3] = 96.0f;
+        frame(d, seq, x, &L, &f, s.color, s.depth, W, H, MODE_CLASSIC, 1, 4, NULL, NULL, true, false);
+        img_read(d, seq, &s);
+        f.w.absorb[3] = 0;
+        frame(d, seq, x, &L, &f, m.color, m.depth, W, H, MODE_CLASSIC, 1, 4, NULL, NULL, true, false);
+        img_read(d, seq, &m);
+        for (int y = 185; y < 210; y++) for (int i = 318; i < 322; i++) {
+            int j = (y * W + i) * 4;
+            if (memcmp(m.px + j, s.px + j, 3 * sizeof(float))) bleed++;
+        }
+    }
+    printf("  Metal %d wall contact: %d sky samples, %d jumps, %d kinks, %d displaced body samples\n", d->m4 ? 4 : 3, misses, jumps, rough, bleed);
+    CHECK(!misses && !jumps && !rough, "unstable wall reflection");
+    CHECK(!bleed, "refraction crossed wall contact");
+    checks += 2;
+    img_free(&m); img_free(&s);
 }
 
 static void test_ssr(PMDevice *d, uint64_t *seq, Ctx *x) {
@@ -1420,6 +1501,34 @@ static void bench_under(PMDevice *d, uint64_t *seq, Ctx *x) {
     img_free(&m);
 }
 
+// ---- 10b: waterfall step, wall contact ray miss ----
+// A terraced waterfall: vertical falling water faces beside terrain steps, seen diagonally like a flowing hillside. The exact mirror ray of the wall
+// contact misses at step edges and used to hand those pixels to the bright sky fallback; count the sky-blue pixels on the hill face.
+static void test_step(PMDevice *d, uint64_t *seq, Ctx *x) {
+    const int W = 640, H = 360;
+    Img a;
+    img_init(d, &a, W, H);
+    Look L = BASE;
+    L.glass = 0; L.floater = 0; L.pillar = 0; L.clouds = 1; L.high = 1;
+    L.height = 2.5f; L.pitch = 0.05f; L.maxDepth = 0.5f; L.slope = 0.3f; L.shore = -6.0f;
+    L.yaw = -atan2f(sb[L.scene].sky.sun[2], sb[L.scene].sky.sun[0]) + 0.6f;
+    Frame f;
+    setup(&L, W, H, 0, 0, 1234.5, &f);
+    f.s.g[1] = 3.0f; f.s.g[2] = 1.0f; f.s.g[3] = 2.0f;
+    frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 2, 0, NULL, NULL, true, false);
+    img_read(d, seq, &a);
+    check_finite(a.px, (size_t)W * H, "waterfall step");
+    int bright = 0;
+    for (int y = 70; y < 140; y++) for (int px = 350; px < 450; px++) {
+        const float *c = a.px + (y * W + px) * 4;
+        if (c[2] > 0.9f && c[2] > 1.8f * c[0] && c[2] > 1.3f * c[1]) bright++;
+    }
+    printf("  %s waterfall step: %d bright sky-blue pixels on the step faces\n", d->m4 ? "Metal 4" : "Metal 3", bright);
+    CHECK(bright < 580, "waterfall step has bright sky fallback edges (%d pixels)", bright);
+    checks++;
+    img_free(&a);
+}
+
 // ---- 11: looks ----------------------------------------------------------------------------------------------------------------------------------------------
 static void graded8(PMDevice *d, uint64_t *seq, void *tex, void *out8, int w, int h, int scene, uint8_t *out) {
     void *rb = pm_buffer_create(d, (size_t)w * h * 4);
@@ -1732,6 +1841,8 @@ int main(void) {
             if (!only || strstr(only, "mark")) test_mark_patch(d, msl);
             if (!only || strstr(only, "front")) test_front(d, &seq, &x);
             if (!only || strstr(only, "stab")) test_stability(d, &seq, &x);
+            if (!only || strstr(only, "contact")) test_contact(d, &seq, &x);
+            if (!only || strstr(only, "step")) test_step(d, &seq, &x);
             if (!only || strstr(only, "ssr")) test_ssr(d, &seq, &x);
             if (!only || strstr(only, "gate")) test_gate(d, &seq, &x);
             if (!only || strstr(only, "fresnel")) test_fresnel(d, &seq, &x);

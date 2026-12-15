@@ -153,7 +153,7 @@ public final class MetalShaders {
         if (device == null) {
             return false;
         }
-        return MetalNative.dhParams(device.handle(), block != null && block.isDirect() && block.remaining() >= 112 ? MemoryUtil.memAddress(block) : 0L) == 1;
+        return MetalNative.dhParams(device.handle(), block != null && block.isDirect() && block.remaining() >= 128 ? MemoryUtil.memAddress(block) : 0L) == 1;
     }
 
     // ---- Phase 8: water ----------------------------------------------------------------------------------------------------------------------------

@@ -28,8 +28,9 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 | **Ultra** | Maximum quality everywhere | Highest |
 
 - **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
-- **Colored Block Lighting** (High and Ultra with Shader Shadows on, 60% by default): torches, lava and other light sources tint the blocks around them. Set it to 0% to turn it off.
-- **Wind Strength** adjusts how much leaves, vines and plants sway on Low through Ultra. Set it to 0% for Off, 100% for default movement or up to 200% for stronger wind.
+- **Indirect lighting** (High and Ultra with Shader Shadows on): nearby walls and floors softly reflect their color onto each other in daylight. The tint reaches farther on Ultra. Only surfaces visible on screen contribute.
+- **Colored Block Lighting** (High and Ultra with Shader Shadows on, 60% by default): torches, lava and other light sources tint the blocks around them. Above 60%, the slider emphasizes color contrast. Set it to 0% to turn it off.
+- **Wind Strength** adjusts how much leaves, vines and plants sway on Low through Ultra. With Shader Shadows on, the dappled light under trees moves with the leaves. Set it to 0% for Off, 100% for default movement or up to 200% for stronger wind.
 - **Lighting, clouds and water:** Soft lighting, natural colors and volumetric clouds that cast shadows. Water has ripples, reflections and lighting that responds to the surface, from calm pools to flowing streams and waterfalls.
 - Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
 
@@ -114,7 +115,7 @@ Optional, off by default. Draws the 3D world at fewer pixels and scales it up. M
 Miscellaneous:
 - **Faster World Generation** (singleplayer): caps FPS while nearby chunks are still loading, so they build faster.
 - **Battery Saver:** caps FPS at 60, or 30 while your Mac is hot.
-- **HDR Highlights:** makes the sun, bright sky, lava and glowing blocks brighter than normal white on screens with HDR headroom, without boosting menus or the HUD. Toggles live without restarting, and turns itself off on screens without HDR and while Battery Saver is on.
+- **HDR Highlights:** makes the sun, bright sky, lava and glowing blocks brighter than normal white on screens with HDR headroom, without boosting menus or the HUD. With Shaders on, highlights of every color respond to scene brightness. Native rendering and upscaling can retain differences between lights that look equally white in SDR. Toggles live without restarting, and turns itself off on screens without HDR and while Battery Saver is on.
 - **Smooth Frame Pacing** (needs VSync): shows frames at an even pace.
 
 Experimental:

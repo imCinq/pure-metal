@@ -56,8 +56,8 @@ public final class MetalNative {
     private static MethodHandle H_passDraw, H_passDrawIndexed, H_passMultiDrawIndexed, H_passMultiDrawIndexedSeparate;
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
-    private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersSkyInpass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_dhParams, H_passBindDh, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease;
+    private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetDisplayP3, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersSkyInpass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_clearAlphaScene, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_dhParams, H_passBindDh, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease;
 
     private MetalNative() {
     }
@@ -201,6 +201,7 @@ public final class MetalNative {
         H_surfaceConfigure = fn("pm_surface_configure", false, null, L, I, I, I, I);
         H_surfaceSetPacing = fn("pm_surface_set_pacing", false, null, L, L, L, L, I, I);
         H_surfaceDisplaySync = fn("pm_surface_display_sync", false, I, L);
+        H_surfaceSetDisplayP3 = fn("pm_surface_set_display_p3", false, null, L, I);
         H_surfaceSetHdr = fn("pm_surface_set_hdr", false, null, L, I);
         H_surfaceSetHdrBoost = fn("pm_surface_set_hdr_boost", false, null, L, F);
         H_surfaceEdrHeadroom = fn("pm_surface_edr_headroom", false, F, L);
@@ -235,6 +236,7 @@ public final class MetalNative {
         H_shadersSunPass = fn("pm_shaders_sun_pass_lit", false, I, L, L, L, L, L, L, L, I, L, I, L, I, I, I, I);
         H_shadersSkyParams = fn("pm_shaders_sky_params", false, I, L, L, I);
         H_shadersResolveGraded = fn("pm_shaders_resolve_graded", false, I, L, L, L, L, I, F, I, L);
+        H_clearAlphaScene = fn("pm_clear_alpha_scene", false, null, L, L, L);
         H_clearAlphaGraded = fn("pm_clear_alpha_graded", false, null, L, L, I);
         H_shadersCloudsReady = fn("pm_shaders_clouds_ready", false, I, L);
         H_shadersCloudParams = fn("pm_shaders_cloud_params", false, I, L, L, I, L, I);
@@ -765,6 +767,14 @@ public final class MetalNative {
         }
     }
 
+    static void surfaceSetDisplayP3(final long surface, final int enable) {
+        try {
+            H_surfaceSetDisplayP3.invokeExact(surface, enable);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
     static void surfaceSetHdr(final long surface, final int enable) {
         try {
             H_surfaceSetHdr.invokeExact(surface, enable);
@@ -777,6 +787,14 @@ public final class MetalNative {
     static void clearAlphaGraded(final long device, final long colorView, final int graded) {
         try {
             H_clearAlphaGraded.invokeExact(device, colorView, graded);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    static void clearAlphaScene(final long device, final long colorView, final long sceneView) {
+        try {
+            H_clearAlphaScene.invokeExact(device, colorView, sceneView);
         } catch (Throwable t) {
             throw rethrow(t);
         }
