@@ -15,7 +15,8 @@
 
 **Lighting**
 - Added colored sunlight through stained glass on Ultra. Direct sunlight now takes the color of stained glass blocks and panes it passes through.
-- Colored Block Lighting is brighter on High and Ultra, and walls lit by lava no longer glow like light sources themselves.
+- Added indirect lighting on High and Ultra: in daylight, nearby walls and floors softly reflect their color onto each other.
+- Colored Block Lighting is brighter on High and Ultra, and walls lit by lava no longer glow like light sources themselves. Colors keep their hue further from the light, and raising the slider above 60% adds color contrast.
 - Brighter glowing ore veins on High and Ultra.
 - Tree shadows now sway with Wind Strength on Medium, High and Ultra. Trunks and solid blocks stay still.
 - Smoother ambient occlusion at block corners on Medium, High and Ultra, with no ripple while moving.
@@ -31,6 +32,10 @@
 - Fixed thin lit lines along the edges of shaded blocks.
 - Fixed grass on Ultra showing dark stripes and blinking bright specks where blades meet shadows, especially with wind.
 - Fixed a soft shading wave sliding across blocks when moving forward or back on Medium, High and Ultra. Nearby ambient occlusion now follows the blocks themselves.
+- Steadier shadows on distant leaves while moving.
+
+**Compatibility**
+- NeoForge: now built against 26.4.0.32-beta. Versions from 26.4.0.2-beta on are still accepted.
 
 ## 1.2.0
 
