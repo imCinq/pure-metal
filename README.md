@@ -29,6 +29,7 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 
 - **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
 - **Indirect lighting** (High and Ultra with Shader Shadows on): nearby walls and floors softly reflect their color onto each other in daylight. The tint reaches farther on Ultra. Only surfaces visible on screen contribute.
+- **Stained glass** (Ultra with Shader Shadows on): sunlight takes on the color of the glass it passes through.
 - **Colored Block Lighting** (High and Ultra with Shader Shadows on, 60% by default): torches, lava and other light sources tint the blocks around them. Above 60%, the slider emphasizes color contrast. Set it to 0% to turn it off.
 - **Wind Strength** adjusts how much leaves, vines and plants sway on Low through Ultra. With Shader Shadows on, the dappled light under trees moves with the leaves. Set it to 0% for Off, 100% for default movement or up to 200% for stronger wind.
 - **Lighting, clouds and water:** Soft lighting, natural colors and volumetric clouds that cast shadows. Water has ripples, reflections and lighting that responds to the surface, from calm pools to flowing streams and waterfalls.
@@ -119,6 +120,7 @@ Miscellaneous:
 - **Smooth Frame Pacing** (needs VSync): shows frames at an even pace.
 
 Experimental:
+- **Color Space:** sRGB keeps Minecraft's standard colors. Display P3 can bring back the more saturated look from before 26.2 on wide-gamut screens.
 - **Metal 4** (macOS 26): Metal 3 is currently faster.
 - **High Refresh Boost** (200 Hz+ displays, VSync off): shows frames as soon as they are ready. May tear.
 
