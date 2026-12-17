@@ -11699,9 +11699,13 @@ __attribute__((noinline)) float sun_tuft_vis(constant VoxP &p, constant SunP &s,
             uint id = sun_probe(p, vol, float3(q) + 0.5);
             if (id == 1u) { solid = true; break; }
             if (sun_is_leaf(id)) {
-                if (lit < 0.06) break;
                 lit *= 1.0 - sun_leaf_near(q.xz, camV) * sun_leaf_cov(s, id, a + L * t - float3(q), axis, fp);
                 idIn = id;
+            }
+            else if (id >= 3u && id < 64u && id != 26u && id != 27u) {
+                // A slab, stair, fence or snow layer: its exact boxes, like the trace.
+                float th; float3 nh;
+                if (vox_box_hit(p, id, a - float3(q), 1.0 / select(L, float3(1.0e-6), abs(L) < 1.0e-6), L, t, 0.0, float3(0.0), th, nh)) { solid = true; break; }
             }
         }
         float far = 1.0;

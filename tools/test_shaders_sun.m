@@ -3620,6 +3620,47 @@ static void test_plant_distance(PMDevice *d, uint64_t *seq) {
     free_scene(&scene);
 }
 
+// Plants in the shadow of a roof of slabs or stairs, or of a full block behind dense leaves: the tufts that no shadow texel met must be as dark as the others.
+static void test_plant_roof(PMDevice *d, uint64_t *seq) {
+    const char *names[4] = { "slab roof", "stair roof", "full roof", "leaves before a full roof" };
+    g_plantQuads = 1;
+    for (int kind = 0; kind < 4; kind++) {
+        memset(g_vox, 0, VOL_BYTES);
+        for (int z = -40; z <= 40; z++) for (int x = -40; x <= 40; x++) put(x, 63, z, 1);
+        for (int z = 0; z <= 3; z++) for (int x = -8; x <= 8; x++) put(x, 64, z, 26);
+        for (int z = -14; z <= -1; z++) for (int x = -20; x <= 20; x++) {
+            put(x, 67, z, kind == 0 ? 6 : kind == 1 ? 12 : 1);
+            if (kind == 3) { put(x, 66, z, 2); put(x, 65, z, 2); }
+        }
+        finish_scene();
+        fill_heightmap();
+        Scene scene = upload_scene(d, seq);
+        SunCfg c = default_cfg();
+        c.debug = 1; c.taps = 12; c.top = c.htop = 90;
+        set_light_elevation(&c, 35.0, 180.0);
+        for (int dist = 32; dist <= 62; dist += 30) for (c.div = 4; c.div >= 2; c.div -= 2) {
+            long n = 0, lit = 0; double sum = 0.0;
+            for (int i = 0; i < 12; i++) {
+                double pitch = 35.0 * M_PI / 180.0;
+                Cam cam = { { 0.5 + 0.043 * i, 64.5 + sin(pitch) * dist + 0.031 * i, 2.0 + cos(pitch) * dist }, 0, -35, 24 };
+                Frame f;
+                make_frame(&f, 480, 320, &cam, 0, 0);
+                int r = 0;
+                Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+                for (int q = 0; q < f.W * f.H; q++) {
+                    if (f.depth[q] <= 0 || fabs(f.nrm[3*q]) < 0.6 || fabs(f.nrm[3*q+2]) < 0.6) continue;
+                    n++; sum += o.rgba[4*q]; lit += o.rgba[4*q] > 0.1f;
+                }
+                free_out(&o); free_frame(&f);
+            }
+            printf("  %s plants under a %s, %d blocks, divisor %d: mean light %.4f, %ld of %ld lit\n", mode_name(d), names[kind], dist, c.div, n ? sum / n : 0.0, lit, n);
+            CHECK(n > 1000 && lit * 500 < n, "plants under a %s are lit (%ld of %ld)", names[kind], lit, n);
+        }
+        free_scene(&scene);
+    }
+    g_plantQuads = 0;
+}
+
 // Render one narrow strip of a cross quad over a real depth buffer. Its tip
 // can leave the voxel, so a ray cast clipped to the voxel cannot generate it.
 static void test_blade_strip(PMDevice *d, uint64_t *seq, int edge) {
@@ -3833,6 +3874,7 @@ int main(void) {
             if (m4 && !d->m4) { printf("SKIP Metal 4 (%s)\n", d->m4Reason); pm_device_destroy(d); continue; }
             uint64_t seq = 0;
             if (getenv("PM_SUN_LONE_ONLY")) { test_lone_leaf_shadow(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_ROOF_ONLY")) { test_plant_roof(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SNOW_ONLY")) { test_snow_edges(d, &seq); test_swaying_snow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SFLICKER_ONLY")) { test_moving_shadow_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_JFLICKER_ONLY")) { test_jitter_flicker(d, &seq); pm_device_destroy(d); continue; }
@@ -3890,6 +3932,7 @@ int main(void) {
 #endif
             test_fog(d, &seq, &scene);
             test_thin(d, &seq);
+            test_plant_roof(d, &seq);
             test_lone_leaf_shadow(d, &seq);
             test_leaf_behind_solid(d, &seq);
             test_leaf_texture(d, &seq);
