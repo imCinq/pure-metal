@@ -50,7 +50,7 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 
 ![Pure Metal vs Vulkan vs OpenGL with Sodium: 365 vs 262 vs 164 FPS average, 209 vs 151 vs 105 FPS 1% low](docs/gallery/1-sodium.webp)
 
-**Minecraft 26.4, Pure Metal 1.2.1, MacBook Air M5, 2940x1846 fullscreen**
+**Minecraft 26.4, Pure Metal 1.3.0, MacBook Air M5, 2940x1846 fullscreen**
 
 **365 / 209** = 365 FPS average, 209 FPS 1% low (the frame rate of the slowest 1% of frames). Higher is better.
 

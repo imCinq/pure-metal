@@ -18,7 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'build', 'shader-tests')
 FRAMEWORKS = ['Metal', 'MetalFX', 'QuartzCore', 'Foundation', 'AppKit', 'IOSurface']
 TESTS = ['sun', 'flicker', 'ao', 'light', 'resolve', 'segment', 'voxel']
-# Shown, but they do not fail the run: failures older than 1.2.1, and the canopy of the flicker test, which stands farther from the camera (145 blocks) than the
+# Shown, but they do not fail the run: failures older than 1.3.0, and the canopy of the flicker test, which stands farther from the camera (145 blocks) than the
 # game's window reaches; leaf shadows fade out on purpose before that distance.
 KNOWN = {
     'flicker': ['shadowed ground seen through canopy gaps is lit'],

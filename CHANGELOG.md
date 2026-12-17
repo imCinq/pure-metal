@@ -1,8 +1,8 @@
 # Changelog
 
-## 1.2.1
+## 1.3.0
 
-![Pure Metal 1.2.1 Shaders: colored sunlight through stained glass](docs/gallery/8-shaders-1.2.1.webp)
+![Pure Metal 1.3.0 Shaders: colored sunlight through stained glass](docs/gallery/8-shaders-1.3.0.webp)
 
 > This update brought quite a few bugs along the way. I fixed most of them. If you run into anything else, please let me know in [Issues](https://github.com/imCinq/pure-metal/issues), it really helps.
 
@@ -12,7 +12,7 @@
 **Shader Optimizations**
 - Shadows on Ultra catch up faster after you move, teleport or edit blocks.
 - Clouds are cheaper on High and Ultra, and so are sky and water on Ultra.
-- Steadier shadows cost a bit of FPS compared to 1.2.0, mostly over forests and grass. Getting it back is planned for 1.2.2.
+- Steadier shadows cost a bit of FPS compared to 1.2.0, mostly over forests and grass. Getting it back is planned for 1.3.1.
 - Changing settings, weather or the view causes far fewer stutters, because shaders now build in the background.
 - The first time you enter a world after an update no longer freezes for several seconds, because shaders now build while the game starts.
 
