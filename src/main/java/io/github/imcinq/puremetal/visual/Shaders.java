@@ -1,5 +1,6 @@
 package io.github.imcinq.puremetal.visual;
 
+import io.github.imcinq.puremetal.backend.MetalShaders;
 import io.github.imcinq.puremetal.scale.ScaleConfig;
 import java.util.Arrays;
 import java.util.EnumMap;
@@ -300,6 +301,7 @@ public final class Shaders {
             bits = toggleBits;
         }
         writer.accept(p -> store(p, value, bits));
+        MetalShaders.prewarm();
     }
 
     /** Replaces the preset and toggle bits for the isolated cost benchmark without saving any value. */

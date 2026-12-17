@@ -2,6 +2,7 @@ package io.github.imcinq.puremetal.backend;
 
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.api.RenderPassBackend;
+import io.github.imcinq.puremetal.visual.Shaders;
 import java.nio.FloatBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -107,6 +108,22 @@ public final class MetalShaders {
     /** Phase 7: true when the last P1 step composited the volumetric clouds. */
     public static boolean cloudsDrawn() {
         return cloudsDrawn;
+    }
+
+    /** Compiles the pipelines of the chosen preset in the background, so that entering a world does not wait for them (render thread). */
+    public static void prewarm() {
+        MetalDevice device = MetalDevice.current;
+        if (device != null) {
+            prewarm(device.handle());
+        }
+    }
+
+    static void prewarm(final long device) {
+        int quality = Shaders.quality();
+        if (quality > 0) {
+            MetalNative.shadersPrewarm(device, quality, (Shaders.shadows() ? 1 : 0) | (Shaders.gtao() ? 2 : 0) | (Shaders.clouds() ? 4 : 0)
+                | (Shaders.water() ? 8 : 0) | (Shaders.haze() || Shaders.shafts() || Shaders.bloom() ? 16 : 0));
+        }
     }
 
     /** Phase 7: true when the cloud noise is ready (the first call starts building it on a worker thread; nothing is encoded). */

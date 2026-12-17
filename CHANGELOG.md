@@ -4,38 +4,51 @@
 
 ![Pure Metal 1.2.1 Shaders: colored sunlight through stained glass](docs/gallery/8-shaders-1.2.1.webp)
 
+> This update brought quite a few bugs along the way. I fixed most of them. If you run into anything else, please let me know in [Issues](https://github.com/imCinq/pure-metal/issues), it really helps. Thanks for playing with Pure Metal!
+
 **Performance**
-- Faster vanilla rendering: about 14% more FPS than 1.2.0 with shaders off. Section faces that can't face the camera are skipped before drawing (without Sodium), terrain data is read more cheaply, and redundant passes and clears are merged or skipped.
+- Vanilla rendering is faster, with about 14% more FPS than 1.2.0 with shaders off, thanks to skipping faces that can't be seen (without Sodium), cheaper terrain reads and fewer redundant passes.
 
 **Shader Optimizations**
-- Sun shadows on Ultra are about 10% cheaper to trace, with an identical image.
-- Shadows on Ultra catch up faster after moving, teleporting or editing blocks: the shadow volume rebuilds about 6 to 8 times faster.
-- Ultra is about 11% faster overall: cheaper clouds, sky, sun shadows, ambient occlusion and water, with a near-identical image.
-- Shader variants now build in the background, so changing settings, weather or the view no longer causes brief stutters.
+- Shadows on Ultra catch up faster after you move, teleport or edit blocks.
+- Clouds are cheaper on High and Ultra, and so are sky and water on Ultra.
+- Steadier shadows cost a bit of FPS compared to 1.2.0, mostly over forests and grass. Getting it back is planned for 1.2.2.
+- Changing settings, weather or the view causes far fewer stutters, because shaders now build in the background.
+- The first time you enter a world after an update no longer freezes for several seconds, because shaders now build while the game starts.
 
 **Lighting**
-- Added colored sunlight through stained glass on Ultra. Direct sunlight now takes the color of stained glass blocks and panes it passes through.
-- Added indirect lighting on High and Ultra: in daylight, nearby walls and floors softly reflect their color onto each other.
-- Colored Block Lighting is brighter on High and Ultra, and walls lit by lava no longer glow like light sources themselves. Colors keep their hue further from the light, and raising the slider above 60% adds color contrast.
-- Brighter glowing ore veins on High and Ultra.
-- Tree shadows now sway with Wind Strength on Medium, High and Ultra. Trunks and solid blocks stay still.
-- Smoother ambient occlusion at block corners on Medium, High and Ultra, with no ripple while moving.
-- Distant Horizons terrain now fades into the sky with distance haze on Medium, High and Ultra (stronger on higher presets), and catches the sun glow even with vanilla fog off.
-- HDR Highlights: every color can now glow, with more highlight range, and the HUD stays at its normal brightness. Partly fixes [#16](https://github.com/imCinq/pure-metal/issues/16).
+- Sunlight now takes on the color of stained glass it passes through on Ultra.
+- Nearby walls and floors now softly reflect their color onto each other in daylight on High and Ultra.
+- Colored Block Lighting is brighter on High and Ultra and keeps its color further from the light, with extra color contrast when the slider is above 60%.
+- Walls lit by lava no longer glow like light sources themselves.
+- Glowing ore veins are brighter on High and Ultra.
+- Tree shadows now sway with Wind Strength on Medium, High and Ultra, while trunks and solid blocks stay still.
+- Ambient occlusion is smoother at block corners on Medium, High and Ultra, and no longer ripples while you move.
+- Distant Horizons terrain now fades into the sky and catches the sun glow on Medium, High and Ultra, even with vanilla fog off.
+- HDR Highlights can now make every color glow, with more range and a HUD that stays at its normal brightness (partly fixes [#16](https://github.com/imCinq/pure-metal/issues/16)).
 
 **Experimental**
-- Added a Display P3 color option. sRGB keeps Minecraft's standard colors; Display P3 can bring back the more saturated look from before 26.2 on wide-gamut screens. Fixes [#16](https://github.com/imCinq/pure-metal/issues/16).
+- Added a Display P3 color option that can bring back the more saturated look from before 26.2 on wide-gamut screens, while sRGB keeps Minecraft's standard colors (fixes [#16](https://github.com/imCinq/pure-metal/issues/16)).
 
 **Fixes**
-- Fixed water reflections and refraction glitching next to blocks and stepped walls.
-- Fixed leaf litter and flower beds flickering at sunset and darkening the ground in their gaps.
-- Fixed thin lit lines along the edges of shaded blocks.
-- Fixed grass on Ultra showing dark stripes and blinking bright specks where blades meet shadows, especially with wind.
-- Fixed a soft shading wave sliding across blocks when moving forward or back on Medium, High and Ultra. Nearby ambient occlusion now follows the blocks themselves.
-- Steadier shadows on distant leaves while moving.
+- Water reflections and refraction no longer glitch next to blocks and stepped walls.
+- Leaf litter and flower beds no longer flicker at sunset or darken the ground in their gaps.
+- Shaded blocks no longer get thin lit lines along their edges, and snow and slabs no longer get dotted ones.
+- Grass on Ultra no longer shows dark stripes or blinking bright specks in the shadows, even in strong wind.
+- The soft shading wave that slid across blocks while moving is gone on Medium, High and Ultra.
+- Shadows on distant leaves are steadier while you move.
+- Distant snow no longer has a bright, straight-edged patch that moves along with you.
+- Rows of distant trees now fade into shadow instead of suddenly turning darker.
+- Distant grass and snowy treetops no longer switch brightness when you enter another chunk.
+- Grass and flowers, near and far, flicker much less while you move, and tall grass stays steady where a shadow crosses it.
+- Distant snowy hills no longer have small shadows blinking on and off.
+- Clouds no longer flicker in blocks when you are at cloud height.
+- Shadows on distant terrain are much steadier while you move, most of all on Medium, and blink less when you enter another chunk.
+- Sunrise and sunset no longer show large shadow stripes jumping along the ground, repeating dark bands from clouds, or huge shadows appearing when new hills load.
+- Light rays draw fewer faint lines across the ground at sunrise and sunset.
 
 **Compatibility**
-- NeoForge: now built against 26.4.0.32-beta. Versions from 26.4.0.2-beta on are still accepted.
+- NeoForge is now built against 26.4.0.32-beta, and versions from 26.4.0.2-beta on are still accepted.
 
 ## 1.2.0
 

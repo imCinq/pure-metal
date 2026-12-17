@@ -48,20 +48,20 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 
 ## Performance
 
-![Pure Metal vs Vulkan vs OpenGL with Sodium: 270 vs 207 vs 124 FPS average, 178 vs 84 vs 72 FPS 1% low](docs/gallery/1-sodium.webp)
+![Pure Metal vs Vulkan vs OpenGL with Sodium: 365 vs 262 vs 164 FPS average, 209 vs 151 vs 105 FPS 1% low](docs/gallery/1-sodium.webp)
 
-**Minecraft 26.4, Pure Metal 1.1.2, MacBook Air M5, 2940x1846 fullscreen**
+**Minecraft 26.4, Pure Metal 1.2.1, MacBook Air M5, 2940x1846 fullscreen**
 
-**270 / 178** = 270 FPS average, 178 FPS 1% low (the frame rate of the slowest 1% of frames). Higher is better.
+**365 / 209** = 365 FPS average, 209 FPS 1% low (the frame rate of the slowest 1% of frames). Higher is better.
 
 *Default settings, render distance 16, VSync off, no FPS cap, Improved Transparency off. Same seed and flight route as the [benchmark JAR](docs/BENCHMARKING.md#benchmark-your-mac): a 50 second warm-up flight, then the same route measured for 30 seconds. One run each.*
 
 | Setup | Pure Metal | Vulkan | OpenGL |
 | --- | --- | --- | --- |
-| Without Sodium | <strong>242</strong> / <strong>204</strong> | 248 / 168 | 62 / 47 |
-| With Sodium 0.9.4 | <strong>270</strong> / <strong>178</strong> | 207 / 84 | 124 / 72 |
+| Without Sodium | <strong>357</strong> / <strong>224</strong> | 246 / 107 | 68 / 46 |
+| With Sodium 0.9.4 | <strong>365</strong> / <strong>209</strong> | 262 / 151 | 164 / 105 |
 
-With Sodium, Pure Metal averages 31% more FPS than vanilla Vulkan. Without Sodium, this route (which keeps loading new chunks) is limited by the CPU, so average FPS is close to Vulkan. The biggest lead is in the slowest frames: 1% lows are 21% higher than Vulkan without Sodium and more than twice as high with Sodium, so flying and exploring feel smoother.
+With Sodium, Pure Metal averages 39% more FPS than vanilla Vulkan. Without Sodium, it averages 45% more. 1% lows are more than twice as high as Vulkan without Sodium and 39% higher with Sodium, so flying and exploring feel smoother.
 
 **[Benchmark your Mac](docs/BENCHMARKING.md#benchmark-your-mac)**
 

@@ -191,6 +191,29 @@ static NSString *probe_source(void) {
      "fragment float weather_fs(V in [[stage_in]], texture2d<float> weather [[texture(2)]], constant CloudP &c [[buffer(0)]], constant CovP &q [[buffer(1)]]) {\n"
      "  float2 n = (floor(in.pos.xy) + float2(0.37, q.a.w)) * q.a.z;\n"
      "  return cl_cover(c, weather, n);\n"
+     "}\n"
+     // High-step reference cloud shadow march (512 steps) for low-sun banding regression.
+     "fragment float shadow_ref_fs(V in [[stage_in]], texture3d<float> shape [[texture(0)]], texture2d<float> weather [[texture(1)]], constant CloudP &c [[buffer(0)]]) {\n"
+     "  float3 L = c.shadowL.xyz;\n"
+     "  float texel = 1.0 / (c.shadow.z * 256.0);\n"
+     "  float2 q = c.shadow.xy + (floor(in.pos.xy) + 0.5) * texel + c.cam.xz - c.wind.xy;\n"
+     "  float B = c.slab.x, H = c.slab.y, ly = max(L.y, 0.03), len = H / ly;\n"
+     "  uint n = 512u; float invN = 1.0 / float(n), ds = len * invN;\n"
+     "  float2 dnx = L.xz * ds; float dh = ly * ds;\n"
+     "  float3 dShapeUV = float3(dnx * c.scales.x, dh * c.scales.y); float2 dWeathUV = dnx * c.scales.w;\n"
+     "  float2 nx0 = q - 0.25 * texel + L.xz * (0.25 * ds), nx1 = q + 0.25 * texel + L.xz * (0.75 * ds);\n"
+     "  float3 sUV0 = float3(nx0 * c.scales.x, (B + 0.25 * dh) * c.scales.y), sUV1 = float3(nx1 * c.scales.x, (B + 0.75 * dh) * c.scales.y);\n"
+     "  float2 wUV0 = nx0 * c.scales.w, wUV1 = nx1 * c.scales.w;\n"
+     "  float covX = c.cov.x, covY = c.cov.y, tau = 0.0;\n"
+     "  for (uint i = 0u; i < n; i++) {\n"
+     "    float hn0 = (float(i) + 0.25) * invN, pr0 = cl_profile(hn0);\n"
+     "    if (pr0 > 0.0) { float prof0 = saturate(covX + (weather.sample(cl_rep, wUV0).x - 0.5) * covY) * pr0; if (prof0 > 0.0) { float e0 = shape.sample(cl_rep, sUV0).x - (1.0 - prof0); if (e0 > 0.0) tau += saturate(e0 * 10.0) * (0.75 + 0.25 * hn0); } }\n"
+     "    float hn1 = (float(i) + 0.75) * invN, pr1 = cl_profile(hn1);\n"
+     "    if (pr1 > 0.0) { float prof1 = saturate(covX + (weather.sample(cl_rep, wUV1).x - 0.5) * covY) * pr1; if (prof1 > 0.0) { float e1 = shape.sample(cl_rep, sUV1).x - (1.0 - prof1); if (e1 > 0.0) tau += saturate(e1 * 10.0) * (0.75 + 0.25 * hn1); } }\n"
+     "    sUV0 += dShapeUV; sUV1 += dShapeUV; wUV0 += dWeathUV; wUV1 += dWeathUV;\n"
+     "  }\n"
+     "  float tr = exp(-tau * (0.5 * ds * c.cov.z));\n"
+     "  return cl_fin(tr) ? tr : 1.0;\n"
      "}\n";
 }
 
@@ -945,6 +968,130 @@ static void test_shadow(PMDevice *d, uint64_t *seq, Ctx *x) {
     free(a); free(b);
 }
 
+static void shadow_ref_read(PMDevice *d, uint64_t *seq, void *pipe, void *tex, const PMCloudParams *cp, float *out) {
+    end_blit(d);
+    id<MTLCommandBuffer> cb = current_cb(d);
+    assert(cb);
+    id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, PM_OBJ(id<MTLTexture>, tex), nil, false, "Pure Metal shadow ref", PM_OBJ(id<MTLRenderPipelineState>, pipe));
+    assert(e);
+    bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudShape), 0);
+    bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudWeather), 1);
+    bind_bytes(d, e, PM_STAGE_FRAGMENT, cp, sizeof(*cp), 0);
+    cloud_close(d, e);
+    void *rb = pm_buffer_create(d, 256 * 256 * 2);
+    pm_copy_texture_to_buffer(d, tex, 0, 0, 0, 0, 256, 256, rb, 0, 256 * 2);
+    submit_and_wait(d, seq);
+    const uint16_t *p = pm_buffer_contents(rb);
+    for (int i = 0; i < 65536; i++) out[i] = h2f(p[i]);
+    pm_release(rb);
+}
+
+static void test_shadow_low_sun(PMDevice *d, uint64_t *seq, Ctx *x) {
+    void *refPipe = pm_retain(pipeline(d, x->lib, @"shadow_ref_fs", MTLPixelFormatR16Float, false));
+    void *refTex = pm_retain(make_tex(d, MTLPixelFormatR16Float, 256, 256));
+    float *a = malloc(65536 * sizeof(float)), *b = malloc(65536 * sizeof(float)), *ref = malloc(65536 * sizeof(float));
+
+    // Time 11500: sunAngle = (11500 - 6000) / 24000 * 2*pi = 82.5 deg, tilted 30 deg -> elevation 6.49 deg.
+    // Scattered cloud region (2048, 7168) in the real weather map so clouds cast long shadows across the map.
+    const double sunAngle = (11500.0 - 6000.0) / 24000.0 * 2.0 * M_PI;
+    const double tilt = 30.0 * M_PI / 180.0;
+    const float lx = (float)(-sin(sunAngle)), ly = (float)(cos(sunAngle) * cos(tilt)), lz = (float)(cos(sunAngle) * sin(tilt));
+    const float tiers[2] = { 16.0f, 12.0f }; // Ultra (32 steps), High/Medium (24 steps)
+    const char *tnames[2] = { "Ultra", "High" };
+
+    for (int ti = 0; ti < 2; ti++) {
+        Frame f;
+        View v = { "lowsun", GOLDEN, 0.0f, 0.2f, 80.0f, ti == 0 ? 1 : 0 };
+        setup_frame(&v, TW, TH, view_dir(&v, &blocks[GOLDEN].sky), &f);
+        f.c.cam[0] = 2048.0f; f.c.cam[1] = 80.0f; f.c.cam[2] = 7168.0f;
+        f.c.shadowL[0] = lx; f.c.shadowL[1] = ly; f.c.shadowL[2] = lz; f.c.shadowL[3] = tiers[ti];
+        f.c.shadow[0] = -512.0f; f.c.shadow[1] = -512.0f; f.c.shadow[2] = 1.0f / 1024.0f; f.c.shadow[3] = 0.217f;
+        shadow_frame(d, seq, &f); shadow_read(d, seq, a);
+        shadow_ref_read(d, seq, refPipe, refTex, &f.c, ref);
+
+        double rms = 0, maxe = 0, d2a = 0, d2r = 0;
+        int n = (int)fminf(fmaxf(tiers[ti] * 2.0f, 16.0f), 32.0f);
+        int lag = (int)lround((256.0 / ly) / (2.0 * n) / 8.0); // half of the step period in 4-block texels
+        if (lag < 1) lag = 1;
+        int bc = 0;
+        for (int y = 0; y < 256; y++) {
+            for (int xx = 0; xx < 256; xx++) {
+                double e = a[y * 256 + xx] - ref[y * 256 + xx];
+                rms += e * e;
+                if (fabs(e) > maxe) maxe = fabs(e);
+                if (xx >= lag && xx + lag < 256) {
+                    double va = a[y * 256 + xx - lag] - 2.0 * a[y * 256 + xx] + a[y * 256 + xx + lag];
+                    double vr = ref[y * 256 + xx - lag] - 2.0 * ref[y * 256 + xx] + ref[y * 256 + xx + lag];
+                    d2a += va * va;
+                    d2r += vr * vr;
+                    bc++;
+                }
+            }
+        }
+        rms = sqrt(rms / 65536.0);
+        d2a = sqrt(d2a / bc);
+        d2r = sqrt(d2r / bc);
+        double excess = d2a - d2r;
+        printf("  %s low-sun cloud shadow (%s, t=11500, elev=6.49 deg, lag=%d): RMS=%.4f max=%.4f d2=%.4f (ref %.4f, excess %+.4f)\n",
+               d->m4 ? "Metal 4" : "Metal 3", tnames[ti], lag, rms, maxe, d2a, d2r, excess);
+        CHECK(rms < 0.055 && excess < 0.025,
+              "low-sun cloud shadow banding (%s): RMS=%.4f d2=%.4f (ref %.4f, excess %+.4f)", tnames[ti], rms, d2a, d2r, excess);
+
+        if (ti == 0) {
+            // World-locking at low sun: whole-texel shift must match across all 256x255 shared texels.
+            Frame f2 = f; f2.c.cam[0] += 4.0f;
+            shadow_frame(d, seq, &f2); shadow_read(d, seq, b);
+            float worstShift = 0.0f;
+            for (int y = 0; y < 256; y++) for (int xx = 0; xx < 255; xx++)
+                worstShift = fmaxf(worstShift, fabsf(a[y * 256 + xx + 1] - b[y * 256 + xx]));
+            // Continuous sun-elevation sweep: no step-count pop as elevation changes smoothly.
+            double jumps[21];
+            double maxJump = 0.0;
+            for (int s = 0; s <= 21; s++) {
+                double el = (6.49 + 0.005 * s) * M_PI / 180.0;
+                double sly = sin(el), slz = sly * tan(tilt), slx = -sqrt(fmax(0.0, 1.0 - sly * sly - slz * slz));
+                Frame fs = f;
+                fs.c.shadowL[0] = (float)slx; fs.c.shadowL[1] = (float)sly; fs.c.shadowL[2] = (float)slz;
+                shadow_frame(d, seq, &fs); shadow_read(d, seq, b);
+                if (s > 0) {
+                    double j = 0.0;
+                    for (int i = 0; i < 65536; i++) { double dd = b[i] - a[i]; j += dd * dd; }
+                    jumps[s - 1] = sqrt(j / 65536.0);
+                    if (jumps[s - 1] > maxJump) maxJump = jumps[s - 1];
+                }
+                memcpy(a, b, 65536 * sizeof(float));
+            }
+            for (int i = 0; i < 21; i++) for (int k = i + 1; k < 21; k++) if (jumps[k] < jumps[i]) { double t = jumps[i]; jumps[i] = jumps[k]; jumps[k] = t; }
+            double medJump = jumps[10];
+            double ratio = medJump > 1e-6 ? maxJump / medJump : 1.0;
+            printf("  %s low-sun cloud shadow continuity: shift=%.5f, elev-step RMS med=%.5f max=%.5f (ratio=%.2fx)\n",
+                   d->m4 ? "Metal 4" : "Metal 3", worstShift, medJump, maxJump, ratio);
+            CHECK(worstShift < 2e-3f, "low-sun cloud shadow not world locked (%.5f)", worstShift);
+            CHECK(maxJump < 0.02 && ratio < 2.5, "low-sun cloud shadow pops with sun elevation (max=%.5f ratio=%.2fx)", maxJump, ratio);
+        }
+    }
+
+    // High sun (60 deg): unchanged and close to reference.
+    {
+        Frame fn;
+        View vn = { "highsun", NOON, 0.0f, 0.2f, 80.0f, 1 };
+        setup_frame(&vn, TW, TH, view_dir(&vn, &blocks[NOON].sky), &fn);
+        fn.c.cam[0] = 2048.0f; fn.c.cam[1] = 80.0f; fn.c.cam[2] = 7168.0f;
+        fn.c.shadow[0] = -512.0f; fn.c.shadow[1] = -512.0f; fn.c.shadow[2] = 1.0f / 1024.0f; fn.c.shadow[3] = 0.58f;
+        shadow_frame(d, seq, &fn); shadow_read(d, seq, a);
+        shadow_ref_read(d, seq, refPipe, refTex, &fn.c, ref);
+        double rms = 0;
+        for (int i = 0; i < 65536; i++) { double e = a[i] - ref[i]; rms += e * e; }
+        rms = sqrt(rms / 65536.0);
+        printf("  %s high-sun cloud shadow (60 deg): RMS=%.4f\n", d->m4 ? "Metal 4" : "Metal 3", rms);
+        CHECK(rms < 0.02, "high-sun cloud shadow degraded (RMS=%.4f)", rms);
+    }
+
+    pm_release(refPipe);
+    pm_release(refTex);
+    free(a); free(b); free(ref);
+}
+
 // ---- 10: cost ---------------------------------------------------------------------------------------------------------------------------------------------
 static int cmpd(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 
@@ -1261,6 +1408,7 @@ int main(void) {
             if (!only || strstr(only, "camera")) test_camera(d, &seq, &x);
             if (!only || strstr(only, "view")) test_views(d, &seq, &x);
             if (!only || strstr(only, "shadow")) test_shadow(d, &seq, &x);
+            if (!only || strstr(only, "shadow") || strstr(only, "lowsun")) test_shadow_low_sun(d, &seq, &x);
             if ((!only || strstr(only, "bench")) && !(getenv("PM_CLOUD_BENCH") && !strcmp(getenv("PM_CLOUD_BENCH"), "0"))) bench(d, &seq, &x);
             if (!only || strstr(only, "band")) test_banding(d, &seq, &x, m4 ? NULL : getenv("PM_CLOUD_OUT"));
             if (!only || strstr(only, "look")) test_looks(d, &seq, &x, m4 ? NULL : getenv("PM_CLOUD_OUT"));
