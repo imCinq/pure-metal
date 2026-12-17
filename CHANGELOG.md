@@ -4,7 +4,7 @@
 
 ![Pure Metal 1.2.1 Shaders: colored sunlight through stained glass](docs/gallery/8-shaders-1.2.1.webp)
 
-> This update brought quite a few bugs along the way. I fixed most of them. If you run into anything else, please let me know in [Issues](https://github.com/imCinq/pure-metal/issues), it really helps. Thanks for playing with Pure Metal!
+> This update brought quite a few bugs along the way. I fixed most of them. If you run into anything else, please let me know in [Issues](https://github.com/imCinq/pure-metal/issues), it really helps.
 
 **Performance**
 - Vanilla rendering is faster, with about 14% more FPS than 1.2.0 with shaders off, thanks to skipping faces that can't be seen (without Sodium), cheaper terrain reads and fewer redundant passes.
