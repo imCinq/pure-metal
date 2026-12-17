@@ -279,6 +279,7 @@ final class MetalDevice implements GpuDeviceBackend {
                 + " tileSize=" + Integer.getInteger("puremetal.m4TileSize", 0)
                 + " barrierLog=" + Integer.getInteger("puremetal.m4BarrierLog", 0)
                 + " barrierLogSkip=" + Integer.getInteger("puremetal.m4BarrierLogSkip", 600));
+        MetalShaders.prewarm(this.handle);
     }
 
     long handle() {

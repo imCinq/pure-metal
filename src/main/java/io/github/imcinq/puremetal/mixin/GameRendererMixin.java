@@ -138,7 +138,7 @@ public abstract class GameRendererMixin {
             this.puremetal$fullSizeSettings.run();
             this.puremetal$fullSizeSettings = null;
         }
-        io.github.imcinq.puremetal.perf.HdrHighlights.endWorld(this.mainRenderTarget, this.gameRenderState.shouldRenderLevel);
+        io.github.imcinq.puremetal.perf.HdrHighlights.endWorld(this.mainRenderTarget, this.gameRenderState.shouldRenderLevel, !this.appliedPostEffects.isEmpty());
     }
 
     // MetalFX temporal: the world projection jitter lives in GameRendererJitterMixin (priority above Sodium). The two injections below are optional

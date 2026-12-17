@@ -631,6 +631,11 @@ final class MetalRenderPass implements RenderPassBackend {
                 }
                 case TEXEL_BUFFER -> {
                     GpuBufferSlice slice = (GpuBufferSlice)value;
+                    if (b.directTexel(i)) {
+                        MetalBuffer buffer = ((MetalBuffer)slice.buffer()).use();
+                        count = this.put(count, 0, b.bufferIndex(i), buffer.handle(), slice.offset());
+                        continue;
+                    }
                     var format = p.uniforms().get(i).gpuFormat();
                     MetalBuffer buffer = ((MetalBuffer)slice.buffer()).use();
                     TexelViewKey key = new TexelViewKey(buffer, slice.offset(), slice.length(), MetalConst.format(format));

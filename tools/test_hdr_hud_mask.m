@@ -307,6 +307,81 @@ static void test_backend(int metal4) {
     assert(pm_wait(d, submit, 5000000000LL) && !pm_device_failed(d));
     printf("PASS %s clear-drops-backdrop: pm_clear_texture(depth=-1) dropped pending upscale\n", metal4 ? "Metal4" : "Metal3");
 
+    // Graded FP16 scene -> RGBA8 + coverage -> linear EDR. The last three
+    // neutral patches all clip to the same SDR white but must stay distinct.
+    const float grade[12] = {1,1,1,1, 1,1,1,0, 1,0,0,0};
+    float frame[40] = {0};
+    const float levels[8] = {0.0, 0.5, 1.0, 1.3, 1.6, 2.0, 1.5, 1.5};
+    __fp16 scene[8][4];
+    for (int i = 0; i < 8; i++) {
+        scene[i][0] = i == 6 ? 0.1 : levels[i];
+        scene[i][1] = i == 7 ? 0.1 : levels[i];
+        scene[i][2] = levels[i];
+        scene[i][3] = 1;
+    }
+    [hdrOut replaceRegion:MTLRegionMake2D(0,0,8,1) mipmapLevel:0 withBytes:scene bytesPerRow:sizeof(scene)];
+    assert(pm_shaders_resolve_graded(d, (__bridge void *)hdrOut, colors[0], frame, 0, 0, 0, grade));
+    pm_clear_alpha_graded(d, colors[0], 1);
+    pm_submit(d, ++submit);
+    assert(pm_wait(d, submit, 5000000000LL) && !pm_device_failed(d));
+    for (int j = 0; j < 3; j++) {
+        float head = j == 0 ? 2.0f : (j == 1 ? 1.4f : 1.0f);
+        run_present_hdr(d, mainTex, hdrOut, j == 2 ? 1.0f : 2.0f, head);
+        [hdrOut getBytes:px bytesPerRow:sizeof(scene) fromRegion:MTLRegionMake2D(0,0,8,1) mipmapLevel:0];
+        float v[8];
+        for (int i = 0; i < 8; i++) {
+            v[i] = f16_to_f32(px[4*i+2]);
+            assert(isfinite(v[i]) && v[i] <= head + 0.002f);
+        }
+        assert(v[0] == 0 && fabsf(v[1] - 0.214f) < 0.004f);
+        if (j < 2) {
+            assert(v[2] > 1 && v[2] < v[3] && v[3] < v[4] && v[4] < v[5]);
+            assert(fabsf(v[5]-head) < 0.002f && v[6] > 1 && v[7] > 1);
+        } else assert(v[3] == 1 && v[4] == 1 && v[5] == 1);
+        printf("PASS graded HDR headroom %.1f: %.3f %.3f %.3f %.3f cyan %.3f magenta %.3f\n",
+               head, v[2], v[3], v[4], v[5], v[6], v[7]);
+    }
+    // A clipped RGB image at half resolution and its still-live FP16 source.
+    // The mask must recover the ordering in both the deferred stretch and the
+    // direct-output path, without leaking a highlight into a displaced dark pixel.
+    htd.width = 4;
+    id<MTLTexture> small = [DEV_MTL(d) newTextureWithDescriptor:htd];
+    assert(small);
+    if (d->m4) {
+        id<MTLResidencySet> set = PM_OBJ(id<MTLResidencySet>, d->m4Residency);
+        [set addAllocation:small];
+        [set commit];
+    }
+    __fp16 lights[4][4] = {{1.3,1.3,1.3,1},{1.5,1.5,1.5,1},{1.7,1.7,1.7,1},{2,2,2,1}};
+    [small replaceRegion:MTLRegionMake2D(0,0,4,1) mipmapLevel:0 withBytes:lights bytesPerRow:sizeof(lights)];
+    void *source = (__bridge void *)small;
+    for (int path = 0; path < 4; path++) {
+        assert(pm_shaders_resolve_graded(d, source, wColors[0], frame, 0, 0, 0, grade));
+        assert(pm_upscale(d, wColors[0], colors[0], 0, 0, 0) >= 0);
+        if (path != 0) flush_backdrop(d);
+        if (path >= 2) {
+            assert(pm_pass_begin(d, 1, colors, &loadClear, path == 2 ? sun : zeroCol, NULL, 0, 0, 8, 1, 0, 0, 8, 1, "HDR mask"));
+            pm_pass_end(d);
+        }
+        pm_clear_alpha_scene(d, colors[0], source);
+        if (!path) assert(d->bgHdrScene != NULL);
+        pm_copy_texture_to_buffer(d, colors[0], 0, 0, 0, 0, 8, 1, readback, 0, 32);
+        pm_submit(d, ++submit);
+        assert(pm_wait(d, submit, 5000000000LL) && !pm_device_failed(d));
+        assert(!d->bgHdrScene);
+        for (int x = 0; x < 8; x++) {
+            assert(rb[4*x] == (path == 3 ? 0 : 255));
+            if (path == 3) assert(rb[4*x+3] == 255);
+            else if (x) assert(rb[4*x+3] < rb[4*(x-1)+3]);
+        }
+        if (path != 3) assert(abs(rb[3]-64) <= 1 && rb[31] == 0);
+        printf("PASS %s scaled scene path %d alpha %d..%d\n", metal4 ? "Metal4" : "Metal3", path, rb[3], rb[31]);
+    }
+    if (d->m4) {
+        id<MTLResidencySet> set = PM_OBJ(id<MTLResidencySet>, d->m4Residency);
+        [set removeAllocation:small];
+        [set commit];
+    }
     pm_release(readback);
     if (d->m4) {
         pm_release((__bridge void *)mainTex); pm_release((__bridge void *)depthTex);
@@ -315,7 +390,59 @@ static void test_backend(int metal4) {
     pm_device_destroy(d);
 }
 
+static void test_color_space(void) {
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    PMSurface s = {0};
+    pthread_mutex_init(&s.cfgLock, NULL);
+    s.layer = (__bridge void *)layer;
+    s.defaultSdrSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    layer.colorspace = s.defaultSdrSpace;
+    apply_layer_config(&s, 1);
+    assert(CFEqual(layer.colorspace, s.defaultSdrSpace));
+    pm_surface_set_display_p3(&s, 1);
+    apply_layer_config(&s, 1);
+    assert(CFEqual(CGColorSpaceGetName(layer.colorspace), kCGColorSpaceDisplayP3));
+    pm_surface_set_display_p3(&s, 0);
+    apply_layer_config(&s, 1);
+    assert(CFEqual(layer.colorspace, s.defaultSdrSpace));
+    CGColorSpaceRelease(s.defaultSdrSpace);
+    s.defaultSdrSpace = NULL;
+
+    // Supply deterministic watcher snapshots without relying on the attached screen.
+    PMHdrWatcher *watcher = [[PMHdrWatcher alloc] initWithLayer:layer];
+    [watcher stop];
+    s.hdrWatcher = (__bridge_retained void *)watcher;
+    s.hdr = 1;
+    layer.pixelFormat = MTLPixelFormatRGBA16Float;
+    if (watcher->pendingSpace) CGColorSpaceRelease(watcher->pendingSpace);
+    watcher->pendingSpace = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+    watcher->pending = 1;
+    apply_layer_config(&s, 2);
+    assert(CFEqual(layer.colorspace, watcher->pendingSpace));
+    pm_surface_set_display_p3(&s, 1);
+    apply_layer_config(&s, 2);
+    assert(CFEqual(CGColorSpaceGetName(layer.colorspace), kCGColorSpaceExtendedLinearDisplayP3));
+    assert(atomic_load(&s.hdrLinear) && layer.wantsExtendedDynamicRangeContent);
+    CGColorSpaceRelease(watcher->pendingSpace);
+    watcher->pendingSpace = NULL;
+    watcher->pending = 1;
+    apply_layer_config(&s, 1);
+    assert(!atomic_load(&s.hdrLinear) && !layer.wantsExtendedDynamicRangeContent);
+    assert(CFEqual(CGColorSpaceGetName(layer.colorspace), kCGColorSpaceDisplayP3));
+    pm_surface_set_display_p3(&s, 0);
+    apply_layer_config(&s, 1);
+    assert(!layer.colorspace);
+    pm_surface_set_display_p3(&s, 1);
+    pm_surface_set_hdr(&s, 0);
+    apply_layer_config(&s, 1);
+    assert(layer.pixelFormat == MTLPixelFormatBGRA8Unorm);
+    assert(CFEqual(CGColorSpaceGetName(layer.colorspace), kCGColorSpaceDisplayP3));
+    pthread_mutex_destroy(&s.cfgLock);
+    printf("Layer color space checks passed\n");
+}
+
 int main(void) { @autoreleasepool {
+    test_color_space();
     if (!MTLCreateSystemDefaultDevice()) { printf("SKIP: no Metal device\n"); return 0; }
     test_backend(0);
     test_backend(1);

@@ -127,6 +127,68 @@ static inline void *pm_retain(id obj) {
 }
 #define PM_OBJ(type, ptr) ((__bridge type)(ptr))
 
+// A specialized pipeline built off the render thread. The worker only touches this job (never the device struct): it stores the retained pipeline and
+// publishes the state with release ordering. The render thread polls it, takes the pipeline into its cache and releases the job. On device teardown
+// dropping the owner reference leaves the worker free to finish and free the job.
+typedef struct PMAsyncPipeJob {
+    _Atomic int state;       // 0 building, 1 ready, 2 failed
+    _Atomic int refs;        // the worker and the cache owner each hold one
+    _Atomic(void *) pipe;    // +1, written by the worker before state becomes 1
+} PMAsyncPipeJob;
+
+static void async_pipe_job_drop(PMAsyncPipeJob *job) {
+    if (!job || atomic_fetch_sub_explicit(&job->refs, 1, memory_order_acq_rel) != 1) return;
+    void *pipe = atomic_exchange_explicit(&job->pipe, NULL, memory_order_relaxed);
+    if (pipe) CFRelease(pipe);
+    free(job);
+}
+
+// Starts a pipeline build on a worker queue and returns the device's reference (dropped by async_pipe_job_drop or async_pipe_poll). The build block
+// must capture only retained Metal objects and plain values, never the device struct.
+static PMAsyncPipeJob *async_pipe_start(id<MTLRenderPipelineState> (^build)(NSError **error), NSString *failLog, NSString *fallback) {
+    PMAsyncPipeJob *job = calloc(1, sizeof(PMAsyncPipeJob));
+    if (!job) return NULL;
+    atomic_store_explicit(&job->state, 0, memory_order_relaxed);
+    atomic_store_explicit(&job->refs, 2, memory_order_relaxed);
+#ifdef PM_TEST_SYNC_PIPES // the shader tests compare frames bit for bit: no switch from the general to the specialized pipeline between two of them
+#define PM_PIPE_DISPATCH dispatch_sync
+#else
+#define PM_PIPE_DISPATCH dispatch_async
+#endif
+    PM_PIPE_DISPATCH(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSError *error = nil;
+            id<MTLRenderPipelineState> state = build(&error);
+            if (state) {
+                atomic_store_explicit(&job->pipe, (void *)CFBridgingRetain(state), memory_order_relaxed);
+                atomic_store_explicit(&job->state, 1, memory_order_release);
+            } else {
+                NSLog(@"%@ (%@); %@", failLog, error.localizedDescription ?: @"unknown error", fallback);
+                atomic_store_explicit(&job->state, 2, memory_order_release);
+            }
+            async_pipe_job_drop(job);
+        }
+    });
+    return job;
+}
+
+// Polls a job on the render thread: 0 still building, 1 ready (outPipe receives the +1 retained pipeline and the slot is cleared) or 2 failed
+// (the slot is cleared). A failed build is never retried by the caller.
+static int async_pipe_poll(PMAsyncPipeJob **slot, void **outPipe) {
+    PMAsyncPipeJob *job = *slot;
+    if (!job) return 2;
+    int state = atomic_load_explicit(&job->state, memory_order_acquire);
+    if (state == 0) return 0;
+    *slot = NULL;
+    if (state == 1) {
+        if (outPipe) *outPipe = atomic_exchange_explicit(&job->pipe, NULL, memory_order_relaxed);
+        async_pipe_job_drop(job);
+        return 1;
+    }
+    async_pipe_job_drop(job);
+    return 2;
+}
+
 static void pm_copy_string(NSString *s, char *out, int cap) {
     if (!out || cap <= 0) return;
     const char *c = s ? [s UTF8String] : "";
@@ -485,6 +547,7 @@ typedef struct {
 } PMCloudParams;
 _Static_assert(sizeof(PMCloudParams) == 192 + 15 * 16, "PMCloudParams layout (CloudModel.PARAM_BYTES)");
 struct PMCloudNoise;
+struct PMAsyncPipeJob;
 #define PM_HAS_CLOUDS 1 // phase 7 (tools that also build against older revisions test for it)
 
 // Shaders phase 8 water parameter block (see SHADERS_WATER_SHADER; filled per frame by visual/WaterModel.java, WaterModel.PARAM_BYTES). shadowO and shadowD are
@@ -510,6 +573,10 @@ typedef struct PMDevice {
     void *parked;
     void *passColors[PM_MAX_COLOR], *parkedColors[PM_MAX_COLOR];
     void *passDepth, *parkedDepth;
+    bool passDepthless;      // current logical pass asked for depth=NULL, merged into a parked D32 encoder
+    bool mergeDepthless;     // on by default; PUREMETAL_MERGE_DEPTHLESS=0 disables merging depthless passes into D32
+    void *passOrigPipeline;  // pre-D32-variant pipeline for passDepthless, used if we must un-merge on depth texture sample
+    void *noDepthState;      // lazy MTLDepthStencilState (compare Always, write NO) for merged depthless passes
     int passWidth, passHeight, parkedWidth, parkedHeight;
     int passViewport[4], passScissor[4], passArea[4]; // passArea: the render area given to pm_pass_begin
     // Whole-texture clears not encoded yet. The next pass that attaches the texture clears it through its load
@@ -547,6 +614,7 @@ typedef struct PMDevice {
     // (flush_backdrop). PUREMETAL_UPSCALE_FOLD=0 makes pm_upscale encode its own pass again and keep the scaled depth.
     void *bgDst, *bgSrc;     // id<MTLTexture> (root texture of the target / the image to stretch), retained while pending
     float bgSharp;           // sharpening amount of the pending stretch (0 = none)
+    void *bgHdrScene;       // retained FP16 source only while a graded HDR upscale is pending
     bool bgZeroAlpha;        // HDR Highlights: clear alpha to 0 in the folded upscale draw so HUD coverage accumulates cleanly
     bool bgResolve;          // the pending draw is the Shaders P2b resolve (bgSrc is the RGBA16F world) instead of a stretch
     uint32_t bgFrame;        // resolve only: the frame index that seeds its dither
@@ -577,11 +645,13 @@ typedef struct PMDevice {
     int shSkyLightDepthFailed[2][2], shSkyFastFailed[2][5][16];
     // Phase 6: the sky parameter block of this frame (pm_shaders_sky_params; consumed by the next light pass with the sky flag) and the P2b grading
     // parameters of the last resolve (pm_shaders_resolve_graded: wb rgb + saturation, cool tint rgb + strength). hdrGraded: the HDR Highlights weight of
-    // this frame is taken from the graded image (pm_clear_alpha_graded), so the passes that compute it undo the tone curve first.
+    // this frame uses the graded image, with clipped highlights recovered from the original world when available.
     PMSkyParams shSky;
     int shSkyValid, shSkyDrawn;
     float shGrade[12];
     int shGradeOn, hdrGraded;
+    void *alphaScenePipelines[3];
+    MTLPixelFormat alphaSceneColorFormats[3];
     void *alphaZeroGradedPipelines[3];
     MTLPixelFormat alphaZeroGradedColorFormats[3];
     NSUInteger shLightW, shLightH;
@@ -592,14 +662,47 @@ typedef struct PMDevice {
     // Shaders phase 4 (pm_shaders_sun_pass): library and pipelines [trace, filter, relight RGBA8, relight RGBA16F], the two half resolution RGBA8Uint targets
     // (trace output and filter ping-pong) and the debug counters. Render thread only.
     // Phase 5 adds pipelines [4] trace with the AO downsample, [5] AO, [6] AO blur and the AO targets on the sun texel grid (depth, flags, value ping-pong).
-    // The speed round specializes the filter and the relight with function constants: entry [which * 8 + spec] (ensure_sun_pipeline).
-    void *shSunLibrary, *shSunPipe[72], *shSunT0, *shSunT1, *shSunD, *shRain;
-    int shSunLibraryFailed, shSunFailed[72];
+    // The speed round specializes the filter and the relight with function constants: entry [which * 16 + spec] (ensure_sun_pipeline).
+    void *shPrewarm; // dispatch_group_t of the background shader builds (pm_shaders_prewarm)
+    _Atomic int shPrewarmStop;
+    void *shSunLibrary, *shSunPipe[160], *shSunT0, *shSunT1, *shSunD, *shSunD1, *shSunHmap4, *shSunTileH, *shSunTileV, *shSunTileDil, *shSunTileDil2, *shRain, *shSunHalf, *shSunHalfTint, *shSunHalfStencil, *shSunDsPlain, *shSunDsRest;
+    int shSunLibraryFailed, shSunFailed[160];
     void *shAoZ, *shAoF, *shAoA, *shAoB;
     NSUInteger shAoW, shAoH, shAoFailW, shAoFailH;
+    MTLPixelFormat shAoFailFormat;
     NSUInteger shSunW, shSunH, shSunFailW, shSunFailH;
+    MTLPixelFormat shSunFailPlane;
     uint64_t shSunPasses, shSunEncodeNs, shSunLoggedMs;
     int shSunSpecUsed; // last sun pass: bit 0 the filter, bit 1 the relight ran a specialized pipeline (tests assert it, PM_SUN_SPEC_REPORT)
+    // Every reachable specialized variant fits (relight alone has at most 1024 keys), so a missing entry is never rebuilt every frame.
+    struct { uint32_t key; void *pipe; int failed; struct PMAsyncPipeJob *job; } shSunCache[2048];
+    int shSunCacheCount;
+    #define PM_SUN_GLASS_SLOTS 8
+    #define PM_SUN_GLASS_OFF_FRAMES 120
+    #define PM_SUN_GLASS_VOLS 4
+    void *shSunGlassBuf;
+    void *shSunGlassVol;
+    int shSunGlassActive;
+    int shSunGlassMiss;
+    int shSunContactActive;
+    int shSunContactMiss;
+    uint32_t shSunGlassEpoch;
+    uint64_t shSunGlassSubmit[PM_SUN_GLASS_SLOTS];
+    uint32_t shSunGlassSlotEpoch[PM_SUN_GLASS_SLOTS];
+    struct {
+        void *vol;
+        uint64_t secBits[96];
+        uint64_t coverBits[96];
+        uint64_t plantBits[96];
+        uint64_t tallBits[96];
+        uint64_t leafBits[96];
+        int hasGlass;
+        int hasCover;
+        int hasPlant;
+        int hasTall;
+        int maxLeafY;
+    } shSunGlassVols[PM_SUN_GLASS_VOLS];
+    int shSunGlassVolNext;
     // Shaders phase 7 (pm_shaders_clouds*): the noise job (built on a worker once) and its textures (shape 64^3 R16Unorm, detail 32^3 R8Unorm, weather 128^2
     // R16Unorm), the cloud library and pipelines [0 shadow map, 1 trace, 2 temporal, 3 upsample RGBA8, 4 upsample RGBA16F], the cloud shadow map (256^2 R16F),
     // the trace targets (radiance and transmittance RGBA16F, depths RGBA16F) and the history ping-pong of both. The parameter block of this frame and a copy of
@@ -607,9 +710,10 @@ typedef struct PMDevice {
     struct PMCloudNoise *shCloudJob;
     void *shCloudShape, *shCloudDetail, *shCloudWeather;
     int shCloudNoiseFailed;
-    void *shCloudLibrary, *shCloudPipe[8];
-    int shCloudLibFailed, shCloudPipeFailed[8];
-    void *shCloudShadowMap;
+    void *shCloudLibrary, *shCloudPipe[10];
+    int shCloudLibFailed, shCloudPipeFailed[10];
+    struct PMAsyncPipeJob *shCloudPipeJob[10]; // specialized variants built off the render thread
+    void *shCloudShadowMap, *shCloudShadowOd;
     void *shCloudTraceC, *shCloudTraceD, *shCloudHistC[2], *shCloudHistD[2];
     NSUInteger shCloudW, shCloudH, shCloudFailW, shCloudFailH;
     int shCloudCur, shCloudHistValid, shCloudValid, shCloudShadowReady, shCloudShadowFailed;
@@ -627,10 +731,13 @@ typedef struct PMDevice {
     // depth bits and the info word, see WaterMarkPatch), the P1 snapshot (color RGBA16F and depth R32Float, taken after the sun pass and before the clouds),
     // the Hi-Z max pyramid (High; R32Float with mips, one view per level), the sky and cloud hemisphere map, the wave tile (baked once). The parameter block
     // and a copy of the sky block are staged per frame; shWaterPrepared opens the terrain mark binding (pm_pass_bind_water) until the P1.5 pass. Render thread.
-    void *shWaterLibrary, *shWaterPipe[28], *shWaterDepthState;
-    int shWaterLibFailed, shWaterPipeFailed[28];
+    void *shWaterLibrary, *shWaterPipe[60], *shWaterDepthState;
+    void *shWaterGatherLibrary;
+    int shWaterLibFailed, shWaterPipeFailed[60];
+    struct PMAsyncPipeJob *shWaterJob[60]; // specialized variants built off the render thread
     void *shWaterMark, *shWaterSnapC, *shWaterSnapD, *shWaterHiz, *shWaterHiz2, *shWaterHizView[14], *shWaterHemi, *shWaterTile;
     int shWaterHizLevels, shWaterTileFailed;
+    bool shWaterHizGather; // opt-in Ultra reduction; keeps the original reflection walk and all seven levels
     void *shWaterGate;    // the water Hi-Z gate, written by the GPU only (pm_wa_hemi_fs): the pyramid is built only within PM_WATER_GATE_HOLD frames of shaded water
     NSUInteger shWaterW, shWaterH, shWaterFailW, shWaterFailH;
     // Waving Leaves (WavePatch): the sprite class grid (one byte per block atlas texel, shared buffer) and the per frame block (three float4: phases, config, camera).
@@ -638,7 +745,7 @@ typedef struct PMDevice {
     int waveW, waveH, waveParamsOk;
     float waveParams[12];
     int dhParamsOk;
-    float dhParams[28];
+    float dhParams[32];
     int shWaterValid, shWaterPrepared, shWaterDirty, shWaterClouds, shWaterCloudSh, shWaterReadLogged, shWaterSkyDone, shWaterHizBuilt;
     PMWaterParams shWater;
     PMSkyParams shWaterSky;
@@ -882,6 +989,57 @@ static void encode_probe(PMDevice *d, void *depth);
 
 static const char kFunctionInfoKey = 0;
 static const char kPipelineBindMaskKey = 0;
+static const char kPipelineDescKey = 0;
+static const char kPipelineDepthVariantKey = 0;
+static const char kCleanClearKey = 0;
+
+typedef struct {
+    float color[4];
+    double depth;
+    int isDepth;
+    int count;
+} PMCleanClear;
+
+static void clean_clear_invalidate(void *texture) {
+    if (!texture) return;
+    id<MTLTexture> t = PM_OBJ(id<MTLTexture>, texture);
+    id<MTLTexture> root = t.parentTexture ? t.parentTexture : t;
+    if (objc_getAssociatedObject(root, &kCleanClearKey)) {
+        objc_setAssociatedObject(root, &kCleanClearKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    }
+}
+
+static bool clean_clear_matches(void *texture, const float *color, double depth, bool isDepth) {
+    if (!texture) return false;
+    id<MTLTexture> t = PM_OBJ(id<MTLTexture>, texture);
+    id<MTLTexture> root = t.parentTexture ? t.parentTexture : t;
+    NSData *data = objc_getAssociatedObject(root, &kCleanClearKey);
+    if (!data || data.length != sizeof(PMCleanClear)) return false;
+    PMCleanClear cur;
+    [data getBytes:&cur length:sizeof(cur)];
+    if (cur.count < 2 || cur.isDepth != (isDepth ? 1 : 0)) return false;
+    if (isDepth) return memcmp(&cur.depth, &depth, sizeof(depth)) == 0;
+    return memcmp(cur.color, color, sizeof(cur.color)) == 0;
+}
+
+static void clean_clear_set(void *texture, const float *color, double depth, bool isDepth) {
+    if (!texture) return;
+    id<MTLTexture> t = PM_OBJ(id<MTLTexture>, texture);
+    id<MTLTexture> root = t.parentTexture ? t.parentTexture : t;
+    int count = 1;
+    NSData *prev = objc_getAssociatedObject(root, &kCleanClearKey);
+    if (prev && prev.length == sizeof(PMCleanClear)) {
+        PMCleanClear cur;
+        [prev getBytes:&cur length:sizeof(cur)];
+        bool same = cur.isDepth == (isDepth ? 1 : 0)
+            && (isDepth ? memcmp(&cur.depth, &depth, sizeof(depth)) == 0
+                        : memcmp(cur.color, color, sizeof(cur.color)) == 0);
+        if (same && cur.count < 2) count = cur.count + 1;
+    }
+    PMCleanClear val = { { color[0], color[1], color[2], color[3] }, depth, isDepth ? 1 : 0, count };
+    objc_setAssociatedObject(root, &kCleanClearKey, [NSData dataWithBytes:&val length:sizeof(val)],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
 
 // -Dpuremetal.m4PreciseBarriers: the pipeline reflection names the slots each stage actually reads (MTLBinding.index, .used),
 // which is what lets pm_pass_bind register a texture the fragment shader alone samples for MTLStageFragment only. Buffers and
@@ -1160,7 +1318,7 @@ static void m4_retained(id obj) {
             bool root = true;
             if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
                 id<MTLTexture> t = (id<MTLTexture>)obj;
-                root = !t.parentTexture && !t.buffer;
+                root = !t.parentTexture && !t.buffer && t.storageMode != MTLStorageModeMemoryless; // tile memory only: nothing to keep resident
             }
             if (root) {
                 [PM_OBJ(id<MTLResidencySet>, d->m4Residency) addAllocation:(id<MTLAllocation>)obj];
@@ -3150,6 +3308,10 @@ PM_EXPORT PMDevice *pm_device_create(int debugLabels, int metal4) {
         d->foldDepthClears = !(fold && strcmp(fold, "0") == 0);
         const char *foldUp = getenv("PUREMETAL_UPSCALE_FOLD");
         d->foldUpscale = !(foldUp && strcmp(foldUp, "0") == 0);
+        const char *mergeD = getenv("PUREMETAL_MERGE_DEPTHLESS");
+        d->mergeDepthless = !(mergeD && strcmp(mergeD, "0") == 0);
+        const char *waterGather = getenv("PUREMETAL_WATER_HIZ_GATHER");
+        d->shWaterHizGather = !(waterGather && strcmp(waterGather, "0") == 0);
         // On by default; -Dpuremetal.m4Pipelines=false builds pipelines on Metal 3 while keeping Metal 4 command encoding.
         d->m4Pipelines = true;
         // -Dpuremetal.m4BarrierLog starts its window at PM_M4_LOG_SKIP unless -Dpuremetal.m4BarrierLogSkip moves it (option 10).
@@ -3433,12 +3595,18 @@ static void encode_clear(PMDevice *d, id<MTLTexture> t, NSUInteger level, NSUInt
         profile_completion(d, cb, samples, true);
         if (m4Key >= 0) { PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)encoder); }
         [encoder endEncoding];
+        if (level == 0 && slice == 0 && t.textureType == MTLTextureType2D && t.mipmapLevelCount == 1
+                && !is_stencil_format(t.pixelFormat)) {
+            clean_clear_set((__bridge void *)t, color, depth, is_depth_format(t.pixelFormat));
+        }
     }
 }
 
 static void drop_backdrop(PMDevice *d) {
     pm_release(d->bgDst);
     pm_release(d->bgSrc);
+    pm_release(d->bgHdrScene);
+    d->bgHdrScene = NULL;
     d->bgDst = d->bgSrc = NULL;
     d->bgZeroAlpha = false;
     d->bgResolve = false;
@@ -3504,11 +3672,65 @@ static id<MTLBlitCommandEncoder> new_blit_encoder(PMDevice *d, id<MTLCommandBuff
     return bp ? [cb blitCommandEncoderWithDescriptor:bp] : [cb blitCommandEncoder];
 }
 
+// Flushes a single pending clear if `texture` has one queued (closing any open blit/parked encoder first).
+static void flush_clear_for(PMDevice *d, void *texture) {
+    if (!texture || d->clearCount == 0) return;
+    int i = find_clear(d, texture);
+    if (i < 0) return;
+    end_blit(d);
+    end_parked(d);
+    PMPendingClear c = d->clears[i];
+    d->clears[i] = d->clears[--d->clearCount];
+    encode_clear(d, PM_OBJ(id<MTLTexture>, c.texture), 0, 0, c.color, c.depth);
+    pm_release(c.texture);
+}
+
+// Flushes a pending backdrop stretch only if `texture` aliases its source or destination.
+static void flush_backdrop_for(PMDevice *d, void *texture) {
+    if (!d->bgDst || !texture) return;
+    void *root = root_texture(texture);
+    if (root == d->bgDst || (d->bgSrc && root_texture(d->bgSrc) == root)) {
+        end_blit(d);
+        end_parked(d);
+        flush_backdrop(d);
+    }
+}
+
 // Returns nil (and sets the device error) when no encoder can be created; callers must skip their copy.
-static id<MTLBlitCommandEncoder> blit_encoder(PMDevice *d, int kind) {
+// When `flushAll` is false, only pending clears/backdrops touching `texA` or `texB` are flushed, so buffer-only
+// copies and unrelated texture uploads never break deferred clear folding.
+static id<MTLBlitCommandEncoder> blit_encoder_for(PMDevice *d, int kind, void *texA, void *texB, bool flushAll) {
+    if (flushAll) {
+        if (!d->blit) {
+            bool wasParked = d->parked != NULL;
+            id<MTLCommandBuffer> cb = current_cb(d);
+            id<MTLCounterSampleBuffer> samples = profile_buffer(d, 2);
+            MTLBlitPassDescriptor *bp = nil;
+            if (samples) {
+                bp = [MTLBlitPassDescriptor blitPassDescriptor];
+                bp.sampleBufferAttachments[0].sampleBuffer = samples;
+                bp.sampleBufferAttachments[0].startOfEncoderSampleIndex = 0;
+                bp.sampleBufferAttachments[0].endOfEncoderSampleIndex = 1;
+            }
+            id<MTLBlitCommandEncoder> enc = cb ? new_blit_encoder(d, cb, bp, false) : nil;
+            if (!enc) { set_error(d, @"could not create a blit command encoder"); return nil; }
+            atomic_fetch_add(&d->encCounts[2], 1);
+            profile_completion(d, cb, samples, false);
+            d->stats[2]++;
+            PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+            if (wasParked) { d->stats[3]++; d->stats[7 + kind]++; }
+            d->blit = pm_retain(enc);
+        }
+        return PM_OBJ(id<MTLBlitCommandEncoder>, d->blit);
+    }
+    flush_backdrop_for(d, texA);
+    flush_backdrop_for(d, texB);
+    flush_clear_for(d, texA);
+    flush_clear_for(d, texB);
     if (!d->blit) {
         bool wasParked = d->parked != NULL;
-        id<MTLCommandBuffer> cb = current_cb(d);
+        end_parked(d);
+        id<MTLCommandBuffer> cb = raw_cb(d);
         id<MTLCounterSampleBuffer> samples = profile_buffer(d, 2);
         MTLBlitPassDescriptor *bp = nil;
         if (samples) {
@@ -3527,6 +3749,10 @@ static id<MTLBlitCommandEncoder> blit_encoder(PMDevice *d, int kind) {
         d->blit = pm_retain(enc);
     }
     return PM_OBJ(id<MTLBlitCommandEncoder>, d->blit);
+}
+
+static id<MTLBlitCommandEncoder> blit_encoder(PMDevice *d, int kind) {
+    return blit_encoder_for(d, kind, NULL, NULL, true);
 }
 
 static void set_error(PMDevice *d, NSString *msg) {
@@ -4176,8 +4402,10 @@ PM_EXPORT int pm_wait_idle(PMDevice *d) {
     }
 }
 
+static void shaders_prewarm_stop(PMDevice *d);
 PM_EXPORT void pm_device_destroy(PMDevice *d) {
     @autoreleasepool {
+        shaders_prewarm_stop(d);
         end_blit(d);
         end_parked(d);
         commit_uploads(d);
@@ -4253,8 +4481,10 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         d->pendingQueryCap = 0;
         pm_release(d->bgDst);
         pm_release(d->bgSrc);
+        pm_release(d->bgHdrScene);
         pm_release(d->mtl4Compiler);
         pm_release(d->upscaleDepthPipeline);
+        pm_release(d->noDepthState);
         pm_release(d->presentPipeline);
         pm_release(d->presentLibrary);
         pm_release(d->presentHdrPipeline);
@@ -4263,6 +4493,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         for (int i = 0; i < 3; i++) {
             pm_release(d->alphaZeroPipelines[i]);
             pm_release(d->alphaZeroGradedPipelines[i]);
+            pm_release(d->alphaScenePipelines[i]);
             pm_release(d->txAlphaClearPipelines[i]);
         }
         pm_release(d->alphaZeroDepthState);
@@ -4291,12 +4522,32 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         for (int f = 0; f < 2; f++) for (int df = 0; df < 2; df++) { pm_release(d->shSkyLightDepthPipe[f][df]); d->shSkyLightDepthPipe[f][df] = NULL; }
         for (int f = 0; f < 2; f++) for (int l = 0; l < 5; l++) for (int s = 0; s < 16; s++) { pm_release(d->shSkyFastPipe[f][l][s]); d->shSkyFastPipe[f][l][s] = NULL; }
         for (int i = 0; i < 8; i++) { pm_release(d->shSkyLut[i]); d->shSkyLut[i] = NULL; d->shSkyLutSub[i] = 0; }
+        pm_release(d->shSunDsPlain); pm_release(d->shSunDsRest); d->shSunDsPlain = d->shSunDsRest = NULL;
         pm_release(d->shSkyDsLess); pm_release(d->shSkyDsGe); pm_release(d->shSkyFastLibrary);
         d->shLight = d->shLightLibrary = d->shSkyDsLess = d->shSkyDsGe = d->shSkyFastLibrary = NULL;
         for (int f = 0; f < 2; f++) { pm_release(d->shVoxPipeline[f]); d->shVoxPipeline[f] = NULL; }
         pm_release(d->shVoxLibrary);
         d->shVoxLibrary = NULL;
-        for (int f = 0; f < 72; f++) { pm_release(d->shSunPipe[f]); d->shSunPipe[f] = NULL; }
+        for (int f = 0; f < 160; f++) { pm_release(d->shSunPipe[f]); d->shSunPipe[f] = NULL; }
+        for (int f = 0; f < d->shSunCacheCount; f++) {
+            pm_release(d->shSunCache[f].pipe);
+            d->shSunCache[f].pipe = NULL;
+            d->shSunCache[f].failed = 0;
+            if (d->shSunCache[f].job) { async_pipe_job_drop(d->shSunCache[f].job); d->shSunCache[f].job = NULL; }
+        }
+        d->shSunCacheCount = 0;
+        pm_release(d->shSunGlassBuf);
+        d->shSunGlassBuf = NULL;
+        d->shSunGlassVol = NULL;
+        d->shSunGlassActive = 0;
+        d->shSunGlassMiss = 0;
+        d->shSunContactActive = 0;
+        d->shSunContactMiss = 0;
+        d->shSunGlassEpoch = 0;
+        memset(d->shSunGlassSubmit, 0, sizeof(d->shSunGlassSubmit));
+        memset(d->shSunGlassSlotEpoch, 0, sizeof(d->shSunGlassSlotEpoch));
+        memset(d->shSunGlassVols, 0, sizeof(d->shSunGlassVols));
+        d->shSunGlassVolNext = 0;
         pm_release(d->shSunLibrary);
         d->shSunLibrary = NULL;
         sun_release_textures(d);
@@ -4307,12 +4558,20 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         d->waveGrid = NULL;
         pm_release(d->shWaterTile);
         d->shWaterTile = NULL;
-        for (int f = 0; f < 28; f++) { pm_release(d->shWaterPipe[f]); d->shWaterPipe[f] = NULL; }
+        for (int f = 0; f < 60; f++) {
+            pm_release(d->shWaterPipe[f]); d->shWaterPipe[f] = NULL;
+            if (d->shWaterJob[f]) { async_pipe_job_drop(d->shWaterJob[f]); d->shWaterJob[f] = NULL; }
+        }
         pm_release(d->shWaterDepthState);
         d->shWaterDepthState = NULL;
         pm_release(d->shWaterLibrary);
         d->shWaterLibrary = NULL;
-        for (int f = 0; f < 8; f++) { pm_release(d->shCloudPipe[f]); d->shCloudPipe[f] = NULL; }
+        pm_release(d->shWaterGatherLibrary);
+        d->shWaterGatherLibrary = NULL;
+        for (int f = 0; f < 10; f++) {
+            pm_release(d->shCloudPipe[f]); d->shCloudPipe[f] = NULL;
+            if (d->shCloudPipeJob[f]) { async_pipe_job_drop(d->shCloudPipeJob[f]); d->shCloudPipeJob[f] = NULL; }
+        }
         pm_release(d->shCloudLibrary);
         d->shCloudLibrary = NULL;
         atmos_release_all(d);
@@ -4592,8 +4851,41 @@ PM_EXPORT void *pm_pipeline_create(PMDevice *d, void *vertexFn, void *fragmentFn
         NSError *error = nil;
         id<MTLRenderPipelineState> state = pm_new_render_pipeline(d, p, &error);
         if (!state) { pm_copy_string(error ? error.localizedDescription : @"unknown error", err, errCap); return NULL; }
+        if (desc[1] < 0) {
+            objc_setAssociatedObject(state, &kPipelineDescKey, p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         return pm_retain(state);
     }
+}
+
+static void *pm_no_depth_state(PMDevice *d) {
+    if (!d->noDepthState) {
+        MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+        ds.depthCompareFunction = MTLCompareFunctionAlways;
+        ds.depthWriteEnabled = NO;
+        d->noDepthState = pm_retain([DEV_MTL(d) newDepthStencilStateWithDescriptor:ds]);
+    }
+    return d->noDepthState;
+}
+
+// Returns a Depth32Float-compatible variant of a depthless pipeline (compiled once and cached as an associated object).
+static void *pm_pipeline_for_depth(PMDevice *d, void *pipeline, MTLPixelFormat depthFormat) {
+    if (!pipeline || depthFormat != MTLPixelFormatDepth32Float) return pipeline;
+    id<MTLRenderPipelineState> state = PM_OBJ(id<MTLRenderPipelineState>, pipeline);
+    id cached = objc_getAssociatedObject(state, &kPipelineDepthVariantKey);
+    if (cached) return cached == [NSNull null] ? pipeline : (__bridge void *)cached;
+    MTLRenderPipelineDescriptor *base = objc_getAssociatedObject(state, &kPipelineDescKey);
+    if (!base) return pipeline;
+    MTLRenderPipelineDescriptor *copy = [base copy];
+    copy.depthAttachmentPixelFormat = depthFormat;
+    NSError *error = nil;
+    id<MTLRenderPipelineState> variant = pm_new_render_pipeline(d, copy, &error);
+    if (!variant) {
+        objc_setAssociatedObject(state, &kPipelineDepthVariantKey, [NSNull null], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return pipeline;
+    }
+    objc_setAssociatedObject(state, &kPipelineDepthVariantKey, variant, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return (__bridge void *)variant;
 }
 
 static MTLStencilOperation stencil_op(int code) {
@@ -4756,7 +5048,7 @@ PM_EXPORT void pm_copy_buffer(PMDevice *d, void *src, uint64_t srcOffset, void *
             copy_buffer_bytes(d, src, srcOffset, dst, dstOffset, size);
             return;
         }
-        id<MTLBlitCommandEncoder> blit = blit_encoder(d, 0);
+        id<MTLBlitCommandEncoder> blit = blit_encoder_for(d, 0, NULL, NULL, false);
         if (!blit) return;
         PM_IF_M4(d) m4_blit_deps(d, &d->blitHaz, (id<MTL4ComputeCommandEncoder>)blit, src, dst, true);
         [blit copyFromBuffer:PM_OBJ(id<MTLBuffer>, src) sourceOffset:(NSUInteger)srcOffset
@@ -4829,8 +5121,9 @@ PM_EXPORT void pm_copy_buffer_to_texture(PMDevice *d, void *src, uint64_t offset
         if (width <= 0 || height <= 0) return;
         id<MTLTexture> t = PM_OBJ(id<MTLTexture>, dst);
         MTLBlitOption opt = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
-        id<MTLBlitCommandEncoder> blit = blit_encoder(d, 1);
+        id<MTLBlitCommandEncoder> blit = blit_encoder_for(d, 1, dst, NULL, false);
         if (!blit) return;
+        clean_clear_invalidate(dst);
         PM_IF_M4(d) m4_blit_deps(d, &d->blitHaz, (id<MTL4ComputeCommandEncoder>)blit, src, tex_key_ptr(dst), true);
         [blit copyFromBuffer:PM_OBJ(id<MTLBuffer>, src) sourceOffset:(NSUInteger)offset
                      sourceBytesPerRow:(NSUInteger)bytesPerRow sourceBytesPerImage:(NSUInteger)bytesPerRow * (NSUInteger)rows
@@ -4847,7 +5140,7 @@ PM_EXPORT void pm_copy_texture_to_buffer(PMDevice *d, void *src, int mip, int sl
         if (width <= 0 || height <= 0) return;
         id<MTLTexture> t = PM_OBJ(id<MTLTexture>, src);
         MTLBlitOption opt = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
-        id<MTLBlitCommandEncoder> blit = blit_encoder(d, 2);
+        id<MTLBlitCommandEncoder> blit = blit_encoder_for(d, 2, src, NULL, false);
         if (!blit) return;
         PM_IF_M4(d) m4_blit_deps(d, &d->blitHaz, (id<MTL4ComputeCommandEncoder>)blit, tex_key_ptr(src), dst, true);
         [blit copyFromTexture:t sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)mip
@@ -4864,8 +5157,9 @@ PM_EXPORT void pm_copy_texture_to_texture(PMDevice *d, void *src, void *dst, int
     PM_ENC_SCOPE(PM_ENC_COPY);
     @autoreleasepool {
         if (width <= 0 || height <= 0) return;
-        id<MTLBlitCommandEncoder> blit = blit_encoder(d, 3);
+        id<MTLBlitCommandEncoder> blit = blit_encoder_for(d, 3, src, dst, false);
         if (!blit) return;
+        clean_clear_invalidate(dst);
         PM_IF_M4(d) m4_blit_deps(d, &d->blitHaz, (id<MTL4ComputeCommandEncoder>)blit, tex_key_ptr(src), tex_key_ptr(dst), true);
         [blit copyFromTexture:PM_OBJ(id<MTLTexture>, src) sourceSlice:0 sourceLevel:(NSUInteger)mip
                             sourceOrigin:MTLOriginMake((NSUInteger)srcX, (NSUInteger)srcY, 0)
@@ -4883,7 +5177,13 @@ PM_EXPORT void pm_clear_texture(PMDevice *d, void *texture, float r, float g, fl
         id<MTLTexture> t = PM_OBJ(id<MTLTexture>, texture);
         float color[4] = { r, g, b, a };
         if (t.textureType == MTLTextureType2D && t.mipmapLevelCount == 1) {
-            if (d->bgDst && depth < 0.0 && !is_depth_format(t.pixelFormat) && !is_stencil_format(t.pixelFormat)
+            bool isDepth = is_depth_format(t.pixelFormat);
+            if (!is_stencil_format(t.pixelFormat) && find_clear(d, texture) < 0
+                    && clean_clear_matches(texture, color, depth, isDepth)) {
+                return;
+            }
+            if (is_stencil_format(t.pixelFormat)) clean_clear_invalidate(texture);
+            if (d->bgDst && depth < 0.0 && !isDepth && !is_stencil_format(t.pixelFormat)
                     && root_texture(texture) == d->bgDst) drop_backdrop(d); // cleared over anyway
             // The pending stretch still has to read this texture as it is now; a clear queued first would be encoded ahead of it.
             if (d->bgDst && d->bgSrc && root_texture(d->bgSrc) == root_texture(texture)) flush_backdrop(d);
@@ -4898,6 +5198,7 @@ PM_EXPORT void pm_clear_texture(PMDevice *d, void *texture, float r, float g, fl
             d->clears[i].depth = depth;
             return;
         }
+        clean_clear_invalidate(texture);
         NSUInteger slices = t.textureType == MTLTextureTypeCube ? 6 : (t.arrayLength > 0 ? t.arrayLength : 1);
         current_cb(d);  // earlier pending clears first
         for (NSUInteger level = 0; level < t.mipmapLevelCount; level++) {
@@ -4915,6 +5216,7 @@ PM_EXPORT void pm_clear_stencil(PMDevice *d, void *texture, int stencil) {
         end_blit(d);
         id<MTLTexture> t = PM_OBJ(id<MTLTexture>, texture);
         if (!t || (t.pixelFormat != MTLPixelFormatDepth32Float_Stencil8 && t.pixelFormat != MTLPixelFormatStencil8)) return;
+        clean_clear_invalidate(texture);
         NSUInteger slices = t.textureType == MTLTextureTypeCube ? 6 : (t.arrayLength > 0 ? t.arrayLength : 1);
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return;
@@ -5190,6 +5492,7 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
         double foldDepthValue = 0.0;
         for (int i = 0; i < colorCount && i < PM_MAX_COLOR; i++) {
             if (colorLoad[i] < 0 || !colors[i]) continue;
+            clean_clear_invalidate(colors[i]);
             usedColors[i] = colors[i];
             clears |= colorLoad[i] == 1;
             int c = find_clear(d, colors[i]);
@@ -5201,6 +5504,7 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
             }
         }
         if (depth) {
+            clean_clear_invalidate(depth);
             int c = find_clear(d, depth);
             if (c >= 0) {
                 foldDepth = depthLoad != 1;
@@ -5256,12 +5560,29 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
                 && !is_stencil_format(PM_OBJ(id<MTLTexture>, depth).pixelFormat);
         for (int i = 0; i < colorCount && i < PM_MAX_COLOR; i++)
             if (usedColors[i] && (colorLoad[i] == 1 || foldColor[i])) onlyDepthClear = false;
+        bool foldedDepthClear = false;
         if (d->parked && !d->passTiming && onlyDepthClear && d->clearCount == 0 && depth == d->parkedDepth
                 && width == d->parkedWidth && height == d->parkedHeight
                 && memcmp(usedColors, d->parkedColors, sizeof(usedColors)) == 0
-                && fold_depth_clear(d, usedColors, depth, foldDepth ? foldDepthValue : clearDepth, width, height)) clears = 0;
+                && fold_depth_clear(d, usedColors, depth, foldDepth ? foldDepthValue : clearDepth, width, height)) {
+            clears = 0;
+            foldedDepthClear = true;
+        }
         // Other pending clears must land before this pass (it may sample those textures), so no merging then.
-        if (d->parked && !d->passTiming && !clears && d->clearCount == 0 && depth == d->parkedDepth && width == d->parkedWidth && height == d->parkedHeight
+        // A depthless pass (e.g. GUI before blur) can also merge into a parked Depth32Float pass on identical color
+        // targets: depth test/write are forced off and depthless pipelines get a cached D32 variant, keeping C0 in
+        // tile memory and letting pm_surface_blit discard the depth store at frame end.
+        bool sameDepth = (depth == d->parkedDepth);
+        bool mergeDepthless = !sameDepth && d->mergeDepthless && !depth && d->parkedDepth && !d->probeCount
+                && PM_OBJ(id<MTLTexture>, d->parkedDepth).pixelFormat == MTLPixelFormatDepth32Float;
+        // A pending clear of the parked depth buffer itself does not affect a depthless pass (which never reads or
+        // writes depth); keeping it pending lets GUI merge into Main and lets pm_surface_blit discard Main's D32 store.
+        bool parkedDepthClearOnly = (d->clearCount == 1 && d->parkedDepth
+                && d->clears[0].texture == root_texture(d->parkedDepth));
+        if (d->parked && !d->passTiming && !clears
+                && (d->clearCount == 0 || (mergeDepthless && parkedDepthClearOnly))
+                && (sameDepth || mergeDepthless)
+                && width == d->parkedWidth && height == d->parkedHeight
                 && memcmp(usedColors, d->parkedColors, sizeof(usedColors)) == 0) {
             // Same attachments, nothing recorded in between and nothing to clear: keep drawing in the open encoder.
             d->stats[1]++;
@@ -5269,19 +5590,28 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
             d->parked = NULL;
             d->traceRender = d->traceParked;
             d->traceRender.merged++;
-            d->stateSet = 0;
-            // Also reset on a merged logical pass; its Java bindings start fresh.
-            memset(&d->bindings, 0, sizeof(d->bindings));
-            d->inlineValid = 0;
+            if (foldedDepthClear) {
+                d->stateSet = 0;
+                memset(&d->bindings, 0, sizeof(d->bindings));
+                d->inlineValid = 0;
+            }
             id<MTLRenderCommandEncoder> enc = REN(d);
-            [enc setViewport:(MTLViewport){ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 }];
-            [enc setScissorRect:(MTLScissorRect){ (NSUInteger)sx, (NSUInteger)sy, (NSUInteger)sw, (NSUInteger)sh }];
+            if (foldedDepthClear || d->passViewport[0] != 0 || d->passViewport[1] != 0
+                    || d->passViewport[2] != width || d->passViewport[3] != height) {
+                [enc setViewport:(MTLViewport){ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 }];
+                d->passViewport[0] = 0; d->passViewport[1] = 0; d->passViewport[2] = width; d->passViewport[3] = height;
+            }
+            if (foldedDepthClear || d->passScissor[0] != sx || d->passScissor[1] != sy
+                    || d->passScissor[2] != sw || d->passScissor[3] != sh) {
+                [enc setScissorRect:(MTLScissorRect){ (NSUInteger)sx, (NSUInteger)sy, (NSUInteger)sw, (NSUInteger)sh }];
+                d->passScissor[0] = sx; d->passScissor[1] = sy; d->passScissor[2] = sw; d->passScissor[3] = sh;
+            }
             memcpy(d->passColors, usedColors, sizeof(usedColors));
-            d->passDepth = depth;
+            d->passDepth = d->parkedDepth;
+            d->passDepthless = mergeDepthless;
+            d->passOrigPipeline = NULL;
             d->passWidth = width;
             d->passHeight = height;
-            d->passViewport[0] = 0; d->passViewport[1] = 0; d->passViewport[2] = width; d->passViewport[3] = height;
-            d->passScissor[0] = sx; d->passScissor[1] = sy; d->passScissor[2] = sw; d->passScissor[3] = sh;
             memcpy(d->passArea, d->passScissor, sizeof(d->passArea));
             d->indexBuffer = NULL;
             d->indexAddress = d->indexLength = 0;
@@ -5309,6 +5639,8 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
         }
         memcpy(d->passColors, usedColors, sizeof(usedColors));
         d->passDepth = depth;
+        d->passDepthless = false;
+        d->passOrigPipeline = NULL;
         d->passWidth = width;
         d->passHeight = height;
         MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
@@ -5387,6 +5719,8 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
         if (backdropSrc) {
             draw_stretch(d, enc, PM_OBJ(id<MTLTexture>, backdropSrc), width, height, depth != NULL, backdropSharp, backdropZeroAlpha, backdropResolve, backdropFrame, backdropAmp);
             pm_release(backdropSrc);
+            pm_release(d->bgHdrScene);
+            d->bgHdrScene = NULL;
         }
         MTLViewport vp = { 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 };
         [enc setViewport:vp];
@@ -5450,6 +5784,11 @@ PM_EXPORT void pm_pass_set_pipeline(PMDevice *d, void *pipeline, void *depthStat
     PM_ENC_SCOPE(PM_ENC_PASS);
     @autoreleasepool {
         id<MTLRenderCommandEncoder> e = REN(d);
+        if (d->passDepthless) {
+            d->passOrigPipeline = pipeline;
+            pipeline = pm_pipeline_for_depth(d, pipeline, MTLPixelFormatDepth32Float);
+            depthState = pm_no_depth_state(d);
+        }
         if (d->bindings.pipeline != pipeline) {
             [e setRenderPipelineState:PM_OBJ(id<MTLRenderPipelineState>, pipeline)];
             d->bindings.pipeline = pipeline;
@@ -5477,6 +5816,7 @@ PM_EXPORT void pm_pass_set_pipeline(PMDevice *d, void *pipeline, void *depthStat
 PM_EXPORT void pm_pass_set_scissor(PMDevice *d, int x, int y, int w, int h) {
     PM_ENC_SCOPE(PM_ENC_PASS);
     @autoreleasepool {
+        if (d->passScissor[0] == x && d->passScissor[1] == y && d->passScissor[2] == w && d->passScissor[3] == h) return;
         [REN(d) setScissorRect:(MTLScissorRect){ (NSUInteger)x, (NSUInteger)y, (NSUInteger)w, (NSUInteger)h }];
         d->passScissor[0] = x; d->passScissor[1] = y; d->passScissor[2] = w; d->passScissor[3] = h;
     }
@@ -5486,6 +5826,7 @@ PM_EXPORT void pm_pass_set_viewport(PMDevice *d, int x, int y, int w, int h) {
     PM_ENC_SCOPE(PM_ENC_PASS);
     @autoreleasepool {
         if (!d->render || w <= 0 || h <= 0) return;
+        if (d->passViewport[0] == x && d->passViewport[1] == y && d->passViewport[2] == w && d->passViewport[3] == h) return;
         [REN(d) setViewport:(MTLViewport){ (double)x, (double)y, (double)w, (double)h, 0.0, 1.0 }];
         d->passViewport[0] = x; d->passViewport[1] = y; d->passViewport[2] = w; d->passViewport[3] = h;
     }
@@ -5505,6 +5846,7 @@ PM_EXPORT void pm_pass_set_vertex_buffer(PMDevice *d, int slot, void *buffer, ui
         if (slot < 0 || slot >= 8) { set_error(d, @"invalid vertex buffer slot"); return; }
         NSUInteger idx = (NSUInteger)(PM_VERTEX_BUFFER_BASE + slot);
         uint32_t bit = 1u << idx;
+        d->inlineValid &= ~bit;
         PMBindingState *b = &d->bindings;
         if (!(b->vertexBufferSet & bit) || b->vertexBuffers[idx] != buffer || b->vertexOffsets[idx] != offset) {
             PM_ENC_COUNT(PM_ENC_BUFFER_BINDS, d->m4 ? 0 : 1);
@@ -5520,8 +5862,10 @@ PM_EXPORT void pm_pass_set_vertex_buffer(PMDevice *d, int slot, void *buffer, ui
 PM_EXPORT void pm_pass_set_index_buffer(PMDevice *d, void *buffer, int is32) {
     PM_ENC_SCOPE(PM_ENC_BIND);
     @autoreleasepool {
+        MTLIndexType type = is32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
+        if (d->indexBuffer == buffer && d->indexType == type) return;
         d->indexBuffer = buffer;
-        d->indexType = is32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
+        d->indexType = type;
         PM_IF_M4(d) {
             id<MTLBuffer> ib = PM_OBJ(id<MTLBuffer>, buffer);
             d->indexAddress = ib.gpuAddress;
@@ -5561,9 +5905,120 @@ static void m4_log_bind(PMDevice *d, const char *kind, NSUInteger index, void *r
           c->enc ? (int)c->index : -1, c->enc ? c->kind : "?", kind, (unsigned)index, stagesText, resText);
 }
 
+// Un-merges a depthless pass that was merged into a parked D32 encoder when the pass binds that D32 as a sampled
+// texture (e.g. Distant Horizons depth-fade composite or a post-effect sampling main depth while drawing into C0).
+// Stores C0 + D32, opens a clean depthless C0 encoder (loadAction=Load), and restores active pass state & vertex/index binds.
+static void split_depthless_pass(PMDevice *d) {
+    if (!d->render || !d->passDepthless) return;
+    void *colors[PM_MAX_COLOR];
+    memcpy(colors, d->passColors, sizeof(colors));
+    int vp[4], sc[4];
+    memcpy(vp, d->passViewport, sizeof(vp));
+    memcpy(sc, d->passScissor, sizeof(sc));
+    int width = d->passWidth, height = d->passHeight;
+    int stateSet = d->stateSet, cull = d->cullSet, wire = d->wireSet;
+    float bias0 = d->biasSet[0], bias1 = d->biasSet[1];
+    void *origPipe = d->passOrigPipeline;
+    void *ib = d->indexBuffer;
+    MTLIndexType ibType = d->indexType;
+    uint64_t ibAddr = d->indexAddress;
+    NSUInteger ibLen = d->indexLength;
+    PMBindingState prevBind = d->bindings;
+    uint32_t prevInline = d->inlineValid;
+
+    // Close the merged C0+D32 encoder with Store on both color and depth so D32 is flushed before sampling.
+    d->parked = d->render;
+    d->render = NULL;
+    memcpy(d->parkedColors, colors, sizeof(colors));
+    d->parkedDepth = d->passDepth;
+    d->parkedWidth = width;
+    d->parkedHeight = height;
+    d->traceParked = d->traceRender;
+    end_parked(d);
+
+    d->passDepth = NULL;
+    d->passDepthless = false;
+    d->passOrigPipeline = NULL;
+
+    id<MTLCommandBuffer> cb = current_cb(d);
+    if (!cb) return;
+    MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
+    for (int i = 0; i < PM_MAX_COLOR; i++) {
+        if (!colors[i]) continue;
+        MTLRenderPassColorAttachmentDescriptor *c = rp.colorAttachments[(NSUInteger)i];
+        c.texture = PM_OBJ(id<MTLTexture>, colors[i]);
+        c.loadAction = MTLLoadActionLoad;
+        c.storeAction = MTLStoreActionUnknown;
+    }
+    id<MTLRenderCommandEncoder> enc = new_render_encoder(d, cb, rp, "depthless-split", -1);
+    if (!enc) return;
+    d->stats[0]++;
+    PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+    [enc setViewport:(MTLViewport){ (double)vp[0], (double)vp[1], (double)vp[2], (double)vp[3], 0.0, 1.0 }];
+    [enc setScissorRect:(MTLScissorRect){ (NSUInteger)sc[0], (NSUInteger)sc[1], (NSUInteger)sc[2], (NSUInteger)sc[3] }];
+    [enc setFrontFacingWinding:MTLWindingClockwise];
+    d->render = pm_retain(enc);
+    memcpy(d->passColors, colors, sizeof(colors));
+    memcpy(d->passViewport, vp, sizeof(vp));
+    memcpy(d->passScissor, sc, sizeof(sc));
+    d->passWidth = width;
+    d->passHeight = height;
+    d->stateSet = 0;
+    memset(&d->bindings, 0, sizeof(d->bindings));
+    d->inlineValid = 0;
+    d->indexBuffer = ib;
+    d->indexType = ibType;
+    d->indexAddress = ibAddr;
+    d->indexLength = ibLen;
+    if (ib) {
+        PM_IF_M4(d) m4_read(d, enc, ib, MTLStageVertex);
+    }
+    if (origPipe) {
+        [enc setRenderPipelineState:PM_OBJ(id<MTLRenderPipelineState>, origPipe)];
+        d->bindings.pipeline = origPipe;
+        d->bindings.stageMaskStale = true;
+        PM_IF_M4(d) d->bindings.bindMaskKnown = d->m4PreciseBarriers && pm_pipeline_bind_mask(origPipe, &d->bindings.bindMask);
+    }
+    if (stateSet) {
+        [enc setCullMode:cull ? MTLCullModeBack : MTLCullModeNone];
+        [enc setTriangleFillMode:wire ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+        [enc setDepthBias:bias0 slopeScale:bias1 clamp:0.0f];
+        d->cullSet = cull; d->wireSet = wire; d->biasSet[0] = bias0; d->biasSet[1] = bias1; d->stateSet = 1;
+    }
+    for (int slot = 0; slot < 8; slot++) {
+        NSUInteger idx = (NSUInteger)(PM_VERTEX_BUFFER_BASE + slot);
+        uint32_t bit = 1u << idx;
+        if (prevBind.vertexBufferSet & bit) {
+            bind_buffer(d, enc, PM_STAGE_VERTEX, PM_OBJ(id<MTLBuffer>, prevBind.vertexBuffers[idx]),
+                        prevBind.vertexOffsets[idx], idx, false);
+            d->bindings.vertexBuffers[idx] = prevBind.vertexBuffers[idx];
+            d->bindings.vertexOffsets[idx] = prevBind.vertexOffsets[idx];
+            d->bindings.vertexBufferSet |= bit;
+        }
+    }
+    // Inline bytes sent before the split are not part of the Java binding replay. Copy them into the new encoder
+    // at the same slots, unless a later buffer binding owns the slot (inline bytes clear those cache bits when set).
+    uint32_t prevBuffers = prevBind.vertexBufferSet | prevBind.fragmentBufferSet;
+    for (NSUInteger i = 0; i < PM_BUFFER_BINDINGS; i++) {
+        uint32_t bit = 1u << i;
+        if (!(prevInline & bit) || (prevBuffers & bit)) continue;
+        bind_bytes(d, enc, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, d->inlineBytes[i], d->inlineLengths[i], i);
+        d->inlineValid |= bit;
+    }
+}
+
 PM_EXPORT void pm_pass_bind(PMDevice *d, int count, const int *kinds, const int *indices, void **objs, const uint64_t *offsets) {
     PM_ENC_SCOPE(PM_ENC_BIND);
     @autoreleasepool {
+        if (d->passDepthless && d->passDepth) {
+            void *depthRoot = root_texture(d->passDepth);
+            for (int i = 0; i < count; i++) {
+                if (kinds[i] == 1 && objs[i] && root_texture(objs[i]) == depthRoot) {
+                    split_depthless_pass(d);
+                    break;
+                }
+            }
+        }
         id<MTLRenderCommandEncoder> e = REN(d);
         for (int i = 0; i < count; i++) {
             int limit = kinds[i] == 0 ? PM_BUFFER_BINDINGS : kinds[i] == 1 ? PM_TEXTURE_BINDINGS : PM_SAMPLER_BINDINGS;
@@ -5575,6 +6030,7 @@ PM_EXPORT void pm_pass_bind(PMDevice *d, int count, const int *kinds, const int 
             PMBindingState *state = &d->bindings;
             switch (kinds[i]) {
                 case 0: {
+                    d->inlineValid &= ~bit;
                     id<MTLBuffer> b = PM_OBJ(id<MTLBuffer>, objs[i]);
                     if (!(state->vertexBufferSet & bit) || state->vertexBuffers[idx] != objs[i] || state->vertexOffsets[idx] != offsets[i]) {
                         // Metal 4 has one table slot for both stages, so the first write is also what the fragment stage reads:
@@ -5740,17 +6196,47 @@ PM_EXPORT void pm_pass_draw_indexed(PMDevice *d, int prim, int indexCount, int i
 PM_EXPORT int pm_pass_multi_draw_indexed(PMDevice *d, int prim, const int *params, int drawCount, int instanceCount, int firstInstance) {
     PM_ENC_SCOPE(PM_ENC_DRAW);
     @autoreleasepool {
-        if (instanceCount <= 0) return 0;
+        if (instanceCount <= 0 || drawCount <= 0) return 0;
         id<MTLRenderCommandEncoder> e = REN(d);
         MTLPrimitiveType p = primitive(prim);
         uint64_t isz = index_size(d);
+        bool canCoalesce = (p == MTLPrimitiveTypeTriangle || p == MTLPrimitiveTypeLine || p == MTLPrimitiveTypePoint);
+        PM_IF_M4(d) m4_resolve_bindings(d);
+        id<MTLBuffer> ib = d->m4 ? nil : PM_OBJ(id<MTLBuffer>, d->indexBuffer);
         int issued = 0;
-        for (int i = 0; i < drawCount; i++) {
+        int i = 0;
+        while (i < drawCount) {
             const int *r = params + i * 3;
-            if (r[1] <= 0) continue;
-            draw_indexed(d, e, p, r[1], instanceCount, (uint64_t)r[0] * isz, r[2], firstInstance);
+            int first = r[0], count = r[1], baseVertex = r[2];
+            i++;
+            if (count <= 0) continue;
+            if (canCoalesce) {
+                while (i < drawCount) {
+                    const int *n = params + i * 3;
+                    if (n[1] <= 0) { i++; continue; }
+                    if (n[2] == baseVertex && n[0] == first + count && count <= INT_MAX - n[1]) {
+                        count += n[1];
+                        i++;
+                    } else break;
+                }
+            }
+            uint64_t byteOffset = (uint64_t)first * isz;
+            if (d->m4) {
+                PM_IF_M4(d) {
+                    [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:p indexCount:(NSUInteger)count indexType:d->indexType
+                                                               indexBuffer:d->indexAddress + byteOffset
+                                                         indexBufferLength:d->indexLength - (NSUInteger)byteOffset
+                                                             instanceCount:(NSUInteger)instanceCount baseVertex:baseVertex
+                                                              baseInstance:(NSUInteger)firstInstance];
+                }
+            } else {
+                [e drawIndexedPrimitives:p indexCount:(NSUInteger)count indexType:d->indexType
+                             indexBuffer:ib indexBufferOffset:(NSUInteger)byteOffset
+                           instanceCount:(NSUInteger)instanceCount baseVertex:baseVertex baseInstance:(NSUInteger)firstInstance];
+            }
             issued++;
         }
+        PM_ENC_COUNT(PM_ENC_DRAWS, issued);
         return issued;
     }
 }
@@ -5760,14 +6246,45 @@ PM_EXPORT int pm_pass_multi_draw_indexed_separate(PMDevice *d, int prim, const u
                                                   const int *baseVertices, int drawCount) {
     PM_ENC_SCOPE(PM_ENC_DRAW);
     @autoreleasepool {
+        if (drawCount <= 0) return 0;
         id<MTLRenderCommandEncoder> e = REN(d);
         MTLPrimitiveType p = primitive(prim);
+        uint64_t isz = index_size(d);
+        bool canCoalesce = (p == MTLPrimitiveTypeTriangle || p == MTLPrimitiveTypeLine || p == MTLPrimitiveTypePoint);
+        PM_IF_M4(d) m4_resolve_bindings(d);
+        id<MTLBuffer> ib = d->m4 ? nil : PM_OBJ(id<MTLBuffer>, d->indexBuffer);
         int issued = 0;
-        for (int i = 0; i < drawCount; i++) {
-            if (counts[i] <= 0) continue;
-            draw_indexed(d, e, p, counts[i], 1, byteOffsets[i], baseVertices[i], 0);
+        int i = 0;
+        while (i < drawCount) {
+            int count = counts[i], baseVertex = baseVertices[i];
+            uint64_t byteOffset = byteOffsets[i];
+            i++;
+            if (count <= 0) continue;
+            if (canCoalesce) {
+                while (i < drawCount) {
+                    if (counts[i] <= 0) { i++; continue; }
+                    if (baseVertices[i] == baseVertex && byteOffsets[i] == byteOffset + (uint64_t)count * isz
+                            && count <= INT_MAX - counts[i]) {
+                        count += counts[i];
+                        i++;
+                    } else break;
+                }
+            }
+            if (d->m4) {
+                PM_IF_M4(d) {
+                    [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:p indexCount:(NSUInteger)count indexType:d->indexType
+                                                               indexBuffer:d->indexAddress + byteOffset
+                                                         indexBufferLength:d->indexLength - (NSUInteger)byteOffset
+                                                             instanceCount:1 baseVertex:baseVertex baseInstance:0];
+                }
+            } else {
+                [e drawIndexedPrimitives:p indexCount:(NSUInteger)count indexType:d->indexType
+                             indexBuffer:ib indexBufferOffset:(NSUInteger)byteOffset
+                           instanceCount:1 baseVertex:baseVertex baseInstance:0];
+            }
             issued++;
         }
+        PM_ENC_COUNT(PM_ENC_DRAWS, issued);
         return issued;
     }
 }
@@ -5776,15 +6293,29 @@ PM_EXPORT int pm_pass_multi_draw_indexed_separate(PMDevice *d, int prim, const u
 PM_EXPORT int pm_pass_multi_draw(PMDevice *d, int prim, const int *params, int drawCount, int instanceCount, int firstInstance) {
     PM_ENC_SCOPE(PM_ENC_DRAW);
     @autoreleasepool {
-        if (instanceCount <= 0) return 0;
+        if (instanceCount <= 0 || drawCount <= 0) return 0;
         id<MTLRenderCommandEncoder> e = REN(d);
         MTLPrimitiveType p = primitive(prim);
+        bool canCoalesce = (p == MTLPrimitiveTypeTriangle || p == MTLPrimitiveTypeLine || p == MTLPrimitiveTypePoint);
         int issued = 0;
         PM_IF_M4(d) m4_resolve_bindings(d);
-        for (int i = 0; i < drawCount; i++) {
+        int i = 0;
+        while (i < drawCount) {
             const int *r = params + i * 2;
-            if (r[1] <= 0) continue;
-            [e drawPrimitives:p vertexStart:(NSUInteger)r[0] vertexCount:(NSUInteger)r[1]
+            int first = r[0], count = r[1];
+            i++;
+            if (count <= 0) continue;
+            if (canCoalesce) {
+                while (i < drawCount) {
+                    const int *n = params + i * 2;
+                    if (n[1] <= 0) { i++; continue; }
+                    if (n[0] == first + count && count <= INT_MAX - n[1]) {
+                        count += n[1];
+                        i++;
+                    } else break;
+                }
+            }
+            [e drawPrimitives:p vertexStart:(NSUInteger)first vertexCount:(NSUInteger)count
                 instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)firstInstance];
             issued++;
         }
@@ -5890,13 +6421,15 @@ typedef struct PMSurface {
     pthread_mutex_t cfgLock;
     int cfgPending, cfgWidth, cfgHeight, cfgDisplaySync;
     int cfgHdr, cfgHdrPending;
+    int cfgDisplayP3, appliedDisplayP3;
+    CGColorSpaceRef defaultSdrSpace;   // retained original layer tag, possibly NULL
     // HDR highlights (live-toggleable): when enabled the layer is a linear RGBA16Float extended-range surface and the
     // present pass boosts bright world pixels (where alpha < 1) up to slotHdrBoost (1.0 = SDR look). Set by pm_surface_set_hdr_boost.
     int hdr;
     atomic_uint hdrBoostBits;         // float bits of the boost target (from the potential headroom), 1.0f when off
     void *hdrWatcher;                 // PMHdrWatcher, retained (guarded by cfgLock); NULL when HDR is off
-    atomic_int hdrLinear;             // the layer holds linear values in the display's own space (else sRGB passthrough); written by the present thread, read by it and by pm_surface_hdr_linear
-    float appliedHeadroom;            // last contentsHeadroom committed to CAMetalLayer (0 = standard/untagged, present thread only)
+    atomic_int hdrLinear;             // the layer holds linear values (else encoded passthrough); written by the present thread, read by it and by pm_surface_hdr_linear
+    float appliedHeadroom;            // last contentsHeadroom committed to CAMetalLayer (0 = standard, present thread only)
     float hdrSmoothed;                // headroom the present pass uses: eases toward the watcher's value (present thread only)
     uint64_t hdrSmoothedNs;           // when hdrSmoothed was last updated, 0 = never
     void *staging[PM_PRESENT_SLOTS];          // id<MTLTexture>
@@ -5963,11 +6496,10 @@ static NSString *const PRESENT_SHADER =
      "  return float4(src.read(uint2(c.x, h - 1 - c.y)).rgb, 1.0);\n"
      "}\n";
 
-// HDR highlights prototype. The drawable is RGBA16Float and tagged with the extended linear version of the current display's own
-// colorspace (see PMHdrWatcher), so the frame's 8-bit values are decoded with the sRGB curve and nothing else: the colors stay
-// display-native, as with the untagged BGRA8 layer, and only the transfer curve changes. When no such space can be made for the
-// display, p.z is 0 and the shader passes the encoded values through untouched (untagged layer, no boost).
-// The boost only touches pixels that are near clipping: white-ish light (the sun) and saturated orange or yellow at full
+// HDR presentation. RGBA16Float uses the display's extended linear space by default, or extended linear Display P3.
+// Both decode the input once using the sRGB curve. Without an HDR screen and a usable linear profile, p.z is 0
+// and the shader passes the encoded values through untouched (no boost).
+// Ungraded worlds use a conservative mask near clipping: white-ish light (the sun) and saturated orange or yellow at full
 // strength (lava, fire, glowing blocks). Constants: HDR_WHITE_START and HDR_WARM_START are where each ramp begins (0 to 1),
 // HDR_WARM_SAT the saturation a warm pixel needs. The warm mask needs red >= green >= blue and a hue past pure red (so green,
 // cyan, blue, magenta and pure red are never boosted).
@@ -5991,7 +6523,10 @@ static NSString *const PRESENT_SHADER =
 // over non-highlight world pixels can never create false highlights.
 // Shaders phase 6 tone curve (P2b grading), per channel: the identity up to the knee (the toe and the midtones are exactly vanilla's), then a quadratic shoulder
 // that reaches 1 with slope 0 at the white point 2 - knee (1.3): C1, monotonic, 0 stays 0, everything at or above the white point is exactly 1. Its inverse
-// lets the HDR Highlights weight be taken from the pre-tonemap value in every pass that computes it (pm_hdr_world_weight_graded).
+// recovers the shoulder after an upscale or post effect. A folded resolve has the actual scene value, even beyond the white point.
+// Keep the RGB grade identical to SDR. Alpha transports the extra brightness through the existing world/HUD coverage path.
+// For graded worlds, start above the midtones and reserve the last quarter of the range for true overbright values.
+// Luminance favours bright surfaces while peak retains saturated highlights without a hue cutoff.
 #define PM_GRADE_KNEE "0.70"
 #define PM_GRADE_CURVE_FN \
     "float3 pm_grade_curve(float3 x) {\n" \
@@ -6016,7 +6551,31 @@ static NSString *const PRESENT_SHADER =
     "  return max(white, warm);\n" \
     "}\n" \
     PM_GRADE_CURVE_FN \
-    "float pm_hdr_world_weight_graded(float3 rgb) { return pm_hdr_world_weight(pm_grade_uncurve(rgb)); }\n"
+    "float pm_hdr_scene_weight(float3 scene) {\n" \
+    "  float peak = max(scene.r, max(scene.g, scene.b));\n" \
+    "  float luma = dot(scene, float3(0.2126, 0.7152, 0.0722));\n" \
+    "  float shoulder = smoothstep(0.76, 1.30, peak);\n" \
+    "  float energy = mix(0.40, 1.0, smoothstep(0.40, 0.96, luma));\n" \
+    "  return 0.75 * shoulder * energy + 0.25 * smoothstep(1.30, 2.0, peak);\n" \
+    "}\n" \
+    "float pm_hdr_world_weight_graded(float3 rgb) { return pm_hdr_scene_weight(pm_grade_uncurve(rgb)); }\n"
+// Use the original world only for channels the resolved image actually clipped.
+// MetalFX owns the edges. A displaced bright sample must never illuminate a
+// dark neighbour. Only the missing top of the shoulder needs a texture read.
+#define PM_HDR_RECOVER_FN \
+    "float pm_hdr_recover(float3 rgb, texture2d<float> scene, float2 uv, float4 grade) {\n" \
+    "  float3 value = pm_grade_uncurve(rgb);\n" \
+    "  if (max(rgb.r, max(rgb.g, rgb.b)) > 0.975) {\n" \
+    "    constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);\n" \
+    "    float3 raw = scene.sample(lin, uv, level(0)).rgb;\n" \
+    "    raw = select(clamp(raw, 0.0, 8.0), float3(0.0), (as_type<uint3>(raw) & 0x7fffffffu) > 0x7f800000u);\n" \
+    "    float3 x = raw * grade.rgb;\n" \
+    "    float l = dot(x, float3(0.2126, 0.7152, 0.0722));\n" \
+    "    x *= powr(max(l, 1e-6) * 2.5, grade.w - 1.0);\n" \
+    "    value += smoothstep(0.975, 1.0, rgb) * max(x - value, 0.0);\n" \
+    "  }\n" \
+    "  return pm_hdr_scene_weight(value);\n" \
+    "}\n"
 // Appended to PRESENT_SHADER (same V and vertex function) only when the layer is HDR.
 static NSString *const PRESENT_HDR_SHADER =
     @"float3 pm_srgb_decode(float3 c) {\n"
@@ -6034,7 +6593,7 @@ static NSString *const PRESENT_HDR_SHADER =
      "  float cap = max(p.y, 1.0);\n"
      "  float3 lin = pm_srgb_decode(rgb);\n"
      "  float linMax = max(lin.r, max(lin.g, lin.b));\n"
-     // Lift boosted warm/white pixels so their peak reaches cap (bounded <= cap for the roll-off and identity at cap == 1).
+     // Scale highlights together so the strongest reach cap (bounded <= cap for the roll-off and identity at cap == 1).
      "  float targetScale = min(cap / max(linMax, 0.50), cap * 1.45);\n"
      "  float3 outc = lin * mix(1.0, targetScale, w * saturate((cap - 1.0) * 4.0));\n"
      "  float limit = max(q.x, " HDR_TRIGGER ");\n"
@@ -6087,9 +6646,13 @@ static NSString *const ALPHA_ZERO_SHADER =
      "fragment float4 pm_alpha_zero_fs(float4 cur [[color(0)]]) {\n"
      "  return float4(0.0, 0.0, 0.0, 1.0 - pm_hdr_world_weight(cur.rgb));\n"
      "}\n"
-     // Shaders phase 6: the same weight from the pre-tonemap value (the world was graded by the P2b resolve this frame).
+     // After the resolve only the inverse shoulder up to the SDR white point is available.
      "fragment float4 pm_alpha_zero_graded_fs(float4 cur [[color(0)]]) {\n"
      "  return float4(0.0, 0.0, 0.0, 1.0 - pm_hdr_world_weight_graded(cur.rgb));\n"
+     "}\n"
+     PM_HDR_RECOVER_FN
+     "fragment float4 pm_alpha_scene_fs(V in [[stage_in]], float4 cur [[color(0)]], texture2d<float> scene [[texture(0)]], constant float4 *p [[buffer(0)]]) {\n"
+     "  return float4(0.0, 0.0, 0.0, 1.0 - pm_hdr_recover(cur.rgb, scene, in.pos.xy * p[0].xy, p[1]));\n"
      "}\n"
      // Zeroes world target alpha in-pass after opaque draws so translucent draws accumulate coverage into alpha cleanly.
      "fragment float4 pm_zero_alpha_only_fs() {\n"
@@ -6203,19 +6766,35 @@ static bool same_texture_view(void *a, void *b) {
 // HDR Highlights: called at the world/HUD boundary (FogRenderer.endFrame) so world highlight weight is computed from pre-HUD
 // world RGB and stored in alpha as (1 - w) before GuiRenderer draws the 2D HUD and menus (whose alpha writes attenuate it).
 // Zero extra passes when folded into the RenderScale upscale draw or drawn directly into the parked world render pass.
-// `graded`: the Shaders P2b resolve graded the world this frame, so the weight is taken from the pre-tonemap value (pm_hdr_world_weight_graded) in whichever
-// pass computes it (the folded upscale reads d->hdrGraded). pm_clear_alpha is the ungraded call.
-PM_EXPORT void pm_clear_alpha_graded(PMDevice *d, void *colorView, int graded);
-PM_EXPORT void pm_clear_alpha(PMDevice *d, void *colorView) {
-    pm_clear_alpha_graded(d, colorView, 0);
+// A pending resolve computes the weight directly. Otherwise use the current FP16 world to recover clipped peaks
+// in the alpha pass or deferred upscale. With post effects only the inverse shoulder is safe.
+static id<MTLRenderPipelineState> hdr_mask_pipeline(PMDevice *d, MTLPixelFormat color, MTLPixelFormat depth, int graded, bool recover) {
+    if (recover) return ensure_alpha_write_pipeline(d, d->alphaScenePipelines, d->alphaSceneColorFormats,
+        color, depth, @"pm_alpha_scene_fs", @"Pure Metal HDR scene mask", false);
+    return graded ? ensure_alpha_zero_graded_pipeline(d, color, depth) : ensure_alpha_zero_pipeline(d, color, depth);
 }
 
-PM_EXPORT void pm_clear_alpha_graded(PMDevice *d, void *colorView, int graded) {
+static void bind_hdr_scene(PMDevice *d, id<MTLRenderCommandEncoder> enc, id<MTLTexture> scene, id<MTLTexture> dst) {
+    float params[8] = { 1.0f / dst.width, 1.0f / dst.height, 0, 0,
+                        d->shGrade[0], d->shGrade[1], d->shGrade[2], d->shGrade[8] };
+    bind_texture(d, enc, PM_STAGE_FRAGMENT, scene, 0);
+    bind_bytes(d, enc, PM_STAGE_FRAGMENT, params, sizeof(params), 0);
+}
+
+static void clear_alpha_world(PMDevice *d, void *colorView, int graded, void *sceneView) {
     PM_ENC_SCOPE(PM_ENC_PASS);
     @autoreleasepool {
         if (!colorView || !d) return;
         d->hdrGraded = graded ? 1 : 0;
+        id<MTLTexture> scene = PM_OBJ(id<MTLTexture>, sceneView);
+        if (!d->shGradeOn || scene.pixelFormat != MTLPixelFormatRGBA16Float ||
+            scene.textureType != MTLTextureType2D || !(scene.usage & MTLTextureUsageShaderRead) ||
+            root_texture(sceneView) == root_texture(colorView)) scene = nil;
         if (d->bgDst && same_texture_view(d->bgDst, colorView)) {
+            // A folded resolve already has the source. A deferred stretch
+            // needs to keep it until the draw is consumed or discarded.
+            pm_release(d->bgHdrScene);
+            d->bgHdrScene = scene && !d->bgResolve ? pm_retain(scene) : NULL;
             d->bgZeroAlpha = true;
             return;
         }
@@ -6230,7 +6809,7 @@ PM_EXPORT void pm_clear_alpha_graded(PMDevice *d, void *colorView, int graded) {
             if (singleColor) {
                 id<MTLTexture> c = PM_OBJ(id<MTLTexture>, d->parkedColors[0]);
                 MTLPixelFormat dfmt = d->parkedDepth ? PM_OBJ(id<MTLTexture>, d->parkedDepth).pixelFormat : MTLPixelFormatInvalid;
-                id<MTLRenderPipelineState> pipe = graded ? ensure_alpha_zero_graded_pipeline(d, c.pixelFormat, dfmt) : ensure_alpha_zero_pipeline(d, c.pixelFormat, dfmt);
+                id<MTLRenderPipelineState> pipe = hdr_mask_pipeline(d, c.pixelFormat, dfmt, graded, scene != nil);
                 if (pipe) {
                     id<MTLRenderCommandEncoder> enc = PM_OBJ(id<MTLRenderCommandEncoder>, d->parked);
                     [enc setRenderPipelineState:pipe];
@@ -6239,10 +6818,10 @@ PM_EXPORT void pm_clear_alpha_graded(PMDevice *d, void *colorView, int graded) {
                     [enc setScissorRect:(MTLScissorRect){ 0, 0, (NSUInteger)d->parkedWidth, (NSUInteger)d->parkedHeight }];
                     [enc setCullMode:MTLCullModeNone];
                     [enc setTriangleFillMode:MTLTriangleFillModeFill];
+                    if (scene) bind_hdr_scene(d, enc, scene, c);
                     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                     // Invalidate cached encoder state so a subsequent resumed pass re-binds its own pipeline/depth/fill state.
-                    d->bindings.pipeline = NULL;
-                    d->bindings.depth = NULL;
+                    memset(&d->bindings, 0, sizeof(d->bindings));
                     d->stateSet = 0;
                     return;
                 }
@@ -6251,8 +6830,7 @@ PM_EXPORT void pm_clear_alpha_graded(PMDevice *d, void *colorView, int graded) {
         // Fallback (e.g. direct MetalFX Temporal, post-effect, or passTiming): alpha-only tile pass on colorView.
         end_parked(d);
         end_blit(d);
-        id<MTLRenderPipelineState> pipe = graded ? ensure_alpha_zero_graded_pipeline(d, color.pixelFormat, MTLPixelFormatInvalid)
-                                                 : ensure_alpha_zero_pipeline(d, color.pixelFormat, MTLPixelFormatInvalid);
+        id<MTLRenderPipelineState> pipe = hdr_mask_pipeline(d, color.pixelFormat, MTLPixelFormatInvalid, graded, scene != nil);
         if (!pipe) return;
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return;
@@ -6275,12 +6853,28 @@ PM_EXPORT void pm_clear_alpha_graded(PMDevice *d, void *colorView, int graded) {
         [enc setScissorRect:(MTLScissorRect){ 0, 0, color.width, color.height }];
         [enc setCullMode:MTLCullModeNone];
         [enc setTriangleFillMode:MTLTriangleFillModeFill];
+        if (scene) bind_hdr_scene(d, enc, scene, color);
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)enc);
         [enc endEncoding];
     }
 }
 
+
+PM_EXPORT void pm_clear_alpha(PMDevice *d, void *colorView) {
+    clean_clear_invalidate(colorView);
+    clear_alpha_world(d, colorView, 0, NULL);
+}
+
+PM_EXPORT void pm_clear_alpha_graded(PMDevice *d, void *colorView, int graded) {
+    clean_clear_invalidate(colorView);
+    clear_alpha_world(d, colorView, graded, NULL);
+}
+
+PM_EXPORT void pm_clear_alpha_scene(PMDevice *d, void *colorView, void *sceneView) {
+    clean_clear_invalidate(colorView);
+    clear_alpha_world(d, colorView, 1, sceneView);
+}
 
 // Full-screen pass that resamples `src` (bilinear) into the target, with optional contrast-adaptive sharpening:
 // each pixel is pushed away from its four neighbours, less where it is already near black or white so edges do not ring.
@@ -6293,8 +6887,10 @@ static NSString *const UPSCALE_SHADER =
      "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
      "  V o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;\n"
      "}\n"
+     PM_HDR_RECOVER_FN
      "fragment float4 pm_upscale_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]], sampler smp [[sampler(0)]],\n"
-     "                              constant float4 &p [[buffer(0)]]) {\n"
+     "                              constant float4 *params [[buffer(0)]], texture2d<float> scene [[texture(1)]]) {\n"
+     "  float4 p = params[0];\n"
      "  float2 uv = in.pos.xy * p.xy;\n"
      "  float4 c = src.sample(smp, uv);\n"
      "  float3 rgb = c.rgb;\n"
@@ -6307,6 +6903,7 @@ static NSString *const UPSCALE_SHADER =
      "    float3 k = -amp * mix(0.08, 0.2, p.z);\n"
      "    rgb = saturate((rgb + (n + s + w + e) * k) / (1.0 + 4.0 * k));\n"
      "  }\n"
+     "  if (p.w > 2.5) return float4(rgb, 1.0 - pm_hdr_recover(rgb, scene, uv, params[1]));\n"
      "  float a = p.w > 0.5 ? (1.0 - (p.w > 1.5 ? pm_hdr_world_weight_graded(rgb) : pm_hdr_world_weight(rgb))) : c.a;\n"
      "  return float4(rgb, a);\n"
      "}\n";
@@ -6392,7 +6989,10 @@ static void draw_stretch(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTextu
     [e setCullMode:MTLCullModeNone];
     bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
     bind_sampler(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLSamplerState>, d->upscaleSampler), 0);
-    float params[4] = { 1.0f / (float)width, 1.0f / (float)height, sharpness, zeroAlpha ? (d->hdrGraded ? 2.0f : 1.0f) : 0.0f };
+    id<MTLTexture> scene = PM_OBJ(id<MTLTexture>, d->bgHdrScene);
+    bind_texture(d, e, PM_STAGE_FRAGMENT, scene ?: src, 1);
+    float params[8] = { 1.0f / (float)width, 1.0f / (float)height, sharpness, scene ? 3.0f : (zeroAlpha ? (d->hdrGraded ? 2.0f : 1.0f) : 0.0f),
+                        d->shGrade[0], d->shGrade[1], d->shGrade[2], d->shGrade[8] };
     bind_bytes(d, e, PM_STAGE_FRAGMENT, params, sizeof(params), 0);
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 }
@@ -6440,6 +7040,8 @@ static void flush_backdrop(PMDevice *d) {
     }
     pm_release(dstHandle);
     pm_release(srcHandle);
+    pm_release(d->bgHdrScene);
+    d->bgHdrScene = NULL;
 }
 
 // Keep MetalFX-only cleanup separate: bilinear rendering still needs the common upscale pipeline/sampler.
@@ -7911,7 +8513,8 @@ PM_EXPORT void pm_shaders_light_release(PMDevice *d) {
     ao_release_textures(d);
     cloud_release_targets(d);
     pm_release(d->shCloudShadowMap);
-    d->shCloudShadowMap = NULL;
+    pm_release(d->shCloudShadowOd);
+    d->shCloudShadowMap = d->shCloudShadowOd = NULL;
     d->shSunFailW = d->shSunFailH = 0;
     water_release_targets(d);
     atmos_release_targets(d);
@@ -8204,7 +8807,14 @@ PM_EXPORT void *pm_texture3d_create(PMDevice *d, int kind, int width, int height
         id<MTLTexture> t = [DEV_MTL(d) newTextureWithDescriptor:desc];
         if (!t) return NULL;
         t.label = @"Pure Metal voxels";
-        return pm_retain(t);
+        void *ret = pm_retain(t);
+        if (d->shSunGlassVol == ret) d->shSunGlassVol = NULL;
+        for (int i = 0; i < PM_SUN_GLASS_VOLS; i++) {
+            if (d->shSunGlassVols[i].vol == ret) {
+                memset(&d->shSunGlassVols[i], 0, sizeof(d->shSunGlassVols[i]));
+            }
+        }
+        return ret;
     }
 }
 
@@ -8241,7 +8851,7 @@ PM_EXPORT int pm_copy_buffer_to_texture3d_batch(PMDevice *d, void *src, const PM
             if (__builtin_add_overflow(imgs, rows, &span) || __builtin_add_overflow(span, (uint64_t)c->w * bpp, &span)) return 0;
             if (__builtin_add_overflow(c->srcOffset, span, &end) || end > len) return 0;
         }
-        id<MTLBlitCommandEncoder> blit = blit_encoder(d, 1);
+        id<MTLBlitCommandEncoder> blit = blit_encoder_for(d, 1, dst, NULL, false);
         if (!blit) return 0;
         PM_IF_M4(d) m4_blit_deps(d, &d->blitHaz, (id<MTL4ComputeCommandEncoder>)blit, src, tex_key_ptr(dst), true);
         for (int i = 0; i < count; i++) {
@@ -8249,6 +8859,105 @@ PM_EXPORT int pm_copy_buffer_to_texture3d_batch(PMDevice *d, void *src, const PM
             [blit copyFromBuffer:buffer sourceOffset:(NSUInteger)c->srcOffset sourceBytesPerRow:c->bytesPerRow sourceBytesPerImage:c->bytesPerImage
                       sourceSize:MTLSizeMake(c->w, c->h, c->d) toTexture:t destinationSlice:0 destinationLevel:0
                destinationOrigin:MTLOriginMake(c->x, c->y, c->z)];
+        }
+        if (t.textureType == MTLTextureType3D && t.pixelFormat == MTLPixelFormatR8Uint && t.width == 256 && t.height == 256 && t.depth >= 384) {
+            int vi = -1;
+            for (int i = 0; i < PM_SUN_GLASS_VOLS; i++) {
+                if (d->shSunGlassVols[i].vol == dst) { vi = i; break; }
+            }
+            if (vi < 0) {
+                vi = d->shSunGlassVolNext++ & (PM_SUN_GLASS_VOLS - 1);
+                memset(&d->shSunGlassVols[vi], 0, sizeof(d->shSunGlassVols[vi]));
+                d->shSunGlassVols[vi].vol = dst;
+            }
+            const uint8_t *srcBytes = (const uint8_t *)buffer.contents;
+            if (!srcBytes) {
+                memset(d->shSunGlassVols[vi].secBits, 0xff, sizeof(d->shSunGlassVols[vi].secBits));
+                memset(d->shSunGlassVols[vi].coverBits, 0xff, sizeof(d->shSunGlassVols[vi].coverBits));
+                memset(d->shSunGlassVols[vi].plantBits, 0xff, sizeof(d->shSunGlassVols[vi].plantBits));
+                memset(d->shSunGlassVols[vi].tallBits, 0xff, sizeof(d->shSunGlassVols[vi].tallBits));
+                memset(d->shSunGlassVols[vi].leafBits, 0xff, sizeof(d->shSunGlassVols[vi].leafBits));
+                d->shSunGlassVols[vi].hasGlass = 1;
+                d->shSunGlassVols[vi].hasCover = 1;
+                d->shSunGlassVols[vi].hasPlant = 1;
+                d->shSunGlassVols[vi].hasTall = 1;
+                d->shSunGlassVols[vi].maxLeafY = 384;
+            } else {
+                for (int i = 0; i < count; i++) {
+                    const PMCopy3D *c = &copies[i];
+                    uint32_t z0 = c->z, z1 = c->z + c->d;
+                    if (z1 > 384u) z1 = 384u;
+                    if (z0 >= z1) continue;
+                    uint32_t x0 = c->x, x1 = c->x + c->w;
+                    uint32_t y0 = c->y, y1 = c->y + c->h;
+                    for (uint32_t sz = z0 >> 4; sz <= ((z1 - 1u) >> 4); sz++) {
+                        uint32_t bz0 = sz << 4, bz1 = bz0 + 16u;
+                        uint32_t cz0 = z0 > bz0 ? z0 : bz0, cz1 = z1 < bz1 ? z1 : bz1;
+                        bool fullZ = (cz0 == bz0 && cz1 == bz1);
+                        for (uint32_t sy = y0 >> 4; sy <= ((y1 - 1u) >> 4); sy++) {
+                            uint32_t by0 = sy << 4, by1 = by0 + 16u;
+                            uint32_t cy0 = y0 > by0 ? y0 : by0, cy1 = y1 < by1 ? y1 : by1;
+                            bool fullY = (cy0 == by0 && cy1 == by1);
+                            for (uint32_t sx = x0 >> 4; sx <= ((x1 - 1u) >> 4); sx++) {
+                                uint32_t bx0 = sx << 4, bx1 = bx0 + 16u;
+                                uint32_t cx0 = x0 > bx0 ? x0 : bx0, cx1 = x1 < bx1 ? x1 : bx1;
+                                bool full = fullZ && fullY && (cx0 == bx0 && cx1 == bx1);
+                                // Branchless so the compiler vectorizes it: this runs on the render thread for every uploaded section.
+                                uint8_t found = 0, foundCover = 0, foundPlant = 0, foundTall = 0, foundLeaf = 0;
+                                const uint32_t cw = cx1 - cx0;
+                                for (uint32_t z = cz0; z < cz1; z++) {
+                                    uint64_t zOff = c->srcOffset + (uint64_t)(z - c->z) * c->bytesPerImage;
+                                    for (uint32_t y = cy0; y < cy1; y++) {
+                                        const uint8_t *row = srcBytes + zOff + (uint64_t)(y - c->y) * c->bytesPerRow + (cx0 - c->x);
+                                        // The lowest copied layer has no known layer below: a plant there counts as tall.
+                                        const uint8_t *rowB = z > c->z ? row - c->bytesPerImage : row;
+                                        for (uint32_t n = 0; n < cw; n++) {
+                                            uint8_t id = row[n];
+                                            uint8_t glassId = (uint8_t)(id - 95u) < 145u;
+                                            uint8_t plantId = id == 26u;
+                                            found |= glassId;
+                                            foundLeaf |= (uint8_t)((id == 2u) | ((id >= 64u) & (id != 255u) & !glassId));
+                                            foundPlant |= plantId;
+                                            foundTall |= (uint8_t)(plantId & (rowB[n] == 26u));
+                                            foundCover |= id == 27u;
+                                        }
+                                    }
+                                }
+                                uint32_t idx = (sz << 8) | (sy << 4) | sx;
+                                uint64_t bit = 1ull << (idx & 63u);
+                                if (found) d->shSunGlassVols[vi].secBits[idx >> 6] |= bit;
+                                else if (full) d->shSunGlassVols[vi].secBits[idx >> 6] &= ~bit;
+                                if (foundCover) d->shSunGlassVols[vi].coverBits[idx >> 6] |= bit;
+                                else if (full) d->shSunGlassVols[vi].coverBits[idx >> 6] &= ~bit;
+                                if (foundPlant) d->shSunGlassVols[vi].plantBits[idx >> 6] |= bit;
+                                else if (full) d->shSunGlassVols[vi].plantBits[idx >> 6] &= ~bit;
+                                if (foundTall) d->shSunGlassVols[vi].tallBits[idx >> 6] |= bit;
+                                else if (full) d->shSunGlassVols[vi].tallBits[idx >> 6] &= ~bit;
+                                if (foundLeaf) d->shSunGlassVols[vi].leafBits[idx >> 6] |= bit;
+                                else if (full) d->shSunGlassVols[vi].leafBits[idx >> 6] &= ~bit;
+                            }
+                        }
+                    }
+                }
+                int any = 0, anyCover = 0, anyPlant = 0, anyTall = 0, maxLeafY = 0;
+                for (int w = 0; w < 96; w++) {
+                    if (d->shSunGlassVols[vi].secBits[w] != 0ull) any = 1;
+                    if (d->shSunGlassVols[vi].coverBits[w] != 0ull) anyCover = 1;
+                    if (d->shSunGlassVols[vi].plantBits[w] != 0ull) anyPlant = 1;
+                    if (d->shSunGlassVols[vi].tallBits[w] != 0ull) anyTall = 1;
+                    if (d->shSunGlassVols[vi].leafBits[w] != 0ull) maxLeafY = ((w >> 2) + 1) * 16;
+                }
+                d->shSunGlassVols[vi].hasGlass = any;
+                d->shSunGlassVols[vi].hasCover = anyCover;
+                d->shSunGlassVols[vi].hasPlant = anyPlant;
+                d->shSunGlassVols[vi].hasTall = anyTall;
+                d->shSunGlassVols[vi].maxLeafY = maxLeafY;
+            }
+            if (d->shSunGlassVols[vi].hasGlass && dst == d->shSunGlassVol) {
+                d->shSunGlassActive = 1;
+                d->shSunGlassMiss = 0;
+                d->shSunGlassEpoch++;
+            }
         }
         return count;
     }
@@ -8261,7 +8970,7 @@ typedef struct {
     float rot[12];         // reserved, zero
     float camFrac[4];      // camera position minus its floor, xyz
     int32_t camBlock[4];   // floor of the camera position, xyz
-    int32_t winMin[4];     // x: window min block x, y: volume min block y, z: window min block z
+    int32_t winMin[4];     // x: window min block x, y: volume min block y, z: window min block z, w: edge strips still loading (the sun pass sets it, 0 from Java)
     uint32_t dims[4];      // x: width, y: height, z: mode (1 voxels, 2 voxeldiff), w: max march distance in blocks
     uint32_t filled[8];    // bit (cz & 15) * 16 + (cx & 15): the column of chunk (cx, cz) holds a filled snapshot
     uint8_t boxes[PM_VOX_BOX_BYTES]; // shape id * 3 + box: min xyz, max xyz in 1/16 block
@@ -8289,10 +8998,15 @@ vertex VoxV pm_sh_vox_vs(uint vid [[vertex_id]]) {
     float2 p = float2((vid << 1) & 2, vid & 2);
     VoxV o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;
 }
-uint vox_read(texture3d<uint, access::read> vol, constant VoxP &p, int3 w) {
+uint vox_raw(texture3d<uint, access::read> vol, constant VoxP &p, int3 w) {
     uint tx = as_type<uint>(p.winMin.x + w.x) & 255u;
     uint tz = as_type<uint>(p.winMin.z + w.z) & 255u;
     return vol.read(uint3(tx, tz, uint(w.y))).x;
+}
+// Only the stationary sunlight ray sees glass. Other probes see the original shape.
+uint vox_read(texture3d<uint, access::read> vol, constant VoxP &p, int3 w) {
+    uint id = vox_raw(vol, p, w);
+    return id >= 95u && id < 240u ? uint(id == 95u) : id;
 }
 bool vox_filled(constant VoxP &p, int lx, int lz) {
     uint ix = (as_type<uint>(p.winMin.x >> 4) + uint(lx >> 4)) & 15u;
@@ -8509,7 +9223,7 @@ PM_EXPORT int pm_shaders_voxel_debug(PMDevice *d, void *colorView, void *depthVi
                 || !(color.usage & MTLTextureUsageRenderTarget) || color.storageMode == MTLStorageModeMemoryless) {
             return 0;
         }
-        if (vol.textureType != MTLTextureType3D || vol.pixelFormat != MTLPixelFormatR8Uint || vol.width != 256 || vol.height != 256 || vol.depth != 384
+        if (vol.textureType != MTLTextureType3D || vol.pixelFormat != MTLPixelFormatR8Uint || vol.width != 256 || vol.height != 256 || (vol.depth != 384 && vol.depth != 432)
                 || crs.textureType != MTLTextureType3D || crs.pixelFormat != MTLPixelFormatR8Uint || crs.width != 32 || crs.height != 32 || crs.depth != 48) {
             return 0;
         }
@@ -8576,11 +9290,38 @@ struct SunP {
     uint4 lut[64];
     uint4 masks[64];
 };
+struct SunWind { float4 phase; float4 cfg; float4 cam; };
 struct SunV { float4 pos [[position]]; };
+struct SunRelightV { float4 pos [[position]]; float4 invBase; };
 // Specialization (speed round): set only for the game's own settings (ensure_sun_pipeline), never for debug views or test flags; unset, every value is read from
 // the parameter block as before. sun_fc_taps: filter taps (12 or 16; the loop is unrolled, its reciprocal stays the runtime one: bit identical). sun_fc_ao: the
 // relight is the game's (debug view 0, all flags) with AO on or off; its constant folding moves a few values by one RGBA16F step (24 of 16 million channels in the
 // realistic benchmark, no 8-bit step).
+constant bool sun_fc_tops [[function_constant(17)]];
+constant bool sun_tops_c = is_function_constant_defined(sun_fc_tops) ? sun_fc_tops : false;
+constant bool sun_fc_glass [[function_constant(16)]];
+constant bool sun_glass_c = is_function_constant_defined(sun_fc_glass) ? sun_fc_glass : false;
+constant bool sun_fc_rain [[function_constant(18)]];
+constant bool sun_rain_c = is_function_constant_defined(sun_fc_rain) ? sun_fc_rain : true;
+constant bool sun_fc_local [[function_constant(19)]];
+constant bool sun_local_c = is_function_constant_defined(sun_fc_local) ? sun_fc_local : true;
+constant bool sun_fc_nojit [[function_constant(20)]];
+constant bool sun_nojit_c = is_function_constant_defined(sun_fc_nojit) ? sun_fc_nojit : false;
+constant bool sun_fc_wind [[function_constant(21)]];
+constant bool sun_wind_c = is_function_constant_defined(sun_fc_wind) ? sun_fc_wind : true;
+constant bool sun_fc_cover [[function_constant(26)]];
+constant bool sun_cover_c = is_function_constant_defined(sun_fc_cover) ? sun_fc_cover : true;
+constant bool sun_fc_plant [[function_constant(27)]];
+constant bool sun_plant_c = is_function_constant_defined(sun_fc_plant) ? sun_fc_plant : true;
+constant bool sun_fc_tall [[function_constant(28)]];
+constant bool sun_tall_c = is_function_constant_defined(sun_fc_tall) ? sun_fc_tall : true;
+constant bool sun_fc_contact [[function_constant(29)]];
+constant bool sun_contact_c = is_function_constant_defined(sun_fc_contact) ? sun_fc_contact : true;
+constant uint sun_fc_pass [[function_constant(22)]];
+constant bool sun_pass_spec_c = is_function_constant_defined(sun_fc_pass);
+constant uint sun_pass_c = sun_pass_spec_c ? sun_fc_pass : 0u;
+constant uint ao_fc_steps [[function_constant(23)]];
+constant uint ao_steps_c = is_function_constant_defined(ao_fc_steps) ? ao_fc_steps : 0u;
 constant uint sun_fc_taps [[function_constant(11)]];
 constant bool sun_fc_ao [[function_constant(12)]];
 constant uint sun_taps_c = is_function_constant_defined(sun_fc_taps) ? sun_fc_taps : 0u;
@@ -8591,9 +9332,13 @@ constant bool sun_ao_c = sun_spec_c ? sun_fc_ao : false;
 constant bool sun_fc_dbg [[function_constant(13)]];
 constant bool sun_dbg_c = is_function_constant_defined(sun_fc_dbg) ? sun_fc_dbg : false;
 // Phase 7: sun_fc_cloud multiplies the direct light by the cloud shadow map (texture 9, lookup block at buffer 3). Set only on the specialized relight pipelines
-// (ensure_sun_pipeline spec 5 and 6) chosen while the cloud shadow map of this frame exists; undefined everywhere else, so those pipelines are unchanged.
+// (ensure_sun_pipeline spec 5 through 7) chosen while the cloud shadow map of this frame exists; undefined everywhere else, so those pipelines are unchanged.
 constant bool sun_fc_cloud [[function_constant(14)]];
 constant bool sun_cloud_c = is_function_constant_defined(sun_fc_cloud) ? sun_fc_cloud : false;
+// Generic relight can read either AO format. Medium and AO-off variants
+// compile out the colour gather, including the arithmetic after upsampling.
+constant bool sun_fc_indirect [[function_constant(15)]];
+constant bool sun_indirect_c = is_function_constant_defined(sun_fc_indirect) ? sun_fc_indirect : true;
 struct CloudShP { float4 origin; float4 dir; };
 // The cloud shadow factor of a camera-relative point: the map holds the cloud transmittance along the light from the plane of the cloud base (world locked texels),
 // so the point is carried along the light to that plane (points above it look up straight above); the map fades out over its outer eighth. Multiplies the direct light.
@@ -8611,10 +9356,20 @@ vertex SunV pm_sh_sun_vs(uint vid [[vertex_id]]) {
     float2 p = float2((vid << 1) & 2, vid & 2);
     SunV o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;
 }
+vertex SunRelightV pm_sh_sun_relight_vs(uint vid [[vertex_id]], constant SunP &s [[buffer(1)]]) {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    float2 clip = p * 2.0 - 1.0;
+    SunRelightV o;
+    o.pos = float4(clip, 0.0, 1.0);
+    o.invBase = s.invViewProj * float4(clip.x, -clip.y, 0.0, 1.0);
+    return o;
+}
 bool sun_depth_ok(float z) { return as_type<uint>(z) - 1u < 0x3f800000u; }
 bool sun_below(float x, uint lim) { return (as_type<uint>(x) & 0x7fffffffu) < lim; }
 bool sun_above(float x, uint lo) { return as_type<uint>(x) - lo < 0x7f800000u - lo; }
-float sun_pid(float3 vb) { return float((int(floor(vb.x)) & 31) + (int(floor(vb.z)) & 31) * 32); }
+// Block key of a plant texel (td.x). Bit 10 tells the two halves of a tall plant apart: each has its own visibility, and where a shadow edge lay between them the
+// pixels at the seam took the light of either half, another one every frame. 2047 is still exact in half float.
+float sun_pid(float3 vb) { return float((int(floor(vb.x)) & 31) + (int(floor(vb.z)) & 31) * 32 + (int(floor(vb.y)) & 1) * 1024); }
 struct Surf { float3 p; float w; bool ok; };
 Surf sun_surf(constant SunP &s, texture2d<float, access::read> depth, int2 c) {
     Surf r; r.p = float3(0.0); r.w = 1.0; r.ok = false;
@@ -8660,7 +9415,7 @@ Surf sun_surf_h(float4 base, float4 col2, texture2d<float, access::read> depth, 
     r.p = pp; r.w = ww; r.ok = true;
     return r;
 }
-float3 sun_normal_raw(constant SunP &s, texture2d<float, access::read> depth, int2 c, Surf c0) {
+float3 sun_normal_raw(constant SunP &s, texture2d<float, access::read> depth, int2 c, Surf c0, thread float3 &axisN, bool axisFix) {
     int2 dims = int2(int(s.dims.x), int(s.dims.y));
     float2 invD = float2(1.0 / float(s.dims.x), 1.0 / float(s.dims.y));
     float2 ndc = (float2(c) + 0.5) * invD * 2.0 - 1.0;
@@ -8677,14 +9432,38 @@ float3 sun_normal_raw(constant SunP &s, texture2d<float, access::read> depth, in
     float du = u.ok ? abs(u.w - c0.w) : 1.0e9;
     float dd = d.ok ? abs(d.w - c0.w) : 1.0e9;
     float3 view = -normalize(c0.p);
-    if (min(dl, dr) > 1.0e8 || min(du, dd) > 1.0e8) return view;
+    if (min(dl, dr) > 1.0e8 || min(du, dd) > 1.0e8) { axisN = view; return view; }
     float3 dx = dr < dl ? r.p - c0.p : c0.p - l.p;
     float3 dy = dd < du ? d.p - c0.p : c0.p - u.p;
     float3 n = cross(dx, dy);
     float len = length(n);
-    if (!(len > 1.0e-12)) return view;
+    if (!(len > 1.0e-12)) { axisN = view; return view; }
     n = n / len;
     if (dot(n, view) < 0.0) n = -n;
+    axisN = n;
+    float axis = max(abs(n.x), max(abs(n.y), abs(n.z)));
+    if (axisFix && axis < 0.99999) {
+        // Voxel faces are axis aligned. A neighbour across a block edge lies on
+        // the perpendicular face and tilts the derivative normal; at such an
+        // edge the neighbour pair whose plane is most axis aligned is the face.
+        Surf h[2] = { l, r }, v[2] = { u, d };
+        float bestAxis = axis, bestClose = -1.0e9;
+        float3 bestN = n;
+        for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {
+            if (!h[a].ok || !v[b].ok) continue;
+            float3 cn = cross(h[a].p - c0.p, v[b].p - c0.p);
+            float cl = length(cn);
+            if (!(cl > 1.0e-12)) continue;
+            cn /= cl;
+            if (dot(cn, view) < 0.0) cn = -cn;
+            float ca = max(abs(cn.x), max(abs(cn.y), abs(cn.z)));
+            float close = -(abs(h[a].w - c0.w) + abs(v[b].w - c0.w));
+            if (ca > bestAxis + 1.0e-4 || (abs(ca - bestAxis) <= 1.0e-4 && close > bestClose)) {
+                bestAxis = ca; bestClose = close; bestN = cn;
+            }
+        }
+        if (bestAxis >= 0.999) axisN = bestN;
+    }
     return n;
 }
 float3 sun_face_n(uint face) {
@@ -8708,6 +9487,11 @@ uint sun_probe(constant VoxP &p, texture3d<uint, access::read> vol, float3 q) {
     int3 v = int3(floor(q));
     if (v.x < 0 || v.y < 0 || v.z < 0 || v.x > 255 || v.y > 383 || v.z > 255) return 255u;
     if (!vox_filled(p, v.x, v.z)) return 255u;
+    // An edge strip that is still loading is beyond the volume for the shadow rays (sun_vox_trace): its loaded columns must not read as inside it here.
+    if (p.winMin.w != 0) {
+        uint m = as_type<uint>(p.winMin.w);
+        if (((m & 1u) != 0u && v.x < 16) || ((m & 2u) != 0u && v.x > 239) || ((m & 4u) != 0u && v.z < 16) || ((m & 8u) != 0u && v.z > 239)) return 255u;
+    }
     return vox_read(vol, p, v);
 }
 uint sun_voxel_id(constant VoxP &p, texture3d<uint, access::read> vol, float3 q) {
@@ -8772,8 +9556,10 @@ float sun_far_t(constant SunP &s, float w) {
 // Beyond the voxel window (8 chunks around the camera chunk, about 128 to 140 blocks ahead) or in a column not fed yet the voxels are unknown: there the
 // heightmap decides (MOTION_BLOCKING_NO_LEAVES, so leaves never raise it): a surface more than one block above it is foliage (canopies, and the plants, crops and
 // flowers standing on the ground), its block the one right behind the surface. Before this the far path ended at the window edge and every far tree beyond it kept the per face light.
-bool sun_far_leaf_block(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture2d<uint, access::read> hmap, float3 vb, float3 P, float w,
-                        thread int3 &blk) {
+bool sun_far_leaf_block(constant VoxP &p, constant SunP &s, texture2d<float, access::read> depth, texture3d<uint, access::read> vol,
+                        texture2d<uint, access::read> hmap, int2 f, Surf c0, float3 vb, thread int3 &blk) {
+    float3 P = c0.p;
+    float w = c0.w;
     float3 d = P * rsqrt(max(dot(P, P), 1.0e-12));
     float e = 0.03 + 0.0008 * w;
     float3 q = vb + d * e;
@@ -8788,6 +9574,34 @@ bool sun_far_leaf_block(constant VoxP &p, constant SunP &s, texture3d<uint, acce
         // raw - 1 is the top face of the highest block: foliage is everything above the ground surface (canopies, and the cross plants, crops and flowers that
         // stand on it: a ground pixel's own point lies below the top face).
         if (raw == 0u || q.y < float(raw) - 0.99) return false;
+        // At the rim of a step the view ray leaves over a lower column: the surface's own column counts too, or single rim pixels turned into foliage.
+        int obx = int(floor(vb.x)) + p.winMin.x;
+        int obz = int(floor(vb.z)) + p.winMin.z;
+        if (obx != bx || obz != bz) {
+            uint own = hmap.read(uint2(as_type<uint>(obx) & 511u, as_type<uint>(obz) & 511u)).x & 0x7fffu;
+            raw = max(raw, own);
+            if (q.y < float(raw) - 0.99) return false;
+        }
+        // The heightmap also skips a thin snow layer (2/16, no collision), so its flat top lies at raw - 0.875. Reject only a flat horizontal surface at that height
+        // (vertical depth neighbours stay at the same y) so far grass standing on the ground stays foliage.
+        if (abs(vb.y - (float(raw) - 0.875)) < 0.02) {
+            Surf su = sun_surf(s, depth, f + int2(0, -1));
+            Surf sd = sun_surf(s, depth, f + int2(0, 1));
+            if ((su.ok && abs(su.p.y - c0.p.y) < 0.012) || (sd.ok && abs(sd.p.y - c0.p.y) < 0.012)) return false;
+        }
+        // Cube leaf faces sit on integer block planes (wind is off past 72 blocks); upright cross-quad plants sit inside their voxel cell off those planes.
+        // Mark them via blk.y = -1 so they stay on the same class-70 path as inside the voxel window.
+        float3 frF = abs(vb - round(vb));
+        float planeTol = 0.004 + 0.00008 * w;
+        if (!(frF.x < planeTol || frF.z < planeTol || (frF.y < planeTol && vb.y > float(raw) - 0.5))) { blk.y = -1; return false; }
+        // A blade can cross a block plane too, for one pixel: bright dots all over a far meadow. Right above the ground only a face that goes on in the pixel beside
+        // it is a leaf face.
+        if (min(frF.x, frF.z) < planeTol && vb.y > float(raw) - 0.85 && vb.y < float(raw) - 0.02) {
+            uint ax = frF.x < frF.z ? 0u : 2u;
+            Surf sl = sun_surf(s, depth, f + int2(-1, 0));
+            Surf sr = sun_surf(s, depth, f + int2(1, 0));
+            if (!(sl.ok && abs(sl.p[ax] - c0.p[ax]) < planeTol) && !(sr.ok && abs(sr.p[ax] - c0.p[ax]) < planeTol)) { blk.y = -1; return false; }
+        }
         blk = int3(floor(q));
         return true;
     }
@@ -8802,7 +9616,7 @@ bool sun_far_leaf_block(constant VoxP &p, constant SunP &s, texture3d<uint, acce
         uint ax = (fp.x <= fp.y && fp.x <= fp.z) ? 0u : (fp.y <= fp.z ? 1u : 2u);
         float3 q2 = vb;
         q2[ax] += (d[ax] >= 0.0 ? 1.0 : -1.0) * (0.02 + 0.0006 * w);
-        if (!sun_is_leaf(sun_probe(p, vol, q2))) return false;
+        if (all(int3(floor(q2)) == int3(floor(q))) || !sun_is_leaf(sun_probe(p, vol, q2))) return false;
         q = q2;
         id = 2u;
     }
@@ -8833,49 +9647,172 @@ bool sun_far_leaf_block(constant VoxP &p, constant SunP &s, texture3d<uint, acce
     blk = v;
     return true;
 }
-// Block key of a far leaf texel (td.x): negative, so it never matches a plant's sun_pid (0..1023); every integer down to -2048 is exact in half float. Blocks
+// Block key of a far leaf texel (td.x): negative, so it never matches a plant's sun_pid (0..2047); every integer down to -2048 is exact in half float. Blocks
 // alias every 16 along x and z and every 8 along y, far beyond the 4 x 4 texels a pixel searches.
 float sun_far_key(int3 b) { return -1.0 - float((b.x & 15) + (b.z & 15) * 16 + (b.y & 7) * 256); }
 // The second channel of a far leaf texel: the distance of its block's centre from the camera, the same for every pixel of the block (a pixel's own depth can be
 // up to 6 blocks deeper, see sun_far_leaf_block). Blocks with the same key are at least 8 apart along the view ray when their texels are neighbours, so the key
 // match also checks this distance (2 blocks).
 float sun_far_dist(int3 b, float3 camVb) { return length(float3(b) + 0.5 - camVb); }
-// The world locked trace origin of a far leaf block: the centre of its camera facing face that is most exposed (projected area toward the camera; a face against
-// another leaf or solid block counts 5 %), from the view direction to the block centre, so every texel of the block traces the same ray. N returns that face's normal.
-float3 sun_far_anchor(constant VoxP &p, texture3d<uint, access::read> vol, int3 blk, float3 camVb, thread float3 &N) {
+// Anchor to the exposed surface of a canopy, independent of camera angle.
+// Opposing open sides cancel. An isolated leaf traces from its centre, a
+// leaf in a continuous wall traces from its open face, skipping its own voxel.
+float3 sun_far_anchor(constant VoxP &p, texture3d<uint, access::read> vol, int3 blk) {
     float3 c = float3(blk) + 0.5;
-    float3 V = c - camVb;
-    float best = -1.0;
-    uint ba = 1u;
-    for (uint ax = 0u; ax < 3u; ax++) {
-        float3 o = float3(0.0);
-        o[ax] = V[ax] < 0.0 ? 1.0 : -1.0;
-        uint id = sun_probe(p, vol, c + o);
-        float sc = abs(V[ax]) * ((sun_is_leaf(id) || id == 1u) ? 0.05 : 1.0);
-        if (sc > best) { best = sc; ba = ax; }
+    float3 offset = 0.0;
+    for (uint axis = 0u; axis < 3u; axis++) {
+        float3 stepDir = 0.0;
+        stepDir[axis] = 1.0;
+        uint a = sun_probe(p, vol, c - stepDir);
+        uint b = sun_probe(p, vol, c + stepDir);
+        offset[axis] = float(sun_is_leaf(a) || a == 1u) - float(sun_is_leaf(b) || b == 1u);
     }
-    N = float3(0.0);
-    N[ba] = V[ba] < 0.0 ? 1.0 : -1.0;
-    return c + N * 0.5;
+    return c + offset * 0.48;
 }
-// True when vb lies inside an upright plant voxel (id 26) and away from the solid floor/wall/ceiling planes bordering that cell:
-// keeps thin 1-pixel grass blades classified as plants (face 6) even when depth normals or half-res texels hit the ground behind them.
-bool sun_is_plant_pix(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float w) {
-    if (sun_probe(p, vol, vb) != 26u) return false;
+// The block at a surface point is drawn exactly on its voxel box: a full cube or a bottom box (snow, slab, path), not snow lying on leaves, which sways with them.
+// Unknown beyond the window counts as rigid. Read only for the few pixels whose face is about to change.
+bool sun_rigid_box(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb) {
+    float3 q = vb - float3(0.0, 0.03, 0.0);
+    uint id = sun_probe(p, vol, q);
+    if (id == 255u || id == 1u) return true;
+    return id >= 3u && id <= 10u && !sun_is_leaf(sun_probe(p, vol, q - float3(0.0, 1.0, 0.0)));
+}
+// A surface point that can belong to leaves or to snow lying on them, which WavePatch moves off the voxel and 1/16 grids: by up to 0.07 block sideways (so it can
+// hang over the next column) and 0.02 up or down, out to 72 blocks. Their tilted tops also leave the plane of the nearest texels, so no plane distance tells them apart.
+__attribute__((noinline))
+bool sun_sways(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb) {
+    float3 q = vb - float3(0.0, 0.03, 0.0);
+    uint id = sun_probe(p, vol, q);
+    if (sun_is_leaf(id) || (id >= 3u && id <= 10u && sun_is_leaf(sun_probe(p, vol, q - float3(0.0, 1.0, 0.0))))) return true;
+    float2 side = round(q.xz);
+    float2 off = side - q.xz;
+    bool2 near = abs(off) < 0.08;
+    if (!near.x && !near.y) return false;
+    float nx = side.x + (off.x >= 0.0 ? 0.01 : -0.01);
+    float nz = side.y + (off.y >= 0.0 ? 0.01 : -0.01);
+    if (near.x) {
+        float3 c = float3(nx, q.y, q.z);
+        id = sun_probe(p, vol, c);
+        if (sun_is_leaf(id) || (id >= 3u && id <= 10u && sun_is_leaf(sun_probe(p, vol, c - float3(0.0, 1.0, 0.0))))) return true;
+    }
+    if (near.y) {
+        float3 c = float3(q.x, q.y, nz);
+        id = sun_probe(p, vol, c);
+        if (sun_is_leaf(id) || (id >= 3u && id <= 10u && sun_is_leaf(sun_probe(p, vol, c - float3(0.0, 1.0, 0.0))))) return true;
+    }
+    if (near.x && near.y) {
+        float3 c = float3(nx, q.y, nz);
+        id = sun_probe(p, vol, c);
+        if (sun_is_leaf(id) || (id >= 3u && id <= 10u && sun_is_leaf(sun_probe(p, vol, c - float3(0.0, 1.0, 0.0))))) return true;
+    }
+    return false;
+}
+// Face 2 for flat cover, 6 for upright blades away from adjoining solid planes,
+// 7 when the normal surface classification should decide.
+uint sun_plant_face_relight(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float w, bool bladeDetail) {
+    if (!sun_plant_c && !sun_cover_c) return 7u;
+    float ry = round(vb.y);
+    float3 frA = abs(vb - float3(round(vb.x), ry, round(vb.z)));
     float eps = 0.02 + 0.0008 * w;
     float3 fr = vb - floor(vb);
-    if (fr.x < eps || fr.x > 1.0 - eps || fr.z < eps || fr.z > 1.0 - eps) return false;
-    if (fr.y > 1.0 - eps && sun_probe(p, vol, vb + float3(0.0, 0.04, 0.0)) != 26u) return false;
-    return fr.y > eps || sun_probe(p, vol, vb - float3(0.0, 0.04, 0.0)) == 26u;
+    float tol = 0.004 + min(0.008, 0.0001 * w);
+    bool mayCover = sun_cover_c && (abs(fr.y - 0.015625) < tol || (frA.y < tol && frA.y < min(frA.x, frA.z)));
+    bool mayPlant = false;
+    if (sun_plant_c) {
+        float side = bladeDetail && frA.y > eps ? 0.012 : eps;
+        if (bladeDetail && frA.y > eps && max(frA.x, frA.z) > eps) side = 0.002;
+        if (!(fr.x < side || fr.x > 1.0 - side || fr.z < side || fr.z > 1.0 - side))
+            mayPlant = (fr.y > min(eps, 0.04) && fr.y < max(1.0 - eps, 0.96)) || sun_tall_c;
+    }
+    if (!mayCover && !mayPlant) return 7u;
+    uint id = sun_probe(p, vol, vb);
+    if (id == 255u) return 7u;
+    if (mayCover) {
+        if (id == 27u && abs(fr.y - 0.015625) < tol) return 2u;
+        if (frA.y < tol && frA.y < min(frA.x, frA.z)) {
+            uint aboveId = vb.y >= ry ? id : sun_probe(p, vol, float3(vb.x, ry + 0.05, vb.z));
+            if (aboveId == 27u) return 2u;
+        }
+    }
+    if (!mayPlant || id != 26u) return 7u;
+    if (fr.y > 1.0 - eps && sun_probe(p, vol, vb + float3(0.0, 0.04, 0.0)) != 26u) return 7u;
+    return (fr.y > eps || sun_probe(p, vol, vb - float3(0.0, 0.04, 0.0)) == 26u) ? 6u : 7u;
+}
+// The game shifts every tuft by up to a quarter block and the wind bends it, so its blades hang into the free cells beside its own. Such a pixel (inside free
+// space, off every block plane) moves to the nearest point well inside the cell of its tuft, so it is a plant of that block for every later test; without this it took
+// the light of whatever lay behind it and flashed as the camera moved. Anything else is returned as it is.
+float3 sun_blade_cell(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float w) {
+    if (!sun_plant_c) return vb;
+    float eps = 0.02 + 0.0008 * w;
+    float3 fr = vb - floor(vb);
+    // At a block top or bottom only the seam between the halves of a tall plant counts: the tuft must go on across it.
+    bool seam = fr.y < eps || fr.y > 1.0 - eps;
+    float over = fr.y < 0.5 ? -eps - 0.01 : eps + 0.01;
+    if (seam && !sun_tall_c) return vb;
+    float2 e = min(fr.xz, 1.0 - fr.xz); // to the nearest side of the cell, per axis
+    float2 st = select(float2(1.0), float2(-1.0), fr.xz < 0.5);
+    if (min(e.x, e.y) > 0.36) return vb; // farther than any blade reaches out, and not near the edge of its own cell
+    float2 in = float2(0.06) + eps;
+    float2 own = clamp(fr.xz, in, 1.0 - in);
+    float2 c = floor(vb.xz);
+    uint id = sun_probe(p, vol, vb);
+    if (id != 26u && id != 0u && id != 27u) return vb;
+    // Right at a side of the cell the pixel may be the side of the block behind it.
+    uint nx = e.x <= 0.36 ? sun_probe(p, vol, vb + float3(st.x * (e.x + 0.01), 0.0, 0.0)) : 0u;
+    uint nz = e.y <= 0.36 ? sun_probe(p, vol, vb + float3(0.0, 0.0, st.y * (e.y + 0.01))) : 0u;
+    if ((e.x < eps && nx != 0u && nx != 26u && nx != 27u) || (e.y < eps && nz != 0u && nz != 26u && nz != 27u)) return vb;
+    float3 to = vb;
+    if (id == 26u) to = float3(c.x + own.x, vb.y, c.y + own.y);
+    else {
+        float2 far = select(in, 1.0 - in, st < 0.0); // just inside the cell beyond that side
+        bool xFirst = e.x <= e.y;
+        if (nx == 26u && (xFirst || nz != 26u)) to = float3(c.x + st.x + far.x, vb.y, c.y + own.y);
+        else if (nz == 26u) to = float3(c.x + own.x, vb.y, c.y + st.y + far.y);
+        else if (max(e.x, e.y) <= 0.36 && sun_probe(p, vol, vb + float3(st.x * (e.x + 0.01), 0.0, st.y * (e.y + 0.01))) == 26u)
+            to = float3(c.x + st.x + far.x, vb.y, c.y + st.y + far.y);
+    }
+    return seam && sun_probe(p, vol, to + float3(0.0, over, 0.0)) != 26u ? vb : to;
+}
+uint sun_plant_face(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float w, bool bladeDetail, thread uint &idOut) {
+    float tol = 0.004 + min(0.008, 0.0001 * w);
+    uint id = sun_probe(p, vol, vb);
+    idOut = id;
+    if (id == 27u && abs(fract(vb.y) - 0.015625) < tol) return 2u;
+    float ry = round(vb.y);
+    float3 frA = abs(vb - float3(round(vb.x), ry, round(vb.z)));
+    if (frA.y < tol && frA.y < min(frA.x, frA.z)) {
+        uint aboveId = vb.y >= ry ? id : sun_probe(p, vol, float3(vb.x, ry + 0.05, vb.z));
+        if (aboveId == 27u) return 2u;
+    }
+    if (id != 26u) return 7u;
+    float eps = 0.02 + 0.0008 * w;
+    float3 fr = vb - floor(vb);
+    float side = bladeDetail && frA.y > eps ? 0.012 : eps;
+    if (bladeDetail && frA.y > eps && max(frA.x, frA.z) > eps) side = 0.002;
+    if (fr.x < side || fr.x > 1.0 - side || fr.z < side || fr.z > 1.0 - side) return 7u;
+    if (fr.y > 1.0 - eps && sun_probe(p, vol, vb + float3(0.0, 0.04, 0.0)) != 26u) return 7u;
+    return (fr.y > eps || sun_probe(p, vol, vb - float3(0.0, 0.04, 0.0)) == 26u) ? 6u : 7u;
 }
 // The receiver class from the depth normal (after the exact leaf face test failed): axis face, then the voxel behind it decides (leaf, plant, ground cover). The trace
 // and the relight both use it, so a pixel is a leaf in both or in neither (an inset leaf model off the whole block plane included).
 SunCls sun_classify_normal(constant VoxP &p, constant SunP &s, texture2d<float, access::read> depth, texture3d<uint, access::read> vol, int2 f, Surf c0, bool has, float3 vb) {
     SunCls r;
     r.leaf = false;
-    if (has && sun_is_plant_pix(p, vol, vb, c0.w)) { r.n = float3(0.0, 1.0, 0.0); r.face = 6u; return r; }
-    float3 raw = sun_normal_raw(s, depth, f, c0);
+    uint sid = 0u;
+    uint plantFace = has ? sun_plant_face(p, vol, vb, c0.w, false, sid) : 7u;
+    if (plantFace != 7u) { r.n = float3(0.0, 1.0, 0.0); r.face = plantFace; return r; }
+    bool partialShape = has && sid >= 3u && sid <= 63u && sid != 26u && sid != 27u && sid != 63u;
+    float3 axisN;
+    float3 raw = sun_normal_raw(s, depth, f, c0, axisN, partialShape);
     if (!has) { r.n = raw; r.face = 7u; return r; }
+    // Partial height shapes (snow layers, slabs, carpets, stairs, paths):
+    // a depth neighbour across their top/side edge tilts the normal, so use
+    // the axis aligned neighbour pair when it is clearly a voxel face.
+    if (partialShape) {
+        float ao = max(abs(raw.x), max(abs(raw.y), abs(raw.z)));
+        float aa = max(abs(axisN.x), max(abs(axisN.y), abs(axisN.z)));
+        if (ao < 0.99999 && aa >= 0.999 && aa > ao + 1.0e-4) raw = axisN;
+    }
     float3 a = abs(raw);
     uint face = (a.x >= a.y && a.x >= a.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((a.y >= a.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
     float3 an = sun_face_n(face);
@@ -8978,17 +9915,73 @@ float sun_leaf_cov(constant SunP &s, uint id, float3 f, uint axis, float fp) {
     float sum = float(cnt);
     return mix(c0, sum / float(B * B), smoothstep(0.9, 2.0, cells));
 }
+// WavePatch.pm_wave_offset evaluated once at the leaf block centre, using
+// the same wrapped coordinates, storm multiplier and distance fade as terrain.
+// xyz is displacement. w fades the filtered mask back to the static lookup.
+float4 sun_leaf_wind(constant VoxP &p, constant SunWind &wind, float3 centre) {
+    float3 pos = centre + float3(p.winMin.xyz - p.camBlock.xyz) - p.camFrac.xyz;
+    float amp = min(wind.cfg.x, 1.5) * (1.0 - smoothstep(40.0, 72.0, length(pos)));
+    if (amp <= 0.0) return 0.0;
+    float2 q = pos.xz + wind.cam.xz;
+    float4 angles = q.x * float4(5, 11, -3, 2) + q.y * float4(3, -6, 17, 1);
+    float4 a = sin(angles * (6.2831853 / 256.0) + wind.phase);
+    float strength = amp * (0.62 + 0.38 * a.w);
+    float2 dir = float2(0.9063, 0.4226) * dot(a.xyz, float3(0.55, 0.30, 0.15))
+               + float2(-0.4226, 0.9063) * (0.14 * a.z);
+    float2 d = dir * (0.045 * strength);
+    return float4(d.x, 0.012 * strength * a.y, d.y, smoothstep(0.0, 0.25, amp));
+}
+// Project the moving plane back along the light ray. Fade the normal
+// correction at grazing incidence, where a tiny shift would sweep a block.
+// Interpolate the four neighbouring mask bits so a moving hole cannot snap.
+float sun_wind_cov(constant SunP &s, uint id, float3 f, uint axis, float fp, float3 ray, float4 wind) {
+    float rest = sun_leaf_cov(s, id, f, axis, fp);
+    if (wind.w <= 0.0) return rest;
+    float t = wind[axis] * ray[axis] / max(ray[axis] * ray[axis], 0.0625);
+    float3 pt = f + ray * t - wind.xyz;
+    float2 uv = axis == 1u ? pt.xz : float2(axis == 0u ? pt.z : pt.x, 1.0 - pt.y);
+    float2 texel = clamp(uv * 16.0 - 0.5, 0.0, 15.0);
+    int2 lo = int2(texel), hi = min(lo + 1, int2(15));
+    float2 w = fract(texel);
+    uint slot = id == 2u ? 0u : ((id - 63u) & 31u);
+    float a = mix(float(sun_mbit(s, slot, lo.x, lo.y)), float(sun_mbit(s, slot, hi.x, lo.y)), w.x);
+    float b = mix(float(sun_mbit(s, slot, lo.x, hi.y)), float(sun_mbit(s, slot, hi.x, hi.y)), w.x);
+    return mix(rest, mix(a, b, w.y), wind.w * (1.0 - smoothstep(0.9, 2.0, fp * 16.0)));
+}
+// Direct-light transmission in DyeColor id order, then neutral tinted glass.
+constant float3 sun_glass[17] = {
+    float3(.93,.93,.93), float3(1,.38,.07), float3(.87,.13,.86), float3(.25,.68,1),
+    float3(1,.87,.09), float3(.43,.92,.09), float3(1,.39,.56), float3(.24,.26,.28),
+    float3(.60,.60,.58), float3(.08,.63,.69), float3(.53,.12,.87), float3(.10,.19,1),
+    float3(.44,.22,.11), float3(.20,.59,.07), float3(1,.08,.06), float3(.09,.09,.09),
+    float3(.16,.16,.16)
+};
+// Clip the ray segment within this voxel against the pane's central post or connected strips.
+bool sun_pane_strip(float2 a, float2 b, float2 lo, float2 hi) {
+    // Segment/rectangle separating axes: both coordinate axes and the segment normal.
+    if (any(max(a,b) <= lo) || any(min(a,b) >= hi)) return false;
+    float2 n = float2(a.y - b.y, b.x - a.x);
+    return abs(dot(n, a + b - lo - hi)) <= dot(abs(n), hi - lo);
+}
+bool sun_pane_hit(uint arms, float2 a, float2 b) {
+    float2 lo = float2((arms & 1u) ? 0.0 : 0.4375, (arms & 4u) ? 0.0 : 0.4375);
+    float2 hi = float2((arms & 2u) ? 1.0 : 0.5625, (arms & 8u) ? 1.0 : 0.5625);
+    return sun_pane_strip(a, b, float2(lo.x, 0.4375), float2(hi.x, 0.5625))
+        || sun_pane_strip(a, b, float2(0.4375, lo.y), float2(0.5625, hi.y));
+}
 struct SunHit { bool hit; bool leaf; float t; float trans; };
 SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse, float3 o, float3 d, float tMax, float tMin,
-                     thread float &tBeg, thread float &tEnd, float fpBase) {
+                     thread float &tBeg, thread float &tEnd, float fpBase, constant SunWind &wind, bool leavesOnly, float3 shift, bool solidsOnly, thread float3 &glass, thread bool &sawGlass) {
     SunHit r; r.hit = false; r.leaf = false; r.t = tMax; r.trans = 1.0;
     float trans = 1.0;
     bool haveLeaf = false;
     float leafT = tMax;
     float3 dd = select(d, float3(1.0e-8), abs(d) < 1.0e-8);
     float3 inv = 1.0 / dd;
-    float3 ta = (float3(0.0) - o) * inv;
-    float3 tb = (float3(256.0, 384.0, 256.0) - o) * inv;
+    // An edge strip of the window whose columns are still loading is left out: its blocks are beyond the volume and keep the heightmap's shadows.
+    uint4 strip = (uint4(as_type<uint>(p.winMin.w)) >> uint4(0u, 1u, 2u, 3u)) & 1u;
+    float3 ta = (float3(float(strip.x), 0.0, float(strip.z)) * 16.0 - o) * inv;
+    float3 tb = (float3(256.0 - 16.0 * float(strip.y), 384.0, 256.0 - 16.0 * float(strip.w)) - o) * inv;
     float tIn = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), max(min(ta.z, tb.z), 0.0));
     float tOut = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), min(max(ta.z, tb.z), tMax));
     tBeg = tIn;
@@ -8996,54 +9989,121 @@ SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access:
     if (tIn >= tOut) return r;
     float t = tIn;
     float3 pe = o + dd * t;
-    int3 cc = clamp(int3(floor(pe * 0.125)), int3(0), int3(31, 47, 31));
+    // Clamped into the volume without its loading strips: an entry point a rounding error inside a strip must not start in its columns (they end the ray).
+    int3 cc = clamp(int3(floor(pe * 0.125)), int3(int(strip.x) * 2, 0, int(strip.z) * 2), int3(31 - int(strip.y) * 2, 47, 31 - int(strip.w) * 2));
     bool3 pos = dd > 0.0;
     int3 stp = select(int3(-1), int3(1), pos);
     float3 tNext = (float3(cc + select(int3(0), int3(1), pos)) * 8.0 - o) * inv;
     float3 tDelta = abs(8.0 * inv);
     uint nax = 1u; // axis of the plane the ray last crossed (only leaves need it: which two coordinates address the texture)
+    uint wmx3 = as_type<uint>(p.winMin.x >> 3);
+    uint wmz3 = as_type<uint>(p.winMin.z >> 3);
+    uint wmx4 = as_type<uint>(p.winMin.x >> 4);
+    uint wmz4 = as_type<uint>(p.winMin.z >> 4);
+    float3 td2 = abs(inv);
+    float penStep = s.pen.x * 0.3;
+    float2 camV = float2(p.camBlock.xz - p.winMin.xz) + p.camFrac.xz;
+    bool windActive = sun_wind_c && wind.cfg.x > 0.0;
     for (int i = 0; i < 200; i++) {
         if (cc.x < 0 || cc.x > 31 || cc.z < 0 || cc.z > 31 || cc.y < 0 || cc.y > 47) break;
         float tExit = min(min(tNext.x, tNext.y), tNext.z);
-        bool known = vox_filled(p, cc.x * 8, cc.z * 8);
-        uint cx = as_type<uint>((p.winMin.x >> 3) + cc.x) & 31u;
-        uint cz = as_type<uint>((p.winMin.z >> 3) + cc.z) & 31u;
-        if (known && coarse.read(uint3(cx, cz, uint(cc.y))).x != 0u) {
-            float tLim = min(tExit, tOut);
-            float3 pf = o + dd * t;
+        uint ix4 = (wmx4 + uint(cc.x >> 1)) & 15u;
+        uint iz4 = (wmz4 + uint(cc.z >> 1)) & 15u;
+        uint bit4 = iz4 * 16u + ix4;
+        bool known = ((p.filled[bit4 >> 5] >> (bit4 & 31u)) & 1u) != 0u;
+        // A column without voxels yet is not empty air: the volume ends where the ray enters it and the heightmap takes the rest of the way.
+        if (!known) { tEnd = t; break; }
+        uint cx = (wmx3 + uint(cc.x)) & 31u;
+        uint cz = (wmz3 + uint(cc.z)) & 31u;
+        uint cell = coarse.read(uint3(cx, cz, uint(cc.y))).x;
+        uint layers = cell != 0u ? 8u : 0u;
+        if (sun_tops_c && cell > 1u) {
+            // VoxelMath stores both upper bounds. The legacy occupied value 1 always walks all eight layers.
+            uint fixedTop = (cell - 1u) & 15u;
+            uint leafTop = (cell - 1u) >> 4;
+            if (max(fixedTop, leafTop) <= 8u)
+                layers = leavesOnly ? leafTop : (solidsOnly ? fixedTop : max(fixedTop, leafTop));
+        }
+        if (layers != 0u) {
             int3 lo = cc * 8;
+            int3 hi = lo + 7;
+            if (sun_tops_c && pos.y) hi.y = lo.y + int(layers) - 1;
+            float3 pf = o + dd * t;
             int3 v = clamp(int3(floor(pf)), lo, lo + 7);
-            float3 tn2 = (float3(v + select(int3(0), int3(1), pos)) - o) * inv;
-            float3 td2 = abs(inv);
-            float tv = t;
-            uint av = nax;
-            for (int j = 0; j < 40; j++) {
-                uint id = vox_read(vol, p, v);
-                if (id != 0u && id != 26u && id != 27u) {
-                    if (id == 1u) {
-                        if (tv >= tMin) { r.hit = true; r.t = tv; return r; }
-                    } else if (id == 2u || id >= 64u) {
-                        float tex = min(min(tn2.x, tn2.y), tn2.z);
-                        if (tv >= tMin && trans > 0.001) { // below 0.001 further leaves cannot change the 8 bit visibility
-                            float cv = sun_leaf_cov(s, id, o + dd * tv - float3(v), av, fpBase + tv * s.pen.x * 0.3);
-                            if (cv > 0.0) { trans *= 1.0 - cv; if (!haveLeaf && cv > 0.02) { haveLeaf = true; leafT = tv; } }
+            if (!(sun_tops_c && v.y > hi.y)) {
+                float tLim = min(tExit, tOut);
+                float3 tn2 = (float3(v + select(int3(0), int3(1), pos)) - o) * inv;
+                float tv = t;
+                uint av = nax;
+                uint tx = as_type<uint>(p.winMin.x + v.x) & 255u;
+                uint tz = as_type<uint>(p.winMin.z + v.z) & 255u;
+                for (int j = 0; j < 40; j++) {
+                    uint id = vol.read(uint3(tx, tz, uint(v.y))).x;
+                    float tex = min(min(tn2.x, tn2.y), tn2.z);
+                    if (id != 0u) {
+                        if (id >= 95u && id < 240u) {
+                            sawGlass = true;
+                            if (sun_glass_c && !leavesOnly) {
+                                float end = min(tLim, tex);
+                                float start = max(tv, tMin);
+                                float2 local = o.xz - float2(v.xz);
+                                // The fourth arm is one bit per voxel in the volume's extra 48 slices.
+                                uint arms = 0u;
+                                if (id >= 112u) {
+                                    uint bits = vol.get_depth() > 384u ? vol.read(uint3(tx, tz, uint(384 + (v.y >> 3)))).x : 0u;
+                                    arms = ((id - 112u) >> 4) | (((bits >> (v.y & 7)) & 1u) << 3);
+                                }
+                                if (end > start && (id < 112u || sun_pane_hit(arms, local + dd.xz * start, local + dd.xz * end)))
+                                    glass *= sun_glass[id == 95u ? 16u : id & 15u];
+                            }
+                            id = uint(id == 95u && !sun_glass_c);
                         }
-                        if (tex > tMin + 0.002 && tex <= tOut && trans > 0.001) {
-                            uint ae = (tn2.x <= tn2.y && tn2.x <= tn2.z) ? 0u : ((tn2.y <= tn2.z) ? 1u : 2u);
-                            float cv = sun_leaf_cov(s, id, o + dd * tex - float3(v), ae, fpBase + tex * s.pen.x * 0.3);
-                            if (cv > 0.0) { trans *= 1.0 - cv; if (!haveLeaf && cv > 0.02) { haveLeaf = true; leafT = tex; } }
+                        if (id != 0u && id != 26u && id != 27u && (!leavesOnly || sun_is_leaf(id)) && (!solidsOnly || !sun_is_leaf(id))) {
+                            if (id == 1u) {
+                                if (tv >= tMin) { r.hit = true; r.t = tv; return r; }
+                            } else if (sun_is_leaf(id)) {
+                                // The heightmap beyond the window has no leaves, so a canopy used to start casting its shadow all at once when the window moved a
+                                // chunk: rows of far trees darkened together. Its cover fades in by its own distance, complete before the nearest window edge (112).
+                                float2 away = abs(float2(v.xz) + 0.5 - camV);
+                                float nearW = 1.0 - smoothstep(80.0, 110.0, max(away.x, away.y));
+                                if (sun_wind_c) {
+                                    float4 sway = 0.0;
+                                    if (windActive && fpBase + tv * penStep < 0.125 && trans > 0.001)
+                                        sway = sun_leaf_wind(p, wind, float3(v) + 0.5);
+                                    sway.xyz -= shift;
+                                    if (tv >= tMin && trans > 0.001) {
+                                        float cv = nearW * sun_wind_cov(s, id, o + dd * tv - float3(v), av, fpBase + tv * penStep, dd, sway);
+                                        if (cv > 0.0) { trans *= 1.0 - cv; if (!haveLeaf && cv > 0.02) { haveLeaf = true; leafT = tv; } }
+                                    }
+                                    if (tex > tMin + 0.002 && tex <= tOut && trans > 0.001) {
+                                        uint ae = (tn2.x <= tn2.y && tn2.x <= tn2.z) ? 0u : ((tn2.y <= tn2.z) ? 1u : 2u);
+                                        float cv = nearW * sun_wind_cov(s, id, o + dd * tex - float3(v), ae, fpBase + tex * penStep, dd, sway);
+                                        if (cv > 0.0) { trans *= 1.0 - cv; if (!haveLeaf && cv > 0.02) { haveLeaf = true; leafT = tex; } }
+                                    }
+                                } else {
+                                    if (tv >= tMin && trans > 0.001) {
+                                        float cv = nearW * sun_leaf_cov(s, id, o + dd * tv - float3(v), av, fpBase + tv * penStep);
+                                        if (cv > 0.0) { trans *= 1.0 - cv; if (!haveLeaf && cv > 0.02) { haveLeaf = true; leafT = tv; } }
+                                    }
+                                    if (tex > tMin + 0.002 && tex <= tOut && trans > 0.001) {
+                                        uint ae = (tn2.x <= tn2.y && tn2.x <= tn2.z) ? 0u : ((tn2.y <= tn2.z) ? 1u : 2u);
+                                        float cv = nearW * sun_leaf_cov(s, id, o + dd * tex - float3(v), ae, fpBase + tex * penStep);
+                                        if (cv > 0.0) { trans *= 1.0 - cv; if (!haveLeaf && cv > 0.02) { haveLeaf = true; leafT = tex; } }
+                                    }
+                                }
+                            } else {
+                                float th; float3 nh;
+                                if (vox_box_hit(p, id, o - float3(v), inv, dd, tv, tMin, float3(0.0), th, nh)) { r.hit = true; r.t = th; return r; } // the hit normal is not used
+                            }
                         }
-                    } else {
-                        float th; float3 nh;
-                        if (vox_box_hit(p, id, o - float3(v), inv, dd, tv, tMin, float3(0.0), th, nh)) { r.hit = true; r.t = th; return r; } // the hit normal is not used
                     }
+                    if (leavesOnly && trans <= 0.001) return SunHit{true, true, leafT, trans};
+                    if (tex >= tLim) break;
+                    if (tn2.x <= tn2.y && tn2.x <= tn2.z) { v.x += stp.x; tx = (tx + uint(stp.x)) & 255u; tv = tn2.x; tn2.x += td2.x; av = 0u; }
+                    else if (tn2.y <= tn2.z) { v.y += stp.y; tv = tn2.y; tn2.y += td2.y; av = 1u; }
+                    else { v.z += stp.z; tz = (tz + uint(stp.z)) & 255u; tv = tn2.z; tn2.z += td2.z; av = 2u; }
+                    if (any(v < lo) || any(v > hi)) break;
                 }
-                float tex2 = min(min(tn2.x, tn2.y), tn2.z);
-                if (tex2 >= tLim) break;
-                if (tn2.x <= tn2.y && tn2.x <= tn2.z) { v.x += stp.x; tv = tn2.x; tn2.x += td2.x; av = 0u; }
-                else if (tn2.y <= tn2.z) { v.y += stp.y; tv = tn2.y; tn2.y += td2.y; av = 1u; }
-                else { v.z += stp.z; tv = tn2.z; tn2.z += td2.z; av = 2u; }
-                if (any(v < lo) || any(v > lo + 7)) break;
             }
         }
         if (tExit >= tOut) break;
@@ -9054,21 +10114,170 @@ SunHit sun_vox_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access:
     if (haveLeaf) { r.hit = true; r.leaf = true; r.t = leafT; r.trans = trans; }
     return r;
 }
-float sun_height(constant VoxP &p, constant SunP &s, texture2d<uint, access::read> hmap, float3 o, float3 d, float t0, float t1) {
-    float t = t0;
-    for (int i = 0; i < 112 && t < t1; i++) {
-        float3 q = o + d * t;
-        if (q.y > max(s.res.z, 384.0)) break;
-        int bx = int(floor(q.x)) + p.winMin.x;
-        int bz = int(floor(q.z)) + p.winMin.z;
-        int ix = bx - s.hMin.x;
-        int iz = bz - s.hMin.z;
-        if (ix < 0 || ix >= 512 || iz < 0 || iz >= 512) break;
-        uint raw = hmap.read(uint2(as_type<uint>(bx) & 511u, as_type<uint>(bz) & 511u)).x & 0x7fffu;
-        if (raw > 0u && q.y < float(raw) - 1.35) return t;
-        t += max(1.5, 0.03 * t);
+// Slim leaf-only wind trace for the separated wind pass (dist < 32): clamped to the 110-block leaf fade box, no solid/glass/box tests.
+SunHit sun_leaf_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse,
+                      float3 o, float3 d, float tMax, float tMin, float fpBase, constant SunWind &wind, float3 shift) {
+    SunHit r; r.hit = false; r.leaf = false; r.t = tMax; r.trans = 1.0;
+    float trans = 1.0;
+    bool haveLeaf = false;
+    float leafT = tMax;
+    float3 dd = select(d, float3(1.0e-8), abs(d) < 1.0e-8);
+    float3 inv = 1.0 / dd;
+    float2 camV = float2(p.camBlock.xz - p.winMin.xz) + p.camFrac.xz;
+    uint4 strip = (uint4(as_type<uint>(p.winMin.w)) >> uint4(0u, 1u, 2u, 3u)) & 1u;
+    float3 bMin = float3(max(float(strip.x) * 16.0, camV.x - 110.5), 0.0, max(float(strip.z) * 16.0, camV.y - 110.5));
+    float maxY = wind.cam.w > 0.0 ? min(384.0, wind.cam.w) : 0.0;
+    float3 bMax = float3(min(256.0 - 16.0 * float(strip.y), camV.x + 110.5), maxY, min(256.0 - 16.0 * float(strip.w), camV.y + 110.5));
+    float3 ta = (bMin - o) * inv;
+    float3 tb = (bMax - o) * inv;
+    float tIn = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), max(min(ta.z, tb.z), 0.0));
+    float tOut = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), min(max(ta.z, tb.z), tMax));
+    if (tIn >= tOut) return r;
+    float t = tIn;
+    float3 pe = o + dd * t;
+    int3 cc = clamp(int3(floor(pe * 0.125)), int3(0), int3(31, 47, 31));
+    bool3 pos = dd > 0.0;
+    int3 stp = select(int3(-1), int3(1), pos);
+    float3 tNext = (float3(cc + select(int3(0), int3(1), pos)) * 8.0 - o) * inv;
+    float3 tDelta = abs(8.0 * inv);
+    uint nax = 1u;
+    uint wmx3 = as_type<uint>(p.winMin.x >> 3);
+    uint wmz3 = as_type<uint>(p.winMin.z >> 3);
+    uint wmx4 = as_type<uint>(p.winMin.x >> 4);
+    uint wmz4 = as_type<uint>(p.winMin.z >> 4);
+    float3 td2 = abs(inv);
+    float penStep = s.pen.x * 0.3;
+    for (int i = 0; i < 120; i++) {
+        if (any(uint3(cc) > uint3(31u, 47u, 31u))) break;
+        float tExit = min(min(tNext.x, tNext.y), tNext.z);
+        uint bit4 = (((wmz4 + uint(cc.z >> 1)) & 15u) << 4) | ((wmx4 + uint(cc.x >> 1)) & 15u);
+        bool known = ((p.filled[bit4 >> 5] >> (bit4 & 31u)) & 1u) != 0u;
+        uint cell = known ? coarse.read(uint3((wmx3 + uint(cc.x)) & 31u, (wmz3 + uint(cc.z)) & 31u, uint(cc.y))).x : 0u;
+        uint layers = cell != 0u ? 8u : 0u;
+        if (sun_tops_c && cell > 1u) {
+            uint fixedTop = (cell - 1u) & 15u;
+            uint leafTop = (cell - 1u) >> 4;
+            if (max(fixedTop, leafTop) <= 8u) layers = leafTop;
+        }
+        if (layers != 0u) {
+            int3 lo = cc * 8;
+            int3 hi = lo + 7;
+            if (sun_tops_c && pos.y) hi.y = lo.y + int(layers) - 1;
+            float3 pf = o + dd * t;
+            int3 v = clamp(int3(floor(pf)), lo, lo + 7);
+            if (!(sun_tops_c && v.y > hi.y)) {
+                float tLim = min(tExit, tOut);
+                float3 tn2 = (float3(v + select(int3(0), int3(1), pos)) - o) * inv;
+                float tv = t;
+                uint av = nax;
+                uint tx = as_type<uint>(p.winMin.x + v.x) & 255u;
+                uint tz = as_type<uint>(p.winMin.z + v.z) & 255u;
+                for (int j = 0; j < 40; j++) {
+                    uint id = vol.read(uint3(tx, tz, uint(v.y))).x;
+                    float tex = min(min(tn2.x, tn2.y), tn2.z);
+                    if (sun_is_leaf(id) && !(id >= 95u && id < 240u)) {
+                        float2 away = abs(float2(v.xz) + 0.5 - camV);
+                        float nearW = 1.0 - smoothstep(80.0, 110.0, max(away.x, away.y));
+                        float4 sway = 0.0;
+                        if (fpBase + tv * penStep < 0.125 && trans > 0.001)
+                            sway = sun_leaf_wind(p, wind, float3(v) + 0.5);
+                        sway.xyz -= shift;
+                        if (tv >= tMin && trans > 0.001) {
+                            float cv = nearW * sun_wind_cov(s, id, o + dd * tv - float3(v), av, fpBase + tv * penStep, dd, sway);
+                            if (cv > 0.0) { trans *= 1.0 - cv; if (!haveLeaf && cv > 0.02) { haveLeaf = true; leafT = tv; } }
+                        }
+                        if (tex > tMin + 0.002 && tex <= tOut && trans > 0.001) {
+                            uint ae = (tn2.x <= tn2.y && tn2.x <= tn2.z) ? 0u : ((tn2.y <= tn2.z) ? 1u : 2u);
+                            float cv = nearW * sun_wind_cov(s, id, o + dd * tex - float3(v), ae, fpBase + tex * penStep, dd, sway);
+                            if (cv > 0.0) { trans *= 1.0 - cv; if (!haveLeaf && cv > 0.02) { haveLeaf = true; leafT = tex; } }
+                        }
+                        if (trans <= 0.001) return SunHit{true, true, leafT, trans};
+                    }
+                    if (tex >= tLim) break;
+                    if (tn2.x <= tn2.y && tn2.x <= tn2.z) { v.x += stp.x; tx = (tx + uint(stp.x)) & 255u; tv = tn2.x; tn2.x += td2.x; av = 0u; }
+                    else if (tn2.y <= tn2.z) { v.y += stp.y; tv = tn2.y; tn2.y += td2.y; av = 1u; }
+                    else { v.z += stp.z; tz = (tz + uint(stp.z)) & 255u; tv = tn2.z; tn2.z += td2.z; av = 2u; }
+                    if (any(v < lo) || any(v > hi)) break;
+                }
+            }
+        }
+        if (tExit >= tOut) break;
+        if (tNext.x <= tNext.y && tNext.x <= tNext.z) { cc.x += stp.x; t = tNext.x; tNext.x += tDelta.x; nax = 0u; }
+        else if (tNext.y <= tNext.z) { cc.y += stp.y; t = tNext.y; tNext.y += tDelta.y; nax = 1u; }
+        else { cc.z += stp.z; t = tNext.z; tNext.z += tDelta.z; nax = 2u; }
     }
-    return -1.0;
+    if (haveLeaf) { r.hit = true; r.leaf = true; r.t = leafT; r.trans = trans; }
+    return r;
+}
+// Terrain near the edge of the loaded world appears a chunk at a time. With a low sun one new hilltop there threw a shadow hundreds of blocks long across the whole
+// view in a single frame. Long shadows therefore fade with the caster's horizontal distance from the camera and are gone before that edge (end). Shadows that fall
+// close to their caster stay. hT: the first hit (-1: none), lit: the light left (0 blocked, 1 free), both carried over the parts of a ray.
+void sun_height(constant VoxP &p, constant SunP &s, texture2d<uint, access::read> hmap, texture2d<uint, access::read> hmap4, float3 o, float3 d, float t0, float t1, thread float &hT, thread float &lit) {
+    if (lit <= 0.0) return;
+    float yCap = max(s.res.z, 384.0);
+    float end = max(min(s.fog.w > 1.0 ? s.fog.w : 256.0, 256.0) - 24.0, 64.0);
+    float2 cq = o.xz - float2(p.camBlock.xz - p.winMin.xz) - p.camFrac.xz;
+    // Beyond the point where the ray leaves the circle of radius end for good, only shadows close to their caster are left.
+    float qa = max(dot(d.xz, d.xz), 1.0e-8), qb = dot(cq, d.xz), qc = dot(cq, cq) - end * end;
+    float disc = qb * qb - qa * qc;
+    t1 = min(t1, max(96.0, disc > 0.0 ? (sqrt(disc) - qb) / qa : 0.0));
+    if (t0 >= t1 || (d.y >= 0.0 && o.y + d.y * t0 > yCap)) return;
+    float3 q0 = o + d * t0;
+    int cx = int(floor(q0.x));
+    int cz = int(floor(q0.z));
+    float dx = abs(d.x) < 1.0e-6 ? 1.0e-6 : d.x;
+    float dz = abs(d.z) < 1.0e-6 ? 1.0e-6 : d.z;
+    int sx = dx > 0.0 ? 1 : -1;
+    int sz = dz > 0.0 ? 1 : -1;
+    float ddx = abs(1.0 / dx);
+    float ddz = abs(1.0 / dz);
+    int cx0 = cx - ((cx + p.winMin.x) & 7);
+    int cz0 = cz - ((cz + p.winMin.z) & 7);
+    float tx8 = (float(cx0 + (sx > 0 ? 8 : 0)) - o.x) / dx;
+    float tz8 = (float(cz0 + (sz > 0 ? 8 : 0)) - o.z) / dz;
+    float ddx8 = 8.0 * ddx;
+    float ddz8 = 8.0 * ddz;
+    float t = t0;
+    for (int ti = 0; ti < 64 && t < t1; ti++) {
+        float yEntry = o.y + d.y * t;
+        if (d.y >= 0.0 && yEntry > yCap) break;
+        int tix = cx0 + p.winMin.x - s.hMin.x;
+        int tiz = cz0 + p.winMin.z - s.hMin.z;
+        if (tix <= -8 || tix >= 512 || tiz <= -8 || tiz >= 512) break;
+        float tExit = min(min(tx8, tz8), t1);
+        uint tbx = (as_type<uint>(cx0 + p.winMin.x) >> 3) & 63u;
+        uint tbz = (as_type<uint>(cz0 + p.winMin.z) >> 3) & 63u;
+        uint maxH = hmap4.read(uint2(tbx, tbz)).x;
+        if (maxH > 0u && (d.y < 0.0 || yEntry < float(maxH) - 1.35)) {
+            float3 qs = o + d * t;
+            int ccx = clamp(int(floor(qs.x)), cx0, cx0 + 7);
+            int ccz = clamp(int(floor(qs.z)), cz0, cz0 + 7);
+            float tx = (float(ccx + (sx > 0 ? 1 : 0)) - o.x) / dx;
+            float tz = (float(ccz + (sz > 0 ? 1 : 0)) - o.z) / dz;
+            int ix = ccx + p.winMin.x - s.hMin.x;
+            int iz = ccz + p.winMin.z - s.hMin.z;
+            uint bx = as_type<uint>(ccx + p.winMin.x) & 511u;
+            uint bz = as_type<uint>(ccz + p.winMin.z) & 511u;
+            float ts = t;
+            for (int j = 0; j < 16 && ts < tExit; j++) {
+                float y = o.y + d.y * ts;
+                if (d.y >= 0.0 && y > yCap) return;
+                if (uint(ix) >= 512u || uint(iz) >= 512u) return;
+                uint raw = hmap.read(uint2(bx, bz)).x & 0x7fffu;
+                if (raw > 0u && y < float(raw) - 1.35) {
+                    float l = smoothstep(0.55 * end, end, length(cq + d.xz * ts)) * smoothstep(24.0, 96.0, ts);
+                    if (hT < 0.0 && l < 0.999) hT = ts;
+                    lit = min(lit, l);
+                    if (lit <= 0.004) { lit = 0.0; return; }
+                }
+                if (tx < tz) { ts = tx; ccx += sx; ix += sx; bx = (bx + uint(sx)) & 511u; tx += ddx; }
+                else { ts = tz; ccz += sz; iz += sz; bz = (bz + uint(sz)) & 511u; tz += ddz; }
+                if (ccx < cx0 || ccx > cx0 + 7 || ccz < cz0 || ccz > cz0 + 7) break;
+            }
+        }
+        if (tx8 < tz8) { t = tx8; cx0 += sx * 8; tx8 += ddx8; }
+        else { t = tz8; cz0 += sz * 8; tz8 += ddz8; }
+    }
 }
 // The near part of the heightmap walk for a receiver beyond the volume: every column the ray crosses (the first 12), tested at the ray's lowest point in it, so a
 // terraced hillside beyond the voxel window shades like the same hillside inside it (the coarse walk above skips its first 2.5 + 0.02 x distance blocks and lets
@@ -9105,8 +10314,72 @@ float sun_height_near(constant VoxP &p, constant SunP &s, texture2d<uint, access
     tReach = t;
     return -1.0;
 }
+// How far the block top of height raw0 runs from o along d (unit, in the xz plane) before a column of another height begins, at most lim.
+float sun_tread_reach(constant VoxP &p, constant SunP &s, texture2d<uint, access::read> hmap, float2 o, float2 d, float lim, uint raw0) {
+    int cx = int(floor(o.x));
+    int cz = int(floor(o.y));
+    float dx = abs(d.x) < 1.0e-6 ? 1.0e-6 : d.x;
+    float dz = abs(d.y) < 1.0e-6 ? 1.0e-6 : d.y;
+    int sx = dx > 0.0 ? 1 : -1;
+    int sz = dz > 0.0 ? 1 : -1;
+    float tx = (float(cx + (sx > 0 ? 1 : 0)) - o.x) / dx;
+    float tz = (float(cz + (sz > 0 ? 1 : 0)) - o.y) / dz;
+    float ddx = abs(1.0 / dx);
+    float ddz = abs(1.0 / dz);
+    for (int i = 0; i < 4; i++) {
+        float t = min(tx, tz);
+        if (t >= lim) return lim;
+        if (tx < tz) { cx += sx; tx += ddx; } else { cz += sz; tz += ddz; }
+        int bx = cx + p.winMin.x;
+        int bz = cz + p.winMin.z;
+        if (uint(bx - s.hMin.x) >= 512u || uint(bz - s.hMin.z) >= 512u) return t;
+        if ((hmap.read(uint2(as_type<uint>(bx) & 511u, as_type<uint>(bz) & 511u)).x & 0x7fffu) != raw0) return max(t - 0.02, 0.0);
+    }
+    return min(min(tx, tz), lim);
+}
+// A block top beyond the voxel window, where a block is smaller than a shadow texel: the tread of a far terraced hill is lit only along a strip one or two
+// pixels wide, and the one ray of the texel either met that strip or missed it, a choice that changed as the shadow grid slid with the camera (far hillsides
+// flickered; inside the window the relight retraces such edges per pixel, beyond it there are no voxels to retrace in). The relight gives a tread only the
+// texels on its own plane, often a single row of them, so every texel on a narrow tread has to answer the same: the lit share of the tread's whole depth along
+// the view (its own block top from edge to edge, at most one texel to either side), asked of the nearby columns (the risers that throw those strips). On a
+// partly lit tread vb moves to its lit end, so the caller's full trace still decides about far casters. Returns the share (1: nothing to blend).
+// Not inlined: inlined it slowed every ray of the Ultra trace by about 0.2 ms, also where it never runs.
+__attribute__((noinline)) float sun_far_tread(constant VoxP &p, constant SunP &s, texture2d<uint, access::read> hmap, Surf c0, float3 L, thread float3 &vb) {
+    int bx = int(floor(vb.x)) + p.winMin.x;
+    int bz = int(floor(vb.z)) + p.winMin.z;
+    if (uint(bx - s.hMin.x) >= 512u || uint(bz - s.hMin.z) >= 512u) return 1.0;
+    uint raw0 = hmap.read(uint2(as_type<uint>(bx) & 511u, as_type<uint>(bz) & 511u)).x & 0x7fffu;
+    float3 lift = float3(0.0, 0.015 + 0.0006 * c0.w, 0.0) + L * (0.005 + 0.0003 * c0.w);
+    float tol = max(float(raw0) - 1.0 - (vb.y + lift.y), 0.0) + 0.01;
+    float flat = length(c0.p.xz);
+    if (raw0 == 0u || tol > 1.02 || flat < 1.0e-3) return 1.0;
+    float2 dir = c0.p.xz / flat;
+    // One shadow texel along the view on the block top, in blocks.
+    float span = min(c0.w / max(s.pen.y, 1.0e-3) * length(c0.p) / max(abs(c0.p.y), 1.0e-3), 2.0);
+    if (span < 0.25) return 1.0; // a block top is several texels deep: the texel's own ray is enough
+    float back = sun_tread_reach(p, s, hmap, vb.xz, -dir, span, raw0);
+    float fore = sun_tread_reach(p, s, hmap, vb.xz, dir, span, raw0);
+    float tLim = 6.0 / max(length(L.xz), 0.05);
+    float tR = 0.0;
+    float3 dir3 = float3(dir.x, 0.0, dir.y);
+    // The two ends first: nearly every tread is all lit or all shaded there. One edge between them (the usual strip) is placed by four halvings.
+    float3 v0 = vb + dir3 * mix(-back, fore, 0.1), v1 = vb + dir3 * mix(-back, fore, 0.9);
+    bool open0 = sun_height_near(p, s, hmap, v0 + lift, L, tLim, tol, tR) < 0.0;
+    bool open1 = sun_height_near(p, s, hmap, v1 + lift, L, tLim, tol, tR) < 0.0;
+    if (open0 == open1) return open0 ? 1.0 : 0.0; // all lit: the texel's own ray decides as before
+    float3 vb0 = vb;
+    vb = open0 ? v0 : v1;
+    float a0 = 0.1, a1 = 0.9; // a0's side has the state of the low end
+    for (int i = 0; i < 4; i++) {
+        float am = 0.5 * (a0 + a1);
+        bool openM = sun_height_near(p, s, hmap, vb0 + dir3 * mix(-back, fore, am) + lift, L, tLim, tol, tR) < 0.0;
+        if (openM == open0) a0 = am; else a1 = am;
+    }
+    float edge = 0.5 * (a0 + a1);
+    return open0 ? edge : 1.0 - edge;
+}
 float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture3d<uint, access::read> coarse, texture2d<uint, access::read> hmap,
-                  float3 vb, float3 N, float3 L, float dist, bool leaf, bool plant) {
+                  texture2d<uint, access::read> hmap4, float3 vb, float3 N, float3 L, float dist, bool leaf, bool plant, constant SunWind &wind, thread float3 &glass, thread bool &sawGlass) {
     float3 inside = vb - N * 0.02;
     // Both plant rays start at fixed block coordinates. A depth-dependent bias lifts the first ray
     // over a terrace or pushes the second into the wall, changing the whole tuft by half a shadow.
@@ -9134,12 +10407,25 @@ float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::re
     float tMax = o0.y >= hTopV ? 0.0 : min(4096.0, (hTopV - o0.y) / max(L.y, 1.0e-3));
     float tBeg = 0.0; float tEnd = 0.0;
     SunHit r; r.hit = false; r.leaf = false; r.t = tMax; r.trans = 1.0;
-    if (tMax > 0.0) r = sun_vox_trace(p, s, vol, coarse, o0, L, tMax, tMin, tBeg, tEnd, dist / max(s.pen.y, 1.0e-3));
+    // A translated mask inside a fixed voxel cannot move a canopy edge.
+    // Nearby terrain needs two independent intersections: the original ray
+    // for stationary geometry and an inverse wind translation for foliage.
+    // Keep leaf receivers on their stable self-shadow path.
+    float fp = dist / max(s.pen.y, 1.0e-3);
+    bool separate = sun_wind_c && !leaf && wind.cfg.x > 0.0 && dist < 32.0 && tMax > 0.0;
+    if (tMax > 0.0) r = sun_vox_trace(p, s, vol, coarse, o0, L, tMax, tMin, tBeg, tEnd, fp, wind, false, float3(0.0), separate, glass, sawGlass);
     if (r.hit && !r.leaf) return float2(0.0, max(r.t, 0.05));
+    if (sun_wind_c && separate) {
+        // Sample the continuous wind field at typical crown height. A single
+        // translation keeps neighbouring leaf cubes joined, even across chunks.
+        float3 crown = o0 + L * (3.0 / max(L.y, 0.375));
+        float3 shift = sun_leaf_wind(p, wind, crown).xyz * (1.0 - smoothstep(20.0, 32.0, dist));
+        r = sun_leaf_trace(p, s, vol, coarse, o0 - shift, L, tMax, tMin, fp, wind, shift);
+    }
     if (s.hMin.y != 0) {
         float ts = 2.5 + 0.02 * dist;
         bool crosses = tBeg < tEnd;
-        float hT = -1.0;
+        float hT = -1.0, lit = 1.0;
         // A receiver beyond the volume (or whose ray reaches it later) at or near its column's top: the exact column walk first, then the coarse one.
         float nearTol = 2.0;
         if (!crosses || tBeg > 0.0) {
@@ -9156,15 +10442,19 @@ float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::re
             float tR = 0.0;
             float tLim = crosses ? min(tBeg, tMaxH) : tMaxH;
             hT = sun_height_near(p, s, hmap, o0, L, tLim, nearTol, tR);
-            if (hT < 0.0 && tR < tLim) hT = sun_height(p, s, hmap, o0, L, tR, tLim);
-            if (hT < 0.0 && crosses) hT = sun_height(p, s, hmap, o0, L, max(tEnd, ts), tMaxH);
+            if (hT >= 0.0) return float2(0.0, max(hT, 0.05));
+            if (tR < tLim) sun_height(p, s, hmap, hmap4, o0, L, tR, tLim, hT, lit);
+            if (crosses) sun_height(p, s, hmap, hmap4, o0, L, max(tEnd, ts), tMaxH, hT, lit);
         } else if (!crosses) {
-            hT = sun_height(p, s, hmap, o0, L, ts, tMaxH);
+            sun_height(p, s, hmap, hmap4, o0, L, ts, tMaxH, hT, lit);
         } else {
-            if (tBeg > ts) hT = sun_height(p, s, hmap, o0, L, ts, min(tBeg, tMaxH));
-            if (hT < 0.0) hT = sun_height(p, s, hmap, o0, L, max(tEnd, ts), tMaxH);
+            if (tBeg > ts) sun_height(p, s, hmap, hmap4, o0, L, ts, min(tBeg, tMaxH), hT, lit);
+            sun_height(p, s, hmap, hmap4, o0, L, max(tEnd, ts), tMaxH, hT, lit);
         }
-        if (hT >= 0.0) return float2(0.0, max(hT, 0.05));
+        if (hT >= 0.0) {
+            if (r.hit) return float2(min(lit, mix(s.shape.z, 1.0, r.trans)), max(min(r.t, hT), 0.05));
+            return float2(lit, -max(hT, 0.05)); // negative: a partial value is the fade of a far hill's shadow, not a leaf's
+        }
     }
     if (r.hit) return float2(mix(s.shape.z, 1.0, r.trans), max(r.t, 0.05));
     return float2(1.0, 0.0);
@@ -9172,29 +10462,37 @@ float2 sun_shadow(constant VoxP &p, constant SunP &s, texture3d<uint, access::re
 float sun_contact(constant SunP &s, constant VoxP &p, texture2d<float, access::read> depth, texture2d<uint, access::read> light, texture3d<uint, access::read> vol,
                   float3 P, float3 N, float3 L, float3 vbase) {
     float occ = 0.0;
+    float4 cq = s.viewProj * float4(P + N * 0.02 + L * 0.06125, 1.0);
+    float4 dCq = s.viewProj * float4(L * 0.0625, 0.0);
+    float2 dimsF = float2(float(s.dims.x), float(s.dims.y));
+    float2 invDims2 = float2(2.0 / float(s.dims.x), 2.0 / float(s.dims.y));
+    int2 maxPix = int2(int(s.dims.x), int(s.dims.y)) - 1;
     for (int i = 0; i < 8; i++) {
         float sd = (float(i) + 0.5) * 0.0625 + 0.03;
-        float3 q = P + N * 0.02 + L * sd;
-        float4 cq = s.viewProj * float4(q, 1.0);
         if (!sun_above(cq.w, 0x3d4cccccu + 1u)) break;
         float2 ndc = cq.xy / cq.w;
         if (!(sun_below(ndc.x, 0x3f800000u) && sun_below(ndc.y, 0x3f800000u))) break;
-        int2 pix = min(int2((ndc * 0.5 + 0.5) * float2(float(s.dims.x), float(s.dims.y))), int2(int(s.dims.x), int(s.dims.y)) - 1);
-        float z = depth.read(uint2(pix)).x;
-        if (!sun_depth_ok(z)) continue;
-        float2 pn = (float2(pix) + 0.5) / float2(float(s.dims.x), float(s.dims.y)) * 2.0 - 1.0;
-        float hw = s.invViewProj[0][3] * pn.x + s.invViewProj[1][3] * pn.y + s.invViewProj[2][3] * z + s.invViewProj[3][3];
-        if (!sun_above(hw, 0x33d6bf95u)) continue;
-        float dW = cq.w - 1.0 / hw;
-        float thr = 0.03 + 0.04 * sd;
-        float pen = smoothstep(thr, thr + 0.05 + 0.05 * sd, dW) * (1.0 - smoothstep(0.25, 0.5, dW));
-        if (pen <= 0.0) continue;
-        if (light.read(uint2(pix)).x != 255u) continue; // only entities cast contact shadows: terrain is traced exactly, plants must not smudge themselves or the ground
-        Surf o = sun_surf(s, depth, pix);
-        if (!o.ok) continue;
-        float above = smoothstep(0.03, 0.12, dot(o.p - P, N));
-        if (above <= 0.0) continue;
-        occ = max(occ, pen * above * saturate(1.2 - sd * 1.1));
+        int2 pix = min(int2((ndc * 0.5 + 0.5) * dimsF), maxPix);
+        if (light.read(uint2(pix)).x == 255u) {
+            float z = depth.read(uint2(pix)).x;
+            if (sun_depth_ok(z)) {
+                float2 pn = (float2(pix) + 0.5) * invDims2 - 1.0;
+                float hw = s.invViewProj[0][3] * pn.x + s.invViewProj[1][3] * pn.y + s.invViewProj[2][3] * z + s.invViewProj[3][3];
+                if (sun_above(hw, 0x33d6bf95u)) {
+                    float dW = cq.w - 1.0 / hw;
+                    float thr = 0.03 + 0.04 * sd;
+                    float pen = smoothstep(thr, thr + 0.05 + 0.05 * sd, dW) * (1.0 - smoothstep(0.25, 0.5, dW));
+                    if (pen > 0.0) {
+                        Surf o = sun_surf(s, depth, pix);
+                        if (o.ok) {
+                            float above = smoothstep(0.03, 0.12, dot(o.p - P, N));
+                            if (above > 0.0) occ = max(occ, pen * above * saturate(1.2 - sd * 1.1));
+                        }
+                    }
+                }
+            }
+        }
+        cq += dCq;
     }
     return occ;
 }
@@ -9205,31 +10503,43 @@ uint4 sun_pack(float vis, float blocker, uint face, bool leaf, bool has, uint sk
     return uint4(uint(saturate(vis) * 255.0 + 0.5), bq, z, (has ? (sky & 15u) : 15u) | (ow << 4));
 }
 float sun_lin_fog(float d, float a, float b) { return d <= a ? 0.0 : (d >= b ? 1.0 : (d - a) / (b - a)); }
-struct SunTraceOut { uint4 a [[color(0)]]; float2 d [[color(1)]]; };
+struct SunTraceOut { uint4 a [[color(0)]]; float4 d [[color(1)]]; };
 // The trace of shadow texel h. c0o, clo, ldo return the traced pixel's surface, class and light (c0o.ok false: no geometry) for the AO variant below.
+// How far the relight's own retrace looks for blockers without jitter, before the texels' blocker distances extend it.
+float sun_refine_reach(float dist) { return 2.0 + 6.0 * smoothstep(26.0, 40.0, dist); }
+// The light the terrain farther away than that leaves (heightmap only). Not inlined: it must not slow the rays that never need it.
+__attribute__((noinline)) float sun_far_light(constant VoxP &p, constant SunP &s, texture2d<uint, access::read> hmap, texture2d<uint, access::read> hmap4, float3 o, float3 L, float dist) {
+    float hTop = max(s.res.z, float(s.hMin.w));
+    float hT = -1.0, lit = 1.0;
+    if (o.y < hTop) sun_height(p, s, hmap, hmap4, o, L, sun_refine_reach(dist), min(4096.0, (hTop - o.y) / max(L.y, 1.0e-3)), hT, lit);
+    return lit;
+}
 SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture2d<uint, access::read> light, texture3d<uint, access::read> vol,
-                           texture3d<uint, access::read> coarse, texture2d<uint, access::read> hmap, constant VoxP &p, constant SunP &s,
-                           thread Surf &c0o, thread SunCls &clo, thread uint2 &ldo) {
+                           texture3d<uint, access::read> coarse, texture2d<uint, access::read> hmap, texture2d<uint, access::read> hmap4, constant VoxP &p, constant SunP &s,
+                           thread Surf &c0o, thread SunCls &clo, thread uint2 &ldo, constant SunWind &wind, device uint *glassFlag) {
     int2 f = min(h * int(s.res.x), int2(int(s.dims.x), int(s.dims.y)) - 1);
-    SunTraceOut res; res.a = uint4(0u); res.d = float2(0.0);
+    SunTraceOut res; res.a = uint4(0u); res.d = float4(0.0);
     Surf c0 = sun_surf(s, depth, f);
     c0o = c0;
     if (!c0.ok) return res;
     uint2 ld = light.read(uint2(f)).xy;
     ldo = ld;
     bool has = ld.x != 255u;
+    if (!has && c0.w < 26.0) glassFlag[1] = 1u;
     float3 vb = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + c0.p;
+    if (has) vb = sun_blade_cell(p, vol, vb, c0.w);
     bool exact = !sun_dbg_c || (uint(s.cfg.x + 0.5) & 8u) == 0u; // the debug flag 8 exists only in the debug trace (folded away in production)
     // Far foliage: one visibility per cube leaf block (sun_far_anchor), faded in over sun_far_t; beyond the fade the texel is stored as class 6 + leaf with its block key.
     float tFar = 0.0;
     int3 fblk = int3(0);
     if (has && exact) {
         tFar = sun_far_t(s, c0.w);
-        if (tFar > 0.0 && !sun_far_leaf_block(p, s, vol, hmap, vb, c0.p, c0.w, fblk)) tFar = 0.0;
+        if (tFar > 0.0 && !sun_far_leaf_block(p, s, depth, vol, hmap, f, c0, vb, fblk)) tFar = 0.0;
     }
     bool farOnly = tFar >= 0.999;
     SunCls cl;
     if (farOnly) { cl.n = float3(0.0, 1.0, 0.0); cl.face = 2u; cl.leaf = true; } // no face needed (the AO of far foliage is faded out in the relight)
+    else if (fblk.y < 0) { cl.n = float3(0.0, 1.0, 0.0); cl.face = 6u; cl.leaf = false; }
     else cl = sun_classify(p, s, depth, vol, f, c0, has, vb, exact);
     clo = cl;
     uint flags = uint(s.cfg.x + 0.5);
@@ -9242,6 +10552,8 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
     float vis = (!receives && (flags & 1u) != 0u && (!has || ld.x > 4u)) ? 0.0 : 1.0;
     float blocker = 0.0;
     float occ = 0.0;
+    bool movingShadow = false;
+    float3 glass = 1.0;
     if (receives) {
         // A plant (cross model, face 6) takes ONE visibility per block, traced from the block's base centre: all its pixels agree (no smudges, no shimmer).
         float3 vbS;
@@ -9260,10 +10572,10 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
         }
         if (tFar > 0.0) {
             // Far foliage (cube leaf blocks only): the block's own world locked origin; in the fade the origin slides from the pixel's own (leaf face anchor) to it.
-            float3 nF;
-            float3 aF = sun_far_anchor(p, vol, fblk, vb - c0.p, nF);
+            // The anchor is already inside the leaf, so fade out the near face bias.
+            float3 aF = sun_far_anchor(p, vol, fblk);
             vbS = farOnly ? aF : mix(cl.leaf ? sun_leaf_anchor(leafPos, cl.face, c0.w / max(s.pen.y, 1.0e-3)) : vb, aF, tFar);
-            if (tFar >= 0.5) nS = nF;
+            nS *= 1.0 - tFar;
         } else {
             vbS = cl.face == 6u ? float3(floor(vb.x) + 0.5, floor(vb.y) + 0.08, floor(vb.z) + 0.5) : (cl.leaf && exact ? sun_leaf_anchor(leafPos, cl.face, c0.w / max(s.pen.y, 1.0e-3)) : vb);
             if (cl.face < 6u && !cl.leaf) {
@@ -9273,48 +10585,97 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
                 // Only inside the voxel window: vox_read wraps x/z and does not clamp y, so a point past the window edge or the build height read an
                 // unrelated block (or out of range) and the moved origin could be wrongly kept or dropped.
                 int3 cU = int3(floor(vbU + cl.n * 0.02));
-                bool inWin = all(cU >= int3(0)) && cU.x < 256 && cU.z < 256 && cU.y < int(vol.get_depth());
-                if (inWin && vox_read(vol, p, cU) != 1u) vbS = vbU;
+                bool inWin = all(cU >= int3(0)) && cU.x < 256 && cU.z < 256 && cU.y < 384;
+                if (inWin) {
+                    uint cell = vox_read(vol, p, cU);
+                    if (cell != 1u) vbS = vbU;
+                    // At sunset even a 1/64-block lift shifts the shadow across the cutout.
+                    if (cell == 27u && cl.face == 2u && abs(vbS.y - round(vbS.y)) < 0.03) vbS.y = round(vbS.y);
+                }
             }
         }
         // A noisy depth normal at a distant solid edge can also give face 6. Only a confirmed
         // upright plant has an empty cell with a reliable base for the fixed bias.
         bool tuft = cl.face == 6u && tFar <= 0.0;
-        bool plant = tuft && sun_probe(p, vol, vbS) == 26u;
-        float2 sh = sun_shadow(p, s, vol, coarse, hmap, vbS, nS, L, c0.w, cl.leaf || tFar > 0.0, plant);
-        vis = sh.x;
-        blocker = sh.y;
+        uint pidS = tuft ? sun_probe(p, vol, vbS) : 0u;
+        bool plant = tuft && (pidS == 26u || pidS == 255u);
+        bool sawGlass = false;
+        float tread = 1.0;
+        // Beyond the window, or in a column of it that is still loading: both are shaded from the heightmap alone.
+        if (cl.face == 2u && !cl.leaf && tFar <= 0.0 && s.hMin.y != 0 && (any(vb.xz < 0.0) || any(vb.xz >= 256.0) || !vox_filled(p, int(vb.x), int(vb.z)))) tread = sun_far_tread(p, s, hmap, c0, L, vbS);
+        // Tufts must not flip as a shadow edge crosses the block centre: a second trace sits half a block toward the sun, the pair gives a three level soft edge. (One call
+        // for both: two copies of the trace in one program are slower for every texel.)
+        float3 o = vbS;
+        int rays = 1;
         if (tuft) {
-            // Tufts must not flip as a shadow edge crosses the block centre: the second trace sits half a block toward the sun, the pair gives a three level soft edge.
-            float3 vbS2 = vbS + float3(L.x, 0.0, L.z) * (0.5 / max(length(L.xz), 0.3));
-            int3 cell2 = int3(floor(vbS2));
             // The second origin must not start inside a solid block (a wall beside the tuft toward the sun): that ray would walk out of it and read 50 % at the wall foot.
-            if (cell2.y >= 0 && cell2.y < 384 && vox_read(vol, p, cell2) != 1u) {
-                float2 sh2 = sun_shadow(p, s, vol, coarse, hmap, vbS2, cl.n, L, c0.w, false, plant);
-                vis = 0.5 * (vis + sh2.x);
-                blocker = max(blocker, sh2.y);
+            float3 vbS2 = vbS + float3(L.x, 0.0, L.z) * (0.5 / max(length(L.xz), 0.3));
+            if (vbS2.y >= 0.0 && vbS2.y < 384.0 && sun_probe(p, vol, vbS2) != 1u) rays = 2;
+        }
+        for (int j = 0; j < rays; j++) {
+            float3 gj = 1.0;
+            float2 sh = sun_shadow(p, s, vol, coarse, hmap, hmap4, o, j == 0 ? nS : cl.n, L, c0.w, j == 0 && (cl.leaf || tFar > 0.0), plant, wind, gj, sawGlass);
+            if (j == 0) {
+                vis = sh.x * tread;
+                blocker = abs(sh.y);
+                // Bit 7 marks every leaf shadow (any distance, wind on or off): the static solid edge retrace never clips its penumbra.
+                movingShadow = vis > 0.0 && sh.y > 0.0;
+                glass = gj;
+                o += float3(L.x, 0.0, L.z) * (0.5 / max(length(L.xz), 0.3));
+            } else {
+                if (sun_glass_c && vis + sh.x > 0.0) glass = (glass * vis + gj * sh.x) / (vis + sh.x);
+                vis = 0.5 * (vis + sh.x);
+                blocker = max(blocker, abs(sh.y));
             }
         }
-        if ((flags & 2u) != 0u && cl.face != 6u && !cl.leaf && tFar <= 0.0 && c0.w < 24.0) {
+        if (sawGlass) glassFlag[0] = 1u;
+        if (sun_contact_c && (flags & 2u) != 0u && cl.face != 6u && !cl.leaf && tFar <= 0.0 && c0.w < 24.0) {
             // Contact shadows are applied after the filter (the relight multiplies them in), so they never double the edge of the filtered voxel shadow.
             occ = sun_contact(s, p, depth, light, vol, c0.p, cl.n, L, vb) * (1.0 - smoothstep(16.0, 24.0, c0.w));
         }
     }
+    else if ((flags & 1u) != 0u && has && ld.x > 4u && cl.face < 6u && !cl.leaf && c0.w >= 26.0 && s.hMin.y != 0) {
+        // Faces away from the sun: always dark, so no blocker distance is needed. It stores how much light the far hills leave here instead (1 + 254 x light):
+        // a thin sunlit side beside it often has no texel of its own, and its retrace in the relight (sun_refine_edge) only looks at the blocks nearby.
+        blocker = -1.0 - sun_far_light(p, s, hmap, hmap4, vb + cl.n * 0.02, L, c0.w);
+    }
+    // Ultra extends the receiver plane target by two halves. Pack R/G as an exact
+    // 10-bit integer and keep B as a half. Bit 4 survives both visibility filters.
+    bool colored = sun_glass_c && vis > 0.0 && any(glass < 0.999);
+    if (colored) res.d.zw = float2(dot(round(glass.rg * 31.0), float2(32.0, 1.0)), glass.b);
     if (farOnly) {
         res.a = sun_pack(vis, blocker, 6u, true, has, ld.x, 0.0);
-        res.d = float2(sun_far_key(fblk), sun_far_dist(fblk, vb - c0.p));
+        if (colored) res.a.z |= 16u;
+        res.d.xy = float2(sun_far_key(fblk), sun_far_dist(fblk, vb - c0.p));
         return res;
     }
     res.a = sun_pack(vis, blocker, cl.face, cl.leaf, has, ld.x, occ);
+    if (blocker < 0.0) res.a.y = 1u + uint(saturate(-1.0 - blocker) * 254.0 + 0.5);
+    // Bit 7 excludes displaced shadows from the static stair-edge retrace.
+    if (movingShadow) res.a.z |= 128u;
     uint ax = cl.face >> 1;
-    res.d = float2(cl.face < 6u ? (ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z)) : (cl.face == 6u ? sun_pid(vb) : c0.w), c0.w);
+    if (colored) res.a.z |= 16u;
+    res.d.xy = float2(cl.face < 6u ? (ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z)) : (cl.face == 6u ? sun_pid(vb) : c0.w), c0.w);
     return res;
+}
+fragment uint pm_sh_sun_hmap4_fs(SunV in [[stage_in]], texture2d<uint, access::read> hmap [[texture(0)]]) {
+    uint2 b = uint2(in.pos.xy) * 8u;
+    uint m = 0u;
+    for (uint dz = 0u; dz < 8u; dz++) {
+        uint m0 = max(hmap.read(b + uint2(0u, dz)).x & 0x7fffu, hmap.read(b + uint2(1u, dz)).x & 0x7fffu);
+        uint m1 = max(hmap.read(b + uint2(2u, dz)).x & 0x7fffu, hmap.read(b + uint2(3u, dz)).x & 0x7fffu);
+        uint m2 = max(hmap.read(b + uint2(4u, dz)).x & 0x7fffu, hmap.read(b + uint2(5u, dz)).x & 0x7fffu);
+        uint m3 = max(hmap.read(b + uint2(6u, dz)).x & 0x7fffu, hmap.read(b + uint2(7u, dz)).x & 0x7fffu);
+        m = max(m, max(max(m0, m1), max(m2, m3)));
+    }
+    return m;
 }
 fragment SunTraceOut pm_sh_sun_trace_fs(SunV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
                                   texture3d<uint, access::read> vol [[texture(2)]], texture3d<uint, access::read> coarse [[texture(3)]],
-                                  texture2d<uint, access::read> hmap [[texture(4)]], constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]]) {
+                                  texture2d<uint, access::read> hmap [[texture(4)]], texture2d<uint, access::read> hmap4 [[texture(5)]],
+                                  constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]], constant SunWind &wind [[buffer(2)]], device uint *glassFlag [[buffer(3)]]) {
     Surf c0; SunCls cl; uint2 ld;
-    return sun_trace_core(int2(in.pos.xy), depth, light, vol, coarse, hmap, p, s, c0, cl, ld);
+    return sun_trace_core(int2(in.pos.xy), depth, light, vol, coarse, hmap, hmap4, p, s, c0, cl, ld, wind, glassFlag);
 }
 float sun_radius_px(constant SunP &s, uint bq, float dist) {
     if (bq == 0u) return 0.0;
@@ -9333,71 +10694,176 @@ constant float2 sun_golden[256] = {
     float2(-0.17193, 0.98511), float2(-0.53866, -0.84253), float2(0.96631, 0.25739), float2(-0.88639, 0.46294), float2(0.34089, -0.94010), float2(0.38367, 0.92347), float2(-0.90670, -0.42177), float2(0.95348, -0.30147), float2(-0.49943, 0.86636), float2(-0.21695, -0.97618), float2(0.81938, 0.57326), float2(-0.99141, 0.13078), float2(0.64270, -0.76612), float2(0.04360, 0.99905), float2(-0.70700, -0.70721), float2(0.99904, 0.04391), float2(-0.76632, 0.64246), float2(0.13108, -0.99137), float2(0.57301, 0.81955), float2(-0.97612, -0.21725), float2(0.86651, -0.49916), float2(-0.30176, 0.95339), float2(-0.42150, -0.90683), float2(0.92335, 0.38395), float2(-0.94021, 0.34060), float2(0.46320, -0.88625), float2(0.25710, 0.96638), float2(-0.84236, -0.53891), float2(0.98516, -0.17163), float2(-0.61049, 0.79202), float2(-0.08484, -0.99639), float2(0.73562, 0.67740),
     float2(-0.44698, 0.89454), float2(-0.27467, -0.96154), float2(0.85204, 0.52347), float2(-0.98187, 0.18955), float2(0.59596, -0.80301), float2(0.10299, 0.99468), float2(-0.74784, -0.66388), float2(0.99988, -0.01563), float2(-0.72672, 0.68693), float2(0.07184, -0.99742), float2(0.62077, 0.78399), float2(-0.98732, -0.15877), float2(0.83526, -0.54985), float2(-0.24448, 0.96966), float2(-0.47472, -0.88014), float2(0.94457, 0.32831), float2(-0.91827, 0.39596), float2(0.40964, -0.91225), float2(0.31416, 0.94937), float2(-0.87294, -0.48782), float2(0.97320, -0.22996), float2(-0.56227, 0.82695), float2(-0.14400, -0.98958), float2(0.77463, 0.63242), float2(-0.99838, 0.05693), float2(0.69772, -0.71637), float2(-0.03057, 0.99953), float2(-0.65263, -0.75767), float2(0.99303, 0.11784), float2(-0.81183, 0.58389), float2(0.20420, -0.97893), float2(0.51068, 0.85977)
 };
-fragment uint4 pm_sh_sun_filter_fs(SunV in [[stage_in]], texture2d<uint, access::read> src [[texture(0)]], texture2d<float, access::read> td [[texture(1)]],
+float3 sun_unpack_tint(float4 plane) {
+    uint rg = uint(plane.z);
+    return float3(float2(rg >> 5, rg & 31u) / 31.0, plane.w);
+}
+struct SunFilterOut {
+    uint4 a [[color(0)]];
+    float4 d [[color(1), function_constant(sun_glass_c)]];
+};
+
+fragment uint4 pm_sh_sun_tile_h_fs(SunV in [[stage_in]], texture2d<uint, access::read> src [[texture(0)]], constant SunP &s [[buffer(0)]]) {
+    uint x0 = uint(in.pos.x) * 8u;
+    uint y = uint(in.pos.y);
+    uint limX = s.dims.z;
+    uint minX = 255u, maxX = 0u, maxY = 0u, orZ = 0u;
+    for (uint dx = 0u; dx < 8u; dx++) {
+        uint x = x0 + dx;
+        if (x >= limX) break;
+        uint4 u = src.read(uint2(x, y));
+        if ((u.z & 64u) != 0u) {
+            minX = min(minX, u.x);
+            maxX = max(maxX, u.x);
+            maxY = max(maxY, u.y);
+            orZ |= u.z;
+        }
+    }
+    return uint4(minX, maxX, maxY, orZ & 144u);
+}
+fragment uint4 pm_sh_sun_tile_v_fs(SunV in [[stage_in]], texture2d<uint, access::read> src [[texture(0)]], constant SunP &s [[buffer(0)]]) {
+    uint x = uint(in.pos.x);
+    uint y0 = uint(in.pos.y) * 8u;
+    uint limY = s.dims.w;
+    uint minX = 255u, maxX = 0u, maxY = 0u, orZ = 0u;
+    for (uint dy = 0u; dy < 8u; dy++) {
+        uint y = y0 + dy;
+        if (y >= limY) break;
+        uint4 t = src.read(uint2(x, y));
+        minX = min(minX, t.x);
+        maxX = max(maxX, t.y);
+        maxY = max(maxY, t.z);
+        orZ |= t.w;
+    }
+    return uint4(minX, maxX, maxY, orZ);
+}
+fragment uint4 pm_sh_sun_tile_dil_fs(SunV in [[stage_in]], texture2d<uint, access::read> src [[texture(0)]], constant uint &rad [[buffer(0)]]) {
+    int2 h = int2(in.pos.xy);
+    int2 lim = int2(src.get_width(), src.get_height());
+    int r = int(rad);
+    uint minX = 255u, maxX = 0u, maxY = 0u, orZ = 0u;
+    for (int dy = -r; dy <= r; dy++) {
+        int y = h.y + dy;
+        if (y < 0 || y >= lim.y) continue;
+        for (int dx = -r; dx <= r; dx++) {
+            int x = h.x + dx;
+            if (x < 0 || x >= lim.x) continue;
+            uint4 t = src.read(uint2(x, y));
+            minX = min(minX, t.x);
+            maxX = max(maxX, t.y);
+            maxY = max(maxY, t.z);
+            orZ |= t.w;
+        }
+    }
+    return uint4(minX, maxX, maxY, orZ);
+}
+fragment SunFilterOut pm_sh_sun_filter_fs(SunV in [[stage_in]], texture2d<uint, access::read> src [[texture(0)]], texture2d<float, access::read> td [[texture(1)]], texture2d<uint, access::read> tileDil [[texture(2)]],
                                    constant SunP &s [[buffer(0)]], constant uint &passIndex [[buffer(1)]]) {
     int2 h = int2(in.pos.xy);
     uint4 c = src.read(uint2(h));
-    if ((c.z & 64u) == 0u) return c;
-    float2 cd = td.read(uint2(h)).xy;
-    float dist = max(cd.y, 0.01);
-    float rScale = passIndex == 0u ? 1.0 : 0.55;
+    SunFilterOut result;
+    result.a = c;
+    result.d = td.read(uint2(h));
+    if ((c.z & 64u) == 0u) return result;
     uint face = c.z & 7u;
-    float rc = sun_radius_px(s, c.y, dist) * rScale;
-    float rSearch = clamp(0.5 * s.pen.y / max(dist, 0.5), 0.5, s.pen.z) * rScale;
+    if (face < 6u && (c.z & 8u) == 0u && dot(sun_face_n(face), s.light.xyz) <= 0.0) return result;
+    float2 cd = result.d.xy;
+    // Accumulate the missing light so untagged taps need no additional texture read.
+    float3 loss = 0.0;
+    if (sun_glass_c && (c.z & 16u)) loss = (1.0 - sun_unpack_tint(result.d)) * float(c.x);
+    float dist = max(cd.y, 0.01);
+    uint pIdx = sun_pass_spec_c ? sun_pass_c : (passIndex & 1u);
+    float rScale = pIdx == 0u ? 1.0 : 0.55;
+    float penY_over_dist = s.pen.y / max(dist, 0.5);
+    float penX_scale = (16.0 / 255.0) * s.pen.x;
+    float rc = c.y == 0u ? 0.0 : clamp(clamp(float(c.y) * penX_scale, 0.03, 0.5) * penY_over_dist, 0.5, s.pen.z) * rScale;
+    float rSearch = clamp(0.5 * penY_over_dist, 0.5, s.pen.z) * rScale;
+    if (rSearch < 0.5) return result;
+    if ((passIndex & 2u) != 0u && rSearch <= (pIdx == 0u ? 16.0 : 8.0)) {
+        uint4 tl = tileDil.read(uint2(h) >> 3);
+        if (tl.x == c.x && tl.y == c.x && tl.z <= c.y && (tl.w & 128u) <= (c.z & 128u) && (!sun_glass_c || (tl.w & 16u) == 0u)) return result;
+    }
     float tol = face < 6u ? 0.03 + 0.006 * dist : 0.12 + 0.02 * dist;
     if ((c.z & 8u) != 0u && face < 6u) tol = min(tol, 0.45); // leaf layers one block apart stay apart
+    float invTol2 = 1.0 / (tol * tol);
     float sumV = float(c.x);
     float sumW = 1.0;
     uint maxB = c.y;
+    uint moving = c.z & 128u;
     int2 lim = int2(int(s.dims.z), int(s.dims.w));
     uint tapsP = uint(s.pen.w + 0.5);
     uint taps = sun_taps_c != 0u ? sun_taps_c : tapsP; // equal (the native side specializes only on the value it sends)
     // The same tap pattern for every texel (per pass only): a pattern rotated by screen position slid over the world as the camera moved and made
     // penumbrae crawl and flicker (moving shadow flicker test: near ground flips at 0.05 on High 5.57 -> 2.17 %).
-    uint rotIdx = (passIndex * 3u) & 7u;
+    uint rotIdx = (pIdx * 3u) & 7u;
     float invTaps = 1.0 / float(tapsP);
+    uint cTag = c.z & 79u;
+    float cSky = float(c.w & 15u);
     for (uint k = 0u; k < taps; k++) {
         float rk = sqrt((float(k) + 0.5) * invTaps);
-        float2 offf = sun_golden[rotIdx * 32u + (k & 31u)] * (rk * rSearch);
+        float d = rk * rSearch;
+        float2 offf = sun_golden[rotIdx * 32u + (k & 31u)] * d;
         int2 off = int2(round(offf));
         // Clamping repeats the last row or column across the disc. A single entering shadow then flips the whole strip.
         int2 t = h + off;
         if ((off.x == 0 && off.y == 0) || any(uint2(t) >= uint2(lim))) continue;
         uint4 u = src.read(uint2(t));
-        if ((u.z & 64u) == 0u) continue;
-        float d = rk * rSearch;
-        float rt = sun_radius_px(s, u.y, dist) * rScale;
+        if ((u.z & 79u) != cTag) continue;
+        if (rc == 0.0 && u.y == 0u && d >= 0.5) continue;
+        float rt = u.y == 0u ? 0.0 : clamp(clamp(float(u.y) * penX_scale, 0.03, 0.5) * penY_over_dist, 0.5, s.pen.z) * rScale;
         float gate = saturate(max(rc, rt) - d + 0.5);
         if (gate <= 0.0) continue;
-        if ((u.z & 15u) != (c.z & 15u)) continue;
-        float w = gate * exp(-abs(float(c.w & 15u) - float(u.w & 15u)) * 0.35);
-        float2 tdv = float2(0.0);
-        if (face == 6u || u.x != c.x) tdv = td.read(uint2(t)).xy;
-        if (face == 6u && tdv.x != cd.x) continue; // another block's tuft
-        if (u.x != c.x) {
-            float pd = face < 6u ? abs(tdv.x - cd.x) : abs(tdv.y - cd.y) * 0.5;
-            w *= exp(-(pd * pd) / (tol * tol));
+        float w = gate * exp(-abs(cSky - float(u.w & 15u)) * 0.35);
+        // A tap that would raise the blocker or carry the leaf flag must also pass the plane test, even with an equal value:
+        // a shadowed tap on a higher top (same face, same value) used to leak its far blocker or leaf flag into this edge,
+        // and as the taps slid with the camera the edge retrace switched off and on (sharp and soft popping).
+        bool needPlane = u.x != c.x || ((u.z & 128u) != 0u && moving == 0u) || u.y > maxB;
+        bool needGlass = sun_glass_c && (u.z & 16u) != 0u;
+        float4 td4 = float4(0.0);
+        if (face == 6u || needPlane || needGlass) td4 = td.read(uint2(t));
+        if (face == 6u && td4.x != cd.x) continue; // another block's tuft
+        if (needPlane) {
+            float pd = face < 6u ? abs(td4.x - cd.x) : abs(td4.y - cd.y) * 0.5;
+            w *= exp(-(pd * pd) * invTol2);
         }
+        if (needGlass) loss += (1.0 - sun_unpack_tint(td4)) * (float(u.x) * w);
         sumV += float(u.x) * w;
         sumW += w;
-        if (w > 0.02) maxB = max(maxB, u.y);
+        // The soft side of a moving shadow can have a fully lit centre.
+        // Carry the leaf flag with the blocker through both filter passes
+        // so the static edge retrace cannot cut off half the penumbra.
+        if (w > 0.02) {
+            moving |= u.z & 128u;
+            maxB = max(maxB, u.y);
+        }
     }
     // A lit centre has no radius: the gate counts nearby shadow taps but drops the corresponding lit taps.
     // Estimate their support from the blocker disc area, half weighted since not all taps share the surface.
     if ((c.z & 15u) < 6u && c.y == 0u && maxB > 0u) {
-        float rr = sun_radius_px(s, maxB, dist) * rScale / rSearch;
+        float rr = clamp(clamp(float(maxB) * penX_scale, 0.03, 0.5) * penY_over_dist, 0.5, s.pen.z) * rScale / rSearch;
         float denom = mix(sumW, max(1.0 + float(tapsP) * rr * rr, sumW), 0.5);
+        if (sun_glass_c && (c.z & 16u)) loss += (1.0 - sun_unpack_tint(result.d)) * ((denom - sumW) * float(c.x));
         sumV += (denom - sumW) * float(c.x);
         sumW = denom;
     }
     uint4 o = c;
     o.x = uint(clamp(sumV / sumW, 0.0, 255.0) + 0.5);
     o.y = maxB;
-    return o;
+    o.z |= moving;
+    if (sun_glass_c) {
+        o.z &= ~16u;
+        if (o.x && any(loss > 0.0)) {
+            float3 tint = saturate(1.0 - loss / sumV);
+            result.d.zw = float2(dot(round(tint.rg * 31.0), float2(32.0, 1.0)), tint.b);
+            o.z |= 16u;
+        }
+    }
+    result.a = o;
+    return result;
 }
 // ---- Phase 5: ground truth ambient occlusion (GTAO), half resolution, before the relight, which applies it to the ambient term only ----
 // AO depth texel (R32Float): the view depth w of the nearest pixel of the 2x2 block, its low 3 mantissa bits replaced (relative error 1e-6): bits 0..1 which pixel of the
-// block, bit 2 "not an occluder" (plants). 0 = nothing there (sky). AO flags texel (R8Uint): face 0..7 | leaf 8 | receiver 16 | valid 32. AO value texel (R32Uint):
+// block, bit 2 "not an occluder" (plants). 0 = nothing there (sky). AO flags texel (R8Uint): face 0..7 | leaf 8 | receiver 16 | valid 32. AO value texel (RG32Uint, second word carries diffuse bounce):
 // AO x 1023 in bits 0..9, the 6 flag bits, and in bits 16..31 the receiver's plane key as a half float: the coordinate along the face axis for flat faces, the view
 // depth for plants and leaves (blur and upsample compare surfaces with it and never reconstruct positions).
 struct AoP {
@@ -9438,7 +10904,7 @@ float ao_key(float3 P, float w, uint fl) {
 // shared): of the four pixels h x D + {0, D/2}^2 the nearest is kept (thin foreground occluders survive), classified like the trace (axis face from the stable depth
 // normal, plant and leaf from the voxel behind the surface; the trace's own class is reused when the nearest is the traced pixel). Receivers: terrain with light data,
 // not emissive (block light 15); caves included.
-struct SunTraceAoOut { uint4 a [[color(0)]]; float2 d [[color(1)]]; float z [[color(2)]]; uint f [[color(3)]]; };
+struct SunTraceAoOut { uint4 a [[color(0)]]; float4 d [[color(1)]]; float z [[color(2)]]; uint f [[color(3)]]; };
 struct SunAoDownOut { float z [[color(0)]]; uint f [[color(1)]]; };
 // The AO downsample of texel h on a grid of D full pixels: c0, cl and ld describe the pixel h x D (clamped like the trace) and are replaced when another of the four wins.
 SunAoDownOut sun_ao_down(int2 h, int D, Surf c0, SunCls cl, uint2 ld, texture2d<float, access::read> depth, texture2d<uint, access::read> light,
@@ -9487,17 +10953,25 @@ SunAoDownOut sun_ao_down(int2 h, int D, Surf c0, SunCls cl, uint2 ld, texture2d<
     bool has = ld.x != 255u;
     bool plant = has && cl.face == 6u;
     bool recv = has && ld.y < 15u; // caves (sky light 4 or less) included: the relight applies AO to vanilla's own non-block light there
-    o.z = as_type<float>((as_type<uint>(max(c0.w, 1.0e-3)) & ~7u) | bi | (plant ? 4u : 0u));
+    // Flat cover: store the supporting ground plane (along the view ray), so the 1/64 block litter never occludes the ground in its own gaps.
+    float aw = c0.w;
+    if (has && cl.face == 2u && c0.p.y < -0.1) {
+        float3 vbA = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + c0.p;
+        float dy = vbA.y - round(vbA.y);
+        if (abs(dy - 0.015625) < 0.012 && sun_probe(p, vol, vbA) == 27u) aw *= (c0.p.y - dy) / c0.p.y;
+    }
+    o.z = as_type<float>((as_type<uint>(max(aw, 1.0e-3)) & ~7u) | bi | (plant ? 4u : 0u));
     o.f = cl.face | (cl.leaf ? 8u : 0u) | (recv ? 16u : 0u) | 32u;
     return o;
 }
 fragment SunTraceAoOut pm_sh_sun_trace_ao_fs(SunV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
                                   texture3d<uint, access::read> vol [[texture(2)]], texture3d<uint, access::read> coarse [[texture(3)]],
-                                  texture2d<uint, access::read> hmap [[texture(4)]], constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]]) {
+                                  texture2d<uint, access::read> hmap [[texture(4)]], texture2d<uint, access::read> hmap4 [[texture(5)]],
+                                  constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]], constant SunWind &wind [[buffer(2)]], device uint *glassFlag [[buffer(3)]]) {
     int2 h = int2(in.pos.xy);
     Surf c0; SunCls cl; uint2 ld = uint2(255u, 0u);
     c0.ok = false;
-    SunTraceOut t = sun_trace_core(h, depth, light, vol, coarse, hmap, p, s, c0, cl, ld);
+    SunTraceOut t = sun_trace_core(h, depth, light, vol, coarse, hmap, hmap4, p, s, c0, cl, ld, wind, glassFlag);
     SunTraceAoOut o; o.a = t.a; o.d = t.d;
     SunAoDownOut a = sun_ao_down(h, int(s.res.x), c0, cl, ld, depth, light, vol, p, s);
     o.z = a.z; o.f = a.f;
@@ -9521,14 +10995,24 @@ fragment SunAoDownOut pm_sh_ao_down_fs(SunV in [[stage_in]], texture2d<float, ac
     return sun_ao_down(h, int(D), c0, cl, ld, depth, light, vol, p, s);
 }
 // GTAO (horizon based, cosine weighted, normalized by the unoccluded integral so open ground is exactly 1). Fixed directions and step offsets from a 3x3 screen pattern:
-// the 3x3 box of the blur holds every pattern element exactly once wherever it sits, so the blurred result is a full stratified estimate with no noise to crawl.
+// the core 3x3 box holds every pattern element once. Extra rows on nearby walls balance the same three phases.
 // Samples below the receiver's tangent plane (plus a small angle) never occlude (no self occlusion on flat ground at grazing angles); samples beyond the world radius
 // are ignored; a visible surface within the radius behind an occluder decays the horizon (thickness: a thin pole does not occlude a whole wall).
-fragment uint pm_sh_ao_fs(SunV in [[stage_in]], texture2d<float, access::read> az [[texture(0)]], texture2d<uint, access::read> af [[texture(1)]],
-                          constant AoP &a [[buffer(2)]]) {
+// One diffuse bounce from visible terrain. Reuse the horizon walk, its fixed
+// spatial pattern and both bilateral filters. No history or extra scene pass.
+uint indirect_pack(float3 rgb) {
+    uint3 b = uint3(saturate(rgb) * 1023.0 + 0.5);
+    return b.x | (b.y << 10) | (b.z << 20);
+}
+float3 indirect_unpack(uint b) {
+    return float3(uint3(b, b >> 10, b >> 20) & 1023u) / 1023.0;
+}
+fragment uint2 pm_sh_ao_fs(SunV in [[stage_in]], texture2d<float, access::read> az [[texture(0)]], texture2d<uint, access::read> af [[texture(1)]],
+                          texture2d<float, access::read> scene [[texture(2)]], texture2d<uint, access::read> shadow [[texture(3)]],
+                          constant SunP &s [[buffer(1)]], constant AoP &a [[buffer(2)]]) {
     int2 h = int2(in.pos.xy);
     uint fl = af.read(uint2(h)).x;
-    if ((fl & 16u) == 0u) return ao_pack(1.0, fl, 0.0);
+    if ((fl & 16u) == 0u) return uint2(ao_pack(1.0, fl, 0.0), 0u);
     float zc = az.read(uint2(h)).x;
     float w = ao_w(zc);
     float3 P = ao_pos(a, ao_pix(a, h, zc), w);
@@ -9539,14 +11023,26 @@ fragment uint pm_sh_ao_fs(SunV in [[stage_in]], texture2d<float, access::read> a
     // Fade out where the AO radius covers too few texels: far away, and on surfaces seen at a grazing angle, where the radius foreshortened along the view spans
     // less than about two texels (a far floor: one pixel row is more than half a block deep there, and its AO would crawl with sub-pixel camera motion).
     float fade = smoothstep(4.0, 8.0, rUn) * smoothstep(1.0, 2.0, rUn * abs(dot(N, V)));
-    if (fade <= 0.0) return ao_pack(1.0, fl, key);
+    if (fade <= 0.0) return uint2(ao_pack(1.0, fl, key), 0u);
     float rPx = min(rUn, a.k.y);
     float rW = a.c.w * (rPx / rUn);
+    // Break up coherent horizontal bands near corners. Keep the original
+    // vertical strata on distant posts narrower than the 3x3 blur footprint.
     float rot = float(uint(h.x) % 3u) * (1.0 / 3.0);
-    float off = (float(uint(h.y) % 3u) + 0.5) * (1.0 / 3.0);
-    int slices = int(a.q.z + 0.5);
-    int steps = int(a.q.w + 0.5);
+    float row = float(uint(h.y) % 3u);
+    float stagger = float(uint(h.x + h.y) % 3u);
+    float off = (mix(row, stagger, smoothstep(20.0, 40.0, rUn)) + 0.5) * (1.0 / 3.0);
+    int slices = ao_steps_c != 0u ? 2 : int(a.q.z + 0.5);
+    int steps = ao_steps_c != 0u ? int(ao_steps_c) : int(a.q.w + 0.5);
+    float invSteps = ao_steps_c != 0u ? (1.0 / float(ao_steps_c)) : (1.0 / float(steps));
     int2 lim = int2(a.dims.zw);
+    float3 irradiance = 0.0;
+    bool gatherLight = sun_indirect_c && a.r0.w > 0.0 && (fl & 15u) < 6u && w < 32.0;
+    // Ultra keeps more of the outer horizon samples. Only the colour
+    // weights change, so the occlusion radius and the depth reads stay fixed.
+    bool ultraBounce = s.pen.w > 14.0;
+    float bounceRadius = ultraBounce ? min(a.c.w, 1.5 * rW) : rW;
+    float invRW25 = 1.0 / (0.25 * rW);
     float visSum = 0.0;
     float refSum = 0.0;
     for (int i = 0; i < slices; i++) {
@@ -9569,9 +11065,13 @@ fragment uint pm_sh_ao_fs(SunV in [[stage_in]], texture2d<float, access::read> a
         for (int sd = 0; sd < 2; sd++) {
             float lo = cos(n + (sd == 0 ? M_PI_2_F : -M_PI_2_F));
             float hc = lo;
+            float best = 0.0;
+            int2 donor = h;
+            float donorZ = 0.0;
+            uint donorF = 0u;
             float sg = sd == 0 ? 1.0 : -1.0;
             for (int j = 0; j < steps; j++) {
-                float sj = (float(j) + off) / float(steps);
+                float sj = (float(j) + off) * invSteps;
                 float t = 1.0 + (rPx - 1.0) * sj;
                 int2 st = int2(floor(float2(h) + 0.5 + d2 * (t * sg)));
                 if (st.x < 0 || st.y < 0 || st.x >= lim.x || st.y >= lim.y) break;
@@ -9582,8 +11082,29 @@ fragment uint pm_sh_ao_fs(SunV in [[stage_in]], texture2d<float, access::read> a
                 float dist = length(dl);
                 if (!(dist < rW && dist > 1.0e-5)) continue;
                 float shc = lo;
-                if (dot(dl, N) > 0.03 * dist + 0.0005 * w) shc = mix(lo, dot(dl, V) / dist, saturate((rW - dist) / (0.25 * rW)));
+                if (dot(dl, N) > 0.03 * dist + 0.0005 * w) shc = mix(lo, dot(dl, V) / dist, saturate((rW - dist) * invRW25));
+                // Only newly visible horizon. Prefer nearby surfaces facing the
+                // receiver, never the back of a silhouette or a coplanar texel.
+                if (gatherLight && shc > hc) {
+                    uint df = af.read(uint2(st)).x;
+                    if ((df & 16u) != 0u && (df & 15u) < 6u) {
+                        float3 dir = dl / dist;
+                        float facing = saturate(dot(N, dir)) * saturate(-dot(sun_face_n(df & 7u), dir));
+                        float wt = facing * (1.0 - smoothstep((ultraBounce ? 0.48 : 0.25) * bounceRadius, bounceRadius, dist));
+                        if (wt > best) { best = wt; donor = st; donorZ = zs; donorF = df; }
+                    }
+                }
                 hc = shc > hc ? shc : mix(hc, shc, a.e.z);
+            }
+            if (best > 0.0) {
+                uint2 pix = uint2(ao_pix(a, donor, donorZ));
+                float3 source = saturate(scene.read(pix).rgb);
+                float3 normal = sun_face_n(donorF & 7u);
+                float sun = saturate(dot(normal, s.light.xyz)) * float(shadow.read(pix / 2u).x) / 255.0;
+                // Vanilla face shading is already baked in. Squaring it again
+                // loses dark concrete and grass. Fade only genuinely dark donors.
+                float peak = max(source.r, max(source.g, source.b));
+                irradiance += best * source * smoothstep(0.03, 0.24, peak) * (0.72 + 0.28 * sun);
             }
             if (sd == 0) hc0 = hc; else hc1 = hc;
         }
@@ -9596,41 +11117,100 @@ fragment uint pm_sh_ao_fs(SunV in [[stage_in]], texture2d<float, access::read> a
     float vis = refSum > 1.0e-4 ? visSum / refSum : 1.0;
     if (!sun_below(vis, 0x3f800001u)) vis = 1.0; // NaN, infinity or above 1
     vis = max(vis, 0.0);
-    return ao_pack(mix(1.0, vis, fade), fl, key);
+    float rolloff = 1.0 - smoothstep(16.0, 32.0, w);
+    return uint2(ao_pack(mix(1.0, vis, fade), fl, key), indirect_pack(irradiance * (fade * rolloff / float(slices))));
 }
 // Depth and normal aware 3x3 blur (half resolution): only receivers of the same face class on the same plane (flat faces) or at the same depth (plants, leaves).
-fragment uint pm_sh_ao_blur_fs(SunV in [[stage_in]], texture2d<uint, access::read> src [[texture(0)]], texture2d<float, access::read> az [[texture(1)]],
+fragment uint2 pm_sh_ao_blur_fs(SunV in [[stage_in]], texture2d<uint, access::read> src [[texture(0)]], texture2d<float, access::read> az [[texture(1)]],
                                constant AoP &a [[buffer(2)]]) {
     int2 h = int2(in.pos.xy);
-    uint c = src.read(uint2(h)).x;
+    uint2 center = src.read(uint2(h)).xy;
+    uint c = center.x;
+    float3 indirect = indirect_unpack(center.y);
     uint fl = (c >> 10) & 63u;
-    if ((fl & 16u) == 0u) return c;
+    if ((fl & 16u) == 0u) return center;
     float key = ao_key_of(c);
     float w = ao_w(az.read(uint2(h)).x);
-    float tol = (fl & 7u) >= 6u || (fl & 8u) != 0u ? 0.2 + 0.03 * w : 0.05 + 0.01 * w;
-    float tolW = ao_tol_w(w);
+    float invTol = 1.0 / ((fl & 7u) >= 6u || (fl & 8u) != 0u ? 0.2 + 0.03 * w : 0.05 + 0.01 * w);
+    float invTolW = 1.0 / ao_tol_w(w);
     int2 lim = int2(a.dims.zw);
+    // A grazing floor can span only a few AO rows. As the view moves,
+    // a whole row of horizon samples can enter or leave it together.
+    // On nearby walls fold a five-row box into the existing three-row
+    // filter. Weights 1,2,3,3,3,2,1 keep all three radial phases balanced.
+    // Reject other faces and planes before normalizing, including at the seam.
+    float nearWall = (fl & 15u) < 6u && (fl & 6u) != 2u ? smoothstep(24.0, 44.0, a.c.w * a.k.x / w) : 0.0;
     float sum = float(c & 1023u);
     float sw = 1.0;
-    for (int k = 0; k < 9; k++) {
-        if (k == 4) continue;
-        int2 t = h + int2(k % 3 - 1, k / 3 - 1);
+    int rows = nearWall > 0.0 ? 3 : 1;
+    uint wantF = fl & 31u;
+    for (int y = -rows; y <= rows; y++) for (int x = -1; x <= 1; x++) {
+        if (x == 0 && y == 0) continue;
+        int2 t = h + int2(x, y);
         if (t.x < 0 || t.y < 0 || t.x >= lim.x || t.y >= lim.y) continue;
-        uint u = src.read(uint2(t)).x;
-        if (((u >> 10) & 31u) != (fl & 31u)) continue; // receivers of the same face and leaf class
-        float q = (ao_key_of(u) - key) / tol;
-        float qw = (ao_w(az.read(uint2(t)).x) - w) / tolW; // same plane AND near: a grazing plane spans many blocks between two texels
+        uint2 tap = src.read(uint2(t)).xy;
+        uint u = tap.x;
+        if (((u >> 10) & 31u) != wantF) continue; // receivers of the same face and leaf class
+        float q = (ao_key_of(u) - key) * invTol;
+        float qw = (ao_w(az.read(uint2(t)).x) - w) * invTolW; // same plane AND near: a grazing plane spans many blocks between two texels
         float wt = exp(-(q * q + qw * qw));
+        if (abs(y) > 1) wt *= nearWall * (float(4 - abs(y)) * (1.0 / 3.0));
+        if (sun_indirect_c) indirect += indirect_unpack(tap.y) * wt;
         sum += float(u & 1023u) * wt;
         sw += wt;
     }
-    return (c & 0xfffffc00u) | uint(saturate(sum / sw * (1.0 / 1023.0)) * 1023.0 + 0.5);
+    uint blurred = (c & 0xfffffc00u) | uint(saturate(sum / sw * (1.0 / 1023.0)) * 1023.0 + 0.5);
+    return uint2(blurred, indirect_pack(indirect / sw));
+}
+// Occlusion weight of one neighbour voxel for the corner of the receiving face. Full cubes and leaves are solid (a canopy darkens the
+// ground like a block); slabs, stairs, pillars and panels scale it by how much of the neighbour sits next to that corner. Plants, flat
+// cover (26, 27), small centred objects (62, they stay inside the cell and do not reach its corner) and unknown cells (255) are empty;
+// glass ids (95..239) have already been reduced to 0 or 1 by vox_read.
+// The stair quadrant q is the bit 1 << (x half + 2 * z half) of the neighbour cell at the receiving corner; cx and cz are only evaluated there.
+uint ao_q(float nx, float nz, float fx, float fz, int dx, int dz) {
+    int cx = nx != 0.0 ? (nx < 0.0 ? 1 : 0) : (fx < 0.5 ? 0 : 1);
+    int cz = nz != 0.0 ? (nz < 0.0 ? 1 : 0) : (fz < 0.5 ? 0 : 1);
+    return 1u << uint((cx - dx) + 2 * (cz - dz));
+}
+float ao_shape(uint id, float nx, float nz, float fx, float fz, int dx, int dz) {
+    float w = (id - 1u < 2u || id - 64u < 31u) ? 1.0 : 0.0;
+    uint p = id - 3u;
+    if (p < 59u && (id | 1u) != 27u) {
+        bool box = p < 8u, slab = p == 8u, stair = p - 9u < 14u, inv = p - 25u < 14u;
+        bool pillar = p - 39u < 16u, panel = p - 55u < 4u;
+        float ws = 0.5;
+        if (stair || inv) {
+            uint smask = stair ? (p - 8u) : (p - 24u);
+            ws += ((smask & ao_q(nx, nz, fx, fz, dx, dz)) != 0u) ? 0.5 : 0.0;
+        }
+        uint mask = pillar ? (p - 39u) : 0u;
+        float wp = 0.0625 + 0.03125 * float(popcount(mask));
+        w = box ? float(p + 1u) * 0.125 : (slab ? 0.5 : (stair || inv ? ws : (pillar ? wp : (panel ? 0.25 : 0.0))));
+    }
+    return w;
+}
+// A continuous kernel with half-block support. Only the two edges
+// meeting at the nearest corner and their common diagonal can contribute.
+float ao_cube(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float3 N) {
+    int3 c = int3(floor(vb + N * 0.5));
+    float3 f = fract(vb);
+    float2 uv = float2(N.x != 0.0 ? f.z : f.x, N.y != 0.0 ? f.z : f.y);
+    int3 u = (N.x != 0.0 ? int3(0,0,1) : int3(1,0,0)) * (uv.x < 0.5 ? -1 : 1);
+    int3 v = (N.y != 0.0 ? int3(0,0,1) : int3(0,1,0)) * (uv.y < 0.5 ? -1 : 1);
+    float2 d = min(uv, 1.0-uv);
+    // Preserve the steeper wall profile and wider floor contact band.
+    float2 w = N.y == 0.0 ? 0.34 - 0.68*d : 0.48 - 1.92*d*d;
+    float a = ao_shape(vox_read(vol,p,c+u), N.x, N.z, f.x, f.z, u.x, u.z);
+    float b = ao_shape(vox_read(vol,p,c+v), N.x, N.z, f.x, f.z, v.x, v.z);
+    float ab = ao_shape(vox_read(vol,p,c+u+v), N.x, N.z, f.x, f.z, u.x + v.x, u.z + v.z);
+    return 1.0 - (a*w.x*(1.0-w.y) + b*w.y*(1.0-w.x) + ab*w.x*w.y);
 }
 // Joint bilateral upsample for one full resolution pixel: the 4 nearest AO texels weighted bilinearly and by surface match (same face on the same plane; plants and
 // leaves: same class at the same depth). As that match weakens (a gap between grass blades, a thin silhouette, the edge of a moving mob) the 12 texels around join in
 // continuously, weighted by screen distance and a tighter surface test, and the result fades continuously to 1 (no AO) as the total match vanishes: no switch, no pop.
 // AO is never taken from another surface.
-float ao_upsample(constant AoP &a, texture2d<uint> ap, texture2d<float> az, int2 f, Surf c0, uint face, bool leaf) {
+float ao_upsample(constant AoP &a, texture2d<uint> ap, texture2d<float> az, int2 f, Surf c0, uint face, bool leaf, thread float3 &indirect, float cubeWeight) {
+    if (cubeWeight >= 1.0 && !(sun_indirect_c && a.r0.w > 0.0 && c0.w < 32.0)) return 1.0;
     float2 hp = (float2(f) + 0.5) / a.e.w - 0.5;
     int2 h0 = int2(floor(hp));
     float2 fr = hp - float2(h0);
@@ -9654,6 +11234,14 @@ float ao_upsample(constant AoP &a, texture2d<uint> ap, texture2d<float> az, int2
     float4 wt = select(float4(0.0), bw * exp(-(qd * qd + qw * qw)), ok);
     sum = dot(float4(q4 & 1023u), wt);
     sw = wt.x + wt.y + wt.z + wt.w;
+    // Keep only the close matches. Fade to zero on thin geometry instead
+    // of borrowing colour from the wider AO fallback ring.
+    if (sun_indirect_c && a.r0.w > 0.0 && cls < 6u && c0.w < 32.0 && sw > 0.0) {
+        uint4 b = ap.gather(g, gc, int2(0), component::y);
+        indirect = float3(dot(float4(b & 1023u), wt), dot(float4((b >> 10) & 1023u), wt),
+                          dot(float4(b >> 20), wt)) / (1023.0 * max(sw, 0.5));
+    }
+    if (cubeWeight >= 1.0) return 1.0;
     float ring = saturate(1.0 - sw * (1.0 / 0.35)); // 0 while the 2x2 match is good: the ring's weight starts from 0, so its onset is continuous
     if (ring > 0.0) {
         // The 4x4 texels around in four gathers (2x2 blocks at -1 and +1 around h0); the component of each block that lies in the 2x2 above is skipped.
@@ -9845,14 +11433,20 @@ float sun_sky_estimate(constant VoxP &p, constant SunP &s, texture2d<uint, acces
 // Sample half a block outside the receiving face. Interpolate within the
 // exposed layer only, never across the wall behind it.
 float3 sun_colored_light(texture2d<float> grid, constant int4 &origin, float3 q, float3 n,
-                         float3 base, float fog, float ao, float sky, float day, float dist) {
+                         float3 base, float fog, float ao, float sky, float day, float dist, bool fullLight) {
     float size = float(grid.get_width());
     float3 cell = q + n * 0.5;
     float3 edge = min(cell, size - cell);
     float margin = min(edge.x, min(edge.y, edge.z));
     if (margin < 1.0) return base;
+    // Packed 14 and 15 both decode to 15. Read the actual receiving cell:
+    // alpha 64 marks ordinary solid walls, 255 marks ore, 0 includes lava.
+    int3 own = int3(floor(q - n * 0.05));
+    float4 material = grid.read(uint2(own.x, own.y + own.z * int(size)));
+    if (fullLight && material.a < 0.125) return base;
     bool ultra = size > 24.0;
-    float gain = float(origin.w) * 0.01 * (ultra ? 1.0 : 0.68);
+    float strength = float(origin.w) * 0.01;
+    float gain = strength * (ultra ? 1.0 : 0.68);
     // Fade relative to the camera before the cached box moves.
     gain *= 1.0 - smoothstep(ultra ? 7.0 : 5.0, ultra ? 11.0 : 8.5, dist);
     gain *= smoothstep(1.0, 2.0, margin) * (1.0 - fog) * ao * (1.0 - 0.82 * day * smoothstep(6.0, 15.0, sky));
@@ -9863,9 +11457,17 @@ float3 sun_colored_light(texture2d<float> grid, constant int4 &origin, float3 q,
     float peak = max(tint.r, max(tint.g, tint.b));
     float3 chroma = tint - dot(tint, float3(0.25, 0.55, 0.20));
     // Preserve albedo detail. A small lift lets cool lights show through the warm vanilla lightmap.
-    float3 lit = base + gain * (base * chroma * 0.82 + tint * (0.105 + 0.07 * peak));
-    int3 own = int3(floor(q - n * 0.05));
-    float4 material = grid.read(uint2(own.x, own.y + own.z * int(size)));
+    constexpr float brightnessLift = 1.12;
+    float3 delta = base * chroma * 0.82 + tint * (brightnessLift * (0.112 + 0.075 * peak));
+    // Above the default 60%, separate the hue from the brightness lift.
+    // Rebalance the existing light rather than adding a second glow. Limit
+    // the shift on dark surfaces so the weakest channel never clips to black.
+    float3 lit = base + gain * delta;
+    float3 hue = delta - dot(delta, float3(0.25, 0.55, 0.20));
+    float extra = gain * (0.35 * smoothstep(0.60, 1.0, strength));
+    float3 room = select(lit * 0.85, 1.0 - lit, hue > 0.0);
+    float3 limit = max(room, 0.0) / max(abs(hue), 1.0e-5);
+    lit += hue * min(extra, min(limit.r, min(limit.g, limit.b)));
     if (material.a > 0.5) {
         // Only accent colored flecks of an exposed ore face. Neutral stone stays dark.
         // Warm vanilla block light gives neutral stone appreciable saturation.
@@ -9874,65 +11476,354 @@ float3 sun_colored_light(texture2d<float> grid, constant int4 &origin, float3 q,
         float lo = min(mineral.r, min(mineral.g, mineral.b));
         float hi = max(mineral.r, max(mineral.g, mineral.b));
         float fleck = smoothstep(0.36, 0.72, (hi - lo) / max(hi, 0.025));
-        lit += gain * material.rgb * (0.48 * fleck);
+        lit += gain * material.rgb * (brightnessLift * 0.60 * fleck);
     }
     return max(lit, 0.0);
 }
 
+// A canopy's cover fades out before the window edge (see sun_vox_trace).
+float sun_leaf_near(int2 q, float2 camV) { float2 away = abs(float2(q) + 0.5 - camV); return 1.0 - smoothstep(80.0, 110.0, max(away.x, away.y)); }
 // A narrow tread and its riser can share a shadow texel. Check the actual pixel's ray up to the
 // local blocker range. Keep the filtered result for other geometry, missing data, entity contacts and distant blockers.
-float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture2d<float, access::read> depth,
-                      int2 f, Surf c0, float3 vb, float3 n, float vis, uint4 u0, uint4 u1, uint4 u2, uint4 u3) {
-    // sun_pack: valid with light data (96), solid faces 0..5, no contact in the upper nibble.
-    uint b = max(max(u0.y, u1.y), max(u2.y, u3.y));
-    bool noJitter = all(s.jit.xy == 0.0);
-    if (b >= (noJitter ? 240u : 128u) || (u0.z & u1.z & u2.z & u3.z & 96u) != 96u || max(max(u0.z, u1.z), max(u2.z, u3.z)) >= 102u ||
-        (u0.w | u1.w | u2.w | u3.w) >= 16u) return vis;
+float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture2d<uint, access::read> hmap, texture2d<float, access::read> depth,
+                      texture2d<uint, access::read> pk, int2 f, Surf c0, float3 vb, float3 n, float vis) {
+    // Only pixels on the block plane itself: a wider tolerance let pixels at block corners retrace from the neighbouring face
+    // and drew thin lit lines along the edges of shaded faces.
     float plane = dot(round(vb) - vb, n);
-    if (abs(plane) >= 0.003) return vis;
-    float3 origin = vb + n * (plane + 0.0002) + sun_unjitter(s, depth.read(uint2(f)).x, f, c0.p, n);
+    float planeTol = 0.003 + 0.0001 * max(c0.w - 32.0, 0.0);
+    if (abs(plane) >= planeTol) {
+        // Far away a snow layer's top (and a slab's) counts too: it lies an eighth step above the block plane, and left out whole snow fields took the light of
+        // whatever the coarse texels hit, another mix every frame.
+        if (n.y < 0.5 || c0.w < 26.0) return vis;
+        plane = round(vb.y * 8.0) * 0.125 - vb.y;
+        if (abs(plane) >= planeTol) return vis;
+        uint top = sun_probe(p, vol, vb - float3(0.0, 0.06, 0.0));
+        // (there only a snow layer: the heightmap skips it, while a slab in it looks like a full block that would shade its own top)
+        if (top == 255u ? abs(vb.y - floor(vb.y) - 0.125) > planeTol : (top < 3u || top > 10u)) return vis;
+    }
+    float2 hp = float2(f) / s.res.x;
+    int2 h0 = int2(floor(hp));
+    float2 fr = hp - float2(h0);
+    int2 lim = int2(int(s.dims.z), int(s.dims.w));
+    bool rx = h0.x + 1 < lim.x, ry = h0.y + 1 < lim.y;
+    uint4 u0 = pk.read(uint2(h0));
+    uint4 u1 = rx ? pk.read(uint2(h0 + int2(1, 0))) : uint4(0u);
+    uint4 u2 = ry ? pk.read(uint2(h0 + int2(0, 1))) : uint4(0u);
+    uint4 u3 = (rx && ry) ? pk.read(uint2(h0 + int2(1, 1))) : uint4(0u);
+    if (sun_glass_c) { u0.z &= ~16u; u1.z &= ~16u; u2.z &= ~16u; u3.z &= ~16u; }
+    if (sun_nojit_c || all(s.jit.xy == 0.0)) {
+        if (!rx) { u1 = u0; u3 = u2; }
+        if (!ry) { u2 = u0; u3 = u1; }
+    }
+    // sun_pack tags: valid with light data (96), solid faces 0..5, leaf 8, moving 128, contact occlusion in the upper nibble of w.
+    // Every gate is continuous over the bilinear weights of the 2x2, so the choice between the exact sharp edge and the filtered
+    // soft edge cannot flip for whole runs of pixels as the half res grid slides with the camera.
+    uint4 uz = uint4(u0.z, u1.z, u2.z, u3.z);
+    // Far leaf shadows take part: there the leaf cover is an average over many leaves, the same for a texel and a pixel, and the blocky edge of a canopy's shadow
+    // on the coarse grid jumped with the camera. Nearer their texels (bit 7) keep the soft filtered edge.
+    bool still = sun_nojit_c || all(s.jit.xy == 0.0); // no Temporal shift this frame
+    bool farOk = c0.w >= (still ? 26.0 : 32.0); // swaying leaf shadows have nearly come to rest there (sun_shadow)
+    bool4 leafS = farOk && uz >= 128u;
+    if (farOk) uz &= 127u;
+    bool4 plantT = uz == 102u; // a grass tuft texel: skipped, not cancelling
+    bool4 solidT = (uz & 96u) == 96u && uz < 102u;
+    // Like the release: any leaf (moving) or other non solid texel cancels the retrace. Skipping it instead left only the
+    // blockerless back facing samples of a shaded corner, and the short retrace relit the crease (thin lit lines on block edges).
+    // Far away a block is as small as a texel, so what the texels around a pixel hit changes with every step of the camera. There the pixel's own ray decides alone.
+    float own = !farOk ? 0.0 : (still ? smoothstep(26.0, 34.0, c0.w) : smoothstep(32.0, 48.0, c0.w)); // with Temporal the softer edge is steadier close by
+    bool mixed = any(uz >= 128u) || !all(solidT || plantT);
+    if (mixed && own <= 0.0) return vis;
+    uint4 uw = uint4(u0.w, u1.w, u2.w, u3.w);
+    float4 bw = float4((1.0 - fr.x) * (1.0 - fr.y), fr.x * (1.0 - fr.y), (1.0 - fr.x) * fr.y, fr.x * fr.y);
+    float4 plantW = select(float4(0.0), bw, plantT);
+    float nonPlant = 1.0 - (plantW.x + plantW.y + plantW.z + plantW.w);
+    if (nonPlant <= 1.0e-3 && own <= 0.0) return vis;
+    float4 occW = 1.0 - saturate(float4(uw >> 4) * (1.0 / 3.0));
+    float4 okW = select(float4(0.0), bw * occW, solidT);
+    float gateW = mixed || nonPlant <= 1.0e-3 ? 0.0 : saturate((okW.x + okW.y + okW.z + okW.w) / nonPlant);
+    gateW = mix(gateW, 1.0, own);
+    if (gateW <= 0.001) return vis;
+    uint4 uy = select(uint4(0u), uint4(u0.y, u1.y, u2.y, u3.y), solidT);
+    // Far away: what the texels know about the shadows of distant hills, which the short retrace below cannot see. Texels facing away from the sun store it (see
+    // the trace), sunlit ones are free of them, and a distant blocker's texel holds it as its visibility. The nearby blocker distances are kept apart from it.
+    float farLit = 1.0;
+    uint4 fc = uz & 7u;
+    float3 l3 = s.light.xyz;
+    float4 nl = select(select(float4(l3.x), float4(l3.y), (fc >> 1) == 1u), float4(l3.z), (fc >> 1) == 2u);
+    bool4 back = solidT && select(nl, -nl, (fc & 1u) != 0u) <= 0.0;
+    if (farOk) {
+        uint4 ux = uint4(u0.x, u1.x, u2.x, u3.x);
+        bool4 farT = solidT && !back && !leafS && uy >= 240u;
+        float4 fl = select(select(float4(1.0), float4(ux) * (1.0 / 255.0), farT), (float4(uy) - 1.0) * (1.0 / 254.0), back);
+        float4 fw = select(float4(0.0), bw + 1.0e-3, select(farT || (uy == 0u && !leafS), uy > 0u, back) && solidT);
+        float fs = fw.x + fw.y + fw.z + fw.w;
+        if (fs > 0.0) farLit = saturate(dot(fl, fw) / fs);
+        // The inside of a distant shadow on one surface: nothing to retrace.
+        if (all(farT) && all(fc == fc.x) && all(ux == ux.x)) return vis;
+        uy = select(uy, uint4(0u), farT);
+    }
+    uy = select(uy, uint4(0u), back);
+    float leafReach = any(leafS && uy >= 200u) || (farOk && any(plantT)) ? 32.0 : 0.0; // (between tufts no texel may lie on the ground, so nothing tells of a canopy)
+    if (any(leafS)) {
+        // A nearer leaf: at least as far as the texels found it, or the pixel's own ray stops short of it and lights up the shadow.
+        uint4 ly = select(uint4(0u), uy, leafS);
+        leafReach = max(leafReach, 2.0 + float(max(max(ly.x, ly.y), max(ly.z, ly.w))) * (16.0 / 255.0));
+    }
+    uy = select(uy, uint4(0u), leafS);
+    uint bMax = max(max(uy.x, uy.y), max(uy.z, uy.w));
+    float4 bW = select(float4(0.0), okW, uy > 0u);
+    float bWSum = bW.x + bW.y + bW.z + bW.w;
+    float bAvg = bWSum > 1.0e-4 ? dot(float4(uy), bW) / bWSum : 0.0;
+    bool noJitter = farOk || sun_nojit_c || all(s.jit.xy == 0.0);
+    if (bAvg >= (noJitter ? 240.0 : 128.0) && own <= 0.0) return vis;
+    float baseW = gateW;
+    float3 origin = vb + n * (plane + 0.0002) + (sun_nojit_c ? float3(0.0) : sun_unjitter(s, depth.read(uint2(f)).x, f, c0.p, n));
     float3 ray = s.light.xyz;
     float3 st = sign(ray);
     float3 dt = 1.0 / max(abs(ray), 1.0e-6);
     float3 next = (0.5 + st * (0.5 - fract(origin))) * dt;
     int3 q = int3(floor(origin));
     int3 stepDir = int3(st);
-    // Allow for the adjacent texel hitting a different part of a cube. Keep more of a wide penumbra as the blocker recedes.
-    float limit = max(2.0, float(b) * (16.0 / 255.0) + 0.75);
-    float blend = 1.0 - 0.8 * smoothstep(32.0, 128.0, float(b));
-    if (noJitter) {
-        // A thin receiver can lose its blocker estimate altogether. Grow a minimum search distance as
-        // the shadow grid gets coarser, then fade back to the filter before the packed range saturates.
-        limit = 2.0 + max(12.0 * smoothstep(32.0, 64.0, c0.w), float(b) * (16.0 / 255.0));
-        blend = (1.0 - smoothstep(192.0, 240.0, float(b))) * (1.0 - 0.20 * smoothstep(32.0, 144.0, float(b)));
-    }
-    for (int k = 0; k < 32; k++) {
+    uint qtx = as_type<uint>(p.winMin.x + q.x) & 255u;
+    uint qtz = as_type<uint>(p.winMin.z + q.z) & 255u;
+    uint wmx4 = as_type<uint>(p.winMin.x >> 4);
+    uint wmz4 = as_type<uint>(p.winMin.z >> 4);
+    // Allow for the adjacent texel hitting a different part of a cube. Without jitter, grow a minimum search distance as the
+    // shadow grid gets coarser (a thin receiver can lose its blocker estimate altogether).
+    float limit = noJitter ? max(sun_refine_reach(c0.w), 2.0 + float(bMax) * (16.0 / 255.0))
+                           : max(2.0, float(bMax) * (16.0 / 255.0) + 0.75);
+    limit = max(limit, leafReach);
+    float trans = 1.0;
+    float leafFp = c0.w / max(s.pen.y, 1.0e-3);
+    float2 camV = float2(p.camBlock.xz - p.winMin.xz) + p.camFrac.xz;
+    // Beyond the voxels a tree is a full column. A receiver under its top starts inside it: like the trace, the first blocks are then skipped.
+    float skip = -1.0;
+    // The heightmap cannot tell a slab from a full block. Where no texel found a shadow, the height is taken between the two.
+    float topOff = (u0.x & u1.x & u2.x & u3.x) == 255u ? 1.2 : 1.0;
+    uint idIn = 0u;
+    int steps = leafReach > 0.0 ? 64 : 32;
+    float nearW = sun_leaf_near(q.xz, camV);
+    for (int k = 0; k < steps; k++) {
         float t = min(next.x, min(next.y, next.z));
         if (t >= limit) {
+            float blend = noJitter ? mix((1.0 - smoothstep(192.0, 240.0, bAvg)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bAvg)), 1.0, own)
+                                   : 1.0 - 0.8 * smoothstep(32.0, 128.0, bAvg);
+            blend *= baseW;
             // Jittered pixels keep the original limit on recovered light. Without jitter, even the
             // brightest tap can be on the wrong side of an edge, so use the clear ray itself.
-            float lit = float(max(max(u0.x, u1.x), max(u2.x, u3.x))) / 255.0;
-            return mix(vis, noJitter ? 1.0 : lit, blend);
+            uint4 ux = select(uint4(0u), uint4(u0.x, u1.x, u2.x, u3.x), solidT);
+            float lit = float(max(max(ux.x, ux.y), max(ux.z, ux.w))) / 255.0;
+            if (any(leafS) || trans < 1.0) blend *= smoothstep(26.0, 34.0, c0.w);
+            return mix(vis, noJitter ? farLit * mix(s.shape.z, 1.0, trans) : lit, blend);
         }
-        bool x = next.x < min(next.y, next.z);
-        bool y = !x && next.y < next.z;
-        bool3 axis = bool3(x, y, !(x || y));
-        q += select(int3(0), stepDir, axis);
-        next += select(float3(0.0), dt, axis);
-        if (any(uint3(q) >= uint3(256, 384, 256)) || !vox_filled(p, q.x, q.z)) return vis;
-        uint id = vox_read(vol, p, q);
-        if (id == 1u) return vis * (1.0 - blend);
+        uint axis = next.x < min(next.y, next.z) ? 0u : (next.y < next.z ? 1u : 2u);
+        if (idIn != 0u) trans *= 1.0 - nearW * sun_leaf_cov(s, idIn, origin + ray * t - float3(q), axis, leafFp);
+        idIn = 0u;
+        if (next.x < min(next.y, next.z)) { q.x += stepDir.x; qtx = (qtx + uint(stepDir.x)) & 255u; next.x += dt.x; }
+        else if (next.y < next.z) { q.y += stepDir.y; next.y += dt.y; }
+        else { q.z += stepDir.z; qtz = (qtz + uint(stepDir.z)) & 255u; next.z += dt.z; }
+        if (uint(q.y) >= 384u) return vis;
+        uint bit4 = (((wmz4 + uint(q.z >> 4)) & 15u) << 4) | ((wmx4 + uint(q.x >> 4)) & 15u);
+        uint id;
+        if (uint(q.x) < 256u && uint(q.z) < 256u && ((p.filled[bit4 >> 5] >> (bit4 & 31u)) & 1u) != 0u) id = vol.read(uint3(qtx, qtz, uint(q.y))).x;
+        else {
+            // No voxels here: the column's height decides, for the sides of blocks (the trace already blends the light of far block tops).
+            int2 hc = q.xz + p.winMin.xz - s.hMin.xz;
+            if (!farOk || s.hMin.y == 0 || any(uint2(hc) >= 512u)) return vis;
+            uint raw = hmap.read(as_type<uint2>(q.xz + p.winMin.xz) & 511u).x & 0x7fffu;
+            if (raw == 0u) return vis;
+            if (skip < 0.0) {
+                uint raw0 = hmap.read(as_type<uint2>(int2(floor(origin.xz + n.xz * 0.1)) + p.winMin.xz) & 511u).x & 0x7fffu;
+                skip = float(raw0) > origin.y + 2.02 ? 2.5 + 0.02 * c0.w : 0.0;
+            }
+            id = t >= skip && origin.y + ray.y * t < float(raw) - topOff ? 1u : 0u;
+        }
+        if (id >= 95u && id < 240u) {
+            if (sun_glass_c) continue; // transmission already applied by the trace
+            id = uint(id == 95u);
+        }
+        if (id == 1u) {
+            // The exact hit distance is anchored to the world, unlike the filtered blocker estimate.
+            float bHit = clamp(t * (255.0 / 16.0), 0.0, 255.0);
+            float blend = noJitter ? mix((1.0 - smoothstep(192.0, 240.0, bHit)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bHit)), 1.0, own)
+                                   : 1.0 - 0.8 * smoothstep(32.0, 128.0, bHit);
+            return vis * (1.0 - blend * baseW);
+        }
+        if (farOk && sun_is_leaf(id)) {
+            trans *= 1.0 - nearW * sun_leaf_cov(s, id, origin + ray * t - float3(q), axis, leafFp);
+            idIn = id;
+            continue;
+        }
+        // A bottom box (snow, slab, path) is (id - 2) / 8 high: a ray that enters its cell above that goes on, like the trace's.
+        if (farOk && id >= 3u && id <= 10u) {
+            if (origin.y + ray.y * t - float(q.y) >= float(id - 2u) * 0.125) continue;
+            return mix(vis, 0.0, (noJitter ? own : 0.0) * baseW);
+        }
         if (id != 0u && id != 26u && id != 27u) return vis;
     }
     return vis;
 }
 
-fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
-                                     texture2d<uint, access::read> light [[texture(1)]], texture2d<uint, access::read> pk [[texture(2)]],
-                                     texture2d<float, access::read> td [[texture(3)]], texture3d<uint, access::read> vol [[texture(5)]], texture2d<uint, access::read> hmap [[texture(6)]],
-                                     texture2d<float> aoZt [[texture(7)]], texture2d<uint> aoT [[texture(8)]], texture2d<float> cloudSh [[texture(9)]], texture2d<float> rainMap [[texture(4)]],
-                                     texture2d<float> blockGrid [[texture(10)]], constant int4 &blockOrigin [[buffer(4)]],
-                                     constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]], constant AoP &a [[buffer(2)]], constant CloudShP &csp [[buffer(3)]]) {
+// The light of a tuft whose blades no shadow texel met: the trace's own two rays (from the block's base, see sun_trace_core), walked through the nearby voxels and
+// then over the heightmap: a low sun's shadow comes from a hill much farther away than those, and a flower in it must not light up.
+// The generic search gave such a tuft the light of whatever lay beside it, so whole tufts blinked as the camera moved. Returns -1 where the voxels end.
+__attribute__((noinline)) float sun_tuft_vis(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture2d<uint, access::read> hmap,
+                                                 texture2d<uint, access::read> hmap4, float3 home, float dist) {
+    float3 L = s.light.xyz;
+    float3 o = float3(floor(home.x) + 0.5, floor(home.y) + 0.095, floor(home.z) + 0.5);
+    float3 o2 = o + float3(L.x, 0.0, L.z) * (0.5 / max(length(L.xz), 0.3));
+    int rays = sun_probe(p, vol, o2) != 1u ? 2 : 1;
+    float3 st = sign(L), dt = 1.0 / max(abs(L), 1.0e-6);
+    float fp = dist / max(s.pen.y, 1.0e-3);
+    float2 camV = float2(p.camBlock.xz - p.winMin.xz) + p.camFrac.xz;
+    float sum = 0.0;
+    for (int j = 0; j < rays; j++) {
+        float3 a = j == 0 ? o : o2;
+        float3 next = (0.5 + st * (0.5 - fract(a))) * dt;
+        int3 q = int3(floor(a));
+        float lit = 1.0;
+        bool solid = false;
+        uint idIn = 0u;
+        float tFrom = 0.0; // how far the voxels were walked
+        for (int k = 0; k < 56; k++) {
+            float t = min(next.x, min(next.y, next.z));
+            tFrom = min(t, 32.0);
+            if (t >= 32.0) break;
+            uint axis = next.x < min(next.y, next.z) ? 0u : (next.y < next.z ? 1u : 2u);
+            if (idIn != 0u) lit *= 1.0 - sun_leaf_near(q.xz, camV) * sun_leaf_cov(s, idIn, a + L * t - float3(q), axis, fp);
+            idIn = 0u;
+            q[axis] += int(st[axis]);
+            next[axis] += dt[axis];
+            if (uint(q.x) >= 256u || uint(q.z) >= 256u) return -1.0;
+            if (uint(q.y) >= 384u) break;
+            uint id = sun_probe(p, vol, float3(q) + 0.5);
+            if (id == 1u) { solid = true; break; }
+            if (sun_is_leaf(id)) {
+                lit *= 1.0 - sun_leaf_near(q.xz, camV) * sun_leaf_cov(s, id, a + L * t - float3(q), axis, fp);
+                idIn = id;
+            }
+            else if (id >= 3u && id < 64u && id != 26u && id != 27u) {
+                // A slab, stair, fence or snow layer: its exact boxes, like the trace.
+                float th; float3 nh;
+                if (vox_box_hit(p, id, a - float3(q), 1.0 / select(L, float3(1.0e-6), abs(L) < 1.0e-6), L, t, 0.0, float3(0.0), th, nh)) { solid = true; break; }
+            }
+        }
+        float far = 1.0;
+        if (!solid && s.hMin.y != 0 && a.y < max(s.res.z, float(s.hMin.w))) {
+            float hT = -1.0;
+            sun_height(p, s, hmap, hmap4, a, L, tFrom, min(4096.0, (max(s.res.z, float(s.hMin.w)) - a.y) / max(L.y, 1.0e-3)), hT, far);
+        }
+        sum += solid ? 0.0 : mix(s.shape.z, 1.0, lit) * far; // leaf shadows keep a little light, like the trace's
+    }
+    return sum / float(rays);
+}
+
+// A plant beyond the voxels: terrain that stands free above the top block of its column, and of the columns beside it when it lies on a block plane (there it would
+// be a block's side). Without this its blades took the side of some block from the depth normal, another one every frame, and whole tufts blinked dark.
+bool sun_far_tuft(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture2d<uint, access::read> hmap, float3 vb, float dist) {
+    if (s.hMin.y == 0 || sun_probe(p, vol, vb) != 255u) return false;
+    float m = 0.003 + 0.0001 * dist;
+    float top = 0.0;
+    for (int k = 0; k < 4; k++) {
+        int2 b = int2(floor(vb.xz + float2((k & 1) != 0 ? m : -m, (k & 2) != 0 ? m : -m))) + p.winMin.xz;
+        if (any(uint2(b - s.hMin.xz) >= 512u)) return false;
+        uint raw = hmap.read(as_type<uint2>(b) & 511u).x & 0x7fffu;
+        if (raw == 0u || vb.y < float(raw) - 0.85) return false; // (not a thin snow layer: the heightmap skips it)
+        top = max(top, float(raw) - 1.0);
+    }
+    return vb.y < top + 1.95;
+}
+// Its light where no shadow texel met it: the two rays the trace takes for a tuft there (sun_trace_core, sun_shadow), so both agree.
+__attribute__((noinline)) float sun_far_tuft_vis(constant VoxP &p, constant SunP &s, texture2d<uint, access::read> hmap, texture2d<uint, access::read> hmap4, float3 vb, float dist) {
+    float3 L = s.light.xyz;
+    float3 o = float3(floor(vb.x) + 0.5, floor(vb.y) + 0.095, floor(vb.z) + 0.5) + L * 0.005;
+    float hTop = max(s.res.z, float(s.hMin.w));
+    float sum = 0.0;
+    for (int j = 0; j < 2; j++) {
+        float hT = -1.0, lit = 1.0;
+        if (o.y < hTop) {
+            float tMax = min(4096.0, (hTop - o.y) / max(L.y, 1.0e-3));
+            uint raw0 = hmap.read(as_type<uint2>(int2(floor(o.xz)) + p.winMin.xz) & 511u).x & 0x7fffu;
+            float tol = raw0 > 0u ? max(float(raw0) - 1.0 - o.y, 0.0) + 0.01 : 2.0;
+            float tR = 2.5 + 0.02 * dist;
+            if (tol <= 1.02) hT = sun_height_near(p, s, hmap, o, L, tMax, tol, tR);
+            if (hT >= 0.0) lit = 0.0;
+            else if (tR < tMax) sun_height(p, s, hmap, hmap4, o, L, tR, tMax, hT, lit);
+        }
+        sum += lit;
+        o.xz += L.xz * (0.5 / max(length(L.xz), 0.3));
+    }
+    return 0.5 * sum;
+}
+
+// Only the full resolution receiver moves back to its home cell. Never change
+// shared trace texels, which also feed the ground visible between blades.
+float3 sun_blade_home(constant VoxP &p, texture3d<uint, access::read> vol, constant SunWind &wind, float3 vb, float dist) {
+    float h = fract(vb.y);
+    float amp = wind.cfg.x * (1.0 - smoothstep(40.0, 72.0, dist));
+    float2 edge = abs(vb.xz - round(vb.xz));
+    if (wind.cfg.y < 0.5 || amp <= 0.0 || min(edge.x, edge.y) > 0.13 * amp || h < 0.01 || h > 0.99) return vb;
+    uint id = sun_probe(p, vol, vb);
+    if (id != 0u && id != 26u) return vb;
+    // A solid wall can reconstruct just inside an empty or grass cell.
+    // At a corner the solid can be diagonally opposite both side probes.
+    if (min(edge.x, edge.y) < 0.002) {
+        if (max(edge.x, edge.y) < 0.002) return vb;
+        float3 across = vb;
+        float2 delta = select(float2(0.01), float2(-0.01), fract(vb.xz) < 0.5);
+        across.xz += select(float2(0.0), delta, edge < 0.002);
+        if (sun_probe(p, vol, across) == 1u) return vb;
+    }
+    // WavePatch bends the vertices. Along the quad the tip offset is
+    // interpolated linearly, even though the vertex weight is quadratic.
+    float2 q = vb.xz + float2(p.winMin.xz - p.camBlock.xz) - p.camFrac.xz + wind.cam.xz;
+    float4 a = sin((q.x * float4(5,11,-3,2) + q.y * float4(3,-6,17,1)) * (6.2831853 / 256.0) + wind.phase);
+    float2 dir = float2(0.9063,0.4226) * (dot(a.xyz, float3(0.55,0.30,0.15)) + 0.25) + float2(-0.4226,0.9063) * (0.14 * a.z);
+    float3 rest = vb;
+    rest.xz -= dir * (0.09 * amp * h * (0.62 + 0.38 * a.w));
+    return sun_probe(p, vol, rest) == 26u ? rest : vb;
+}
+
+// A blade thinner than the trace grid may have no sample at all. Walk nearby
+// columns once in XZ. At each step compare the solid top with the heights
+// of the two tuft anchors at that boundary. Leave distant shadows and
+// non-cube casters to the normal reconstruction.
+float sun_blade_step(constant VoxP &p, texture3d<uint, access::read> vol, float3 home, float3 L) {
+    float2 inv = 1.0 / max(abs(L.xz), 1.0e-6);
+    float2 next = 0.5 * inv;
+    float3 cell = floor(home) + 0.5;
+    float shift = 0.5 / max(length(L.xz), 0.3);
+    float result = -1.0;
+    for (int i = 0; i < 8; ++i) {
+        float t = min(next.x, next.y);
+        float2 step = float2(next <= t);
+        cell.xz += sign(L.xz) * step;
+        next += inv * step;
+        float y = floor(home.y) + 0.095 + max(t - shift, 0.0) * L.y;
+        cell.y = floor(y) + 0.5;
+        uint id = sun_probe(p, vol, cell);
+        if (id == 1u) {
+            float centreY = floor(home.y) + 0.095 + t * L.y;
+            if (sun_probe(p, vol, float3(cell.x, centreY, cell.z)) == 1u) return 0.0;
+            if (t <= shift) return -1.0; // offset origin inside a wall: trace uses the centre only
+            result = 128.0 / 255.0;
+        } else if (id != 0u && id != 26u && id != 27u) break;
+    }
+    return result;
+}
+
+constant uint sun_fc_half [[function_constant(32)]];
+constant uint sun_half_c = is_function_constant_defined(sun_fc_half) ? sun_fc_half : 0u;
+// What the first half of the relight hands to the second: the visibility, the surface (face, leaf, flags) and behind stained glass the tint.
+struct SunHalf { uint2 a [[color(1)]]; uint2 b [[color(2), function_constant(sun_glass_c)]]; };
+// The relight of one pixel. It runs whole, or in two halves that hand over a few words per pixel in tile memory: first what the pixel is and its shadow, then its light. The
+// whole of it needs more registers than the GPU gives a full set of threads, so the halves are faster together; their result is the same.
+inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::read> depth,
+                                     texture2d<uint, access::read> light, texture2d<uint, access::read> pk,
+                                     texture2d<float, access::read> td, texture3d<uint, access::read> vol, texture2d<uint, access::read> hmap,
+                                     texture2d<float> aoZt, texture2d<uint> aoT, texture2d<float> cloudSh, texture2d<float> rainMap,
+                                     texture2d<float> blockGrid, texture2d<uint, access::read> hmap4, constant int4 &blockOrigin, constant SunWind &wind,
+                                     constant VoxP &p, constant SunP &s, constant AoP &a, constant CloudShP &csp, thread SunHalf &g) {
     int2 f = int2(in.pos.xy);
     Surf c0 = sun_surf(s, depth, f);
     if (!c0.ok) return dst;
@@ -9942,45 +11833,54 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     uint mode = spec ? 0u : uint(s.cfg.w + 0.5);
     uint flags = spec ? 7u : uint(s.cfg.x + 0.5);
     bool aoE = spec ? sun_ao_c : a.e.x > 0.5;
-    bool aoCave = (aoE || blockOrigin.w > 0) && has && ld.x <= 4u && ld.y < 15u; // Phase 5: AO in caves (vanilla light only, no sun work beyond finding the face)
-    if (mode == 0u && ((flags & 4u) == 0u || (has && ld.x <= 4u && !aoCave))) { return dst; }
+    // Full block light still skips AO. Nearby walls need a face for the
+    // colored light lookup even where the vanilla lightmap is saturated.
+    float sphD2 = dot(c0.p, c0.p);
+    bool localLight = sun_local_c && blockOrigin.w > 0 && has && sphD2 < 121.0;
+    bool aoCave = has && ld.x <= 4u && ((aoE && ld.y < 15u) || localLight);
+    if (sun_half_c == 2u && g.a.y == 0u) return dst; // left alone by the first half
+    if (sun_half_c != 2u && mode == 0u && ((flags & 4u) == 0u || (has && ld.x <= 4u && !aoCave))) { return dst; }
     float3 vb = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + c0.p;
-    float sphD = length(c0.p);
+    float sphD = sqrt(sphD2);
     float cylD = max(length(c0.p.xz), abs(c0.p.y));
     float fogF = max(sun_lin_fog(sphD, s.fog.x, s.fog.y), sun_lin_fog(cylD, s.fog.z, s.fog.w)) * s.cfg.y;
     float se = -1.0;
     if (mode == 0u) {
-        if (fogF >= 0.999) return dst;
-        if (!has) {
+        if (sun_half_c != 2u && fogF >= 0.999) return dst;
+        if (sun_half_c != 2u && !has) {
             se = sun_sky_estimate(p, s, hmap, vb);
             if (!(se > 0.5)) return dst;
         }
     }
     float vis = 1.0;
+    float3 transmission = 1.0;
     uint face = 7u;
     bool leafPix = false;
     float tFar = 0.0; // far cube-leaf fade (sun_far_t), 0 unless the pixel's surface belongs to a leaf block (sun_far_leaf_block)
+    bool vbUp = false;
     float bandT = 0.0; // the fade of a pixel in the fade range, applied when it is foliage
-    if (aoCave) {
+    bool refineCand = false;
+    if (sun_half_c == 2u) {
+        vis = as_type<float>(g.a.x);
+        face = g.a.y & 7u;
+        leafPix = (g.a.y & 8u) != 0u;
+        refineCand = (g.a.y & 16u) != 0u;
+        if ((g.a.y & 32u) != 0u) vb.y = round(vb.y);
+        if ((g.a.y & 64u) != 0u) tFar = sun_far_t(s, c0.w);
+        if (sun_glass_c) transmission = float3(uint3(g.b.x & 0x1fffffu, g.b.y & 0x1fffffu, (g.b.x >> 21) | ((g.b.y >> 21) << 11))) * float3(1.0 / 2097151.0, 1.0 / 2097151.0, 1.0 / 4194303.0);
+    } else if (aoCave) {
         // A cave pixel (AO only, no sun): the surface class of the nearest shadow texel and nothing else (no visibility, no sun term below).
         int2 tn = min(int2(floor(float2(f) / s.res.x + 0.5)), int2(int(s.dims.z), int(s.dims.w)) - 1);
         uint4 un = pk.read(uint2(tn));
         face = (un.z & 64u) != 0u ? un.z & 7u : 7u;
         leafPix = (un.z & 8u) != 0u;
     } else {
+    bool glassNearby = false;
+    {
     float2 hp = float2(f) / s.res.x;
     int2 h0 = int2(floor(hp));
     float2 fr = hp - float2(h0);
     int2 lim = int2(int(s.dims.z), int(s.dims.w));
-    int2 fmax = int2(int(s.dims.x), int(s.dims.y)) - 1;
-    uint4 u0 = uint4(0u); uint4 u1 = uint4(0u); uint4 u2 = uint4(0u); uint4 u3 = uint4(0u);
-    if (h0.x >= 0 && h0.y >= 0 && h0.x < lim.x && h0.y < lim.y) u0 = pk.read(uint2(h0));
-    if (h0.x + 1 >= 0 && h0.y >= 0 && h0.x + 1 < lim.x && h0.y < lim.y) u1 = pk.read(uint2(h0 + int2(1, 0)));
-    if (h0.x >= 0 && h0.y + 1 >= 0 && h0.x < lim.x && h0.y + 1 < lim.y) u2 = pk.read(uint2(h0 + int2(0, 1)));
-    if (h0.x + 1 >= 0 && h0.y + 1 >= 0 && h0.x + 1 < lim.x && h0.y + 1 < lim.y) u3 = pk.read(uint2(h0 + int2(1, 1)));
-    // Leaves: the pixel's own face (exact and world locked, see sun_leaf_face) and visibility only from leaf texels of that face on the pixel's own plane (bilinear
-    // weights). At a distance a quarter resolution texel often lands on another leaf layer seen through a cutout hole, and its depth normal flips between faces; taking
-    // its face or value made light and shade speckles that moved with the camera. Matched leaf pixels skip the generic texel search below.
     uint lf = 9u; // 9: not tested, 8: not on a leaf face
     bool leafDone = false;
     int3 fblk = int3(0);
@@ -9988,10 +11888,29 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         // Every pixel beyond the fade is tested (one voxel read for solid ground): a lone far leaf block between non-leaf texels must be far foliage too. In the
         // fade the pixel's own leaf class decides (below), with no voxel search.
         float tF = sun_far_t(s, c0.w);
-        if (tF >= 0.999) { if (sun_far_leaf_block(p, s, vol, hmap, vb, c0.p, c0.w, fblk)) tFar = tF; }
+        if (tF >= 0.999) {
+            if (sun_far_leaf_block(p, s, depth, vol, hmap, f, c0, vb, fblk)) tFar = tF;
+            else if (fblk.y < 0) lf = 11u;
+        }
         else bandT = tF;
     }
-    if (has && (tFar > 0.0 || ((u0.z | u1.z | u2.z | u3.z) & 8u) != 0u) && (flags & 8u) == 0u) {
+    uint4 u0 = pk.read(uint2(h0));
+    bool rx = h0.x + 1 < lim.x, ry = h0.y + 1 < lim.y;
+    uint4 u1 = rx ? pk.read(uint2(h0 + int2(1, 0))) : uint4(0u);
+    uint4 u2 = ry ? pk.read(uint2(h0 + int2(0, 1))) : uint4(0u);
+    uint4 u3 = (rx && ry) ? pk.read(uint2(h0 + int2(1, 1))) : uint4(0u);
+    // Read the extra channels only at a stained window. Remove the marker before
+    // comparing tags so neither the fast paths nor the static edge retrace change.
+    glassNearby = sun_glass_c && (((u0.z | u1.z | u2.z | u3.z) & 16u) != 0u);
+    if (glassNearby) {
+        u0.z &= ~16u; u1.z &= ~16u; u2.z &= ~16u; u3.z &= ~16u;
+    }
+    refineCand = (u0.x != u1.x || u0.x != u2.x || u0.x != u3.x ||
+                  ((c0.w >= 26.0 || sun_nojit_c || all(s.jit.xy == 0.0)) && u0.x < 255u && (u0.x > 0u || c0.w >= 26.0)));
+    // Leaves: the pixel's own face (exact and world locked, see sun_leaf_face) and visibility only from leaf texels of that face on the pixel's own plane (bilinear
+    // weights). At a distance a quarter resolution texel often lands on another leaf layer seen through a cutout hole, and its depth normal flips between faces; taking
+    // its face or value made light and shade speckles that moved with the camera. Matched leaf pixels skip the generic texel search below.
+    if (has && (tFar > 0.0 || (lf == 9u && ((u0.z | u1.z | u2.z | u3.z) & 8u) != 0u)) && (flags & 8u) == 0u) {
         // Far foliage (beyond the fade): the visibility of the pixel's own leaf block (all texels of a block traced the same ray; td.x holds the block key), never
         // the face or the hole the pixel or a texel hits. Nearer: the texels of the pixel's exact leaf face on its own plane.
         bool farM = tFar >= 0.999;
@@ -10038,12 +11957,18 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     if (!leafDone) {
         // A plant texel matching this plant block (2x2 first, then 4x4 ring for confirmed plant pixels so thin blades keep their own tuft's visibility
         // instead of borrowing ground/wall visibility).
-        float pid = sun_pid(vb);
-        bool plantPix = has && sun_is_plant_pix(p, vol, vb, c0.w);
+        float3 home = vb;
+        bool bladeUltra = s.pen.w > 14.0; // Ultra (16 taps); the glass constant is now dropped when no glass is in view
+        if (sun_wind_c && sun_plant_c && has && bladeUltra && wind.cfg.x > 0.0 && sphD < 72.0) home = sun_blade_home(p, vol, wind, vb, sphD);
+        if (has) home = sun_blade_cell(p, vol, home, c0.w);
+        float pid = sun_pid(home);
+        uint plantFace = lf == 11u ? 6u : (has ? sun_plant_face_relight(p, vol, home, c0.w, bladeUltra || c0.w >= 24.0) : 7u);
+        bool plantPix = plantFace == 6u;
         bool wallPix = false;
         if (!plantPix && ((u0.z & 79u) == 70u || (u1.z & 79u) == 70u || (u2.z & 79u) == 70u || (u3.z & 79u) == 70u)) { // plant texels (far leaf texels are 6 + leaf)
             // Is THIS pixel a plant? Same block id rule as the trace: a gap between blades shows the ground (a solid or flat cover block), which never takes plant lighting.
-            float3 raw = sun_normal_raw(s, depth, f, c0);
+            float3 dummyN;
+            float3 raw = sun_normal_raw(s, depth, f, c0, dummyN, false);
             float3 ar = abs(raw);
             uint fc = (ar.x >= ar.y && ar.x >= ar.z) ? (raw.x >= 0.0 ? 0u : 1u) : ((ar.y >= ar.z) ? (raw.y >= 0.0 ? 2u : 3u) : (raw.z >= 0.0 ? 4u : 5u));
             uint pidv = sun_probe(p, vol, vb - sun_face_n(fc) * (0.02 + 0.0006 * c0.w));
@@ -10091,6 +12016,14 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                 }
             }
             if (pw > 0.0) { plantFast = true; plantVis = pv / pw; }
+            else if ((flags & 1u) != 0u && ld.x > 4u && c0.w >= 24.0) {
+                float tv = sun_tuft_vis(p, s, vol, hmap, hmap4, home, c0.w);
+                if (tv >= 0.0) { plantFast = true; plantVis = tv; }
+            }
+            else if (bladeUltra && (flags & 1u) != 0u && ld.x > 4u) {
+                float stepVis = sun_blade_step(p, vol, home, s.light.xyz);
+                if (stepVis >= 0.0) { plantFast = true; plantVis = stepVis; }
+            }
         }
         float fpd = 1.0e9; // how far this pixel lies off the plane of the texel that gives its face
         bool uni = !plantFast && (u0.z & 64u) != 0u && all(u1 == u0) && all(u2 == u0) && all(u3 == u0) && (u0.z & 7u) != 7u;
@@ -10106,7 +12039,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
             if (uni) fpd = pd;
         }
         bool cop = false;
-        if (!plantFast && !uni && (u0.z & 64u) != 0u && (u0.z & 7u) != 7u && u1.z == u0.z && u2.z == u0.z && u3.z == u0.z && (u1.w & 15u) == (u0.w & 15u) && (u2.w & 15u) == (u0.w & 15u) && (u3.w & 15u) == (u0.w & 15u)) {
+        if (!plantFast && !uni && (u0.z & 64u) != 0u && (u0.z & 7u) != 7u && (u1.z & 127u) == (u0.z & 127u) && (u2.z & 127u) == (u0.z & 127u) && (u3.z & 127u) == (u0.z & 127u) && (u1.w & 15u) == (u0.w & 15u) && (u2.w & 15u) == (u0.w & 15u) && (u3.w & 15u) == (u0.w & 15u)) {
             // Same face, flags and sky light but different visibility (a penumbra on one surface): when all four texels lie on this pixel's plane, plain bilinear visibility.
             uint tf = u0.z & 7u;
             uint ax = tf >> 1;
@@ -10138,9 +12071,14 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         } else {
             float tolP = 0.03 + 0.006 * c0.w;
             float tolB = 0.12 + 0.02 * c0.w;
+            uint solidMask = (((u0.z & 72u) == 64u && (u0.z & 7u) < 6u) ? (1u << (u0.z & 7u)) : 0u) |
+                             (((u1.z & 72u) == 64u && (u1.z & 7u) < 6u) ? (1u << (u1.z & 7u)) : 0u) |
+                             (((u2.z & 72u) == 64u && (u2.z & 7u) < 6u) ? (1u << (u2.z & 7u)) : 0u) |
+                             (((u3.z & 72u) == 64u && (u3.z & 7u) < 6u) ? (1u << (u3.z & 7u)) : 0u);
+            bool gridRank = (solidMask & (solidMask - 1u)) != 0u && !(sphD < 72.0 && sun_sways(p, vol, vb));
             float w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0;
             float bestScore = 1.0e9;
-            uint4 bu = uint4(0u);
+            uint buX = 0u, buZ = 0u;
             bool found = false;
             for (int k = 0; k < 4; k++) {
                 uint4 u = k == 0 ? u0 : (k == 1 ? u1 : (k == 2 ? u2 : u3));
@@ -10154,26 +12092,35 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
                     float cp = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
                     float pd = tf < 6u ? abs(cp - tdv.x) : abs(c0.w - tdv.y) * 0.5;
                     if (tf == 6u && (wallPix || tdv.x != pid)) pd = 1.0e6; // keep as fallback nearest texel (1e9 exceeded bestScore below 44 blocks, leaving vis = 1)
-                    float score = pd / (tf < 6u ? tolP : tolB);
+                    // At a top/side edge the half float plane key's rounding can exceed the pixel's distance to the edge. Between two faces whose planes both
+                    // pass through this pixel within that rounding, the 1/16 block grid decides. A texel of another surface (the ground behind a thin pillar)
+                    // keeps its plane distance, and leaves (displaced by wind, off the grid) are never ranked this way.
+                    float pdSel = pd;
+                    if (tf < 6u && gridRank && (u.z & 8u) == 0u && pd <= 0.002 + 0.001 * c0.w) {
+                        float vax = ax == 0u ? vb.x : (ax == 1u ? vb.y : vb.z);
+                        float g = vax * 16.0;
+                        pdSel = abs(g - round(g)) * 0.0625;
+                    }
+                    float score = pdSel / (tf < 6u ? tolP : tolB);
                     bool tHas = (u.z & 32u) != 0u;
                     float sw = tHas == has ? (has ? exp(-abs(float(ld.x) - float(u.w & 15u)) * 0.35) : 1.0) : 0.02;
                     wv = bw * exp(-score * score) * sw;
-                    if (score - bw * 0.01 < bestScore) { bestScore = score - bw * 0.01; bu = u; found = true; fpd = pd; }
+                    if (score - bw * 0.01 < bestScore) { bestScore = score - bw * 0.01; buX = u.x; buZ = u.z; found = true; fpd = pd; }
                 }
                 if (k == 0) w0 = wv; else if (k == 1) w1 = wv; else if (k == 2) w2 = wv; else w3 = wv;
             }
             if (found) {
                 float sv = 0.0;
                 float sw2 = 0.0;
-                if (w0 > 0.0 && (u0.z & 15u) == (bu.z & 15u)) { sv += sun_tv(s, u0) * w0; sw2 += w0; }
-                if (w1 > 0.0 && (u1.z & 15u) == (bu.z & 15u)) { sv += sun_tv(s, u1) * w1; sw2 += w1; }
-                if (w2 > 0.0 && (u2.z & 15u) == (bu.z & 15u)) { sv += sun_tv(s, u2) * w2; sw2 += w2; }
-                if (w3 > 0.0 && (u3.z & 15u) == (bu.z & 15u)) { sv += sun_tv(s, u3) * w3; sw2 += w3; }
-                vis = sw2 > 1.0e-3 ? sv / sw2 : sun_tv(s, bu);
-                face = bu.z & 7u;
-                leafPix = (bu.z & 8u) != 0u;
-                if (bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u && has && lf == 9u && (flags & 8u) == 0u) lf = sun_receiver_leaf_face(p, s, depth, vol, f, c0, vb); // a thin canopy edge between non-leaf texels
-                if ((bestScore > 2.5 && (bu.z & 7u) != 6u && (bu.z & 8u) == 0u && lf >= 6u) || (wallPix && face == 6u)) { // plants and leaves keep the nearest texel's face (their depth normals are noise)
+                if (w0 > 0.0 && (u0.z & 15u) == (buZ & 15u)) { sv += sun_tv(s, u0) * w0; sw2 += w0; }
+                if (w1 > 0.0 && (u1.z & 15u) == (buZ & 15u)) { sv += sun_tv(s, u1) * w1; sw2 += w1; }
+                if (w2 > 0.0 && (u2.z & 15u) == (buZ & 15u)) { sv += sun_tv(s, u2) * w2; sw2 += w2; }
+                if (w3 > 0.0 && (u3.z & 15u) == (buZ & 15u)) { sv += sun_tv(s, u3) * w3; sw2 += w3; }
+                vis = sw2 > 1.0e-3 ? sv / sw2 : float(buX) * (1.0 / 255.0);
+                face = buZ & 7u;
+                leafPix = (buZ & 8u) != 0u;
+                if (bestScore > 2.5 && (buZ & 7u) != 6u && (buZ & 8u) == 0u && has && lf == 9u && (flags & 8u) == 0u) lf = sun_receiver_leaf_face(p, s, depth, vol, f, c0, vb); // a thin canopy edge between non-leaf texels
+                if ((bestScore > 2.5 && (buZ & 7u) != 6u && (buZ & 8u) == 0u && lf >= 6u) || (wallPix && face == 6u)) { // plants and leaves keep the nearest texel's face (their depth normals are noise)
                     // No texel lies on this pixel's plane (a thin silhouette between texels, or ground seen through grass): keep the nearest texel's visibility and classify
                     // from the full resolution normal so thin grass blades stay face 6 and ground pixels never inherit plant face 6.
                     SunCls cn = sun_classify_normal(p, s, depth, vol, f, c0, has, vb);
@@ -10185,22 +12132,71 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     // Block faces lie on whole block planes, so the face a pixel shows follows from its own position: the axis whose coordinate is nearest a whole number (world
     // locked: no depth normal, no texel). At an edge the winning texel above can sit on the perpendicular face (far terrace steps, thin stalks), and which texel
     // wins flipped with the MetalFX jitter and sub-pixel camera motion, a 4 x 4 pixel texel at a time on Medium (the relight shimmered even with the sun trace
-    // off). So the pixel takes that face when it lies off the texel face's block planes or nearer another block plane; a pixel off every block plane, or on its
-    // texel's plane off the whole planes (a shape), keeps the texel's face. No voxel reads (a voxel walk was exact but cost more and missed the far terrain).
+    // off). So the pixel takes that face when it lies off the texel face's block planes or nearer another block plane; a partial height top face lies on the
+    // 1/16 grid instead, so it only flips when its own coordinate is off that grid. Thin partial faces a coarse texel misses take the nearest grid plane.
     if (has && !plantPix && face < 6u) {
         float3 frF = abs(vb - round(vb));
         float frMin = min(frF.x, min(frF.y, frF.z));
         float tightF = 0.004 + 0.0005 * c0.w;
+        float keyTol = 0.0005 + 0.0005 * c0.w; // the rounding of the texel's half float plane key: closer than this the pixel lies on that plane
         uint fa = face >> 1;
         float frA = fa == 0u ? frF.x : (fa == 1u ? frF.y : frF.z);
-        if (frMin <= tightF && frMin < frA && (frA <= tightF || fpd > tightF)) {
-            uint ax = frF.x == frMin ? 0u : (frF.y == frMin ? 1u : 2u);
-            float pa = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
-            face = ax * 2u + (pa < 0.0 ? 0u : 1u);
-            leafPix = false;
+        if (frMin <= tightF && frMin < frA) {
+            bool allow;
+            if (fa == 1u && !leafPix) {
+                float gy = vb.y * 16.0;
+                allow = abs(gy - round(gy)) * 0.0625 > tightF && (fpd > keyTol || sun_rigid_box(p, vol, vb));
+                // Snow on leaves sways with them: its whole top leaves the grid, so only a pixel clearly off its texel's plane changes face.
+                if (allow && fpd <= tightF) allow = !(sphD < 72.0 && sun_sways(p, vol, vb));
+            } else {
+                allow = frA <= tightF || fpd > tightF;
+                if (!allow && !leafPix) {
+                    float vfa = fa == 0u ? vb.x : (fa == 1u ? vb.y : vb.z);
+                    float gf = vfa * 16.0;
+                    allow = abs(gf - round(gf)) * 0.0625 > tightF && (fpd > keyTol || sun_rigid_box(p, vol, vb)) && !(sphD < 72.0 && sun_sways(p, vol, vb));
+                }
+            }
+            if (!allow && !leafPix && c0.w >= 26.0 && frMin <= 0.003 + 0.00002 * c0.w) {
+                // Far away tightF is wider than the 1/16 grid and the tests above never pass: a thin side took the face of the top beside it. Its own plane is known
+                // far better than that, and a partial height top lies on the grid.
+                float vfa = fa == 0u ? vb.x : (fa == 1u ? vb.y : vb.z);
+                float gf = vfa * 16.0;
+                allow = abs(gf - round(gf)) * 0.0625 > 0.004 + 0.00002 * c0.w;
+            }
+            if (allow) {
+                uint ax = frF.x == frMin ? 0u : (frF.y == frMin ? 1u : 2u);
+                float pa = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
+                face = ax * 2u + (pa < 0.0 ? 0u : 1u);
+                leafPix = false;
+            }
+        }
+        if (!leafPix && frA > 0.5 * tightF) {
+            uint fax = face >> 1;
+            float frAx = fax == 0u ? frF.x : (fax == 1u ? frF.y : frF.z);
+            float gd = frAx;
+            if (fax == 1u && frAx > tightF) gd = abs(vb.y * 16.0 - round(vb.y * 16.0)) * 0.0625;
+            if (gd > 0.5 * tightF) {
+                float3 g3 = abs(vb * 16.0 - round(vb * 16.0)) * 0.0625;
+                uint ax = g3.x <= g3.y && g3.x <= g3.z ? 0u : (g3.y <= g3.z ? 1u : 2u);
+                float gm = ax == 0u ? g3.x : (ax == 1u ? g3.y : g3.z);
+                if (gm <= 0.25 * tightF && (fpd > keyTol || sun_rigid_box(p, vol, vb)) && !(sphD < 72.0 && sun_sways(p, vol, vb))) {
+                    float pa = ax == 0u ? c0.p.x : (ax == 1u ? c0.p.y : c0.p.z);
+                    face = ax * 2u + (pa < 0.0 ? 0u : 1u);
+                    leafPix = false;
+                }
+            }
         }
     }
-    if (plantPix) { face = 6u; leafPix = false; } // voxel-confirmed upright plant: never flip to ground/cube face when half-res texels miss thin blades
+    if (plantFace != 7u) {
+        face = plantFace;
+        leafPix = false;
+        vbUp = plantFace == 2u;
+        if (vbUp) vb.y = round(vb.y); // same edge refinement as the ground in the gaps
+    }
+    if (plantFace != 2u && lf >= 8u && has && !leafPix && tFar <= 0.0 && c0.w >= 48.0 && sun_far_tuft(p, s, vol, hmap, vb, c0.w)) {
+        face = 6u;
+        if ((flags & 1u) != 0u && ld.x > 4u) vis = sun_far_tuft_vis(p, s, hmap, hmap4, vb, c0.w);
+    }
     if (lf < 6u) { face = lf; leafPix = true; } // a leaf pixel with no texel on its plane: the generic visibility, its own face
     else if (lf == 8u && leafPix) {
         // Off the whole block planes: the trace's own depth normal class decides (an inset leaf model stays foliage; a trunk or the ground seen through a gap never
@@ -10211,42 +12207,86 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     }
     if (tFar > 0.0) leafPix = true; // the view ray says leaf block: foliage lighting, faded toward the face independent response below
     }
-    if (has && !leafPix && face < 6u && (flags & 1u) != 0u && ld.x > 4u) {
-        float3 n = sun_face_n(face);
-        if (dot(n, s.light.xyz) <= 0.0) vis = 0.0;
-        // Equal partial values can still be in a penumbra. Farther away, even four black samples can
-        // all miss a narrow sunlit face. Skip the interiors of nearby solid shadows.
-        else if (u0.x != u1.x || u0.x != u2.x || u0.x != u3.x ||
-                 (all(s.jit.xy == 0.0) && u0.x < 255u && (u0.x > 0u || c0.w >= 32.0))) {
-            if (all(s.jit.xy == 0.0)) {
-                // The last incomplete cell has no right or bottom sample. Only test available texels.
-                if (h0.x + 1 == lim.x) { u1 = u0; u3 = u2; }
-                if (h0.y + 1 == lim.y) { u2 = u0; u3 = u1; }
-            }
-            vis = sun_refine_edge(p, s, vol, depth, f, c0, vb, n, vis, u0, u1, u2, u3);
+    }
+    if (glassNearby) {
+        float2 hp = float2(f) / s.res.x;
+        int2 h0 = int2(floor(hp));
+        float2 fr = hp - float2(h0);
+        int2 lim = int2(int(s.dims.z), int(s.dims.w));
+        float3 sum = 0.0;
+        float weight = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            int2 off = int2(k & 1, k >> 1);
+            int2 tc = h0 + off;
+            if (tc.x >= lim.x || tc.y >= lim.y) continue;
+            uint4 uk = pk.read(uint2(tc));
+            if ((uk.z & 79u) != (64u | face | (leafPix ? 8u : 0u))) continue;
+            float4 plane = td.read(uint2(tc));
+            float delta = face < 6u ? abs(c0.p[face >> 1] - plane.x) : 0.5 * abs(c0.w - plane.y);
+            float tol = face < 6u ? 0.03 + 0.006 * c0.w : 0.12 + 0.02 * c0.w;
+            float2 w = 1.0 - abs(float2(off) - fr);
+            float wt = w.x * w.y * exp(-delta * delta / (tol * tol));
+            wt *= float(uk.x);
+            float3 tint = sun_unpack_tint(plane);
+            sum += ((uk.z & 16u) ? tint : float3(1.0)) * wt;
+            weight += wt;
         }
+        if (weight > 0.001) transmission = sum / weight;
     }
     }
     if (bandT > 0.0 && leafPix) tFar = bandT;
+    if (sun_half_c == 1u) {
+        g.a = uint2(as_type<uint>(vis), face | (leafPix ? 8u : 0u) | (refineCand || c0.w >= 26.0 ? 16u : 0u) | (vbUp ? 32u : 0u) | (tFar > 0.0 ? 64u : 0u) | 128u);
+        if (sun_glass_c) {
+            uint3 t = uint3(saturate(transmission) * float3(2097151.0, 2097151.0, 4194303.0) + 0.5);
+            g.b = uint2(t.x | (t.z << 21), t.y | ((t.z >> 11) << 21));
+        }
+        return dst;
+    }
+    if (!aoCave && has && !leafPix && face < 6u && (flags & 1u) != 0u && ld.x > 4u) {
+        float3 n = sun_face_n(face);
+        if (dot(n, s.light.xyz) <= 0.0) vis = 0.0;
+        // Equal partial values can still be in a penumbra. Farther away, even four black samples can
+        // all miss a narrow sunlit face, and four lit ones a whole group of small shadows. Skip the interiors of nearby solid shadows and nearby open ground.
+        else if (refineCand || (sun_half_c == 0u && c0.w >= 26.0)) {
+            vis = sun_refine_edge(p, s, vol, hmap, depth, pk, f, c0, vb, n, vis);
+        }
+    }
     // Far ground (cube faces of blocks that are not foliage): once a block spans only a few pixels, which face a pixel lands on (a top, or the thin side of a
     // terrace step) changes from frame to frame, and the per face relight turned that into flicker. Its light then fades to the same face independent response
     // as far foliage (below), over 16 down to about 5 pixels per block; vanilla's own face shade stays in the color.
     // Only while looking down onto the ground (the case where tops and thin step sides alternate): seen from eye height, far flat ground is all tops and keeps
     // its own per face light (the averaged cube response would make a far plain change brightness with the view direction). Only pixels with light data.
-    float gFar = (has && !leafPix && face < 6u && tFar <= 0.0) ? smoothstep(1.0, 3.0, c0.w * 16.0 / max(s.pen.y * s.res.x, 1.0e-3)) * smoothstep(0.25, 0.5, -normalize(c0.p).y) : 0.0;
+    float3 viewDir = c0.p * (1.0 / max(sphD, 1.0e-12));
+    float gFar = (has && !leafPix && face < 6u && tFar <= 0.0) ? smoothstep(1.0, 3.0, c0.w * 16.0 / max(s.pen.y * s.res.x, 1.0e-3)) * smoothstep(0.25, 0.5, -viewDir.y) : 0.0;
     float aoFar = face == 6u ? sun_far_t(s, c0.w) : max(tFar, gFar);
-    float3 N = face == 7u ? sun_normal_raw(s, depth, f, c0) : sun_face_n(face);
+    float3 dummyN = float3(0.0);
+    float3 N = face == 7u ? sun_normal_raw(s, depth, f, c0, dummyN, false) : sun_face_n(face);
     // Phase 5: the AO of this pixel's own surface (1 for entities and other pixels without light data, emissive blocks, caves, far and fogged pixels).
     float aoV = 1.0;
+    float3 indirect = 0.0;
     // Far foliage fades its AO out with the face dependent terms: the AO of a far leaf/plant pixel follows the depth of whatever hole or face it hits.
-    if (aoE && has && face != 7u && ld.y < 15u && aoFar < 0.999) aoV = mix(ao_upsample(a, aoT, aoZt, f, c0, face, leafPix), 1.0, aoFar);
+    if (aoE && has && face != 7u && ld.y < 15u && aoFar < 0.999) {
+        float radius = a.c.w * a.k.x / c0.w;
+        float plane = dot(vb, N);
+        bool cube = !leafPix && face < 6u && abs(plane-round(plane)) < 0.01 && radius > 7.0
+            && all(vb > 1.0) && all(vb < float3(255,383,255)) && vox_filled(p, int(vb.x), int(vb.z));
+        float fade = cube ? smoothstep(7.0, 10.0, radius) * smoothstep(1.0, 2.0, radius * abs(dot(N, viewDir))) : 0.0;
+        float anchored = fade > 0.0 ? ao_cube(p, vol, vb, N) : 1.0;
+        // The bounce is multiplied by the occlusion below, so fully open
+        // cube faces need neither the screen-space AO nor its colour.
+        if (fade < 1.0 || anchored < 1.0) {
+            float raw = ao_upsample(a, aoT, aoZt, f, c0, face, leafPix, indirect, fade);
+            aoV = mix(mix(raw, anchored, fade), 1.0, aoFar);
+        }
+    }
     if (mode == 4u) return float4(float3(aoV), dst.a);
     if (mode == 1u) return float4(float3(vis), dst.a);
     if (mode == 2u) return float4(mix(N * 0.5 + 0.5, float3(0.5), tFar), dst.a); // far foliage fades to grey: its light ignores the face
     float3 L = s.light.xyz;
     float day = s.light.w;
     bool foliage = leafPix || face == 6u;
-    float3 v = foliage ? normalize(c0.p) : float3(0.0, 0.0, 1.0);
+    float3 v = foliage ? viewDir : float3(0.0, 0.0, 1.0);
     float ny = N.y;
     float hemi = ny >= 0.0 ? mix(s.shape.x, 1.0, ny) : mix(s.shape.x, s.shape.y, -ny);
     float bwt = ny >= 0.0 ? 0.6 * (1.0 - ny) : 0.6 - 0.4 * ny;
@@ -10267,7 +12307,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     float eG = 0.0;
     if (gFar > 0.0) {
         // The expected response of a cube seen from this direction: every term averaged over the three camera facing faces weighted by their projected area.
-        float3 vg = normalize(c0.p);
+        float3 vg = viewDir;
         float3 aw = abs(vg);
         aw /= max(aw.x + aw.y + aw.z, 1.0e-6);
         bool down = vg.y < 0.0;
@@ -10284,10 +12324,11 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         float wBc = float(sun_lut(s, ld.x, min(ld.y, 15u)) & 255u) * (1.0 / 255.0);
         R = float3(1.0 - (1.0 - max(1.0 - a.k.z * (foliage ? a.e.y : 1.0) * (1.0 - aoV), a.k.w)) * (1.0 - wBc));
     } else if (!has) {
-        if (se < 0.0) se = sun_sky_estimate(p, s, hmap, vb);
-        if (se > 0.5 && (flags & 4u) != 0u) {
+        if (!spec && se < 0.0) se = sun_sky_estimate(p, s, hmap, vb);
+        if ((spec || se > 0.5) && (flags & 4u) != 0u) {
             float3 a = mix(float3(1.0), ambC + bounce, day);
             float3 sv = sun_term(s, N, v, vis, false, false, 0.0, 0.0);
+            if (sun_glass_c && any(transmission < 1.0)) sv *= transmission;
             if (sun_cloud_c) sv *= sun_cloud_shadow(csp, cloudSh, c0.p);
             float3 s1 = sun_term(s, N, v, 1.0, false, false, 0.0, 0.0);
             R = (a + sv) / max(a + s1, 0.03);
@@ -10300,6 +12341,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         float3 sunR = sun_term(s, N, v, vis, foliage, leafPix, tFar, eW);
         if (gFar > 0.0) sunR = mix(sunR, s.lightColor.xyz * (eG * mix(s.lightColor.w, 1.0, vis)), gFar);
         sunR /= lold;
+        if (sun_glass_c && any(transmission < 1.0)) sunR *= transmission;
         if (sun_cloud_c) sunR *= sun_cloud_shadow(csp, cloudSh, c0.p);
         float fsh = mix(1.0, fshF, day);
         float3 xs = amb + sunR;
@@ -10314,6 +12356,19 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
         float3 rSky = mix(rFull - aoD * amb * kf / fsh, float3(1.0), wB);
         float3 rCave = float3(1.0 - aoD * (1.0 - wB)); // caves and the twilight band below sky light 9: vanilla's own non-block light
         R = mix(rCave, rSky, skyGate);
+        // Return a little of the occluded skylight in the neighbour's colour.
+        // Leave direct lighting, torch light and the receiver texture intact.
+        if (sun_indirect_c) {
+            // Redistribute some neutral fill on bright receivers, where
+            // simply adding more red would clip away the colour difference.
+            float3 tint = indirect / max(0.085, max(indirect.r, max(indirect.g, indirect.b)));
+            float grey = (tint.r + tint.g + tint.b) / 3.0;
+            // The 16-tap sun preset is Ultra. Let the tint taper more
+            // gradually across the floor without brightening neutral walls.
+            float fill = min(0.20, 2.4 * aoD);
+            float chroma = s.pen.w > 14.0 ? min(0.26, 4.0 * aoD) : fill;
+            R += (chroma * (tint - grey) + fill * (0.25 * grey)) * ((1.0 - wB) * skyGate * day);
+        }
     }
     R = clamp(R, 0.05, 4.0);
     if (mode == 3u) return float4(R * 0.5, dst.a);
@@ -10321,7 +12376,7 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
     float3 outc = max(dst.rgb + surf * (R - 1.0), float3(0.0));
     // Check the actual receiving face so the low-resolution film cannot spill onto
     // walls, plants, a neighbouring dry column or the floor underneath a roof.
-    if (s.jit.z > 0.0 && face == 2u && !foliage && has && ld.x >= 10u && ld.y < 15u && sphD < 52.0) {
+    if (sun_rain_c && s.jit.z > 0.0 && face == 2u && !foliage && has && ld.x >= 10u && ld.y < 15u && sphD < 52.0) {
         int2 b = int2(floor(vb.xz)) + p.winMin.xz;
         uint col = hmap.read(uint2(b) & 511u).x;
         if ((col & 0x8000u) != 0u && abs(vb.y - float(col & 0x7fffu) + 1.0) < 0.04) {
@@ -10339,12 +12394,219 @@ fragment float4 pm_sh_sun_relight_fs(SunV in [[stage_in]], float4 dst [[color(0)
             outc = max(outc + mix(delta, -base * (0.18 * film.a), 0.72 * grass) * aoV, 0.0);
         }
     }
-    if (blockOrigin.w > 0 && has && face < 6u && !leafPix && ld.y < 15u && sphD < 11.0) {
+    if (sun_local_c && localLight && face < 6u && !leafPix) {
         float3 local = float3(p.camBlock.xyz - blockOrigin.xyz) + p.camFrac.xyz + c0.p;
-        outc = sun_colored_light(blockGrid, blockOrigin, local, N, outc, fogF, aoV, float(ld.x), day, sphD);
+        outc = sun_colored_light(blockGrid, blockOrigin, local, N, outc, fogF, aoV, float(ld.x), day, sphD, ld.y == 15u);
     }
     if (!(sun_below(outc.x, 0x461c4000u) && sun_below(outc.y, 0x461c4000u) && sun_below(outc.z, 0x461c4000u))) return dst;
     return float4(outc, dst.a);
+}
+fragment float4 pm_sh_sun_relight_fs(SunRelightV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
+                                     texture2d<uint, access::read> light [[texture(1)]], texture2d<uint, access::read> pk [[texture(2)]],
+                                     texture2d<float, access::read> td [[texture(3)]], texture3d<uint, access::read> vol [[texture(5)]], texture2d<uint, access::read> hmap [[texture(6)]],
+                                     texture2d<float> aoZt [[texture(7)]], texture2d<uint> aoT [[texture(8)]], texture2d<float> cloudSh [[texture(9)]], texture2d<float> rainMap [[texture(4)]],
+                                     texture2d<float> blockGrid [[texture(10)]], texture2d<uint, access::read> hmap4 [[texture(11)]], constant int4 &blockOrigin [[buffer(4)]], constant SunWind &wind [[buffer(5)]],
+                                     constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]], constant AoP &a [[buffer(2)]], constant CloudShP &csp [[buffer(3)]]) {
+    SunHalf g; g.a = uint2(0u);
+    return sun_relight(in, dst, depth, light, pk, td, vol, hmap, aoZt, aoT, cloudSh, rainMap, blockGrid, hmap4, blockOrigin, wind, p, s, a, csp, g);
+}
+// The first half for the plain pixels, most of a frame: full blocks, leaf faces and plants with shadow texels of their own. It leaves every other pixel (thin plants, partial
+// blocks, edges, entities, glass) to the complete first half, which the stencil then runs for those alone. Same result, far less work.
+fragment SunHalf pm_sh_sun_relight_q_fs(SunRelightV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
+                                        texture2d<uint, access::read> pk [[texture(2)]], texture2d<float, access::read> td [[texture(3)]],
+                                        texture3d<uint, access::read> vol [[texture(5)]], texture2d<uint, access::read> hmap [[texture(6)]], constant int4 &blockOrigin [[buffer(4)]], constant SunWind &wind [[buffer(5)]], constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]]) {
+    SunHalf g;
+    g.a = uint2(0u);
+    if (sun_glass_c) g.b = uint2(0xffffffffu);
+    int2 f = int2(in.pos.xy);
+    Surf c0 = sun_surf(s, depth, f);
+    if (!c0.ok) return g;
+    uint2 ld = light.read(uint2(f)).xy;
+    float sphD2 = dot(c0.p, c0.p);
+    bool aoCave = ld.x <= 4u && ((sun_ao_c && ld.y < 15u) || (sun_local_c && blockOrigin.w > 0 && sphD2 < 121.0));
+    if (ld.x <= 4u && !aoCave) return g;
+    float cylD = max(length(c0.p.xz), abs(c0.p.y));
+    if (max(sun_lin_fog(sqrt(sphD2), s.fog.x, s.fog.y), sun_lin_fog(cylD, s.fog.z, s.fog.w)) * s.cfg.y >= 0.999) return g;
+    if (ld.x == 255u) { discard_fragment(); return g; }
+    float2 hp = float2(f) / s.res.x;
+    int2 lim = int2(int(s.dims.z), int(s.dims.w));
+    if (aoCave) { // the surface class of the nearest texel and nothing else
+        uint z = pk.read(uint2(min(int2(floor(hp + 0.5)), lim - 1))).z;
+        g.a = uint2(as_type<uint>(1.0), ((z & 64u) != 0u ? z & 7u : 7u) | (z & 8u) | 128u);
+        return g;
+    }
+    int2 h0 = int2(floor(hp));
+    float2 fr = hp - float2(h0);
+    if (h0.x + 1 >= lim.x || h0.y + 1 >= lim.y) { discard_fragment(); return g; }
+    uint4 u[4] = { pk.read(uint2(h0)), pk.read(uint2(h0 + int2(1, 0))), pk.read(uint2(h0 + int2(0, 1))), pk.read(uint2(h0 + int2(1, 1))) };
+    uint any = u[0].z | u[1].z | u[2].z | u[3].z;
+    if ((any & 16u) != 0u) { discard_fragment(); return g; } // stained glass
+    float4 bw = float4((1.0 - fr.x) * (1.0 - fr.y), fr.x * (1.0 - fr.y), (1.0 - fr.x) * fr.y, fr.x * fr.y);
+    float3 vb = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + c0.p;
+    float3 off = abs(vb - round(vb));
+    uint ax = off.x <= off.y && off.x <= off.z ? 0u : (off.y <= off.z ? 1u : 2u);
+    uint face = ax * 2u + (c0.p[ax] < 0.0 ? 0u : 1u); // the side the camera sees
+    float cp = c0.p[ax];
+    float own = off[ax];
+    uint flag = 0u;
+    float vis = 0.0, sum = 0.0;
+    bool leaf = (any & 8u) != 0u;
+    if (leaf) {
+        // A leaf face (sun_leaf_face; at a block edge only when nothing stands in front of it and the leaves do not sway): the texels of the same face on its plane.
+        // Far foliage: the texels of its own leaf block. Where none of the four fits, the twelve around them, as in the complete version.
+        float tF = sun_far_t(s, c0.w), tol = 0.08 + 0.0005 * c0.w;
+        bool far = tF >= 0.999;
+        bool isFace;
+        int3 fblk = int3(0);
+        // Four far leaf texels of nearly one value around a leaf pixel: which of their blocks is its own does not matter.
+        bool one = false;
+        if (far && all((uint4(u[0].z, u[1].z, u[2].z, u[3].z) & 79u) == 78u)) {
+            uint4 ux = uint4(u[0].x, u[1].x, u[2].x, u[3].x);
+            uint lo = min(min(ux.x, ux.y), min(ux.z, ux.w)), hi = max(max(ux.x, ux.y), max(ux.z, ux.w));
+            if (hi - lo <= 96u) {
+                uint id = sun_probe(p, vol, vb + c0.p * ((0.03 + 0.0008 * c0.w) / sqrt(sphD2)));
+                one = id == 255u || sun_is_leaf(id);
+                if (one) vis = dot(bw, float4(sun_tv(s, u[0]), sun_tv(s, u[1]), sun_tv(s, u[2]), sun_tv(s, u[3])));
+            }
+        }
+        if (one) { sum = 1.0; isFace = true; face = 2u; }
+        else if (far) isFace = sun_far_leaf_block(p, s, depth, vol, hmap, f, c0, vb, fblk);
+        else {
+            float mid = max(min(off.x, off.y), min(max(off.x, off.y), off.z)); // the second nearest plane
+            float3 n = sun_face_n(face);
+            isFace = own <= tol && (mid > tol || tF > 0.0 || (uint(s.cfg.x + 0.5) & 16u) == 0u) && sun_is_leaf(sun_probe(p, vol, vb - n * (0.02 + 0.0006 * c0.w)));
+            if (isFace && mid <= tol) {
+                uint front = sun_probe(p, vol, vb + n * (0.10 + 0.0006 * c0.w));
+                isFace = front != 1u && !sun_is_leaf(front);
+            }
+        }
+        if (isFace && !one) {
+            uint want = far ? 78u : (72u | face);
+            float key = far ? sun_far_key(fblk) : cp;
+            float tolL = far ? 0.25 : min(0.03 + 0.006 * c0.w, 0.45);
+            float tolD = 0.25 + 0.002 * c0.w;
+            float dB = far ? sun_far_dist(fblk, vb - c0.p) : c0.w;
+            float ov = 0.0, ow = 0.0;
+            for (int k = 0; k < 20; k++) {
+                if (k == 4 && (sum > 0.0 || ow > 0.2)) break; // (neighbouring leaves at the same depth will do)
+                int2 o = k < 4 ? int2(k & 1, k >> 1) : int2((k - 4) & 3, (k - 4) >> 2) - 1;
+                if (k >= 4 && o.x >= 0 && o.x <= 1 && o.y >= 0 && o.y <= 1) continue;
+                int2 t = h0 + o;
+                if (t.x < 0 || t.y < 0 || t.x >= lim.x || t.y >= lim.y) continue;
+                uint4 uk = pk.read(uint2(t));
+                if ((uk.z & 79u) != want) continue;
+                float2 tdv = td.read(uint2(t)).xy;
+                float2 dd = float2(o) - fr;
+                float w = k < 4 ? bw[k] + 1.0e-3 : exp(-0.5 * dot(dd, dd));
+                if (abs(key - tdv.x) <= tolL && (!far || abs(tdv.y - dB) <= 2.0)) { vis += sun_tv(s, uk) * w; sum += w; }
+                else if (far) { float dz = (tdv.y - dB) / tolD; float ww = w * exp(-dz * dz); ov += sun_tv(s, uk) * ww; ow += ww; }
+            }
+            if (!(sum > 0.0)) { vis = ov; sum = ow; }
+            if (far) face = 2u;
+        } else if (!isFace && fblk.y >= 0 && own <= 0.002 + 0.00025 * c0.w) leaf = false; // the ground or a trunk between the leaves: its own texels, below
+        if (leaf) flag = 8u | (tF > 0.0 ? 64u : 0u);
+    }
+    if (!leaf) {
+        int kn = (fr.x >= 0.5 ? 1 : 0) + (fr.y >= 0.5 ? 2 : 0);
+        float y = fract(vb.y), e = 0.02 + 0.0008 * c0.w;
+        if (y > e && y < 1.0 - e && min(off.x, off.z) > e) {
+            // A plant well inside its own cell: the texel of the same tuft, the nearest one if it fits, else those around the pixel (as in the complete version).
+            bool swung = sun_wind_c && s.pen.w > 14.0 && wind.cfg.x > 0.0 && sphD2 < 5184.0 && min(off.x, off.z) <= 0.13 * wind.cfg.x; // (see sun_blade_home)
+            uint id = swung ? 0u : sun_probe(p, vol, vb);
+            if (id == 26u || (id == 255u && c0.w >= 48.0 && sun_far_tuft(p, s, vol, hmap, vb, c0.w))) {
+                float pid = sun_pid(vb);
+                float2 t = (u[kn].z & 79u) == 70u ? td.read(uint2(h0 + int2(kn & 1, kn >> 1))).xy : float2(-1.0e9);
+                if (t.x == pid && abs(c0.w - t.y) * 0.5 <= 0.2 + 0.03 * c0.w) { vis = sun_tv(s, u[kn]); sum = 1.0; }
+                else for (int k = 0; k < 20; k++) {
+                    if (k == 4 && sum > 0.0) break;
+                    int2 o = k < 4 ? int2(k & 1, k >> 1) : int2((k - 4) & 3, (k - 4) >> 2) - 1;
+                    if (k >= 4 && o.x >= 0 && o.x <= 1 && o.y >= 0 && o.y <= 1) continue;
+                    int2 tc = h0 + o;
+                    if (tc.x < 0 || tc.y < 0 || tc.x >= lim.x || tc.y >= lim.y) continue;
+                    uint4 uk = pk.read(uint2(tc));
+                    if ((uk.z & 79u) != 70u) continue;
+                    float2 tdv = td.read(uint2(tc)).xy;
+                    if (tdv.x != pid || abs(c0.w - tdv.y) * 0.5 > 0.25 + 0.03 * c0.w) continue;
+                    float2 dd = float2(o) - fr;
+                    float w = k < 4 ? bw[k] + 1.0e-3 : exp(-0.5 * dot(dd, dd));
+                    vis += sun_tv(s, uk) * w; sum += w;
+                }
+                if (!(sum > 0.0)) { discard_fragment(); return g; }
+                face = 6u;
+            }
+        }
+        float tight = 0.002 + 0.00025 * c0.w;
+        if (sum == 0.0 && own <= tight && !(sun_cover_c && face == 3u)) {
+            // A full block: the weights of the complete version, which for texels of one plane are the bilinear ones.
+            int hits = 0;
+            for (int k = 0; k < 4; k++) {
+                if ((u[k].z & 79u) != (64u | face)) continue;
+                float pd = abs(cp - td.read(uint2(h0 + int2(k & 1, k >> 1))).x) / (0.03 + 0.006 * c0.w);
+                float w = bw[k] * exp(-pd * pd) * ((u[k].z & 32u) != 0u ? exp(-abs(float(ld.x) - float(u[k].w & 15u)) * 0.35) : 0.02);
+                vis += sun_tv(s, u[k]) * w;
+                sum += w;
+                hits += pd < 1.0 ? 1 : 0;
+            }
+            if (sum < 0.05) sum = 0.0;
+            // Between four texels of the face the pixel is on it too. Otherwise two things can look like it: the seam of a tall plant at the height of the ground, and the
+            // edge of a snow layer or slab, where its side and its top both pass through the pixel.
+            else if (hits < 4 && (ax == 1u ? sun_tall_c && face == 2u : abs(vb.y * 16.0 - round(vb.y * 16.0)) * 0.0625 <= 2.0 * tight)) {
+                uint cell = sun_probe(p, vol, vb - sun_face_n(face) * 0.04 - float3(0.0, ax == 1u ? 0.0 : 0.03, 0.0));
+                if (cell == 26u || (cell >= 3u && cell <= 10u)) sum = 0.0;
+            }
+            if (sum == 0.0 && hits == 0 && c0.w >= 26.0 && own < 0.5 * max(min(off.x, off.y), min(max(off.x, off.y), off.z)) && (u[kn].z & 72u) == 64u
+                && sun_probe(p, vol, vb - sun_face_n(face) * 0.1) == 1u) {
+                // A full block between the texels (a terrace step): it starts from the nearest one, then its own ray decides.
+                vis = sun_tv(s, u[kn]) * 0.01;
+                sum = 0.01;
+            }
+        }
+    }
+    if (!(sum > 0.0)) { discard_fragment(); return g; }
+    // The pixel's own ray (sun_refine_edge) where the texels disagree, and far away also where they agree but stand so wide apart that a block's shadow fits between them.
+    uint4 ux = uint4(u[0].x, u[1].x, u[2].x, u[3].x);
+    uint lo = min(min(ux.x, ux.y), min(ux.z, ux.w)), hi = max(max(ux.x, ux.y), max(ux.z, ux.w));
+    bool same = hi - lo <= (c0.w >= 26.0 ? 24u : 0u);
+    bool refine = !same || ((sun_nojit_c || all(s.jit.xy == 0.0)) && u[0].x > 0u && u[0].x < 255u);
+    if (!refine && c0.w >= 26.0)
+        refine = (u[0].x > 0u && u[0].x < 255u) || sum < 0.5 || c0.w >= 96.0 || c0.w * length(c0.p) > 0.2 * s.pen.y * max(abs(cp), 1.0e-3);
+    if (refine && same && (flag & 8u) == 0u && face < 6u && c0.w >= 34.0) {
+        if (lo >= 128u) {
+            // Four sunlit texels: what can have slipped between them is a block right beside the pixel. Its own ray only has to run where there is one.
+            float3 L = s.light.xyz, o = vb + sun_face_n(face) * 0.002;
+            float3 st = sign(L), dt = 1.0 / max(abs(L), 1.0e-6);
+            float3 next = (0.5 + st * (0.5 - fract(o))) * dt, q = floor(o) + 0.5;
+            refine = false;
+            for (int k = 0; k < 2; k++) {
+                float t = min(next.x, min(next.y, next.z));
+                if (next.x <= t) { q.x += st.x; next.x += dt.x; } else if (next.y <= t) { q.y += st.y; next.y += dt.y; } else { q.z += st.z; next.z += dt.z; }
+                uint id = sun_probe(p, vol, q);
+                if (id == 255u) id = o.y + L.y * t < float(hmap.read(as_type<uint2>(int2(floor(q.xz)) + p.winMin.xz) & 511u).x & 0x7fffu) - 1.2 ? 1u : 0u;
+                if (id != 0u && id != 26u && id != 27u) refine = true;
+            }
+        } else if (hi < 128u && all((uint4(u[0].z, u[1].z, u[2].z, u[3].z) & 79u) == (64u | face))) refine = false; // four dark texels of this very face
+    }
+    g.a = uint2(as_type<uint>(vis / sum), face | flag | (refine ? 16u : 0u) | 128u);
+    return g;
+}
+fragment SunHalf pm_sh_sun_relight_a_fs(SunRelightV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]],
+                                     texture2d<uint, access::read> light [[texture(1)]], texture2d<uint, access::read> pk [[texture(2)]],
+                                     texture2d<float, access::read> td [[texture(3)]], texture3d<uint, access::read> vol [[texture(5)]], texture2d<uint, access::read> hmap [[texture(6)]],
+                                     texture2d<float> aoZt [[texture(7)]], texture2d<uint> aoT [[texture(8)]], texture2d<float> cloudSh [[texture(9)]], texture2d<float> rainMap [[texture(4)]],
+                                     texture2d<float> blockGrid [[texture(10)]], texture2d<uint, access::read> hmap4 [[texture(11)]], constant int4 &blockOrigin [[buffer(4)]], constant SunWind &wind [[buffer(5)]],
+                                     constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]], constant AoP &a [[buffer(2)]], constant CloudShP &csp [[buffer(3)]]) {
+    SunHalf g; g.a = uint2(0u); if (sun_glass_c) g.b = uint2(0u);
+    float4 dst = float4(0.0);
+    sun_relight(in, dst, depth, light, pk, td, vol, hmap, aoZt, aoT, cloudSh, rainMap, blockGrid, hmap4, blockOrigin, wind, p, s, a, csp, g);
+    return g;
+}
+fragment float4 pm_sh_sun_relight_b_fs(SunRelightV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
+                                     texture2d<uint, access::read> light [[texture(1)]], texture2d<uint, access::read> pk [[texture(2)]],
+                                     texture2d<float, access::read> td [[texture(3)]], texture3d<uint, access::read> vol [[texture(5)]], texture2d<uint, access::read> hmap [[texture(6)]],
+                                     texture2d<float> aoZt [[texture(7)]], texture2d<uint> aoT [[texture(8)]], texture2d<float> cloudSh [[texture(9)]], texture2d<float> rainMap [[texture(4)]],
+                                     texture2d<float> blockGrid [[texture(10)]], texture2d<uint, access::read> hmap4 [[texture(11)]], constant int4 &blockOrigin [[buffer(4)]], constant SunWind &wind [[buffer(5)]],
+                                     constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]], constant AoP &a [[buffer(2)]], constant CloudShP &csp [[buffer(3)]], SunHalf g) {
+    return sun_relight(in, dst, depth, light, pk, td, vol, hmap, aoZt, aoT, cloudSh, rainMap, blockGrid, hmap4, blockOrigin, wind, p, s, a, csp, g);
 }
 );
 
@@ -10380,7 +12642,7 @@ _Static_assert(sizeof(PMSunParams) == 64 + 64 + 16 * 12 + 1024 + 1024, "PMSunPar
 #define PM_AO_THICKNESS 0.15f  // horizon decay per visible sample behind an occluder (thin occluders)
 #define PM_AO_MAX_PX 192.0f    // largest radius in full resolution pixels (the world radius shrinks closer than about 8.6 blocks at 2940 x 1846)
 typedef struct {
-    float r0[4], r1[4], r2[4];  // rows of the inverse of the x, y, w rows of the view-projection (3x3)
+    float r0[4], r1[4], r2[4];  // inverse view-projection rows (x, y, w), r0.w enables diffuse bounce
     float c[4];                 // xyz: that inverse times the translation column (x, y, w); w: radius in blocks
     float k[4];                 // AO texels per unit at distance 1, largest radius in texels, strength, floor
     float q[4];                 // ndc per full resolution pixel (2 / W, 2 / H), slices, steps per side
@@ -10444,8 +12706,11 @@ static void ao_release_textures(PMDevice *d) {
 
 static void sun_release_textures(PMDevice *d) {
     pm_release(d->shRain); d->shRain = NULL;
-    pm_release(d->shSunT0); pm_release(d->shSunT1); pm_release(d->shSunD);
-    d->shSunT0 = d->shSunT1 = d->shSunD = NULL;
+    pm_release(d->shSunHalf); pm_release(d->shSunHalfTint); pm_release(d->shSunHalfStencil);
+    d->shSunHalf = d->shSunHalfTint = d->shSunHalfStencil = NULL;
+    pm_release(d->shSunT0); pm_release(d->shSunT1); pm_release(d->shSunD); pm_release(d->shSunD1); pm_release(d->shSunHmap4);
+    pm_release(d->shSunTileH); pm_release(d->shSunTileV); pm_release(d->shSunTileDil); pm_release(d->shSunTileDil2);
+    d->shSunT0 = d->shSunT1 = d->shSunD = d->shSunD1 = d->shSunHmap4 = d->shSunTileH = d->shSunTileV = d->shSunTileDil = d->shSunTileDil2 = NULL;
     d->shSunW = d->shSunH = 0;
 }
 
@@ -10458,38 +12723,89 @@ static id<MTLTexture> sun_target(PMDevice *d, MTLPixelFormat format, NSUInteger 
     return t;
 }
 
-// The half resolution targets of the sun pass (two RGBA8Uint: visibility, blocker, face and flags, sky light, trace output and filter ping-pong; one RG16Float:
+// The half resolution targets of the sun pass (two RGBA8Uint: visibility, blocker, face and flags, sky light, trace output and filter ping-pong; one RG16Float (two RGBA16Float on Ultra to filter glass in ZW):
 // the plane coordinate along the face axis and the view depth of the traced pixel), (re)allocated with the world size. False on failure (not retried at that size).
-static int ensure_sun_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH, NSUInteger div) {
+static int ensure_sun_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH, NSUInteger div, bool glass) {
     NSUInteger hw = (fullW + div - 1) / div, hh = (fullH + div - 1) / div;
-    if (d->shSunT0 && d->shSunW == hw && d->shSunH == hh) return 1;
-    if (d->shSunFailW == hw && d->shSunFailH == hh) return 0;
+    MTLPixelFormat plane = glass ? MTLPixelFormatRGBA16Float : MTLPixelFormatRG16Float;
+    if (d->shSunT0 && d->shSunW == hw && d->shSunH == hh && PM_OBJ(id<MTLTexture>, d->shSunD).pixelFormat == plane) return 1;
+    if (d->shSunFailW == hw && d->shSunFailH == hh && d->shSunFailPlane == plane) return 0;
     id<MTLTexture> a = sun_target(d, MTLPixelFormatRGBA8Uint, hw, hh, @"Pure Metal sun shadow A");
     id<MTLTexture> b = sun_target(d, MTLPixelFormatRGBA8Uint, hw, hh, @"Pure Metal sun shadow B");
-    id<MTLTexture> g = sun_target(d, MTLPixelFormatRG16Float, hw, hh, @"Pure Metal sun plane");
-    if (!a || !b || !g) {
+    id<MTLTexture> g = sun_target(d, plane, hw, hh, @"Pure Metal sun plane");
+    id<MTLTexture> g1 = glass ? sun_target(d, plane, hw, hh, @"Pure Metal sun filtered plane") : nil;
+    id<MTLTexture> h4 = sun_target(d, MTLPixelFormatR16Uint, 64, 64, @"Pure Metal sun hmap8");
+    NSUInteger tw = (hw + 7) / 8, th = (hh + 7) / 8;
+    id<MTLTexture> thT = sun_target(d, MTLPixelFormatRGBA8Uint, tw, hh, @"Pure Metal sun tile h");
+    id<MTLTexture> tvT = sun_target(d, MTLPixelFormatRGBA8Uint, tw, th, @"Pure Metal sun tile v");
+    id<MTLTexture> td1 = sun_target(d, MTLPixelFormatRGBA8Uint, tw, th, @"Pure Metal sun tile dil");
+    id<MTLTexture> td2 = sun_target(d, MTLPixelFormatRGBA8Uint, tw, th, @"Pure Metal sun tile dil 2");
+    if (!a || !b || !g || (glass && !g1) || !h4 || !thT || !tvT || !td1 || !td2) {
+        d->shSunFailPlane = plane;
         d->shSunFailW = hw;
         d->shSunFailH = hh;
         NSLog(@"Pure Metal: could not allocate the shaders sun targets (%lux%lu); the sun pass is skipped at this size", (unsigned long)hw, (unsigned long)hh);
         return 0;
     }
     sun_release_textures(d);
-    d->shSunT0 = pm_retain(a); d->shSunT1 = pm_retain(b); d->shSunD = pm_retain(g);
+    d->shSunT0 = pm_retain(a); d->shSunT1 = pm_retain(b); d->shSunD = pm_retain(g); d->shSunD1 = glass ? pm_retain(g1) : NULL; d->shSunHmap4 = pm_retain(h4);
+    d->shSunTileH = pm_retain(thT); d->shSunTileV = pm_retain(tvT); d->shSunTileDil = pm_retain(td1); d->shSunTileDil2 = pm_retain(td2);
     d->shSunW = hw; d->shSunH = hh;
     d->shSunFailW = d->shSunFailH = 0;
     return 1;
 }
 
-// The AO targets on the sun texel grid: depth (R32Float, nearest of four), flags (R8Uint), value ping-pong (two R32Uint). False on failure (not retried at that size).
-static int ensure_ao_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH, NSUInteger div) {
+// What the two halves of the relight hand over (tile memory only, never written to main memory).
+static int ensure_sun_half_targets(PMDevice *d, NSUInteger w, NSUInteger h, bool glass) {
+    for (int i = 0; i < 3; i++) {
+        if (i == 1 && !glass) continue;
+        void **slot = i == 2 ? &d->shSunHalfStencil : (i ? &d->shSunHalfTint : &d->shSunHalf);
+        id<MTLTexture> t = *slot ? PM_OBJ(id<MTLTexture>, *slot) : nil;
+        if (t && t.width == w && t.height == h) continue;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:i == 2 ? MTLPixelFormatStencil8 : MTLPixelFormatRG32Uint width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModeMemoryless;
+        td.usage = MTLTextureUsageRenderTarget;
+        t = [DEV_MTL(d) newTextureWithDescriptor:td];
+        if (!t) return 0;
+        t.label = i == 2 ? @"Pure Metal sun relight done" : i ? @"Pure Metal sun relight tint" : @"Pure Metal sun relight surface";
+        pm_release(*slot);
+        *slot = pm_retain(t);
+    }
+    return 1;
+}
+
+// Depth as in shSkyDsLess; the plain pixels of the relight mark the stencil, and the complete first half skips the marked ones.
+static int ensure_sun_half_states(PMDevice *d) {
+    for (int i = 0; i < 2; i++) {
+        void **slot = i ? &d->shSunDsRest : &d->shSunDsPlain;
+        if (*slot) continue;
+        MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+        dd.depthCompareFunction = MTLCompareFunctionLess;
+        dd.depthWriteEnabled = NO;
+        MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+        sd.stencilCompareFunction = i ? MTLCompareFunctionNotEqual : MTLCompareFunctionAlways;
+        sd.depthStencilPassOperation = i ? MTLStencilOperationKeep : MTLStencilOperationReplace;
+        dd.frontFaceStencil = sd;
+        dd.backFaceStencil = sd;
+        id<MTLDepthStencilState> st = [DEV_MTL(d) newDepthStencilStateWithDescriptor:dd];
+        if (!st) return 0;
+        *slot = pm_retain(st);
+    }
+    return 1;
+}
+
+// The AO targets on the sun texel grid: depth (R32Float, nearest of four), flags (R8Uint), value ping-pong (R32Uint, RG32Uint with indirect light). False on failure (not retried at that size).
+static int ensure_ao_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH, NSUInteger div, bool bounce) {
+    MTLPixelFormat fmt = bounce ? MTLPixelFormatRG32Uint : MTLPixelFormatR32Uint;
     NSUInteger aw = (fullW + div - 1) / div, ah = (fullH + div - 1) / div;
-    if (d->shAoZ && d->shAoW == aw && d->shAoH == ah) return 1;
-    if (d->shAoFailW == aw && d->shAoFailH == ah) return 0;
+    if (d->shAoZ && d->shAoW == aw && d->shAoH == ah && PM_OBJ(id<MTLTexture>, d->shAoA).pixelFormat == fmt) return 1;
+    if (d->shAoFailW == aw && d->shAoFailH == ah && d->shAoFailFormat == fmt) return 0;
     id<MTLTexture> z = sun_target(d, MTLPixelFormatR32Float, aw, ah, @"Pure Metal ao depth");
     id<MTLTexture> f = sun_target(d, MTLPixelFormatR8Uint, aw, ah, @"Pure Metal ao flags");
-    id<MTLTexture> a = sun_target(d, MTLPixelFormatR32Uint, aw, ah, @"Pure Metal ao A");
-    id<MTLTexture> b = sun_target(d, MTLPixelFormatR32Uint, aw, ah, @"Pure Metal ao B");
+    id<MTLTexture> a = sun_target(d, fmt, aw, ah, @"Pure Metal ao A");
+    id<MTLTexture> b = sun_target(d, fmt, aw, ah, @"Pure Metal ao B");
     if (!z || !f || !a || !b) {
+        d->shAoFailFormat = fmt;
         d->shAoFailW = aw;
         d->shAoFailH = ah;
         NSLog(@"Pure Metal: could not allocate the shaders AO targets (%lux%lu); AO is off at this size", (unsigned long)aw, (unsigned long)ah);
@@ -10503,19 +12819,38 @@ static int ensure_ao_targets(PMDevice *d, NSUInteger fullW, NSUInteger fullH, NS
 }
 
 // The sun pipelines: [0] trace, [1] filter, [2] relight RGBA8, [3] relight RGBA16F, [4] trace with the AO downsample, [5] AO, [6] AO blur. Built once from the voxel and sun shader sources; a failure is not retried.
-// `spec` (0..7) selects a specialization of the filter (1: 1 taps 12, 2 taps 16) and the relight (2 or 3: 1 AO off, 2 AO on); 0 is the generic
+// Bit 3 enables Ultra glass in the trace, filter and relight. The low bits of `spec` (0..7) select a specialization of the filter (1: 1 taps 12, 2 taps 16) and the relight (2 or 3: 1 AO off, 2 AO, 3 AO with bounce); 0 is the generic
 // pipeline, which reads every value from the parameter block (debug views, test flags). The trace is not specialized: with a constant divisor the compiler
 // fused the pixel position math differently and some classifications changed (visible), for about 1 % of its time. The trace (0 and 4) has one debug variant,
 // spec 3, the only one that reads flag 8; the production trace never reads it.
 static id<MTLFunction> sun_function(id<MTLLibrary> lib, NSString *name, int which, int spec, NSError **error) {
     MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+    if (which == 0 || which == 4) {
+        // On by default; PUREMETAL_SHADOW_TOPS=0 turns it off. Must match VoxelMath's coarse encoding.
+        const char *tops = getenv("PUREMETAL_SHADOW_TOPS");
+        if (!(tops && strcmp(tops, "0") == 0)) {
+            bool enabled = true;
+            [v setConstantValue:&enabled type:MTLDataTypeBool atIndex:17];
+        }
+    }
+    if (spec & 8) {
+        bool glass = true;
+        [v setConstantValue:&glass type:MTLDataTypeBool atIndex:16];
+        spec &= 7;
+    }
     if (spec != 0 && (which == 2 || which == 3)) {
-        bool ao = spec == 2 || spec == 6;
+        bool ao = spec == 2 || spec == 6 || spec == 3 || spec == 7;
+        bool indirect = spec == 3 || spec == 7;
+        [v setConstantValue:&indirect type:MTLDataTypeBool atIndex:15];
         [v setConstantValue:&ao type:MTLDataTypeBool atIndex:12];
         if (spec >= 5) {
             bool cloud = true; // phase 7: the cloud shadow map multiplies the direct light
             [v setConstantValue:&cloud type:MTLDataTypeBool atIndex:14];
         }
+    }
+    if (which == 5 || which == 6) {
+        bool indirect = spec == 1;
+        [v setConstantValue:&indirect type:MTLDataTypeBool atIndex:15];
     }
     if (spec != 0 && which == 1) {
         uint32_t taps = spec == 1 ? 12u : 16u;
@@ -10529,7 +12864,7 @@ static id<MTLFunction> sun_function(id<MTLLibrary> lib, NSString *name, int whic
 }
 
 static id<MTLRenderPipelineState> ensure_sun_pipeline(PMDevice *d, int which, int spec) {
-    int slot = which * 8 + spec;
+    int slot = which * 16 + spec;
     if (d->shSunPipe[slot]) return PM_OBJ(id<MTLRenderPipelineState>, d->shSunPipe[slot]);
     if (d->shSunFailed[slot]) return nil;
     NSError *error = nil;
@@ -10545,21 +12880,22 @@ static id<MTLRenderPipelineState> ensure_sun_pipeline(PMDevice *d, int which, in
     }
     id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shSunLibrary);
     MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
-    p.vertexFunction = [lib newFunctionWithName:@"pm_sh_sun_vs"];
+    p.vertexFunction = [lib newFunctionWithName:(which == 2 || which == 3) ? @"pm_sh_sun_relight_vs" : @"pm_sh_sun_vs"];
     if (which == 0) {
         p.label = @"Pure Metal sun trace";
         p.fragmentFunction = sun_function(lib, @"pm_sh_sun_trace_fs", which, spec, &error);
         p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Uint;
-        p.colorAttachments[1].pixelFormat = MTLPixelFormatRG16Float;
+        p.colorAttachments[1].pixelFormat = (spec & 8) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRG16Float;
     } else if (which == 1) {
         p.label = @"Pure Metal sun filter";
+        if (spec & 8) p.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
         p.fragmentFunction = sun_function(lib, @"pm_sh_sun_filter_fs", which, spec, &error);
         p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Uint;
     } else if (which == 4) {
         p.label = @"Pure Metal sun trace (ao)";
         p.fragmentFunction = sun_function(lib, @"pm_sh_sun_trace_ao_fs", which, spec, &error);
         p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Uint;
-        p.colorAttachments[1].pixelFormat = MTLPixelFormatRG16Float;
+        p.colorAttachments[1].pixelFormat = (spec & 8) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRG16Float;
         p.colorAttachments[2].pixelFormat = MTLPixelFormatR32Float;
         p.colorAttachments[3].pixelFormat = MTLPixelFormatR8Uint;
     } else if (which == 8) {
@@ -10567,14 +12903,25 @@ static id<MTLRenderPipelineState> ensure_sun_pipeline(PMDevice *d, int which, in
         p.fragmentFunction = sun_function(lib, @"pm_sh_ao_down_fs", which, spec, &error);
         p.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
         p.colorAttachments[1].pixelFormat = MTLPixelFormatR8Uint;
+    } else if (which == 9) {
+        if (spec == 0) {
+            p.label = @"Pure Metal sun hmap4";
+            p.fragmentFunction = [lib newFunctionWithName:@"pm_sh_sun_hmap4_fs"];
+            p.colorAttachments[0].pixelFormat = MTLPixelFormatR16Uint;
+        } else {
+            NSString *names[3] = { @"pm_sh_sun_tile_h_fs", @"pm_sh_sun_tile_v_fs", @"pm_sh_sun_tile_dil_fs" };
+            p.label = names[spec - 1];
+            p.fragmentFunction = [lib newFunctionWithName:names[spec - 1]];
+            p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Uint;
+        }
     } else if (which == 7) {
         p.label = @"Pure Metal wet ground";
         p.fragmentFunction = [lib newFunctionWithName:@"pm_sh_rain_fs"];
         p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     } else if (which == 5 || which == 6) {
         p.label = which == 5 ? @"Pure Metal ao" : @"Pure Metal ao blur";
-        p.fragmentFunction = [lib newFunctionWithName:which == 5 ? @"pm_sh_ao_fs" : @"pm_sh_ao_blur_fs"];
-        p.colorAttachments[0].pixelFormat = MTLPixelFormatR32Uint;
+        p.fragmentFunction = sun_function(lib, which == 5 ? @"pm_sh_ao_fs" : @"pm_sh_ao_blur_fs", which, spec, &error);
+        p.colorAttachments[0].pixelFormat = spec == 1 ? MTLPixelFormatRG32Uint : MTLPixelFormatR32Uint;
     } else {
         p.label = @"Pure Metal sun relight";
         p.fragmentFunction = sun_function(lib, @"pm_sh_sun_relight_fs", which, spec, &error);
@@ -10590,6 +12937,311 @@ static id<MTLRenderPipelineState> ensure_sun_pipeline(PMDevice *d, int which, in
     }
     d->shSunPipe[slot] = pm_retain(state);
     return state;
+}
+
+// Specialized sun pipeline cache keyed by the variant's exact settings. Every reachable key fits (relight alone has at most 1024), and a key is
+// stored even while its build is pending or after it failed, so a missing variant is never rebuilt every frame.
+// Returns 1 ready (pipe +1), 0 building, -1 failed, 2 missing.
+static int sun_cache_lookup(PMDevice *d, uint32_t key, void **pipe) {
+    for (int i = 0; i < d->shSunCacheCount; i++) {
+        if (d->shSunCache[i].key != key) continue;
+        if (d->shSunCache[i].pipe) {
+            if (pipe) *pipe = d->shSunCache[i].pipe;
+            return 1;
+        }
+        if (d->shSunCache[i].failed) return -1;
+        if (d->shSunCache[i].job) {
+            void *p = NULL;
+            int st = async_pipe_poll(&d->shSunCache[i].job, &p);
+            if (st == 1) {
+                d->shSunCache[i].pipe = p;
+                if (pipe) *pipe = p;
+                return 1;
+            }
+            if (st == 2) {
+                d->shSunCache[i].failed = 1;
+                return -1;
+            }
+        }
+        return 0;
+    }
+    return 2;
+}
+
+static int sun_cache_add(PMDevice *d, uint32_t key) {
+    int cap = (int)(sizeof(d->shSunCache) / sizeof(d->shSunCache[0]));
+    if (d->shSunCacheCount >= cap) return -1;
+    int idx = d->shSunCacheCount++;
+    d->shSunCache[idx].key = key;
+    d->shSunCache[idx].pipe = NULL;
+    d->shSunCache[idx].failed = 0;
+    d->shSunCache[idx].job = NULL;
+    return idx;
+}
+
+// Specialized relight pipeline cache keyed by (which, spec, depthMode, rain, localLight, noJitter). The build runs on a worker queue;
+// until it is ready (or forever, if it fails) the caller uses the generic relight with depth mode 0, which produces the same output.
+static id<MTLRenderPipelineState> ensure_sun_relight_pipeline(PMDevice *d, int which, int spec, int depthMode,
+                                                              bool rain, bool localLight, bool noJitter, bool hasCover, bool hasPlant, bool hasTall, bool windOn, int half) {
+    uint32_t key = ((uint32_t)which << 24) | ((uint32_t)half << 8) | ((uint32_t)(spec & 15) << 16) | ((uint32_t)(depthMode & 3) << 12)
+                 | (rain ? 1u : 0u) | (localLight ? 2u : 0u) | (noJitter ? 4u : 0u)
+                 | (hasCover ? 16u : 0u) | (hasPlant ? 32u : 0u) | (hasTall ? 64u : 0u) | (windOn ? 128u : 0u);
+    void *cached = NULL;
+    int hit = sun_cache_lookup(d, key, &cached);
+    if (hit == 1) return PM_OBJ(id<MTLRenderPipelineState>, cached);
+    if (hit == -1 || hit == 0) return nil;
+    if (!d->shSunLibrary && !ensure_sun_pipeline(d, which, spec & 8)) return nil;
+    id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shSunLibrary);
+    if (!lib) return nil;
+    int slot = sun_cache_add(d, key);
+    if (slot < 0) return nil;
+    id<MTLDevice> dev = DEV_MTL(d);
+    PMAsyncPipeJob *job = async_pipe_start(^id<MTLRenderPipelineState>(NSError **error) {
+        NSError *e = nil;
+        MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+        bool glass = (spec & 8) != 0;
+        int sLow = spec & 7;
+        if (glass) [v setConstantValue:&glass type:MTLDataTypeBool atIndex:16];
+        if (sLow != 0) {
+            bool ao = sLow == 2 || sLow == 6 || sLow == 3 || sLow == 7;
+            bool indirect = sLow == 3 || sLow == 7;
+            [v setConstantValue:&indirect type:MTLDataTypeBool atIndex:15];
+            [v setConstantValue:&ao type:MTLDataTypeBool atIndex:12];
+            if (sLow >= 5) {
+                bool cloud = true;
+                [v setConstantValue:&cloud type:MTLDataTypeBool atIndex:14];
+            }
+        }
+        bool rainV = rain, localV = localLight, noJitV = noJitter, coverV = hasCover, plantV = hasPlant, tallV = hasTall;
+        [v setConstantValue:&rainV type:MTLDataTypeBool atIndex:18];
+        [v setConstantValue:&localV type:MTLDataTypeBool atIndex:19];
+        [v setConstantValue:&noJitV type:MTLDataTypeBool atIndex:20];
+        [v setConstantValue:&coverV type:MTLDataTypeBool atIndex:26];
+        [v setConstantValue:&plantV type:MTLDataTypeBool atIndex:27];
+        [v setConstantValue:&tallV type:MTLDataTypeBool atIndex:28];
+        bool windV = windOn;
+        [v setConstantValue:&windV type:MTLDataTypeBool atIndex:21];
+        uint32_t halfV = (uint32_t)half;
+        if (half == 1 || half == 2) [v setConstantValue:&halfV type:MTLDataTypeUInt atIndex:32];
+        MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+        p.label = half == 1 ? @"Pure Metal sun relight (surface)" : (half == 2 ? @"Pure Metal sun relight (light)" : @"Pure Metal sun relight");
+        p.vertexFunction = [lib newFunctionWithName:@"pm_sh_sun_relight_vs"];
+        p.fragmentFunction = [lib newFunctionWithName:half == 3 ? @"pm_sh_sun_relight_q_fs" : half == 1 ? @"pm_sh_sun_relight_a_fs" : (half == 2 ? @"pm_sh_sun_relight_b_fs" : @"pm_sh_sun_relight_fs") constantValues:v error:&e];
+        p.colorAttachments[0].pixelFormat = which == 3 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+        p.colorAttachments[0].writeMask = half & 1 ? MTLColorWriteMaskNone : MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+        if (half) {
+            p.colorAttachments[1].pixelFormat = MTLPixelFormatRG32Uint;
+            if (half == 2) p.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+            if (glass) {
+                p.colorAttachments[2].pixelFormat = MTLPixelFormatRG32Uint;
+                if (half == 2) p.colorAttachments[2].writeMask = MTLColorWriteMaskNone;
+            }
+        }
+        if (depthMode == 1) {
+            p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            if (half) p.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+        } else if (depthMode == 2) {
+            p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+            p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        }
+        if (!p.fragmentFunction) { if (error) *error = e; return nil; }
+        return [dev newRenderPipelineStateWithDescriptor:p error:error];
+    }, [NSString stringWithFormat:@"Pure Metal: the specialized sun relight pipeline %d.%d failed to build", which, spec],
+       @"the generic relight is used");
+    if (!job) { d->shSunCache[slot].failed = 1; return nil; }
+    d->shSunCache[slot].job = job;
+#ifdef PM_TEST_SYNC_PIPES
+    void *built = NULL;
+    if (sun_cache_lookup(d, key, &built) == 1) return PM_OBJ(id<MTLRenderPipelineState>, built);
+#endif
+    return nil;
+}
+
+// Specialized trace (wind on/off). Falls back to the generic trace of the same spec until ready or on failure.
+static id<MTLRenderPipelineState> ensure_sun_trace_pipeline(PMDevice *d, int which, int spec, bool windOn, bool contactOn) {
+    uint32_t key = ((uint32_t)which << 24) | ((uint32_t)(spec & 15) << 16) | (windOn ? 1u : 0u) | (contactOn ? 2u : 0u) | 0x800u;
+    void *cached = NULL;
+    int hit = sun_cache_lookup(d, key, &cached);
+    if (hit == 1) return PM_OBJ(id<MTLRenderPipelineState>, cached);
+    if (hit == -1 || hit == 0) return nil;
+    if (!d->shSunLibrary && !ensure_sun_pipeline(d, which, spec)) return nil;
+    id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shSunLibrary);
+    if (!lib) return nil;
+    int slot = sun_cache_add(d, key);
+    if (slot < 0) return nil;
+    id<MTLDevice> dev = DEV_MTL(d);
+    const char *tops = getenv("PUREMETAL_SHADOW_TOPS");
+    bool topsOn = !(tops && strcmp(tops, "0") == 0);
+    PMAsyncPipeJob *job = async_pipe_start(^id<MTLRenderPipelineState>(NSError **error) {
+        NSError *e = nil;
+        MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+        if (topsOn) {
+            bool enabled = true;
+            [v setConstantValue:&enabled type:MTLDataTypeBool atIndex:17];
+        }
+        if (spec & 8) {
+            bool glass = true;
+            [v setConstantValue:&glass type:MTLDataTypeBool atIndex:16];
+        }
+        if ((spec & 7) == 3) {
+            bool dbg = true;
+            [v setConstantValue:&dbg type:MTLDataTypeBool atIndex:13];
+        }
+        bool windV = windOn, contactV = contactOn;
+        [v setConstantValue:&windV type:MTLDataTypeBool atIndex:21];
+        [v setConstantValue:&contactV type:MTLDataTypeBool atIndex:29];
+        MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+        p.label = which == 4 ? @"Pure Metal sun trace (ao)" : @"Pure Metal sun trace";
+        p.vertexFunction = [lib newFunctionWithName:@"pm_sh_sun_vs"];
+        p.fragmentFunction = [lib newFunctionWithName:which == 4 ? @"pm_sh_sun_trace_ao_fs" : @"pm_sh_sun_trace_fs" constantValues:v error:&e];
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Uint;
+        p.colorAttachments[1].pixelFormat = (spec & 8) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRG16Float;
+        if (which == 4) {
+            p.colorAttachments[2].pixelFormat = MTLPixelFormatR32Float;
+            p.colorAttachments[3].pixelFormat = MTLPixelFormatR8Uint;
+        }
+        if (!p.fragmentFunction) { if (error) *error = e; return nil; }
+        return [dev newRenderPipelineStateWithDescriptor:p error:error];
+    }, [NSString stringWithFormat:@"Pure Metal: the specialized sun trace pipeline %d.%d failed to build", which, spec],
+       @"the generic trace is used");
+    if (!job) { d->shSunCache[slot].failed = 1; return nil; }
+    d->shSunCache[slot].job = job;
+#ifdef PM_TEST_SYNC_PIPES
+    void *built = NULL;
+    if (sun_cache_lookup(d, key, &built) == 1) return PM_OBJ(id<MTLRenderPipelineState>, built);
+#endif
+    return nil;
+}
+
+// Specialized filter (pass index constant). Falls back to the generic filter of the same spec until ready or on failure.
+static id<MTLRenderPipelineState> ensure_sun_filter_pipeline(PMDevice *d, int spec, uint32_t passIdx) {
+    uint32_t key = (1u << 24) | ((uint32_t)(spec & 15) << 16) | (passIdx & 1u) | 0x400u;
+    void *cached = NULL;
+    int hit = sun_cache_lookup(d, key, &cached);
+    if (hit == 1) return PM_OBJ(id<MTLRenderPipelineState>, cached);
+    if (hit == -1 || hit == 0) return nil;
+    if (!d->shSunLibrary && !ensure_sun_pipeline(d, 1, spec & 8)) return nil;
+    id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shSunLibrary);
+    if (!lib) return nil;
+    int slot = sun_cache_add(d, key);
+    if (slot < 0) return nil;
+    id<MTLDevice> dev = DEV_MTL(d);
+    PMAsyncPipeJob *job = async_pipe_start(^id<MTLRenderPipelineState>(NSError **error) {
+        NSError *e = nil;
+        MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+        if (spec & 8) {
+            bool glass = true;
+            [v setConstantValue:&glass type:MTLDataTypeBool atIndex:16];
+        }
+        int sLow = spec & 7;
+        if (sLow != 0) {
+            uint32_t taps = sLow == 1 ? 12u : 16u;
+            [v setConstantValue:&taps type:MTLDataTypeUInt atIndex:11];
+        }
+        uint32_t passV = passIdx & 1u;
+        [v setConstantValue:&passV type:MTLDataTypeUInt atIndex:22];
+        MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+        p.label = @"Pure Metal sun filter";
+        p.vertexFunction = [lib newFunctionWithName:@"pm_sh_sun_vs"];
+        p.fragmentFunction = [lib newFunctionWithName:@"pm_sh_sun_filter_fs" constantValues:v error:&e];
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Uint;
+        if (spec & 8) p.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+        if (!p.fragmentFunction) { if (error) *error = e; return nil; }
+        return [dev newRenderPipelineStateWithDescriptor:p error:error];
+    }, [NSString stringWithFormat:@"Pure Metal: the specialized sun filter pipeline %d failed to build", spec],
+       @"the generic filter is used");
+    if (!job) { d->shSunCache[slot].failed = 1; return nil; }
+    d->shSunCache[slot].job = job;
+#ifdef PM_TEST_SYNC_PIPES
+    void *built = NULL;
+    if (sun_cache_lookup(d, key, &built) == 1) return PM_OBJ(id<MTLRenderPipelineState>, built);
+#endif
+    return nil;
+}
+
+// Specialized AO (step count constant). Falls back to the generic AO pipeline for the same bounce until ready or on failure.
+static id<MTLRenderPipelineState> ensure_sun_ao_pipeline(PMDevice *d, bool bounce, uint32_t steps) {
+    uint32_t key = (5u << 24) | ((bounce ? 1u : 0u) << 16) | (steps & 15u) | 0x200u;
+    void *cached = NULL;
+    int hit = sun_cache_lookup(d, key, &cached);
+    if (hit == 1) return PM_OBJ(id<MTLRenderPipelineState>, cached);
+    if (hit == -1 || hit == 0) return nil;
+    if (!d->shSunLibrary && !ensure_sun_pipeline(d, 5, bounce ? 1 : 0)) return nil;
+    id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shSunLibrary);
+    if (!lib) return nil;
+    int slot = sun_cache_add(d, key);
+    if (slot < 0) return nil;
+    id<MTLDevice> dev = DEV_MTL(d);
+    PMAsyncPipeJob *job = async_pipe_start(^id<MTLRenderPipelineState>(NSError **error) {
+        NSError *e = nil;
+        MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+        bool bounceV = bounce;
+        uint32_t stepsV = steps & 15u;
+        [v setConstantValue:&bounceV type:MTLDataTypeBool atIndex:15];
+        [v setConstantValue:&stepsV type:MTLDataTypeUInt atIndex:23];
+        MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+        p.label = @"Pure Metal ao";
+        p.vertexFunction = [lib newFunctionWithName:@"pm_sh_sun_vs"];
+        p.fragmentFunction = [lib newFunctionWithName:@"pm_sh_ao_fs" constantValues:v error:&e];
+        p.colorAttachments[0].pixelFormat = bounceV ? MTLPixelFormatRG32Uint : MTLPixelFormatR32Uint;
+        if (!p.fragmentFunction) { if (error) *error = e; return nil; }
+        return [dev newRenderPipelineStateWithDescriptor:p error:error];
+    }, [NSString stringWithFormat:@"Pure Metal: the specialized AO pipeline %u failed to build", steps],
+       @"the generic AO is used");
+    if (!job) { d->shSunCache[slot].failed = 1; return nil; }
+    d->shSunCache[slot].job = job;
+#ifdef PM_TEST_SYNC_PIPES
+    void *built = NULL;
+    if (sun_cache_lookup(d, key, &built) == 1) return PM_OBJ(id<MTLRenderPipelineState>, built);
+#endif
+    return nil;
+}
+
+static id<MTLRenderCommandEncoder> sun_open_relight_pass(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> color, id<MTLTexture> depth,
+                                                         int depthMode, id<MTLRenderPipelineState> pipe, id<MTLTexture> half, id<MTLTexture> halfTint, id<MTLTexture> halfStencil) {
+    MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
+    rp.colorAttachments[0].texture = color;
+    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    for (int i = 1; i < 3; i++) {
+        id<MTLTexture> t = i == 1 ? half : halfTint;
+        if (!t) continue;
+        rp.colorAttachments[i].texture = t;
+        rp.colorAttachments[i].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[i].storeAction = MTLStoreActionDontCare;
+    }
+    if (depthMode != 0 && depth) {
+        rp.depthAttachment.texture = depth;
+        rp.depthAttachment.loadAction = MTLLoadActionLoad;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        if (depthMode == 2) {
+            rp.stencilAttachment.texture = depth;
+            rp.stencilAttachment.loadAction = MTLLoadActionLoad;
+            rp.stencilAttachment.storeAction = MTLStoreActionStore;
+        } else if (halfStencil) {
+            rp.stencilAttachment.texture = halfStencil;
+            rp.stencilAttachment.loadAction = MTLLoadActionClear;
+            rp.stencilAttachment.clearStencil = 0;
+            rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        }
+    }
+    NSUInteger w = color.width, h = color.height;
+    const char *label = "Pure Metal sun relight";
+    bool timed = !d->m4 && d->passTiming && pass_time_begin(d, cb, rp, label, (int)w, (int)h, depthMode != 0);
+    int m4Key = d->m4 && d->passTiming ? pass_time_key(d, label, (int)w, (int)h, depthMode != 0) : -1;
+    id<MTLRenderCommandEncoder> e = new_render_encoder(d, cb, rp, label, m4Key);
+    if (!e && timed) pass_time_undo(d);
+    if (!e) return nil;
+    e.label = @"Pure Metal sun relight";
+    d->stats[0]++;
+    PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
+    d->stats[5] += color.allocatedSize;
+    [e setRenderPipelineState:pipe];
+    if (depthMode != 0) [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shSkyDsLess)];
+    [e setViewport:(MTLViewport){ 0.0, 0.0, (double)w, (double)h, 0.0, 1.0 }];
+    [e setScissorRect:(MTLScissorRect){ 0, 0, w, h }];
+    [e setCullMode:MTLCullModeNone];
+    return e;
 }
 
 // One fullscreen pass of the sun pass: descriptor with the given attachment, timed under `label`, viewport and state set. Returns the open encoder or nil
@@ -10657,12 +13309,32 @@ static void cloud_shadow_lookup(PMDevice *d, bool on, PMCloudShadowLookup *o) {
 // `volume`/`coarse`/`height` are the voxel textures of MetalVoxels, `voxParams` a PMVoxDebugParams (camera frame, window, box table; dims.x/y must be the world size)
 // and `sunParams` a PMSunParams. Returns 1 when the passes were encoded, 0 when skipped (nothing was encoded then: a failure after the first pass cannot happen,
 // every refusal is decided before the first encoder opens).
+// The outermost chunk strips of the voxel window that are not completely loaded: bit 0 low x, 1 high x, 2 low z, 3 high z. After the window moves a chunk, the new
+// strip has no voxels for a few frames. Inside the volume its ground found no caster at all and blinked fully lit before its shadows came back.
+// The four corner chunks do not count: each lies in two strips, and a missing corner of the new strip took the long loaded strip beside it out of the volume as
+// well, so its shadows changed to the heightmap's and back at every chunk crossing. A missing corner ends the rays that reach it instead (sun_vox_trace).
+static int32_t sun_loading_strips(const PMVoxDebugParams *v) {
+    uint32_t x0 = (uint32_t)(v->winMin[0] >> 4), z0 = (uint32_t)(v->winMin[2] >> 4);
+    int32_t strips = 0;
+    for (uint32_t i = 1; i < 15; i++) {
+        const uint32_t cx[4] = { x0, x0 + 15u, x0 + i, x0 + i }, cz[4] = { z0 + i, z0 + i, z0, z0 + 15u };
+        for (int k = 0; k < 4; k++) {
+            uint32_t bit = (cz[k] & 15u) * 16u + (cx[k] & 15u);
+            if (((v->filled[bit >> 5] >> (bit & 31u)) & 1u) == 0u) strips |= 1 << k;
+        }
+    }
+    return strips;
+}
 PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthView, void *volume, void *coarse, void *height, const void *voxParams, int voxBytes,
                                   const void *sunParams, int sunBytes, void *colored, int x, int y, int z, int strength) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
         if (!d || !colorView || !depthView || !volume || !coarse || !height || !voxParams || !sunParams) return 0;
         if (voxBytes != (int)sizeof(PMVoxDebugParams) || sunBytes != (int)sizeof(PMSunParams)) return 0;
+        PMVoxDebugParams vox;
+        memcpy(&vox, voxParams, sizeof(vox));
+        vox.winMin[3] = sun_loading_strips(&vox);
+        voxParams = &vox;
         id<MTLTexture> color = PM_OBJ(id<MTLTexture>, colorView);
         id<MTLTexture> depth = PM_OBJ(id<MTLTexture>, depthView);
         id<MTLTexture> vol = PM_OBJ(id<MTLTexture>, volume);
@@ -10677,7 +13349,7 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
                 || !(color.usage & MTLTextureUsageRenderTarget) || color.storageMode == MTLStorageModeMemoryless) {
             return 0;
         }
-        if (vol.textureType != MTLTextureType3D || vol.pixelFormat != MTLPixelFormatR8Uint || vol.width != 256 || vol.height != 256 || vol.depth != 384
+        if (vol.textureType != MTLTextureType3D || vol.pixelFormat != MTLPixelFormatR8Uint || vol.width != 256 || vol.height != 256 || (vol.depth != 384 && vol.depth != 432)
                 || crs.textureType != MTLTextureType3D || crs.pixelFormat != MTLPixelFormatR8Uint || crs.width != 32 || crs.height != 32 || crs.depth != 48
                 || hgt.textureType != MTLTextureType2D || hgt.pixelFormat != MTLPixelFormatR16Uint || hgt.width != 512 || hgt.height != 512) {
             return 0;
@@ -10694,65 +13366,190 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
         int tapsN = (int)(sp->pen[3] + 0.5f);
         bool gameCfg = (int)(sp->cfg[3] + 0.5f) == 0 && ((int)(sp->cfg[0] + 0.5f) & ~16) == 7;
         int traceSpec = ((int)(sp->cfg[0] + 0.5f) & 8) != 0 ? 3 : 0; // flag 8 (debug only) needs the debug trace
-        id<MTLRenderPipelineState> trace = ensure_sun_pipeline(d, 0, traceSpec);
-        id<MTLRenderPipelineState> filter = ensure_sun_pipeline(d, 1, 0);
-        id<MTLRenderPipelineState> relight = ensure_sun_pipeline(d, relightIdx, 0);
-        d->shSunSpecUsed = 0;
-        if (filter && (tapsN == 12 || tapsN == 16)) { id<MTLRenderPipelineState> t = ensure_sun_pipeline(d, 1, tapsN == 12 ? 1 : 2); if (t) { filter = t; d->shSunSpecUsed |= 1; } }
-        id<MTLRenderPipelineState> relightAo = relight; // with AO on (chosen after the AO passes: a failed AO pass turns AO off for the frame)
-        // Phase 7: with this frame's cloud shadow map the specialized relight multiplies the direct light by it (spec 5 and 6); the game's settings only.
-        bool cloudSh = gameCfg && d->shCloudShadowReady && d->shCloudShadowMap;
-        if (relight && gameCfg) {
-            id<MTLRenderPipelineState> t = ensure_sun_pipeline(d, relightIdx, cloudSh ? 5 : 1);
-            id<MTLRenderPipelineState> ta = ensure_sun_pipeline(d, relightIdx, cloudSh ? 6 : 2);
-            if (t && ta) { relight = t; relightAo = ta; d->shSunSpecUsed |= cloudSh ? 6 : 2; }
-            else cloudSh = false;
-        } else {
-            cloudSh = false;
+        bool glass = tapsN == 16;
+        id<MTLBuffer> glassBuf = nil;
+        uint64_t glassOff = (uint64_t)PM_SUN_GLASS_SLOTS * 16u;
+        if (!d->shSunGlassBuf) {
+            id<MTLBuffer> gb = [DEV_MTL(d) newBufferWithLength:(PM_SUN_GLASS_SLOTS + 1) * 16 options:MTLResourceStorageModeShared];
+            if (gb) {
+                gb.label = @"Pure Metal sun glass flag";
+                memset(gb.contents, 0, (PM_SUN_GLASS_SLOTS + 1) * 16);
+                d->shSunGlassBuf = pm_retain(gb);
+                d->shSunGlassActive = 1;
+                d->shSunGlassMiss = 0;
+                d->shSunContactActive = 1;
+                d->shSunContactMiss = 0;
+                d->shSunGlassEpoch = 1;
+                memset(d->shSunGlassSubmit, 0, sizeof(d->shSunGlassSubmit));
+                memset(d->shSunGlassSlotEpoch, 0, sizeof(d->shSunGlassSlotEpoch));
+            }
         }
-        if (!trace || !filter || !relight || !ensure_sun_targets(d, depth.width, depth.height, div)) return 0;
+        glassBuf = PM_OBJ(id<MTLBuffer>, d->shSunGlassBuf);
+        bool volHasGlass = true, volHasCover = true, volHasPlant = true, volHasTall = true;
+        int volMaxLeafY = 384;
+        for (int i = 0; i < PM_SUN_GLASS_VOLS; i++) {
+            if (d->shSunGlassVols[i].vol == volume) {
+                volHasGlass = d->shSunGlassVols[i].hasGlass != 0;
+                volHasCover = d->shSunGlassVols[i].hasCover != 0;
+                volHasPlant = d->shSunGlassVols[i].hasPlant != 0;
+                volHasTall = d->shSunGlassVols[i].hasTall != 0;
+                volMaxLeafY = d->shSunGlassVols[i].maxLeafY;
+                break;
+            }
+        }
+        if (volume != d->shSunGlassVol) {
+            d->shSunGlassVol = volume;
+            d->shSunGlassActive = volHasGlass ? 1 : 0;
+            d->shSunGlassMiss = 0;
+            d->shSunContactActive = 1;
+            d->shSunContactMiss = 0;
+            d->shSunGlassEpoch++;
+        }
+        bool contactOn = true;
+        if (glassBuf) {
+            uint64_t done = atomic_load(&d->completed);
+            uint32_t *flags = (uint32_t *)glassBuf.contents;
+            for (int i = 0; i < PM_SUN_GLASS_SLOTS; i++) {
+                if (d->shSunGlassSubmit[i] != 0 && done >= d->shSunGlassSubmit[i]) {
+                    uint32_t saw = *(volatile uint32_t *)(flags + i * 4);
+                    uint32_t sawEnt = *(volatile uint32_t *)(flags + i * 4 + 1);
+                    if (d->shSunGlassSlotEpoch[i] == d->shSunGlassEpoch) {
+                        if (saw != 0u) {
+                            d->shSunGlassActive = 1;
+                            d->shSunGlassMiss = 0;
+                        } else {
+                            if (d->shSunGlassMiss < PM_SUN_GLASS_OFF_FRAMES) d->shSunGlassMiss++;
+                            if (d->shSunGlassMiss >= PM_SUN_GLASS_OFF_FRAMES && !volHasGlass) d->shSunGlassActive = 0;
+                        }
+                        if (sawEnt != 0u) {
+                            d->shSunContactActive = 1;
+                            d->shSunContactMiss = 0;
+                        } else {
+                            if (d->shSunContactMiss < 4) d->shSunContactMiss++;
+                            if (d->shSunContactMiss >= 4) d->shSunContactActive = 0;
+                        }
+                    }
+                    d->shSunGlassSubmit[i] = 0;
+                }
+            }
+            if (volHasGlass) {
+                d->shSunGlassActive = 1;
+                d->shSunGlassMiss = 0;
+            }
+            uint64_t cur = d->recSubmit + 1;
+            int slot = -1;
+            for (int i = 0; i < PM_SUN_GLASS_SLOTS; i++) {
+                if (d->shSunGlassSubmit[i] == cur) { slot = i; break; }
+            }
+            if (slot < 0) {
+                for (int i = 0; i < PM_SUN_GLASS_SLOTS; i++) {
+                    if (d->shSunGlassSubmit[i] == 0) {
+                        *(volatile uint32_t *)(flags + i * 4) = 0u;
+                        *(volatile uint32_t *)(flags + i * 4 + 1) = 0u;
+                        d->shSunGlassSubmit[i] = cur;
+                        d->shSunGlassSlotEpoch[i] = d->shSunGlassEpoch;
+                        slot = i;
+                        break;
+                    }
+                }
+            }
+            if (slot >= 0) {
+                glassOff = (uint64_t)slot * 16u;
+                if (glass) glass = (d->shSunGlassActive != 0) || volHasGlass;
+                contactOn = (d->shSunContactActive != 0);
+            }
+        }
+        int glassSpec = glass ? 8 : 0;
+        traceSpec |= glassSpec; // widened plane target only on Ultra
+        // Only the pipelines this frame draws with are built: each is a large compile, and the first frame in a world waits for them.
+        int aoMode = sp->res[3] >= 1.5f ? 2 : (sp->res[3] >= 0.5f ? 1 : 0);
+        bool aoOn = aoMode != 0 && ((int)sp->cfg[0] & 4) != 0;
+        bool aoFused = aoOn && div == 4; // the trace writes the AO downsample too (below)
+        id<MTLRenderPipelineState> trace = aoFused ? nil : ensure_sun_pipeline(d, 0, traceSpec);
+        d->shSunSpecUsed = 0;
+        id<MTLRenderPipelineState> filter = tapsN == 12 || tapsN == 16 ? ensure_sun_pipeline(d, 1, glassSpec | (tapsN == 12 ? 1 : 2)) : nil;
+        if (filter) d->shSunSpecUsed |= 1;
+        else filter = ensure_sun_pipeline(d, 1, glassSpec);
+        // Phase 7: with this frame's cloud shadow map the specialized relight multiplies the direct light by it (spec 5 through 7); the game's settings only.
+        bool cloudSh = gameCfg && d->shCloudShadowReady && d->shCloudShadowMap;
+        // Keep targets stable across day/night and debug view changes.
+        bool bounce = div == 2 && sp->res[3] >= 1.5f && (color.usage & MTLTextureUsageShaderRead);
+        if ((!trace && !aoFused) || !filter || !ensure_sun_targets(d, depth.width, depth.height, div, glass)) return 0;
         id<MTLTexture> ta = PM_OBJ(id<MTLTexture>, d->shSunT0);
         id<MTLTexture> tb = PM_OBJ(id<MTLTexture>, d->shSunT1);
         id<MTLTexture> tp = PM_OBJ(id<MTLTexture>, d->shSunD);
+        id<MTLTexture> h4 = PM_OBJ(id<MTLTexture>, d->shSunHmap4);
+        id<MTLRenderPipelineState> h4Pipe = ensure_sun_pipeline(d, 9, 0);
+        if (!h4 || !h4Pipe) return 0;
         uint32_t passes = sp->cfg[2] >= 1.5f ? 2 : 1;
         // Phase 5 AO (Medium and High; mode in res[3]): decided here, before the first encoder, like every refusal of the sun pass. A failure turns AO off for the
         // frame only; the sun pass runs on.
-        int aoMode = sp->res[3] >= 1.5f ? 2 : (sp->res[3] >= 0.5f ? 1 : 0);
         PMAoParams ap;
         memset(&ap, 0, sizeof(ap));
-        bool aoOn = aoMode != 0 && ((int)sp->cfg[0] & 4) != 0;
         id<MTLRenderPipelineState> aoTrace = nil, aoPipe = nil, aoBlur = nil;
         // AO always runs on the quarter grid: with the sun on the quarter grid too (Medium) the trace writes the AO downsample, otherwise (High, Ultra: sun on half
         // resolution) a separate downsample pass does.
         NSUInteger aoDiv = div < 4 ? 4 : div;
         bool aoOwnDown = aoDiv != div;
         if (aoOn) {
-            aoTrace = ensure_sun_pipeline(d, aoOwnDown ? 8 : 4, traceSpec);
-            aoPipe = ensure_sun_pipeline(d, 5, 0);
-            aoBlur = ensure_sun_pipeline(d, 6, 0);
-            aoOn = aoTrace && aoPipe && aoBlur && ensure_ao_targets(d, depth.width, depth.height, aoDiv)
+            aoTrace = ensure_sun_pipeline(d, aoOwnDown ? 8 : 4, aoOwnDown ? (traceSpec & 7) : traceSpec);
+            aoPipe = ensure_sun_pipeline(d, 5, bounce);
+            aoBlur = ensure_sun_pipeline(d, 6, bounce);
+            aoOn = aoTrace && aoPipe && aoBlur && ensure_ao_targets(d, depth.width, depth.height, aoDiv, bounce)
                 && ao_params(sp, aoMode, aoDiv, (depth.width + aoDiv - 1) / aoDiv, (depth.height + aoDiv - 1) / aoDiv, &ap);
         } else if (aoMode == 0 && (d->shAoZ || d->shAoFailW)) {
             ao_release_textures(d); // AO turned off while the sun stays on
         }
+        if (!aoOn && !trace && !(trace = ensure_sun_pipeline(d, 0, traceSpec))) return 0; // the AO failed: the plain trace
+        // The relight until its specialized halves are ready (chosen after the AO: a failed AO turns it off for the frame).
+        id<MTLRenderPipelineState> relight = nil;
+        if (gameCfg) {
+            relight = ensure_sun_pipeline(d, relightIdx, glassSpec + (aoOn ? (cloudSh ? 6 : 2) + (bounce ? 1 : 0) : (cloudSh ? 5 : 1)));
+            if (relight) d->shSunSpecUsed |= cloudSh ? 6 : 2;
+            else cloudSh = false;
+        }
+        if (!relight) relight = ensure_sun_pipeline(d, relightIdx, glassSpec);
+        if (!relight) return 0;
         double begin = CACurrentMediaTime();
         end_blit(d);
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
+        // FLAG_WAVING belongs to this frame. Staged parameters can outlive
+        // the toggle or a failed atlas reload, so never rely on them alone.
+        static const float still[12] = {0};
+        bool waving = ((int)sp->cfg[0] & 16) && d->waveParamsOk && d->waveGrid;
+        // 0. The highest column of every 8x8 tile of the heightmap (64x64): sun_height skips the tiles its ray passes above
+        if (sp->hMin[1] != 0) {
+            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, h4, nil, false, "Pure Metal sun hmap4", h4Pipe);
+            if (!e) return 0;
+            bind_texture(d, e, PM_STAGE_FRAGMENT, hgt, 0);
+            sun_close_pass(d, e);
+        }
         // 1. trace (half or quarter resolution) into A; with AO also the AO downsample (nearest depth of four and its class)
         id<MTLTexture> aoZ = aoOn ? PM_OBJ(id<MTLTexture>, d->shAoZ) : nil;
         id<MTLTexture> aoF = aoOn ? PM_OBJ(id<MTLTexture>, d->shAoF) : nil;
         {
             bool fused = aoOn && !aoOwnDown;
-            id<MTLRenderCommandEncoder> e = sun_open_pass4(d, cb, ta, tp, fused ? aoZ : nil, fused ? aoF : nil, false, "Pure Metal sun trace", fused ? aoTrace : trace);
+            bool waving = ((int)sp->cfg[0] & 16) && d->waveParamsOk && d->waveGrid;
+            id<MTLRenderPipelineState> tPipe = ensure_sun_trace_pipeline(d, fused ? 4 : 0, traceSpec, waving, contactOn);
+            if (!tPipe) tPipe = fused ? aoTrace : trace;
+            id<MTLRenderCommandEncoder> e = sun_open_pass4(d, cb, ta, tp, fused ? aoZ : nil, fused ? aoF : nil, false, "Pure Metal sun trace", tPipe);
             if (!e) return 0;
             bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
             bind_texture(d, e, PM_STAGE_FRAGMENT, light, 1);
             bind_texture(d, e, PM_STAGE_FRAGMENT, vol, 2);
             bind_texture(d, e, PM_STAGE_FRAGMENT, crs, 3);
             bind_texture(d, e, PM_STAGE_FRAGMENT, hgt, 4);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, h4, 5);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, voxParams, sizeof(PMVoxDebugParams), 0);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 1);
+            // FLAG_WAVING belongs to this frame. Staged parameters can outlive
+            // the toggle or a failed atlas reload, so never rely on them alone.
+            float windBlk[12] = { 0 };
+            if (waving) memcpy(windBlk, d->waveParams, sizeof(windBlk));
+            windBlk[11] = (float)volMaxLeafY;
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, windBlk, sizeof(windBlk), 2);
+            if (glassBuf) bind_buffer(d, e, PM_STAGE_FRAGMENT, glassBuf, glassOff, 3, false);
             sun_close_pass(d, e);
         }
         if (aoOn && aoOwnDown) {
@@ -10772,27 +13569,65 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
         }
         // 2. contact hardening filter: A -> B, and for two passes B -> A. `result` is the texture the relight reads.
         id<MTLTexture> result = ta;
+        int filterSpec = glassSpec | (tapsN == 12 ? 1 : (tapsN == 16 ? 2 : 0));
+        id<MTLTexture> tileH = PM_OBJ(id<MTLTexture>, d->shSunTileH);
+        id<MTLTexture> tileV = PM_OBJ(id<MTLTexture>, d->shSunTileV);
+        id<MTLTexture> tileDil1 = PM_OBJ(id<MTLTexture>, d->shSunTileDil);
+        id<MTLTexture> tileDil2 = PM_OBJ(id<MTLTexture>, d->shSunTileDil2);
+        bool useTile = false;
+        if (passes > 1 && tileH && tileV && tileDil1 && tileDil2) {
+            id<MTLRenderPipelineState> thPipe = ensure_sun_pipeline(d, 9, 1);
+            id<MTLRenderPipelineState> tvPipe = ensure_sun_pipeline(d, 9, 2);
+            id<MTLRenderPipelineState> tdPipe = ensure_sun_pipeline(d, 9, 3);
+            if (thPipe && tvPipe && tdPipe) {
+                id<MTLRenderCommandEncoder> he = sun_open_pass(d, cb, tileH, nil, false, "Pure Metal sun tile h", thPipe);
+                if (he) { bind_texture(d, he, PM_STAGE_FRAGMENT, ta, 0); bind_bytes(d, he, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 0); sun_close_pass(d, he); }
+                id<MTLRenderCommandEncoder> ve = sun_open_pass(d, cb, tileV, nil, false, "Pure Metal sun tile v", tvPipe);
+                if (ve) { bind_texture(d, ve, PM_STAGE_FRAGMENT, tileH, 0); bind_bytes(d, ve, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 0); sun_close_pass(d, ve); }
+                uint32_t rad1 = 2u;
+                id<MTLRenderCommandEncoder> de1 = sun_open_pass(d, cb, tileDil1, nil, false, "Pure Metal sun tile dil", tdPipe);
+                if (de1) { bind_texture(d, de1, PM_STAGE_FRAGMENT, tileV, 0); bind_bytes(d, de1, PM_STAGE_FRAGMENT, &rad1, sizeof(rad1), 0); sun_close_pass(d, de1); }
+                uint32_t rad2 = 1u;
+                id<MTLRenderCommandEncoder> de2 = sun_open_pass(d, cb, tileDil2, nil, false, "Pure Metal sun tile dil 2", tdPipe);
+                if (de2) { bind_texture(d, de2, PM_STAGE_FRAGMENT, tileDil1, 0); bind_bytes(d, de2, PM_STAGE_FRAGMENT, &rad2, sizeof(rad2), 0); sun_close_pass(d, de2); }
+                useTile = true;
+            }
+        }
         for (uint32_t pass = 0; pass < passes; pass++) {
             id<MTLTexture> src = pass == 0 ? ta : tb;
             id<MTLTexture> dstT = pass == 0 ? tb : ta;
-            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, dstT, nil, false, pass == 0 ? "Pure Metal sun filter" : "Pure Metal sun filter 2", filter);
+            id<MTLTexture> dstPlane = glass ? PM_OBJ(id<MTLTexture>, pass == 0 ? d->shSunD1 : d->shSunD) : nil;
+            id<MTLRenderPipelineState> fPipe = ensure_sun_filter_pipeline(d, filterSpec, pass);
+            if (!fPipe) fPipe = filter;
+            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, dstT, dstPlane, false, pass == 0 ? "Pure Metal sun filter" : "Pure Metal sun filter 2", fPipe);
             if (!e) break; // the trace is encoded and `result` still holds an unfiltered (valid) map
             bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
             bind_texture(d, e, PM_STAGE_FRAGMENT, tp, 1);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, useTile ? (pass == 0 ? tileDil1 : tileDil2) : ta, 2);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 0);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, &pass, sizeof(pass), 1);
+            uint32_t passArg = pass | (useTile ? 2u : 0u);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &passArg, sizeof(passArg), 1);
             sun_close_pass(d, e);
             result = dstT;
+            if (glass) tp = dstPlane;
         }
         // 3. AO on the sun texel grid: GTAO, 3x3 blur. `aoResult` is what the relight reads.
         id<MTLTexture> aoResult = nil;
         if (aoOn) {
             id<MTLTexture> aoA = PM_OBJ(id<MTLTexture>, d->shAoA);
             id<MTLTexture> aoB = PM_OBJ(id<MTLTexture>, d->shAoB);
-            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, aoA, nil, false, "Pure Metal ao", aoPipe);
+            uint32_t aoSteps = (uint32_t)(ap.q[3] + 0.5f);
+            id<MTLRenderPipelineState> aoPipeSpec = ensure_sun_ao_pipeline(d, bounce, aoSteps);
+            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, aoA, nil, false, "Pure Metal ao", aoPipeSpec ?: aoPipe);
             if (e) {
                 bind_texture(d, e, PM_STAGE_FRAGMENT, aoZ, 0);
                 bind_texture(d, e, PM_STAGE_FRAGMENT, aoF, 1);
+                // Only High/Ultra have the half-resolution sun map used by the bounce.
+                bool indirect = bounce && sp->cfg[3] == 0.0f && sp->light[3] > 0.0f;
+                ap.r0[3] = indirect ? 1.0f : 0.0f;
+                bind_texture(d, e, PM_STAGE_FRAGMENT, indirect ? color : depth, 2);
+                bind_texture(d, e, PM_STAGE_FRAGMENT, result, 3);
+                bind_bytes(d, e, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 1);
                 bind_bytes(d, e, PM_STAGE_FRAGMENT, &ap, sizeof(ap), 2);
                 sun_close_pass(d, e);
                 aoResult = aoA;
@@ -10844,12 +13679,33 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
         }
         // 4. relight (full resolution, rgb only)
         {
-            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, color, nil, true, "Pure Metal sun relight", aoOn ? relightAo : relight);
-            if (!e) return 1;
             id<MTLTexture> grid = PM_OBJ(id<MTLTexture>, colored);
             int32_t origin[4] = {x, y, z, grid && div == 2 && strength > 0 && strength <= 100 ? strength : 0};
+            bool useEarlyZ = (depth.usage & MTLTextureUsageRenderTarget)
+                          && (depth.pixelFormat == MTLPixelFormatDepth32Float || depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
+                          && ensure_sky_depth_states(d);
+            int depthMode = !useEarlyZ ? 0 : (depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? 2 : 1);
+            bool rainOn = rainMap != nil;
+            bool localOn = origin[3] > 0;
+            bool noJit = sp->jit[0] == 0.0f && sp->jit[1] == 0.0f;
+            int rSpec = glassSpec;
+            if (gameCfg) {
+                if (aoOn) rSpec += (cloudSh ? 6 : 2) + (bounce ? 1 : 0);
+                else rSpec += (cloudSh ? 5 : 1);
+            }
+            id<MTLRenderPipelineState> rPipe = ensure_sun_relight_pipeline(d, relightIdx, rSpec, depthMode, rainOn, localOn, noJit, volHasCover, volHasPlant, volHasTall, waving, 1);
+            id<MTLRenderPipelineState> rPipe2 = ensure_sun_relight_pipeline(d, relightIdx, rSpec, depthMode, rainOn, localOn, noJit, volHasCover, volHasPlant, volHasTall, waving, 2);
+            // The plain pixels first: needs a stencil of its own, so not with a world depth that has one.
+            id<MTLRenderPipelineState> rPlain = gameCfg && depthMode == 1 && ensure_sun_half_states(d)
+                ? ensure_sun_relight_pipeline(d, relightIdx, rSpec, depthMode, rainOn, localOn, noJit, volHasCover, volHasPlant, volHasTall, waving, 3) : nil;
+            if (!rPipe || !rPipe2 || !ensure_sun_half_targets(d, color.width, color.height, glass)) { depthMode = 0; rPipe = relight; rPipe2 = rPlain = nil; }
+            id<MTLRenderCommandEncoder> e = sun_open_relight_pass(d, cb, color, depth, depthMode, rPipe, rPipe2 ? PM_OBJ(id<MTLTexture>, d->shSunHalf) : nil,
+                                                                  rPipe2 && glass ? PM_OBJ(id<MTLTexture>, d->shSunHalfTint) : nil,
+                                                                  rPipe2 && depthMode == 1 ? PM_OBJ(id<MTLTexture>, d->shSunHalfStencil) : nil);
+            if (!e) return 1;
             bind_texture(d, e, PM_STAGE_FRAGMENT, grid ?: tp, 10);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, origin, sizeof(origin), 4);
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, waving ? d->waveParams : still, sizeof(still), 5);
             bind_texture(d, e, PM_STAGE_FRAGMENT, rainMap ?: tp, 4);
             bind_texture(d, e, PM_STAGE_FRAGMENT, aoOn ? aoZ : depth, 7);
             bind_texture(d, e, PM_STAGE_FRAGMENT, aoOn ? aoResult : light, 8);
@@ -10865,8 +13721,22 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
             bind_texture(d, e, PM_STAGE_FRAGMENT, result, 2);
             bind_texture(d, e, PM_STAGE_FRAGMENT, tp, 3);
             bind_texture(d, e, PM_STAGE_FRAGMENT, hgt, 6);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, h4, 11);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, voxParams, sizeof(PMVoxDebugParams), 0);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 1);
+            bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 1);
+            if (rPipe2) {
+                if (rPlain) {
+                    [e setRenderPipelineState:rPlain];
+                    [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shSunDsPlain)];
+                    [e setStencilReferenceValue:1];
+                    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [e setRenderPipelineState:rPipe];
+                    [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shSunDsRest)];
+                }
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                if (rPlain) [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shSkyDsLess)];
+                [e setRenderPipelineState:rPipe2];
+            }
             sun_close_pass(d, e);
         }
         // Debug mode only (device labels on): one line per second, never per frame.
@@ -11091,8 +13961,9 @@ static void cloud_release_targets(PMDevice *d) {
 static void cloud_release_all(PMDevice *d) {
     cloud_release_targets(d);
     pm_release(d->shCloudShadowMap);
+    pm_release(d->shCloudShadowOd);
     pm_release(d->shCloudShape); pm_release(d->shCloudDetail); pm_release(d->shCloudWeather);
-    d->shCloudShadowMap = d->shCloudShape = d->shCloudDetail = d->shCloudWeather = NULL;
+    d->shCloudShadowMap = d->shCloudShadowOd = d->shCloudShape = d->shCloudDetail = d->shCloudWeather = NULL;
     if (d->shCloudJob) {
         PMCloudNoise *job = d->shCloudJob;
         d->shCloudJob = NULL;
@@ -11215,7 +14086,7 @@ struct ClFrame {
     float4 ltHalf[8];  // x: tm, y: dl, z: ramp, w: 0
 };
 struct ClV { float4 pos [[position]]; };
-struct ClRayV { float4 pos [[position]]; float4 a [[center_no_perspective]]; float4 b [[center_no_perspective]]; };
+struct ClRayV { float4 pos [[position]]; float4 a [[center_no_perspective]]; float3 ray [[center_no_perspective]]; };
 constant bool fc_cl_dbg0 [[function_constant(30)]];
 constant uint fc_cl_nl [[function_constant(31)]];
 vertex ClV pm_cl_vs(uint vid [[vertex_id]]) {
@@ -11226,7 +14097,12 @@ vertex ClRayV pm_cl_up_vs(uint vid [[vertex_id]], constant PMSky &k [[buffer(1)]
     float2 q = float2((vid << 1) & 2, vid & 2);
     ClRayV o; o.pos = float4(q * 2.0 - 1.0, 0.0, 1.0);
     float2 ndc = float2(o.pos.x, -o.pos.y);
-    o.a = k.invViewProj * float4(ndc, 0.0, 1.0); o.b = k.invViewProj * float4(ndc, 0.5, 1.0);
+    o.a = k.invViewProj * float4(ndc, 0.0, 1.0);
+    float4 c2 = k.invViewProj[2];
+    float4 ac = k.invViewProj * float4(0.0, 0.0, 0.0, 1.0);
+    float4 bc = ac + 0.5 * c2;
+    float sgn = (ac.w * bc.w) < 0.0 ? -1.0 : 1.0;
+    o.ray = (o.a.xyz * c2.w - c2.xyz * o.a.w) * sgn;
     return o;
 }
 constexpr sampler cl_rep(coord::normalized, address::repeat, filter::linear);
@@ -11305,17 +14181,18 @@ float cl_density(constant CloudP &c, texture3d<float> shape, texture3d<float> de
     }
     return base * (0.75 + 0.25 * hn);
 }
-// The shadow map: transmittance of the slab along the light from the cloud base plane, at world locked texels (flat slab, no detail: 4 blocks per texel).
+// The shadow map pass 1 (288x288, 16-texel apron on each side): optical depth of the slab along the light from the cloud base plane, at world locked texels.
 fragment float pm_cl_shadow_fs(ClV in [[stage_in]], texture3d<float> shape [[texture(0)]], texture2d<float> weather [[texture(1)]],
                                constant CloudP &c [[buffer(0)]]) {
     float3 L = c.shadowL.xyz;
     float texel = 1.0 / (c.shadow.z * 256.0);
-    float2 q = c.shadow.xy + (floor(in.pos.xy) + 0.5) * texel + c.cam.xz - c.wind.xy;
-    float B = c.slab.x, H = c.slab.y, invH = 1.0 / H;
+    float2 q = c.shadow.xy + (floor(in.pos.xy) - 16.0 + 0.5) * texel + c.cam.xz - c.wind.xy;
+    float B = c.slab.x, H = c.slab.y;
     float ly = max(L.y, 0.03);
     float len = H / ly;
     // Fixed step count per preset (16/24/32) so sample positions never pop as sun elevation changes; two sub-texel rays on the diagonal with staggered
-    // steps (a filter over the texel), so a cloud edge spreads over the texel and drifting clouds change the texels smoothly instead of popping.
+    // steps (a filter over the texel at high sun). As the horizontal half-step exceeds one texel at low sun, fade the diagonal split to 0 so both staggered
+    // rays share one line and pass 2's 1D box filter along L.xz cancels the step-aliasing bands continuously.
     uint n = uint(clamp(c.shadowL.w * 2.0, 16.0, 32.0));
     float invN = 1.0 / float(n);
     float ds = len * invN;
@@ -11323,39 +14200,64 @@ fragment float pm_cl_shadow_fs(ClV in [[stage_in]], texture3d<float> shape [[tex
     float dh = ly * ds;
     float3 dShapeUV = float3(dnx * c.scales.x, dh * c.scales.y);
     float2 dWeathUV = dnx * c.scales.w;
-    float2 nx0 = q - 0.25 * texel + L.xz * (0.25 * ds);
-    float2 nx1 = q + 0.25 * texel + L.xz * (0.75 * ds);
+    float diag = 0.25 * texel * (1.0 - smoothstep(texel, 2.5 * texel, 0.5 * ds * length(L.xz)));
+    float2 nx0 = q - diag + L.xz * (0.25 * ds);
+    float2 nx1 = q + diag + L.xz * (0.75 * ds);
     float h0 = B + 0.25 * dh, h1 = B + 0.75 * dh;
     float3 sUV0 = float3(nx0 * c.scales.x, h0 * c.scales.y);
     float3 sUV1 = float3(nx1 * c.scales.x, h1 * c.scales.y);
-    float2 wUV0 = nx0 * c.scales.w, wUV1 = nx1 * c.scales.w;
+    float2 wUV = (q + L.xz * (0.5 * ds)) * c.scales.w;
     float covX = c.cov.x, covY = c.cov.y;
     float tau = 0.0;
     for (uint i = 0u; i < n; i++) {
         float hn0 = (float(i) + 0.25) * invN;
-        float pr0 = cl_profile(hn0);
-        if (pr0 > 0.0) {
-            float cv0 = saturate(covX + (weather.sample(cl_rep, wUV0).x - 0.5) * covY);
-            float prof0 = cv0 * pr0;
-            if (prof0 > 0.0) {
-                float e0 = shape.sample(cl_rep, sUV0).x - (1.0 - prof0);
-                if (e0 > 0.0) tau += saturate(e0 * 10.0) * (0.75 + 0.25 * hn0);
-            }
-        }
         float hn1 = (float(i) + 0.75) * invN;
+        float pr0 = cl_profile(hn0);
         float pr1 = cl_profile(hn1);
-        if (pr1 > 0.0) {
-            float cv1 = saturate(covX + (weather.sample(cl_rep, wUV1).x - 0.5) * covY);
-            float prof1 = cv1 * pr1;
-            if (prof1 > 0.0) {
-                float e1 = shape.sample(cl_rep, sUV1).x - (1.0 - prof1);
-                if (e1 > 0.0) tau += saturate(e1 * 10.0) * (0.75 + 0.25 * hn1);
+        if (pr0 > 0.0 || pr1 > 0.0) {
+            float cv = saturate(covX + (weather.sample(cl_rep, wUV).x - 0.5) * covY);
+            if (cv > 0.0) {
+                if (pr0 > 0.0) {
+                    float e0 = shape.sample(cl_rep, sUV0).x - (1.0 - cv * pr0);
+                    if (e0 > 0.0) tau += saturate(e0 * 10.0) * (0.75 + 0.25 * hn0);
+                }
+                if (pr1 > 0.0) {
+                    float e1 = shape.sample(cl_rep, sUV1).x - (1.0 - cv * pr1);
+                    if (e1 > 0.0) tau += saturate(e1 * 10.0) * (0.75 + 0.25 * hn1);
+                }
             }
         }
         sUV0 += dShapeUV; sUV1 += dShapeUV;
-        wUV0 += dWeathUV; wUV1 += dWeathUV;
+        wUV += dWeathUV;
     }
-    float tr = exp(-tau * (0.5 * ds * c.cov.z));
+    float od = tau * (0.5 * ds * c.cov.z);
+    return cl_fin(od) ? min(od, 64.0) : 0.0;
+}
+// The shadow map pass 2 (256x256): 1D box filter of optical depth along L.xz with width equal to the horizontal half-step, then exp(-od).
+// At high sun (half-step <= 0.75 texel) samples the center directly; at low sun averages across the step interval to cancel periodic march aliasing.
+fragment float pm_cl_shadow_filter_fs(ClV in [[stage_in]], texture2d<float> odTex [[texture(0)]], constant CloudP &c [[buffer(0)]]) {
+    float3 L = c.shadowL.xyz;
+    float ly = max(L.y, 0.03);
+    uint n = uint(clamp(c.shadowL.w * 2.0, 16.0, 32.0));
+    float texel = 1.0 / (c.shadow.z * 256.0);
+    float halfStep = (c.slab.y / ly) / float(2u * n);
+    float hLen = length(L.xz);
+    float hSpan = halfStep * hLen;
+    float2 uv = (in.pos.xy + 16.0) * (1.0 / 288.0);
+    float wSpan = smoothstep(0.75 * texel, 1.5 * texel, hSpan);
+    if (wSpan <= 0.0) {
+        float od = odTex.sample(cl_clamp, uv).x;
+        float tr = exp(-od);
+        return cl_fin(tr) ? tr : 1.0;
+    }
+    float spanTex = min(hSpan / texel, 31.0) * wSpan;
+    float2 dirUV = (L.xz / max(hLen, 1e-6)) * (spanTex * (1.0 / 288.0));
+    float acc = 0.0;
+    for (int k = 0; k < 16; k++) {
+        float u = (float(k) + 0.5) * (1.0 / 16.0) - 0.5;
+        acc += odTex.sample(cl_clamp, uv + dirUV * u).x;
+    }
+    float tr = exp(-acc * (1.0 / 16.0));
     return cl_fin(tr) ? tr : 1.0;
 }
 struct ClTraceOut { float4 color [[color(0)]]; float4 depth [[color(1)]]; };
@@ -11439,6 +14341,12 @@ float cl_light_tau_pre(constant CloudP &c, constant ClFrame &fr, texture3d<float
             tau += cl_light_tau_step(c, fr, shape, p, n, cv, fr.ltFull[2]);
             tau += cl_light_tau_step(c, fr, shape, p, n, cv, fr.ltFull[3]);
         }
+    } else if (fc_cl_nl == 6u) {
+        if (useHalf) {
+            for (uint j = 0u; j < 3u; j++) tau += cl_light_tau_step(c, fr, shape, p, n, cv, fr.ltHalf[j]);
+        } else {
+            for (uint j = 0u; j < 6u; j++) tau += cl_light_tau_step(c, fr, shape, p, n, cv, fr.ltFull[j]);
+        }
     } else {
         uint nl = useHalf ? fr.fr.w : fr.fr.z;
         for (uint j = 0u; j < nl; j++) {
@@ -11452,11 +14360,12 @@ float cl_light_tau_pre(constant CloudP &c, constant ClFrame &fr, texture3d<float
 // a per pixel hash offset that moves by the golden ratio every frame. Output: radiance (rgb) and transmittance (a), both with the horizon haze applied, and the
 // depths (transmittance weighted cloud distance, the march limit, the first hit).
 fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture3d<float> shape [[texture(1)]],
-                                   texture3d<float> detail [[texture(2)]], texture2d<float> weather [[texture(3)]],
+                                   texture3d<half> detail [[texture(2)]], texture2d<float> weather [[texture(3)]],
                                    constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant ClFrame &fr [[buffer(2)]]) {
     ClTraceOut o;
-    // This frame's pixel of the 2x2 block (the last row or column of an odd size repeats its neighbour, harmless).
-    uint2 px = min(uint2(in.pos.xy) * 2u + fr.fr.xy, uint2(c.size.xy) - 1u);
+    // This frame's pixel of the 4x2 (Medium: 2x2) block, the block width in the upper bits of fr.x (the last rows or columns of a non-multiple size repeat their
+    // neighbour, harmless).
+    uint2 px = min(uint2(in.pos.xy) * uint2(fr.fr.x >> 8, 2u) + uint2(fr.fr.x & 255u, fr.fr.y), uint2(c.size.xy) - 1u);
     float2 ndc = (float2(px) + 0.5) / c.size.xy * 2.0 - 1.0;
     float3 dir = cl_ray(c, c.invVP, ndc);
     float limit = cl_limit(c, k, depth, px);
@@ -11508,8 +14417,11 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
                         if (e > 0.0) {
                             float detW = c.cov.w * (1.0 - smoothstep(1500.0, 4000.0, t));
                             if (detW > 0.0 && hn > 0.3) {
-                                float dt = detail.sample(cl_rep, float3(nx * c.scales.z, h * c.scales.z) * 0.5).x;
-                                e -= 0.06 * detW * dt * smoothstep(0.3, 0.9, hn);
+                                float erode = 0.06 * detW * smoothstep(0.3, 0.9, hn);
+                                if (e - erode <= ((!fine && t < 2500.0 && fineSteps < 48u) ? 0.0 : (1.0 / 12.0))) {
+                                    float dt = float(detail.sample(cl_rep, float3(nx * c.scales.z, h * c.scales.z) * 0.5).x);
+                                    e -= erode * dt;
+                                }
                             }
                             if (e > 0.0) {
                                 if (!fine && t < 2500.0 && fineSteps < 48u) {
@@ -11523,20 +14435,23 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
                                 }
                                 float base = saturate(e * 12.0);
                                 if (detW > 0.0) {
-                                    float dn = detail.sample(cl_rep, float3(nx * c.scales.z, h * c.scales.z)).x;
+                                    float dn = float(detail.sample(cl_rep, float3(nx * c.scales.z, h * c.scales.z)).x);
                                     base *= 1.0 - detW * (1.0 - base * 0.65) * dn;
                                 }
                                 float dens = base * (0.75 + 0.25 * hn);
                                 if (dens > 0.0) {
                                     hit = true;
                                     float sig = dens * c.cov.z;
-                                    float tau = cl_light_tau_pre(c, fr, shape, p, nx, cv, t > 1500.0);
-                                    float sun = ph0 * exp(-tau) + ms * (0.68 * ph1 * exp(-0.48 * tau) + 0.4624 * ph2 * exp(-0.2304 * tau));
-                                    float powder = mix(1.0, 1.0 - exp(-sig * 40.0), powderW);
-                                    float3 S = lightColNorm * (sun * powder) + mix(ambBot, ambTop, hn);
-                                    float Ts = exp(-sig * st);
+                                    float Ts = exp2(sig * st * (-1.44269504f));
                                     float a = T * (1.0 - Ts);
-                                    Lrad += S * a;
+                                    if (a > 1e-4) {
+                                        float tau = cl_light_tau_pre(c, fr, shape, p, nx, cv, t > 1500.0);
+                                        float tl = tau * (-1.44269504f);
+                                        float sun = ph0 * exp2(tl) + ms * (0.68 * ph1 * exp2(0.48 * tl) + 0.4624 * ph2 * exp2(0.2304 * tl));
+                                        float powder = powderW > 0.0 ? mix(1.0, 1.0 - exp2(sig * (-40.0 * 1.44269504f)), powderW) : 1.0;
+                                        float3 S = lightColNorm * (sun * powder) + mix(ambBot, ambTop, hn);
+                                        Lrad += S * a;
+                                    }
                                     dsum += t * a;
                                     wsum += a;
                                     if (enter < 0.0) enter = t;
@@ -11556,7 +14471,9 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
             t += st;
         }
     }
-    float wd = wsum > 1e-5 ? dsum / wsum : (t1 > t0 ? t0 : min(limit, 60000.0));
+    // A gap has no cloud distance: the slab entry, but never right at the camera (inside the slab t0 is 0), where the temporal pass could not reproject it and
+    // would show the raw blocks of the sparse trace.
+    float wd = wsum > 1e-5 ? dsum / wsum : (t1 > t0 ? max(t0, min(t1, 1024.0)) : min(limit, 60000.0));
     if (enter < 0.0) enter = wd;
     if (wsum > 0.0) {
         float s = abs(dir.y);
@@ -11604,10 +14521,11 @@ fragment ClHistOut pm_cl_temporal_fs(ClV in [[stage_in]], texture2d<float, acces
     ClHistOut o;
     int2 px = int2(in.pos.xy);
     int2 lim = int2(c.size.xy) - 1;
-    // The trace holds one pixel of each 2x2 block: this pixel's own sample when it is this frame's, else its block's (a neighbour, used only without history).
-    int2 q = px / 2;
+    // The trace holds one pixel of each 4x2 (Medium: 2x2) block: this pixel's own sample when it is this frame's, else its block's (a neighbour, used only without history).
+    int2 blk = int2(int(fr.fr.x >> 8), 2);
+    int2 q = px / blk;
     int2 qlim = int2(cur.get_width(), cur.get_height()) - 1;
-    bool traced = all(min(q * 2 + int2(fr.fr.xy), lim) == px);
+    bool traced = all(min(q * blk + int2(int(fr.fr.x & 255u), int(fr.fr.y)), lim) == px);
     uint2 bestQ = uint2(q);
     float4 d0 = curD.read(bestQ);
     float own = 0.0;
@@ -11673,7 +14591,10 @@ fragment ClHistOut pm_cl_temporal_fs(ClV in [[stage_in]], texture2d<float, acces
     float cdiff = abs(log2(max(d0.x, 1.0) / max(hd.x, 1.0)));
     float2 curUv = (float2(px) + 0.5) / c.size.xy;
     float motion = length((uv - curUv) * c.size.xy);
-    float clampW = saturate(max(max(unc * 1.5 - 0.15, (cdiff - 0.15) * 4.0), (motion - 0.8) * 1.2));
+    // A still image has nothing to drag: there the distance mismatch is only the dither finding or missing a thin cloud, and a clamp to the sparse trace would
+    // show its blocks and open and close the gaps every frame.
+    float moved = saturate(max(motion, unc) * 4.0 - 0.2);
+    float clampW = saturate(max(max(unc * 1.5 - 0.15, (cdiff - 0.15) * 4.0 * moved), (motion - 0.8) * 1.2));
     float4 c0 = cur.read(bestQ);
     if (clampW > 0.0) {
         // Cross (5-tap) neighborhood clamp avoids the wide 6x6 halo of a full 3x3 box while still keeping soft edges stable.
@@ -11687,8 +14608,8 @@ fragment ClHistOut pm_cl_temporal_fs(ClV in [[stage_in]], texture2d<float, acces
         h = mix(h, clamp(h, mn - pad, mx + pad), clampW);
     }
     float nearBlend = saturate(1.0 - d0.x * (1.0 / 64.0));
-    float edgeDiff = saturate((abs(c0.a - h.a) - 0.08) * 4.0) * saturate((cdiff - 0.10) * 4.0);
-    float a = traced ? mix(c.misc.x * 2.0, 0.60, max(nearBlend, saturate((motion - 0.8) * 0.30)))
+    float edgeDiff = saturate((abs(c0.a - h.a) - 0.08) * 4.0) * saturate((cdiff - 0.10) * 4.0) * moved;
+    float a = traced ? mix(min(c.misc.x * (blk.x == 4 ? 3.0 : 2.0), 0.60), 0.60, max(nearBlend, saturate((motion - 0.8) * 0.30)))
                      : max(nearBlend * saturate(max(unc, motion) - 0.4) * 0.45, edgeDiff * 0.28);
     o.color = a > 0.0 ? mix(h, c0, a) : h;
     float shift = length(P - C) - length(Pp - C);
@@ -11752,7 +14673,7 @@ float4 cl_composite(constant CloudP &c, constant PMSky &k, float2 fpos, float z,
     return float4(max(cl.rgb, 0.0), saturate(cl.a));
 }
 fragment float4 pm_cl_upsample_fs(ClRayV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]],
-                                  texture2d<float> hc [[texture(1)]], texture2d<float> hdep [[texture(2)]],
+                                  texture2d<half> hc [[texture(1)]], texture2d<half> hdep [[texture(2)]],
                                   constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant ClFrame &fr [[buffer(2)]]) {
     uint dbg = fc_cl_dbg0 ? 0u : uint(c.haze.w + 0.5);
     float z = depth.read(uint2(in.pos.xy)).x;
@@ -11766,27 +14687,26 @@ fragment float4 pm_cl_upsample_fs(ClRayV in [[stage_in]], texture2d<float, acces
         dir = p;
         if (fc_cl_dbg0 && c.cam.y + max(p.y, 0.0) + D * D * fr.sphere.w < c.slab.x) discard_fragment();
     } else {
-        float3 d = (in.a.xyz * in.b.w - in.b.xyz * in.a.w) * (in.a.w * in.b.w < 0.0 ? -1.0 : 1.0);
-        dir = d * rsqrt(max(dot(d, d), 1e-30));
+        dir = in.ray * rsqrt(max(dot(in.ray, in.ray), 1e-30));
     }
     float4 clip = c.vp * float4(dir, D < 60000.0 ? 1.0 : 0.0);
     float2 uv = clip.w > 1e-6 ? clip.xy / clip.w * 0.5 + 0.5 : float2(0.5);
     float2 q = uv * c.size.xy - 0.5;
     float2 b = floor(q);
     float2 guv = (b + 1.0) / c.size.xy;
-    float4 tg = hc.gather(cl_clamp, guv, int2(0), component::w);
-    if (fc_cl_dbg0 && min(min(tg.x, tg.y), min(tg.z, tg.w)) >= 1.0) discard_fragment();
+    half4 tg = hc.gather(cl_clamp, guv, int2(0), component::w);
+    if (fc_cl_dbg0 && min(min(tg.x, tg.y), min(tg.z, tg.w)) >= 1.0h) discard_fragment();
     float4 cl;
     if (D >= 60000.0) {
-        float4 dg = hdep.gather(cl_clamp, guv, int2(0), component::y);
+        half4 dg = hdep.gather(cl_clamp, guv, int2(0), component::y);
         float2 frq = q - b;
         int2 lim = int2(c.size.xy) - 1;
-        if (min(min(dg.x, dg.y), min(dg.z, dg.w)) >= 59999.0) {
+        if (min(min(dg.x, dg.y), min(dg.z, dg.w)) >= 59999.0h) {
             uint2 t00 = uint2(clamp(int2(b), int2(0), lim));
             uint2 t10 = uint2(clamp(int2(b) + int2(1, 0), int2(0), lim));
             uint2 t01 = uint2(clamp(int2(b) + int2(0, 1), int2(0), lim));
             uint2 t11 = uint2(clamp(int2(b) + int2(1, 1), int2(0), lim));
-            cl = mix(mix(hc.read(t00), hc.read(t10), frq.x), mix(hc.read(t01), hc.read(t11), frq.x), frq.y);
+            cl = mix(mix(float4(hc.read(t00)), float4(hc.read(t10)), frq.x), mix(float4(hc.read(t01)), float4(hc.read(t11)), frq.x), frq.y);
         } else {
             float lD = log2(60000.0);
             float4 acc = float4(0.0);
@@ -11794,8 +14714,8 @@ fragment float4 pm_cl_upsample_fs(ClRayV in [[stage_in]], texture2d<float, acces
             float4 best = float4(0.0, 0.0, 0.0, 1.0);
             for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
                 uint2 t = uint2(clamp(int2(b) + int2(i, j), int2(0), lim));
-                float4 v = hc.read(t);
-                float4 dd = hdep.read(t);
+                float4 v = float4(hc.read(t));
+                float4 dd = float4(hdep.read(t));
                 float wb = (i == 0 ? 1.0 - frq.x : frq.x) * (j == 0 ? 1.0 - frq.y : frq.y);
                 float m = exp2(-abs(log2(max(dd.y, 1.0)) - lD) * 6.0);
                 float w = wb * m;
@@ -11813,8 +14733,8 @@ fragment float4 pm_cl_upsample_fs(ClRayV in [[stage_in]], texture2d<float, acces
         float4 best = float4(0.0, 0.0, 0.0, 1.0);
         for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
             uint2 t = uint2(clamp(int2(b) + int2(i, j), int2(0), lim));
-            float4 v = hc.read(t);
-            float4 dd = hdep.read(t);
+            float4 v = float4(hc.read(t));
+            float4 dd = float4(hdep.read(t));
             float wb = (i == 0 ? 1.0 - frq.x : frq.x) * (j == 0 ? 1.0 - frq.y : frq.y);
             float m = exp2(-abs(log2(max(dd.y, 1.0)) - lD) * 6.0);
             if (dd.y > D * 1.02) {
@@ -12018,6 +14938,16 @@ static void cloud_fill_frame(PMClFrame *f, const PMCloudParams *c, const PMSkyPa
 static id<MTLRenderPipelineState> ensure_cloud_pipeline(PMDevice *d, int which) {
     if (d->shCloudPipe[which]) return PM_OBJ(id<MTLRenderPipelineState>, d->shCloudPipe[which]);
     if (d->shCloudPipeFailed[which] || d->shCloudLibFailed) return nil;
+    if (d->shCloudPipeJob[which]) {
+        void *p = NULL;
+        int st = async_pipe_poll(&d->shCloudPipeJob[which], &p);
+        if (st == 1) {
+            d->shCloudPipe[which] = p;
+            return PM_OBJ(id<MTLRenderPipelineState>, p);
+        }
+        if (st == 2) d->shCloudPipeFailed[which] = 1;
+        return nil;
+    }
     NSError *error = nil;
     if (!d->shCloudLibrary) {
         NSString *src = [@"#include <metal_stdlib>\nusing namespace metal;\n" PM_SKY_FN stringByAppendingString:SHADERS_CLOUD_SHADER];
@@ -12030,19 +14960,39 @@ static id<MTLRenderPipelineState> ensure_cloud_pipeline(PMDevice *d, int which) 
         d->shCloudLibrary = pm_retain(lib);
     }
     id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shCloudLibrary);
+    if (which == 8) {
+        id<MTLDevice> dev = DEV_MTL(d);
+        PMAsyncPipeJob *job = async_pipe_start(^id<MTLRenderPipelineState>(NSError **err) {
+            NSError *e = nil;
+            MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+            p.label = @"Pure Metal clouds";
+            p.vertexFunction = [lib newFunctionWithName:@"pm_cl_vs"];
+            uint32_t nl = 6u;
+            MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+            [cv setConstantValue:&nl type:MTLDataTypeUInt atIndex:31];
+            p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_trace_fs" constantValues:cv error:&e];
+            p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            p.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+            if (!p.fragmentFunction) { if (err) *err = e; return nil; }
+            return [dev newRenderPipelineStateWithDescriptor:p error:err];
+        }, @"Pure Metal: the specialized cloud trace pipeline 8 failed to build", @"the generic trace is used");
+        if (!job) { d->shCloudPipeFailed[which] = 1; return nil; }
+        d->shCloudPipeJob[which] = job;
+        return nil;
+    }
     MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
-    if (which == 0) {
-        p.label = @"Pure Metal cloud shadow";
+    if (which == 0 || which == 9) {
+        p.label = which == 0 ? @"Pure Metal cloud shadow" : @"Pure Metal cloud shadow filter";
         p.vertexFunction = [lib newFunctionWithName:@"pm_cl_vs"];
-        p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_shadow_fs"];
+        p.fragmentFunction = [lib newFunctionWithName:which == 0 ? @"pm_cl_shadow_fs" : @"pm_cl_shadow_filter_fs"];
         p.colorAttachments[0].pixelFormat = MTLPixelFormatR16Float;
-    } else if (which == 1 || which == 2 || which == 7) {
+    } else if (which == 1 || which == 2 || which == 7 || which == 8) {
         p.label = which == 2 ? @"Pure Metal clouds temporal" : @"Pure Metal clouds";
         p.vertexFunction = [lib newFunctionWithName:@"pm_cl_vs"];
         if (which == 2) {
             p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_temporal_fs"];
         } else {
-            uint32_t nl = which == 7 ? 4u : 0u;
+            uint32_t nl = which == 7 ? 4u : (which == 8 ? 6u : 0u);
             MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
             [cv setConstantValue:&nl type:MTLDataTypeUInt atIndex:31];
             p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_trace_fs" constantValues:cv error:&error];
@@ -12083,12 +15033,12 @@ static id<MTLTexture> cloud_target(PMDevice *d, MTLPixelFormat pf, NSUInteger w,
 }
 
 // The trace and history targets at the trace size; a new size drops the history. False on failure (not retried at that size).
-static int ensure_cloud_targets(PMDevice *d, NSUInteger w, NSUInteger h) {
-    if (d->shCloudTraceC && d->shCloudW == w && d->shCloudH == h) return 1;
+static int ensure_cloud_targets(PMDevice *d, NSUInteger w, NSUInteger h, NSUInteger blockW) {
+    if (d->shCloudTraceC && d->shCloudW == w && d->shCloudH == h && PM_OBJ(id<MTLTexture>, d->shCloudTraceC).width == (w + blockW - 1) / blockW) return 1;
     if (d->shCloudFailW == w && d->shCloudFailH == h && d->shCloudFailWait > 0) { d->shCloudFailWait--; return 0; } // retried after 240 frames
-    // The trace covers one pixel of every 2x2 block per frame (the history fills the other three).
-    id<MTLTexture> tc = cloud_target(d, MTLPixelFormatRGBA16Float, (w + 1) / 2, (h + 1) / 2, @"Pure Metal clouds trace");
-    id<MTLTexture> td = cloud_target(d, MTLPixelFormatRGBA16Float, (w + 1) / 2, (h + 1) / 2, @"Pure Metal clouds trace depth");
+    // The trace covers one pixel of every 4x2 (Medium: 2x2) block per frame (the history fills the others).
+    id<MTLTexture> tc = cloud_target(d, MTLPixelFormatRGBA16Float, (w + blockW - 1) / blockW, (h + 1) / 2, @"Pure Metal clouds trace");
+    id<MTLTexture> td = cloud_target(d, MTLPixelFormatRGBA16Float, (w + blockW - 1) / blockW, (h + 1) / 2, @"Pure Metal clouds trace depth");
     id<MTLTexture> h0 = cloud_target(d, MTLPixelFormatRGBA16Float, w, h, @"Pure Metal clouds history A");
     id<MTLTexture> h1 = cloud_target(d, MTLPixelFormatRGBA16Float, w, h, @"Pure Metal clouds history B");
     id<MTLTexture> e0 = cloud_target(d, MTLPixelFormatRGBA16Float, w, h, @"Pure Metal clouds history depth A");
@@ -12143,7 +15093,8 @@ PM_EXPORT int pm_shaders_cloud_shadow(PMDevice *d) {
         end_blit(d);
         if (!cloud_noise_upload(d)) return 0;
         id<MTLRenderPipelineState> pipe = ensure_cloud_pipeline(d, 0);
-        if (!pipe) return 0;
+        id<MTLRenderPipelineState> fpipe = ensure_cloud_pipeline(d, 9);
+        if (!pipe || !fpipe) return 0;
         if (!d->shCloudShadowMap) {
             id<MTLTexture> t = cloud_target(d, MTLPixelFormatR16Float, PM_CLOUD_SHADOW, PM_CLOUD_SHADOW, @"Pure Metal cloud shadow");
             if (!t) {
@@ -12153,14 +15104,28 @@ PM_EXPORT int pm_shaders_cloud_shadow(PMDevice *d) {
             }
             d->shCloudShadowMap = pm_retain(t);
         }
+        if (!d->shCloudShadowOd) {
+            id<MTLTexture> t = cloud_target(d, MTLPixelFormatR16Float, PM_CLOUD_SHADOW + 32, PM_CLOUD_SHADOW + 32, @"Pure Metal cloud shadow od");
+            if (!t) {
+                d->shCloudShadowFailed = 1;
+                NSLog(@"Pure Metal: could not allocate the cloud shadow optical depth map; cloud shadows are off");
+                return 0;
+            }
+            d->shCloudShadowOd = pm_retain(t);
+        }
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
-        id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, PM_OBJ(id<MTLTexture>, d->shCloudShadowMap), nil, false, "Pure Metal cloud shadow", pipe);
+        id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, PM_OBJ(id<MTLTexture>, d->shCloudShadowOd), nil, false, "Pure Metal cloud shadow", pipe);
         if (!e) return 0;
         bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudShape), 0);
         bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudWeather), 1);
         bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloud, sizeof(PMCloudParams), 0);
         cloud_close(d, e);
+        id<MTLRenderCommandEncoder> fe = sun_open_pass(d, cb, PM_OBJ(id<MTLTexture>, d->shCloudShadowMap), nil, false, "Pure Metal cloud shadow filter", fpipe);
+        if (!fe) return 0;
+        bind_texture(d, fe, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudShadowOd), 0);
+        bind_bytes(d, fe, PM_STAGE_FRAGMENT, &d->shCloud, sizeof(PMCloudParams), 0);
+        cloud_close(d, fe);
         d->shCloudShadowReady = 1;
         return 1;
     }
@@ -12189,15 +15154,19 @@ PM_EXPORT int pm_shaders_clouds(PMDevice *d, void *colorView, void *depthView) {
                 || d->shCloudSky.size[1] != (float)color.height) return 0;
         NSUInteger tw = (NSUInteger)(c->size[0] + 0.5f), th = (NSUInteger)(c->size[1] + 0.5f);
         if (tw < 1 || th < 1 || tw > color.width || th > color.height) return 0;
+        // High and Ultra (half resolution) trace one pixel in eight per frame. Medium (quarter resolution) gains nothing from that and keeps one in four.
+        const NSUInteger blockW = tw * 3 > color.width ? 4 : 2;
         end_blit(d);
         if (!cloud_noise_upload(d)) return 0;
         bool dbg0 = ((int)(c->haze[3] + 0.5f) == 0);
         int upIdx = (color.pixelFormat == MTLPixelFormatRGBA16Float ? 4 : 3) + (dbg0 ? 2 : 0);
-        int trIdx = ((int)(c->march[2] + 0.5f) == 4) ? 7 : 1;
+        int nlInt = (int)(c->march[2] + 0.5f);
+        int trIdx = nlInt == 4 ? 7 : (nlInt == 6 ? 8 : 1);
         id<MTLRenderPipelineState> trace = ensure_cloud_pipeline(d, trIdx);
+        if (!trace && trIdx != 1) trace = ensure_cloud_pipeline(d, 1);
         id<MTLRenderPipelineState> temporal = ensure_cloud_pipeline(d, 2);
         id<MTLRenderPipelineState> up = ensure_cloud_pipeline(d, upIdx);
-        if (!trace || !temporal || !up || !ensure_cloud_targets(d, tw, th)) return 0;
+        if (!trace || !temporal || !up || !ensure_cloud_targets(d, tw, th, blockW)) return 0;
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
         id<MTLTexture> tc = PM_OBJ(id<MTLTexture>, d->shCloudTraceC), tdp = PM_OBJ(id<MTLTexture>, d->shCloudTraceD);
@@ -12206,12 +15175,17 @@ PM_EXPORT int pm_shaders_clouds(PMDevice *d, void *colorView, void *depthView) {
         id<MTLTexture> hcNext = PM_OBJ(id<MTLTexture>, d->shCloudHistC[next]), hdNext = PM_OBJ(id<MTLTexture>, d->shCloudHistD[next]);
         PMCloudParams cp = *c;
         if (!d->shCloudHistValid) cp.delta[3] = 1.0f; // new targets: nothing to reproject
-        // Interleave phase (x, y of the traced pixel in each 2x2 block), in the order of a 2x2 Bayer matrix.
-        static const uint32_t phase[4][2] = { { 0, 0 }, { 1, 1 }, { 1, 0 }, { 0, 1 } };
+        // Interleave phase (x, y of the traced pixel in each block), dispersed over the cycle of 8 or 4 frames.
+        static const uint32_t phase8[8][2] = {
+            { 0, 0 }, { 2, 1 }, { 1, 1 }, { 3, 0 },
+            { 2, 0 }, { 0, 1 }, { 3, 1 }, { 1, 0 }
+        };
+        static const uint32_t phase4[4][2] = { { 0, 0 }, { 1, 1 }, { 1, 0 }, { 0, 1 } };
         if (cp.delta[3] > 0.5f) d->shCloudFrame = 0; // a reset starts the cycle over (the same frame from history or from nothing is the same image)
-        uint32_t ph = d->shCloudFrame++ & 3u;
+        const uint32_t step = d->shCloudFrame++;
+        const uint32_t *ph = blockW == 4 ? phase8[step & 7u] : phase4[step & 3u];
         PMClFrame cf;
-        cloud_fill_frame(&cf, &cp, &d->shCloudSky, phase[ph][0], phase[ph][1]);
+        cloud_fill_frame(&cf, &cp, &d->shCloudSky, ph[0] | (uint32_t)blockW << 8, ph[1]);
         // 1. trace
         {
             id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, tc, tdp, false, "Pure Metal clouds", trace);
@@ -12264,7 +15238,8 @@ PM_EXPORT void pm_shaders_clouds_release(PMDevice *d) {
     if (!d) return;
     cloud_release_targets(d);
     pm_release(d->shCloudShadowMap);
-    d->shCloudShadowMap = NULL;
+    pm_release(d->shCloudShadowOd);
+    d->shCloudShadowMap = d->shCloudShadowOd = NULL;
     d->shCloudValid = d->shCloudShadowReady = 0;
     d->shCloudFailW = d->shCloudFailH = 0;
 }
@@ -12297,10 +15272,14 @@ constant bool wa_fc_ssr [[function_constant(20)]];
 constant bool wa_fc_clouds [[function_constant(21)]];
 constant bool wa_fc_clear [[function_constant(22)]];
 constant bool wa_fc_under [[function_constant(23)]];
+constant bool wa_fc_dbg0 [[function_constant(24)]];
+constant bool wa_fc_rain [[function_constant(25)]];
 constant bool wa_ssr_c = is_function_constant_defined(wa_fc_ssr) ? wa_fc_ssr : false;
 constant bool wa_clouds_c = is_function_constant_defined(wa_fc_clouds) ? wa_fc_clouds : false;
 constant bool wa_clear_c = is_function_constant_defined(wa_fc_clear) ? wa_fc_clear : false;
 constant bool wa_under_c = is_function_constant_defined(wa_fc_under) ? wa_fc_under : false;
+constant bool wa_dbg0_c = is_function_constant_defined(wa_fc_dbg0) ? wa_fc_dbg0 : false;
+constant bool wa_rain_c = is_function_constant_defined(wa_fc_rain) ? wa_fc_rain : true;
 constexpr sampler wa_lin(coord::normalized, address::clamp_to_edge, filter::linear);
 constexpr sampler wa_tile_s(coord::normalized, address::repeat, filter::linear, mip_filter::linear, max_anisotropy(1));
 // The hemisphere map: the upper hemisphere folded octahedrally into a square (the horizon is the square's border); directions below the horizon read the horizon.
@@ -12316,11 +15295,16 @@ float3 wa_hemi_dir(float2 uv) {
     float y = max(1.0 - abs(q.x) - abs(q.y), 0.0);
     return normalize(float3(q.x, y, q.y));
 }
+struct WaHemiFrame {
+    float4 ambTop; // xyz: ambTop, w: norm
+    float4 ambBot; // xyz: ambBot, w: invSlabY
+    float4 lt[3];  // x: tm, y: dl, z: ramp
+};
 // Sky and clouds of the hemisphere: pm_sky_color, and with clouds a short fixed march through the slab (24 steps at fixed positions, no detail noise, 3 light steps;
 // the same phase, ambient and haze as the trace). rgb: radiance, a: cloud transmittance (1 without clouds).
 fragment float4 pm_wa_hemi_fs(ClV in [[stage_in]], texture3d<float> shape [[texture(0)]], texture2d<float> weather [[texture(1)]],
                               constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant WaterP &w [[buffer(2)]],
-                              device uint *gate [[buffer(3)]]) {
+                              device uint *gate [[buffer(3)]], constant WaHemiFrame &hf [[buffer(4)]]) {
     // The water Hi-Z gate (one texel does it; this pass runs every prepared frame, after the last frame's shading and before this frame's Hi-Z): gate[8] is set by
     // a shading pass that shaded water; it restarts a countdown of PM_WATER_GATE_HOLD frames (gate[9]), and the Hi-Z of this frame draws 3 vertices (gate[0],
     // an indirect draw block) while the countdown runs, else none. The countdown keeps a sliver of water flickering at the screen edge from toggling the pyramid.
@@ -12349,20 +15333,31 @@ fragment float4 pm_wa_hemi_fs(ClV in [[stage_in]], texture3d<float> shape [[text
         float3 amb = 0.6 * pm_sky_color(float3(0.0, 1.0, 0.0), k) + 0.4 * pm_sky_color(normalize(float3(lh.x, 0.25, lh.y)), k);
         float3 ambTop = mix(float3(dot(amb, float3(0.2126, 0.7152, 0.0722))), amb, 0.65) * c.lightCol.w;
         float3 ambBot = ambTop * c.misc.y;
+        float norm = 1.0 / (1.0 + c.misc.z * (0.68 + 0.4624));
+        float invSlabY = 1.0 / c.slab.y;
         float ms = c.misc.z;
-        float norm = 1.0 / (1.0 + ms * (0.68 + 0.4624));
         for (uint i = 0u; i < N; i++) {
             float t = t0 + (float(i) + 0.5) * ds;
             float3 p = cd * t;
             float h = cl_alt(c, p);
-            float hn = (h - c.slab.x) / c.slab.y;
+            float hn = (h - c.slab.x) * invSlabY;
             if (hn <= 0.0 || hn >= 1.0) continue;
             float2 nx = p.xz + c.cam.xz - c.wind.xy;
             float cv = cl_cover(c, weather, nx) * (1.0 - 0.35 * smoothstep(3000.0, 8000.0, t));
             float dens = cl_density(c, shape, shape, nx, h, hn, cv, 0.0, 24.0);
             if (dens <= 0.0) continue;
             float sig = dens * c.cov.z;
-            float tau = cl_light_tau(c, shape, p, nx, cv, 0.5, 3u);
+            float tau = 0.0;
+            for (uint j = 0u; j < 3u; j++) {
+                float4 st = hf.lt[j];
+                float3 q = p + Ld * st.x;
+                float hq = cl_alt(c, q);
+                float hnq = (hq - c.slab.x) * invSlabY;
+                if (hnq > 0.0 && hnq < 1.0) {
+                    tau += cl_light_density(c, shape, nx + Ld.xz * st.x, hq, hnq, cv, st.z) * st.y;
+                }
+            }
+            tau *= c.cov.z;
             float sun = ph * exp(-tau) + ms * ph * 0.5 * (0.68 * exp(-0.48 * tau) + 0.4624 * exp(-0.2304 * tau));
             float3 S = c.lightCol.rgb * (sun * norm) + mix(ambBot, ambTop, hn);
             float Ts = exp(-sig * ds);
@@ -12388,8 +15383,8 @@ fragment float4 pm_wa_hemi_fs(ClV in [[stage_in]], texture3d<float> shape [[text
 }
 // The P1 snapshot: world color and depth into the snapshot targets; with wa_clear_c the mark words of the pixel are cleared too (first frame, resize, a frame whose
 // water pass did not run). The mark buffer is otherwise cleared by the water pass as it reads it.
-struct WaPrepOut { float4 color [[color(0)]]; float depth [[color(1)]]; };
-fragment WaPrepOut pm_wa_prep_fs(ClV in [[stage_in]], texture2d<float, access::read> world [[texture(0)]], texture2d<float, access::read> depth [[texture(1)]],
+struct WaPrepOut { half4 color [[color(0)]]; float depth [[color(1)]]; };
+fragment WaPrepOut pm_wa_prep_fs(ClV in [[stage_in]], texture2d<half, access::read> world [[texture(0)]], texture2d<float, access::read> depth [[texture(1)]],
                                  device uint *mark [[buffer(0)]], constant uint4 &sz [[buffer(1)]]) {
     uint2 px = uint2(in.pos.xy);
     WaPrepOut o;
@@ -12497,12 +15492,12 @@ float wa_vis(float ndl, float ndv, float a) { float k = a * 0.5; return 0.25 / m
 // a hierarchical walk (up a level after an empty cell, down when the ray may pass behind the nearest surface of the cell), then bisection at level 0 with a
 // thickness test (a ray passing behind a thin object does not hit it). rgb: the snapshot color at the hit (point sampled), a: confidence (screen edge, ray length,
 // rays toward the camera fade out).
-float wa_hiz(texture2d<float, access::read> snapD, texture2d<float, access::read> hzOdd, texture2d<float, access::read> hzEven, uint2 c, int level) {
-    if (level == 0) return snapD.read(c).x;
-    return (level & 1) != 0 ? hzOdd.read(c, uint(level - 1)).x : hzEven.read(c, uint(level - 1)).x;
+float wa_sky_band(uint4 packed, uint b) {
+    uint w = packed[b >> 2];
+    return float((w >> ((b & 3u) * 8u)) & 255u);
 }
-float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2d<float, access::read> hzEven, uint levels, texture2d<float, access::read> snapD,
-              texture2d<float> snapC, float3 P, float3 R) {
+float4 wa_ssr(constant WaterP &w, uint levels, texture2d<float, access::read> snapD,
+              texture2d<float> snapC, float3 P, float3 R, float contact, uint4 skyL, uint4 skyR, float skyCell, float invBandW) {
     // misc.w: the ray length in blocks; negative: the half resolution march (High) walks the Hi-Z pyramid from level 1, so the ray advances in 2 x 2 pixel cells
     // and the level 0 steps are skipped; positive: full resolution (Ultra).
     float L = abs(w.misc.w);
@@ -12510,6 +15505,9 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     // misc.z: a cost probe for the bench (0 normal, 1 64 blocks, 3 3 bisection steps, 4 no march, 5 64 steps, 6 the old 96 steps)
     int probe = int(w.misc.z);
     if (probe == 4) return float4(0.0);
+    // Rays heading back toward the camera fade to 0 confidence: skip the entire march early (bit-exact).
+    float viewFade = smoothstep(-0.25, 0.05, dot(R, normalize(P)));
+    if (viewFade <= 0.0) return float4(0.0);
     if (probe == 1) L = min(L, 64.0);
     // 48 Hi-Z steps (was 96: the owner look check found a very small difference for about 3 to 4 ms less on Ultra at 2940x1846)
     int maxIt = probe == 5 ? 64 : probe == 6 ? 96 : 48;
@@ -12528,39 +15526,62 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
     float n = max(abs(d.x), abs(d.y));
     if (n < 1.0) return float4(0.0);
     float3 st = d / n;
+    // Exact conservative directional sky-band exit and screen-rect clip (computed ONCE before the loop).
+    float nLoop = n;
+    if (st.y < -1e-6 && skyCell > 0.0) {
+        uint b0 = min(uint(max(s0.x, 0.0) * invBandW), 15u);
+        float skyY0 = wa_sky_band(st.x < 0.0 ? skyL : skyR, b0) * skyCell;
+        if (skyY0 > 0.0) {
+            float tSky = (skyY0 - s0.y) / st.y;
+            if (tSky <= 1.5) return float4(0.0);
+            nLoop = min(nLoop, tSky);
+        }
+    }
     bool2 stSmall = abs(st.xy) < 1e-6;
     float2 invSt = select(1.0 / st.xy, float2(0.0), stSmall);
-    float2 stepDir = step(0.0, st.xy);
+    if (!stSmall.x) {
+        float tx = ((st.x > 0.0 ? w.size.x : 0.0) - s0.x) * invSt.x;
+        nLoop = min(nLoop, tx);
+    }
+    if (!stSmall.y) {
+        float ty = ((st.y > 0.0 ? w.size.y : 0.0) - s0.y) * invSt.y;
+        nLoop = min(nLoop, ty);
+    }
+    if (nLoop <= 1.5) return float4(0.0);
+    uint2 uStepDir = select(uint2(0u), uint2(1u), st.xy >= 0.0);
     float4 invC2 = w.invVP[2];
+    float4 invX = w.invVP[0] * (2.0 * w.size.z);
+    float4 invY = w.invVP[1] * (2.0 * w.size.w);
+    float4 inv0 = w.invVP[3] - w.invVP[0] - w.invVP[1];
+    uint2 fullSize = uint2(w.size.xy);
+    int maxLevel = int(levels) - 1;
+    bool zDec = st.z < 0.0;
     float t = 1.5, tPrev = 0.0;
     int level = minLevel;
     bool hit = false;
     float hitT = 0.0;
-    for (int it = 0; it < maxIt && t < n; it++) {
+    for (int it = 0; it < maxIt && t < nLoop; it++) {
         float3 p = s0 + st * t;
         if (p.x < 0.0 || p.y < 0.0 || p.x >= w.size.x || p.y >= w.size.y) break;
-        float cell = float(1 << level);
-        // t at the next cell boundary of this level (along the major axis direction of motion)
-        float2 cp = floor(p.xy * WA_INV_CELL[level]);
-        float2 nb = (cp + stepDir) * cell;
+        uint ul = uint(level);
+        uint2 cp = uint2(p.xy) >> ul;
+        float2 nb = float2((cp + uStepDir) << ul);
         float2 dt2 = select((nb - p.xy) * invSt, float2(1e9), stSmall);
         float tc = t + max(min(dt2.x, dt2.y), 0.0) + 0.01;
-        float zEnd = s0.z + st.z * min(tc, n);
-        float rayMin = min(p.z, zEnd);
-        uint2 ls = max(uint2(w.size.xy) >> uint(level), uint2(1u));
-        float zmax = wa_hiz(snapD, hzOdd, hzEven, min(uint2(max(cp, float2(0.0))), ls - 1u), level);
+        float rayMin = zDec ? (s0.z + st.z * min(tc, n)) : p.z;
+        uint2 ls = max(fullSize >> ul, uint2(1u));
+        float zmax = snapD.read(min(cp, ls - 1u), ul).x;
         if (rayMin >= zmax) {
             tPrev = t;
             t = tc;
-            level = min(level + 1, int(levels) - 1);
+            level = min(level + 1, maxLevel);
             continue;
         }
         if (level > minLevel) { level--; continue; }
-        // lowest level: the ray reaches behind this pixel's surface; thickness test in view distance (1 matmul instead of 2)
-        float zs = snapD.read(uint2(p.xy)).x;
+        // lowest level: reuse zmax at level 0 instead of re-reading snapD.
+        float zs = (level == 0) ? zmax : snapD.read(uint2(p.xy)).x;
         if (p.z < zs && zs > 0.0) {
-            float2 ndc = p.xy * w.size.zw * 2.0 - 1.0;
-            float4 base = w.invVP * float4(ndc, 0.0, 1.0);
+            float4 base = inv0 + invX * p.x + invY * p.y;
             float4 ha = base + invC2 * zs, hb = base + invC2 * max(p.z, 1e-7);
             float la = length(ha.xyz / ha.w);
             float behind = length(hb.xyz / hb.w) - la;
@@ -12569,10 +15590,17 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
         tPrev = t;
         t = tc;
     }
-    if (!hit) return float4(0.0);
+    // At a wall step the nearer face can keep every parent cell occupied. The march then
+    // runs out of steps beside the wall. Bracket a local crossing for the same refinement.
+    if (!hit) {
+        if (contact <= 0.0 || t >= nLoop) return float4(0.0);
+        float3 end = s0 + st * t;
+        if (any(end.xy < 0.0) || any(end.xy >= w.size.xy)) return float4(0.0);
+        hitT = min(n, t + 0.35 * w.size.y);
+    }
     // bisection between the last free sample and the hit
     float lo = tPrev, hi = hitT;
-    int bisect = probe == 3 ? 3 : 5;
+    int bisect = !hit ? 8 : probe == 3 ? 3 : 5;
     for (int b = 0; b < bisect; b++) {
         float m = 0.5 * (lo + hi);
         float3 p = s0 + st * m;
@@ -12580,14 +15608,20 @@ float4 wa_ssr(constant WaterP &w, texture2d<float, access::read> hzOdd, texture2
         if (p.z < zs) hi = m; else lo = m;
     }
     float3 ph = s0 + st * hi;
+    if (!hit) {
+        if (any(ph.xy < 0.0) || any(ph.xy >= w.size.xy)) return float4(0.0);
+        float zs = snapD.read(uint2(ph.xy)).x;
+        if (!(ph.z < zs)) return float4(0.0);
+        float2 ndc = ph.xy * w.size.zw * 2.0 - 1.0;
+        float3 wall = wa_unproject(w, ndc, zs);
+        if (wall.y < P.y || length(wall - P) > 3.0 || length(wa_unproject(w, ndc, ph.z)) - length(wall) > 0.6 + 0.03 * length(wall)) return float4(0.0);
+    }
     uint2 q = uint2(clamp(ph.xy, float2(0.0), w.size.xy - 1.0));
-    float4 col = snapC.read(q);
+    float4 col = float4(snapC.read(q));
     float2 e = min(ph.xy, w.size.xy - ph.xy) * w.size.zw;
     float edge = saturate(min(e.x, e.y) / 0.06);
     float along = 1.0 - smoothstep(0.7, 1.0, hi / n);
-    // rays heading back toward the camera leave the screen's information (what they would hit is behind what the camera sees): faded by the angle to the view
-    // direction (P is camera relative). Not by R.y: near-horizontal rays are the reflections of the pillar bases and shores, the ones that must hit.
-    float conf = edge * along * smoothstep(-0.25, 0.05, dot(R, normalize(P)));
+    float conf = edge * along * viewFade;
     if (!cl_fin4(col)) return float4(0.0);
     return float4(max(col.rgb, 0.0), conf);
 }
@@ -12621,26 +15655,21 @@ float2 wa_under_plane_sl(constant WaterP &w, texture2d<float> tile, float2 pos, 
 }
 struct WaShade { float4 color; float depth; bool keep; };
 // Shades one pixel: keep = false leaves it as it was (no water, or something in front of the water).
-WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst, device uint *mark,
+WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst, device uint *mark, uint idx, uint key,
                  texture2d<float> snapC, texture2d<float, access::read> snapD, texture2d<float> hemi, texture2d<float> tile,
-                 texture2d<float> cloudSh, texture2d<float, access::read> hzOdd, texture2d<float, access::read> hzEven, uint hizLevels, constant CloudP &c, texture2d<float> hc,
-                 texture2d<float, access::read> hdep, float3 skyAmbIn, float2 cloudTIn) {
+                 texture2d<float> cloudSh, uint hizLevels, constant CloudP &c, texture2d<float> hc,
+                 texture2d<float, access::read> hdep, float3 skyAmbIn, float2 cloudTIn, float3 camCIn, uint chOkIn, uint4 skyL, uint4 skyR, float skyCell, float invBandW) {
     WaShade o;
     o.color = dst;
     o.depth = 0.0;
     o.keep = false;
     uint2 px = uint2(fpos);
-    uint W = uint(w.size.x);
-    if (px.x >= W || px.y >= uint(w.size.y)) return o;
-    uint idx = (px.y * W + px.x) * 3u;
-    uint key = mark[idx];
-    if (key == 0u) return o;
     uint info = mark[idx + 1u];
     uint npack = mark[idx + 2u];
     mark[idx] = 0u;
     mark[idx + 1u] = 0u;
     mark[idx + 2u] = 0u;
-    uint dbg = uint(w.misc.x + 0.5);
+    uint dbg = wa_dbg0_c ? 0u : uint(w.misc.x + 0.5);
     float zW = as_type<float>(key);
     // (something nearer than the water, glass, a boat, an entity, terrain hiding this water, fails the pass's depth test against the water depth)
     if (!(zW > 0.0) || zW > 1.0) return o;
@@ -12650,12 +15679,11 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         uint face = (info >> 27) & 7u;
         if (face == 0u && w.blk.w <= 1.5) return o;
         float2 ndc = (floor(fpos) + 0.5) * w.size.zw * 2.0 - 1.0;
+        float4 c2 = w.invVP[2];
         float4 h = w.invVP * float4(ndc, zW, 1.0);
         float3 P = h.xyz / h.w;
-        float4 c2 = w.invVP[2];
-        bool c2Ok = abs(c2.w) > 1e-12;
-        float3 C = c2Ok ? c2.xyz / c2.w : float3(0.0);
-        if (!cl_fin4(float4(C, 0.0)) || dot(C, C) > 64.0) { C = float3(0.0); c2Ok = false; }
+        bool c2Ok = chOkIn != 0u;
+        float3 C = camCIn;
         float3 V = P - C;
         float dist = length(V);
         V = V / max(dist, 1e-6);
@@ -12736,7 +15764,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                 float3 skyCol;
                 if (Tr.y >= -0.02) {
                     float3 TrUp = Tr.y < 0.0 ? normalize(float3(Tr.x, 0.0, Tr.z)) : Tr;
-                    skyCol = max(hemi.sample(wa_lin, wa_hemi_uv(TrUp)).rgb, 0.0) * (1.30 * sv2);
+                    skyCol = max(float3(hemi.sample(wa_lin, wa_hemi_uv(TrUp)).rgb), 0.0) * (1.30 * sv2);
                     float tws = 1.5 * w.cam.w * (1.0 + 1.0 / max(ct, 0.15));
                     float lk = 1.0 / (1.0 / 6500.0 + 0.5 * tws * tws);
                     skyCol += w.sunCol.rgb * (1.6 * w.sun.w * (lk * (1.0 / 6500.0)) * exp2(-(1.0 - dot(TrUp, w.sun.xyz)) * lk * 1.44269504f) * sv2);
@@ -12759,7 +15787,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                     if (zs > 0.0 && zs < zW && rayZ <= zs) {
                         float2 ef = min(suv, 1.0 - suv);
                         hitW = saturate(min(ef.x, ef.y) * 16.0);
-                        hitCol = max(snapC.sample(wa_lin, suv).rgb, 0.0);
+                        hitCol = max(float3(snapC.sample(wa_lin, suv).rgb), 0.0);
                         break;
                     }
                 }
@@ -12769,8 +15797,10 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             float rip = clamp(dot(G, float3(2.4, 2.0, 2.2)), -0.32, 0.45);
             float3 Lwater = aquaU * (0.72 + 0.30 * rip) + float3(0.04, 0.12, 0.15) * pow(max(rip, 0.0), 1.4);
             rgb = Lair * (1.0 - F) + Lwater * F;
-            if (dbg == 2u) rgb = Nd * 0.5 + 0.5;
-            if (dbg == 3u) rgb = float3(kk > 0.0 ? 1.0 : 0.0, 1.0, 0.0);
+            if (!wa_dbg0_c) {
+                if (dbg == 2u) rgb = Nd * 0.5 + 0.5;
+                if (dbg == 3u) rgb = float3(kk > 0.0 ? 1.0 : 0.0, 1.0, 0.0);
+            }
         } else {
             // face == 0 on OIT path (top seen from above while head is under water): vanilla fallback
             float3 tint = float3(float(info & 63u) * (1.0 / 63.0), float((info >> 6) & 127u) * (1.0 / 127.0), float((info >> 13) & 63u) * (1.0 / 63.0));
@@ -12779,7 +15809,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         }
         float fogu = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
         rgb = mix(rgb, w.fogCol.rgb, saturate(fogu));
-        if (dbg == 1u) {
+        if (!wa_dbg0_c && dbg == 1u) {
             float3 tint = float3(float(info & 63u) * (1.0 / 63.0), float((info >> 6) & 127u) * (1.0 / 127.0), float((info >> 13) & 63u) * (1.0 / 63.0));
             rgb = tint * 0.5 + float3(flow ? 0.3 : 0.0, 0.0, face == 1u ? 0.3 : 0.0);
         }
@@ -12789,15 +15819,13 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         o.keep = true;
         return o;
     }
-    float3 tint = float3(float(info & 63u) / 63.0, float((info >> 6) & 127u) / 127.0, float((info >> 13) & 63u) / 63.0);
-    float sky = float((info >> 19) & 15u) / 15.0;
-    float blk = float((info >> 23) & 15u) / 15.0;
+    // Defer unpacking tint/sky/blk and hemi sampling until AFTER wa_ssr to minimize live registers across the 48-step loop.
     uint face = (info >> 27) & 7u;
     bool flow = (info & (1u << 30)) != 0u;
     float2 ndc = (floor(fpos) + 0.5) * w.size.zw * 2.0 - 1.0;
+    float4 ch = w.invVP[2];
     float4 hP = w.invVP * float4(ndc, zW, 1.0);
     float3 P = hP.xyz / hP.w;
-    float4 ch = w.invVP[2];
     bool chOk = abs(ch.w) > 1e-12;
     float3 C = chOk ? ch.xyz / ch.w : float3(0.0);
     if (!cl_fin4(float4(C, 0.0)) || dot(C, C) > 64.0) { C = float3(0.0); chOk = false; }
@@ -12808,9 +15836,9 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         : face == 4u ? float3(0.0, 0.0, 1.0) : face == 5u ? float3(0.0, 0.0, -1.0) : float3(0.0, 1.0, 0.0);
     bool flat = face == 0u || face == 6u;
     bool side = face >= 2u && face <= 5u;
-    float rain = w.moonCol.w;
-    float amp = (flow ? w.wave.y : w.wave.x) * (1.0 + w.wave.w * rain);
-    float ripple = w.wave.z * (1.0 + 2.0 * w.wave.w * rain) * (flow ? 1.4 : 1.0);
+    float rain = wa_rain_c ? w.moonCol.w : 0.0;
+    float amp = (flow ? w.wave.y : w.wave.x) * (wa_rain_c ? (1.0 + w.wave.w * rain) : 1.0);
+    float ripple = w.wave.z * (wa_rain_c ? (1.0 + 2.0 * w.wave.w * rain) : 1.0) * (flow ? 1.4 : 1.0);
     float3 N = Ng;
     float lost = 0.0, drawn = 0.0;
     float2 slope = float2(0.0);
@@ -12856,25 +15884,49 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     }
     float3 R = reflect(V, N);
     if (flat && R.y < 0.01) { R.y = 0.01; R = normalize(R); }
+    float zS0 = snapD.read(px).x;
+    float th0 = 64.0;
+    if (zS0 > 0.0 && zS0 <= 1.0) {
+        th0 = length(wa_unproject(w, ndc, zS0) - P);
+    }
+    float contact = 0.0;
+    float4 ss = float4(0.0);
+    if (wa_ssr_c && flat && w.misc.w != 0.0 && hizLevels != 0u) {
+        float3 mirror = reflect(V, Ng);
+        if (th0 < 3.0 && chOk && mirror.y > 0.0) {
+            float4 probe = w.vp * float4(P + mirror * 0.85, 1.0);
+            float2 mid = (probe.xy / max(probe.w, 0.01) * 0.5 + 0.5) * w.size.xy;
+            float2 span = float2(clamp(0.14 / max(fp, 1e-4), 1.0, 48.0), 0.0);
+            float zl = snapD.read(uint2(clamp(mid - span, 0.0, w.size.xy - 1.0))).x;
+            float zr = snapD.read(uint2(clamp(mid + span, 0.0, w.size.xy - 1.0))).x;
+            float2 depths = 1.0 / max(hP.w + ch.w * (float2(zl, zr) - zW), 1e-5);
+            contact = smoothstep(0.18, 0.55, abs(depths.x - depths.y)) * (1.0 - smoothstep(2.0, 3.0, abs(min(depths.x, depths.y) - 1.0 / hP.w)));
+            contact *= 1.0 - smoothstep(2.0, 3.0, th0);
+            // Only where the mirror ray points up: above eye height it points down while R is clamped up, so the contact switch made bright sky edges on upper steps.
+            contact *= smoothstep(0.0, 0.05, mirror.y);
+        }
+        ss = wa_ssr(w, hizLevels, snapD, snapC, P, mix(R, mirror, contact), contact, skyL, skyR, skyCell, invBandW);
+    }
+    float3 tint = float3(float(info & 63u) / 63.0, float((info >> 6) & 127u) / 127.0, float((info >> 13) & 63u) / 63.0);
+    float sky = float((info >> 19) & 15u) / 15.0;
+    float blk = float((info >> 23) & 15u) / 15.0;
     float F = 0.05 + 0.95 * pow(1.0 - saturate(ndv), 3.3);
     // reflection: sky and clouds, shaded by the water's sky light (no bright sky reflected in caves or under trees)
     float skyVis = smoothstep(0.30, 1.0, sky);
     skyVis *= skyVis;
-    float4 hm = hemi.sample(wa_lin, wa_hemi_uv(R));
-    if (rain > 0.01) {
-        // rain roughens the surface below what the waves resolve: the overcast sky is reflected blurred (four more taps around R), not as the sharp light and
-        // dark cloud patches the wave normals would scatter across the water
-        float3 t1 = normalize(cross(R, float3(0.0, 1.0, 0.0)) + float3(1e-4, 0.0, 0.0));
-        float3 t2 = cross(R, t1);
-        float sp = 0.18 * rain;
-        hm.rgb += hemi.sample(wa_lin, wa_hemi_uv(normalize(R + t1 * sp))).rgb + hemi.sample(wa_lin, wa_hemi_uv(normalize(R - t1 * sp))).rgb
-            + hemi.sample(wa_lin, wa_hemi_uv(normalize(R + t2 * sp))).rgb + hemi.sample(wa_lin, wa_hemi_uv(normalize(R - t2 * sp))).rgb;
-        hm.rgb *= 0.2;
-    }
-    float3 refl = max(hm.rgb, 0.0) * skyVis;
-    if (wa_ssr_c && flat && w.misc.w != 0.0 && hizLevels != 0u) {
-        float4 ss = wa_ssr(w, hzOdd, hzEven, hizLevels, snapD, snapC, P, R);
-        refl = mix(refl, ss.rgb, saturate(ss.a));
+    float3 refl = ss.rgb;
+    float ssa = saturate(ss.a);
+    if (!wa_ssr_c || ssa < 1.0) {
+        float3 hmRgb = hemi.sample(wa_lin, wa_hemi_uv(R)).rgb;
+        if (wa_rain_c && rain > 0.01) {
+            float3 t1 = normalize(cross(R, float3(0.0, 1.0, 0.0)) + float3(1e-4, 0.0, 0.0));
+            float3 t2 = cross(R, t1);
+            float sp = 0.18 * rain;
+            hmRgb += hemi.sample(wa_lin, wa_hemi_uv(normalize(R + t1 * sp))).rgb + hemi.sample(wa_lin, wa_hemi_uv(normalize(R - t1 * sp))).rgb
+                + hemi.sample(wa_lin, wa_hemi_uv(normalize(R + t2 * sp))).rgb + hemi.sample(wa_lin, wa_hemi_uv(normalize(R - t2 * sp))).rgb;
+            hmRgb *= 0.2;
+        }
+        refl = mix(max(hmRgb, 0.0) * skyVis, ss.rgb, ssa);
     }
     // glint: GGX, the roughness widening at grazing angles and by the wave detail the footprint lost; the sun under a cloud (cloud shadow map, else the hemisphere's
     // cloud transmittance toward it) or below the horizon gives none; the moon by its phase
@@ -12918,16 +15970,14 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     // seabed's own depth below the surface (light comes down to it first), and the light the water scatters toward the camera
     float3 sigma = w.absorb.x * (-log(max(tint, float3(0.02)))) + w.absorb.y;
     // the refraction offset (pixels) grows with the water depth at this pixel: none at the shore line
-    float zS0 = snapD.read(px).x;
-    float th0 = 64.0;
-    if (zS0 > 0.0 && zS0 <= 1.0) th0 = length(wa_unproject(w, ndc, zS0) - P);
     float2 off = (flat || side) ? (flat ? float2(N.x, N.z) : slope) * (w.absorb.w * saturate(th0 * 0.5) / max(fp, 1e-4)) : float2(0.0);
-    off = clamp(off, -48.0, 48.0);
+    off = clamp(off, -48.0, 48.0) * (1.0 - contact);
     // continuous (bilinear) so the refraction never snaps from pixel to pixel; refused where the offset point is not behind this water (the pillar's edge)
     float2 sp = clamp(floor(fpos) + 0.5 + off, float2(0.5), w.size.xy - 0.5);
     uint2 pq = uint2(sp);
     float zS = snapD.read(pq).x;
-    if (!(zS < zW)) { pq = px; zS = zS0; sp = floor(fpos) + 0.5; }
+    bool samePx = false;
+    if (!(zS < zW)) { pq = px; zS = zS0; sp = floor(fpos) + 0.5; samePx = true; }
     float3 S = max(snapC.sample(wa_lin, sp * w.size.zw).rgb, 0.0);
     float thick = 64.0, below = 16.0;
     float3 Pb = P;
@@ -12960,7 +16010,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     body = mix(body, max(body, light * 0.85), shore * 0.16);
     // the body never darker than vanilla's water under the same sky light: vanilla's translucent texture over the seabed (offs[3].rgb: vanilla's lightmap at
     // full sky light times the texture's average and alpha, w: 1 - alpha, the share of the seabed vanilla lets through at any depth)
-    body = max(body, tint * w.offs[3].rgb * (sky * sky) + max(snapC.read(px).rgb, 0.0) * w.offs[3].w);
+    float3 snapC0 = max(snapC.read(px).rgb, 0.0);
+    body = max(body, tint * w.offs[3].rgb * (sky * sky) + snapC0 * w.offs[3].w);
     // Upward faces reflect at full Fresnel; waterfall side faces reflect softly so falling water looks glossy and realistic too.
     float Fr = flat ? F : (side ? F * 0.65 : 0.0);
     float3 rgb = mix(body, refl, Fr) + glint;
@@ -12971,16 +16022,18 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         float4 cl = cl_composite(c, k, fpos, zW, hc, hdep, 0u);
         rgb = rgb * cl.a + cl.rgb;
     }
-    if (dbg == 1u) rgb = tint * 0.5 + float3(flow ? 0.3 : 0.0, flat ? 0.3 : 0.0, 0.0);
-    else if (dbg == 2u) rgb = N * 0.5 + 0.5;
-    else if (dbg == 3u) rgb = refl + glint;
-    else if (dbg == 4u) rgb = body; // tests only: the water body alone
-    else if (dbg == 5u) rgb = glint; // the glint alone
-    else if (dbg == 6u) rgb = tint; // the biome water color of the vertex (F3 + K "view water tint")
-    else if (dbg == 7u) rgb = Tv; // the seabed's share through the water (F3 + K "view water absorption": black deep, bright shallow)
-    else if (dbg == 8u) rgb = light; // the sky, sun and block light on the water body (F3 + K "view water light")
-    else if (dbg == 13u) rgb = float3(0.5); // tests only: a constant (the water pixels of a frame)
-    else if (dbg == 14u) rgb = float3(0.0);
+    if (!wa_dbg0_c) {
+        if (dbg == 1u) rgb = tint * 0.5 + float3(flow ? 0.3 : 0.0, flat ? 0.3 : 0.0, 0.0);
+        else if (dbg == 2u) rgb = N * 0.5 + 0.5;
+        else if (dbg == 3u) rgb = refl + glint;
+        else if (dbg == 4u) rgb = body; // tests only: the water body alone
+        else if (dbg == 5u) rgb = glint; // the glint alone
+        else if (dbg == 6u) rgb = tint; // the biome water color of the vertex (F3 + K "view water tint")
+        else if (dbg == 7u) rgb = Tv; // the seabed's share through the water (F3 + K "view water absorption": black deep, bright shallow)
+        else if (dbg == 8u) rgb = light; // the sky, sun and block light on the water body (F3 + K "view water light")
+        else if (dbg == 13u) rgb = float3(0.5); // tests only: a constant (the water pixels of a frame)
+        else if (dbg == 14u) rgb = float3(0.0);
+    }
 
     if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
     float alpha = dst.a;
@@ -12996,31 +16049,89 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
 // Drawn inside the world pass (pm_shaders_water_inpass): the world color through programmable blending, the water depth as the fragment depth (the pass's
 // depth test, greater or equal, keeps whatever is nearer); pixels without water are discarded after their mark words are cleared. The mark buffer is in raster
 // order group 0, as in the marking terrain variants: on the classic path they draw in this same encoder, and the group orders their writes before this read.
-struct WaV { float4 pos [[position]]; float3 skyAmb [[flat]]; float2 cloudT [[flat]]; };
+struct WaV {
+    float4 pos [[position]];
+    float3 skyAmb [[flat]];
+    float2 cloudT [[flat]];
+    float3 camC [[flat]];
+    uint chOk [[flat]];
+    uint4 skyL [[flat]];
+    uint4 skyR [[flat]];
+    float skyCell [[flat]];
+    float invBandW [[flat]];
+};
 // The per frame constants of the shading, evaluated in the vertex stage (3 invocations) instead of once per water pixel: the body's sky light, the cosine weighted
 // mean of the hemisphere map (zenith, 4 taps at 62 degrees, 4 at 28; the sun side light the mean of 4 taps around the sun's azimuth; not single points: one cloud puff
 // drifting through the zenith or the sun direction would brighten or darken the whole lake at once), and the cloud transmittance toward the sun and the moon.
-vertex WaV pm_wa_vs(uint vid [[vertex_id]], texture2d<float> hemi [[texture(3)]], constant WaterP &w [[buffer(0)]], constant PMSky &k [[buffer(1)]]) {
+vertex WaV pm_wa_vs(uint vid [[vertex_id]], texture2d<float> hemi [[texture(3)]],
+                    texture2d<float, access::read> snapD [[texture(2)]],
+                    constant WaterP &w [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant uint4 &lv [[buffer(4)]]) {
     float2 p = float2((vid << 1) & 2, vid & 2);
     WaV o;
     o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);
+    // Conservative directional pure-sky horizon per 16 horizontal bands from Hi-Z level <= 6.
+    o.skyL = uint4(0u);
+    o.skyR = uint4(0u);
+    o.skyCell = 0.0;
+    o.invBandW = 0.0;
+    if (wa_ssr_c && lv.x >= 2u) {
+        uint topLvl = min(lv.x - 1u, 6u);
+        uint2 ts = max(uint2(w.size.xy) >> topLvl, uint2(1u));
+        uint bandCols = max((ts.x + 15u) >> 4, 1u);
+        uint bandMin[16];
+        for (uint b = 0u; b < 16u; b++) {
+            uint x0 = min(b * bandCols, ts.x - 1u);
+            uint x1 = (b == 15u) ? ts.x : min(x0 + bandCols, ts.x);
+            uint firstOcc = ts.y;
+            for (uint ty = 0u; ty < ts.y; ty++) {
+                float m = 0.0;
+                for (uint tx = x0; tx < x1; tx++) {
+                    m = max(m, snapD.read(uint2(tx, ty), topLvl).x);
+                }
+                if (m > 0.0) { firstOcc = ty; break; }
+            }
+            bandMin[b] = min(firstOcc, 255u);
+        }
+        uint runL = 255u;
+        uint4 pL = uint4(0u);
+        for (uint b = 0u; b < 16u; b++) {
+            runL = min(runL, bandMin[b]);
+            pL[b >> 2] |= (runL & 255u) << ((b & 3u) * 8u);
+        }
+        uint runR = 255u;
+        uint4 pR = uint4(0u);
+        for (int b = 15; b >= 0; b--) {
+            runR = min(runR, bandMin[b]);
+            pR[uint(b) >> 2] |= (runR & 255u) << ((uint(b) & 3u) * 8u);
+        }
+        o.skyL = pL;
+        o.skyR = pR;
+        o.skyCell = float(1u << topLvl);
+        o.invBandW = 1.0 / float(bandCols << topLvl);
+    }
+    float4 ch = w.invVP[2];
+    bool chOk = abs(ch.w) > 1e-12;
+    float3 C = chOk ? ch.xyz / ch.w : float3(0.0);
+    if (!cl_fin4(float4(C, 0.0)) || dot(C, C) > 64.0) { C = float3(0.0); chOk = false; }
+    o.camC = C;
+    o.chOk = chOk ? 1u : 0u;
     float2 sh = w.sun.xz;
     sh = dot(sh, sh) > 1e-6 ? normalize(sh) : float2(1.0, 0.0);
-    float3 skyUp = hemi.sample(wa_lin, float2(0.5)).rgb * 0.2;
+    float3 skyUp = float3(hemi.sample(wa_lin, float2(0.5)).rgb) * 0.2;
     float3 skySun = float3(0.0);
     for (int i = 0; i < 4; i++) {
         float az = 0.7853982 + 1.5707963 * float(i);
         float ca = cos(az), sa = sin(az);
-        skyUp += hemi.sample(wa_lin, wa_hemi_uv(float3(0.4695 * ca, 0.8829, 0.4695 * sa))).rgb * 0.12;
-        skyUp += hemi.sample(wa_lin, wa_hemi_uv(float3(0.8829 * sa, 0.4695, 0.8829 * ca))).rgb * 0.08;
+        skyUp += float3(hemi.sample(wa_lin, wa_hemi_uv(float3(0.4695 * ca, 0.8829, 0.4695 * sa))).rgb) * 0.12;
+        skyUp += float3(hemi.sample(wa_lin, wa_hemi_uv(float3(0.8829 * sa, 0.4695, 0.8829 * ca))).rgb) * 0.08;
         float d = (float(i) - 1.5) * 0.3;
         float cd = cos(d), sd = sin(d);
         float2 sd2 = float2(sh.x * cd - sh.y * sd, sh.x * sd + sh.y * cd);
-        skySun += hemi.sample(wa_lin, wa_hemi_uv(normalize(float3(sd2.x * 0.96, i < 2 ? 0.27 : 0.5, sd2.y * 0.96)))).rgb * 0.25;
+        skySun += float3(hemi.sample(wa_lin, wa_hemi_uv(normalize(float3(sd2.x * 0.96, i < 2 ? 0.27 : 0.5, sd2.y * 0.96)))).rgb) * 0.25;
     }
     skyUp = max(skyUp, 0.0);
     skySun = max(skySun, 0.0);
-    if (uint(w.misc.x + 0.5) == 9u) {
+    if (!wa_dbg0_c && uint(w.misc.x + 0.5) == 9u) {
         // A/B (F3 + K "water body: clear sky light"): the body's sky light from the analytic clear sky, no hemisphere map and no clouds in it
         skyUp = max(pm_sky_color(float3(0.0, 1.0, 0.0), k), 0.0);
         skySun = max(pm_sky_color(normalize(float3(sh.x * 0.96, 0.27, sh.y * 0.96)), k), 0.0);
@@ -13028,21 +16139,28 @@ vertex WaV pm_wa_vs(uint vid [[vertex_id]], texture2d<float> hemi [[texture(3)]]
     // the zenith's color mostly neutralized (the tint already makes the body blue; a blue sky times a blue tint reads as ultramarine), the sun side's kept
     skyUp = mix(float3(dot(skyUp, float3(0.2126, 0.7152, 0.0722))), skyUp, 0.35);
     o.skyAmb = 0.5 * (skyUp + skySun);
-    o.cloudT = float2(hemi.sample(wa_lin, wa_hemi_uv(w.sun.xyz)).a, hemi.sample(wa_lin, wa_hemi_uv(w.moon.xyz)).a);
+    o.cloudT = float2(float(hemi.sample(wa_lin, wa_hemi_uv(w.sun.xyz)).a), float(hemi.sample(wa_lin, wa_hemi_uv(w.moon.xyz)).a));
     return o;
 }
 struct WaOut { float4 color [[color(0)]]; float depth [[depth(any)]]; };
 fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], device uint *mark [[buffer(3), raster_order_group(0)]],
                               texture2d<float> snapC [[texture(1)]], texture2d<float, access::read> snapD [[texture(2)]],
                               texture2d<float> hemi [[texture(3)]], texture2d<float> tile [[texture(4)]], texture2d<float> cloudSh [[texture(5)]],
-                              texture2d<float, access::read> hzOdd [[texture(6)]], texture2d<float, access::read> hzEven [[texture(9)]], texture2d<float> hc [[texture(7)]],
+                              texture2d<float> hc [[texture(7)]],
                               texture2d<float, access::read> hdep [[texture(8)]],
                               constant WaterP &w [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant CloudP &c [[buffer(2)]], constant uint4 &lv [[buffer(4)]],
                               device uint *gate [[buffer(5)]]) {
+    uint2 px = uint2(in.pos.xy);
+    uint W = uint(w.size.x);
+    if (px.x >= W || px.y >= uint(w.size.y)) discard_fragment();
+    uint idx = (px.y * W + px.x) * 3u;
+    uint key = mark[idx];
+    if (key == 0u) discard_fragment();
     // SSR only when this frame's Hi-Z was built (the gate's indirect block drew 3 vertices); otherwise the sky reflection alone, never an older pyramid (the
     // first frame as water comes back into view after the gate closed).
     uint levels = wa_ssr_c && gate[0] == 0u ? 0u : lv.x;
-    WaShade s = wa_shade(w, k, in.pos.xy, dst, mark, snapC, snapD, hemi, tile, cloudSh, hzOdd, hzEven, levels, c, hc, hdep, in.skyAmb, in.cloudT);
+    WaShade s = wa_shade(w, k, in.pos.xy, dst, mark, idx, key, snapC, snapD, hemi, tile, cloudSh, levels, c, hc, hdep,
+                         in.skyAmb, in.cloudT, in.camC, in.chOk, in.skyL, in.skyR, in.skyCell, in.invBandW);
     // Water shaded: restart the gate's countdown at the next frame's hemisphere pass (one lane per SIMD group writes).
     if (s.keep && simd_is_first()) gate[8] = 1u;
     if (!s.keep) discard_fragment();
@@ -13053,17 +16171,106 @@ fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], devi
 }
 );
 
+// Separate library: even a compile failure in this optional fragment cannot disable the stock water shaders.
+// The center of a 2x2 source footprint is twice the destination fragment center. A gather returns the
+// unfiltered R32F texels; clamping repeats an axis of length 1. The last footprint on an odd axis
+// has a third texel. Shift the gather by one there and read the diagonal for a 3x3 corner.
+static NSString *const SHADERS_WATER_HIZ_GATHER = @"#include <metal_stdlib>\nusing namespace metal;\n" PM_MSL(
+float wa_max4(float4 t) { return max(max(t.x, t.y), max(t.z, t.w)); }
+fragment float pm_wa_hiz_gather_fs(float4 pos [[position]], texture2d<float> src [[texture(0)]]) {
+    constexpr sampler g(coord::normalized, address::clamp_to_edge, filter::nearest);
+    uint2 size = uint2(src.get_width(), src.get_height());
+    float2 uv = (pos.xy * 2.0) / float2(size);
+    float m = max(0.0, wa_max4(src.gather(g, uv)));
+    uint2 edge = uint2(pos.xy) * 2u + 3u;
+    if (edge.x == size.x) m = max(m, wa_max4(src.gather(g, uv, int2(1, 0))));
+    if (edge.y == size.y) {
+        m = max(m, wa_max4(src.gather(g, uv, int2(0, 1))));
+        if (edge.x == size.x) m = max(m, src.read(size - 1u).x);
+    }
+    return m;
+}
+);
+
 #define PM_WATER_HEMI 256
 #define PM_WATER_TILE 256
 #define PM_WATER_HIZ_LEVELS 7
 #define PM_WATER_GATE_HOLD 30 // frames the water Hi-Z keeps being built after the last frame that shaded water (also in pm_wa_hemi_fs)
 // Pipelines: [0] hemisphere, [1] hemisphere with clouds, [2] prep, [3] prep with the mark clear, [4] Hi-Z, [5..20] the shading, drawn inside the open world pass:
 // 5 + (depth Depth32Float_Stencil8 ? 8 : 0) + (RGBA16F ? 4 : 0) + (SSR ? 2 : 0) + (clouds ? 1 : 0); [21..24] the shading under water (phase 9, no SSR, no
-// clouds): 21 + (depth Depth32Float_Stencil8 ? 2 : 0) + (RGBA16F ? 1 : 0).
+// clouds): 21 + (depth Depth32Float_Stencil8 ? 2 : 0) + (RGBA16F ? 1 : 0). [25] is the optional Ultra Hi-Z gather.
+static id<MTLRenderPipelineState> water_make_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLLibrary> gather, int which, NSError **error) {
+    // Every function is specialized (all constants set, also where the function does not read them), as the dev game's API validation wants.
+    bool ssr = false, clouds = false, clear = false, under = false, dbg0 = false, rain = true;
+    NSString *fn = nil;
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    if (which <= 1) {
+        fn = @"pm_wa_hemi_fs"; clouds = which == 1;
+        p.label = @"Pure Metal water sky";
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    } else if (which <= 3) {
+        fn = @"pm_wa_prep_fs"; clear = which == 3;
+        p.label = @"Pure Metal water mark";
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        p.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
+    } else if (which == 4 || which == 25) {
+        fn = which == 25 ? @"pm_wa_hiz_gather_fs" : @"pm_wa_hiz_fs";
+        p.label = @"Pure Metal water ssr";
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+    } else if (which >= 21 && which <= 24) {
+        int v = which - 21;
+        under = true;
+        fn = @"pm_wa_shade_fs";
+        p.label = @"Pure Metal water";
+        p.colorAttachments[0].pixelFormat = (v & 1) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+        p.depthAttachmentPixelFormat = (v & 2) ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
+        if (v & 2) p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    } else {
+        int v;
+        if (which >= 42) { v = which - 42; dbg0 = true; rain = true; }
+        else if (which >= 26) { v = which - 26; dbg0 = true; rain = false; }
+        else { v = which - 5; dbg0 = false; rain = true; }
+        ssr = (v & 2) != 0; clouds = (v & 1) != 0;
+        fn = @"pm_wa_shade_fs";
+        p.label = @"Pure Metal water";
+        p.colorAttachments[0].pixelFormat = (v & 4) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+        p.depthAttachmentPixelFormat = (v & 8) ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
+        if (v & 8) p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    }
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    [cv setConstantValue:&ssr type:MTLDataTypeBool atIndex:20];
+    [cv setConstantValue:&clouds type:MTLDataTypeBool atIndex:21];
+    [cv setConstantValue:&clear type:MTLDataTypeBool atIndex:22];
+    [cv setConstantValue:&under type:MTLDataTypeBool atIndex:23];
+    [cv setConstantValue:&dbg0 type:MTLDataTypeBool atIndex:24];
+    [cv setConstantValue:&rain type:MTLDataTypeBool atIndex:25];
+    bool isShade = (which >= 5 && which <= 24) || (which >= 26 && which <= 57);
+    p.vertexFunction = [lib newFunctionWithName:isShade ? @"pm_wa_vs" : @"pm_cl_vs" constantValues:cv error:error];
+    if (which == 25 && p.vertexFunction) {
+        p.fragmentFunction = [gather newFunctionWithName:fn];
+    } else {
+        p.fragmentFunction = p.vertexFunction ? [lib newFunctionWithName:fn constantValues:cv error:error] : nil;
+    }
+    return p.fragmentFunction ? [dev newRenderPipelineStateWithDescriptor:p error:error] : nil;
+}
+
 static id<MTLRenderPipelineState> ensure_water_pipeline(PMDevice *d, int which) {
-    if (which < 0 || which >= 25) return nil;
+    if (which < 0 || which >= 58) return nil;
     if (d->shWaterPipe[which]) return PM_OBJ(id<MTLRenderPipelineState>, d->shWaterPipe[which]);
     if (d->shWaterPipeFailed[which] || d->shWaterLibFailed) return nil;
+    if (d->shWaterJob[which]) {
+        void *p = NULL;
+        int st = async_pipe_poll(&d->shWaterJob[which], &p);
+        if (st == 1) {
+            d->shWaterPipe[which] = p;
+            return PM_OBJ(id<MTLRenderPipelineState>, p);
+        }
+        if (st == 2) {
+            d->shWaterPipeFailed[which] = 1;
+            if (which == 25) d->shWaterHizGather = false;
+        }
+        return nil;
+    }
     NSError *error = nil;
     if (!d->shWaterLibrary) {
         NSString *src = [[@"#include <metal_stdlib>\nusing namespace metal;\n" PM_SKY_FN stringByAppendingString:SHADERS_CLOUD_SHADER]
@@ -13077,48 +16284,40 @@ static id<MTLRenderPipelineState> ensure_water_pipeline(PMDevice *d, int which) 
         d->shWaterLibrary = pm_retain(lib);
     }
     id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shWaterLibrary);
-    // Every function is specialized (all three constants set, also where the function does not read them), as the dev game's API validation wants.
-    bool ssr = false, clouds = false, clear = false, under = false;
-    NSString *fn = nil;
-    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
-    if (which <= 1) {
-        fn = @"pm_wa_hemi_fs"; clouds = which == 1;
-        p.label = @"Pure Metal water sky";
-        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-    } else if (which <= 3) {
-        fn = @"pm_wa_prep_fs"; clear = which == 3;
-        p.label = @"Pure Metal water mark";
-        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-        p.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
-    } else if (which == 4) {
-        fn = @"pm_wa_hiz_fs";
-        p.label = @"Pure Metal water ssr";
-        p.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
-    } else if (which >= 21) {
-        int v = which - 21;
-        under = true;
-        fn = @"pm_wa_shade_fs";
-        p.label = @"Pure Metal water";
-        p.colorAttachments[0].pixelFormat = (v & 1) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
-        p.depthAttachmentPixelFormat = (v & 2) ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
-        if (v & 2) p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
-    } else {
-        int v = which - 5;
-        ssr = (v & 2) != 0; clouds = (v & 1) != 0;
-        fn = @"pm_wa_shade_fs";
-        p.label = @"Pure Metal water";
-        p.colorAttachments[0].pixelFormat = (v & 4) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
-        p.depthAttachmentPixelFormat = (v & 8) ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
-        if (v & 8) p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    // Specialized variants built since the speed work: the Ultra Hi-Z gather (25) and the dbg0/rain shade families (26..57). Build them off the
+    // render thread and let the caller use the generic pipeline for this frame (4 for the Hi-Z reduction, 5 + v for the shading).
+    if (which == 25 || (which >= 26 && which <= 57)) {
+        id<MTLLibrary> gather = nil;
+        if (which == 25) {
+            if (!d->shWaterGatherLibrary) {
+                NSError *ge = nil;
+                id<MTLLibrary> gl = pm_new_library(d, SHADERS_WATER_HIZ_GATHER, shaders_sun_options(), &ge);
+                if (!gl) {
+                    d->shWaterPipeFailed[which] = 1;
+                    d->shWaterHizGather = false;
+                    NSLog(@"Pure Metal: Ultra Hi-Z gather unavailable (%@); using the original reduction", ge.localizedDescription);
+                    return nil;
+                }
+                d->shWaterGatherLibrary = pm_retain(gl);
+            }
+            gather = PM_OBJ(id<MTLLibrary>, d->shWaterGatherLibrary);
+        }
+        id<MTLDevice> dev = DEV_MTL(d);
+        NSString *failLog = which == 25 ? @"Pure Metal: Ultra Hi-Z gather unavailable"
+            : [NSString stringWithFormat:@"Pure Metal: the water pipeline %d failed to build", which];
+        NSString *fallback = which == 25 ? @"using the original reduction" : @"using the generic water pipeline";
+        PMAsyncPipeJob *job = async_pipe_start(^id<MTLRenderPipelineState>(NSError **err) {
+            return water_make_pipeline(dev, lib, gather, which, err);
+        }, failLog, fallback);
+        if (!job) {
+            d->shWaterPipeFailed[which] = 1;
+            if (which == 25) d->shWaterHizGather = false;
+            return nil;
+        }
+        d->shWaterJob[which] = job;
+        return nil;
     }
-    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-    [cv setConstantValue:&ssr type:MTLDataTypeBool atIndex:20];
-    [cv setConstantValue:&clouds type:MTLDataTypeBool atIndex:21];
-    [cv setConstantValue:&clear type:MTLDataTypeBool atIndex:22];
-    [cv setConstantValue:&under type:MTLDataTypeBool atIndex:23];
-    p.vertexFunction = [lib newFunctionWithName:which >= 5 ? @"pm_wa_vs" : @"pm_cl_vs" constantValues:cv error:&error];
-    p.fragmentFunction = p.vertexFunction ? [lib newFunctionWithName:fn constantValues:cv error:&error] : nil;
-    id<MTLRenderPipelineState> state = p.fragmentFunction ? [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error] : nil;
+    id<MTLRenderPipelineState> state = water_make_pipeline(DEV_MTL(d), lib, nil, which, &error);
     if (!state) {
         d->shWaterPipeFailed[which] = 1;
         NSLog(@"Pure Metal: the water pipeline %d failed to build (%@); the shaders water is off", which, error.localizedDescription);
@@ -13270,33 +16469,26 @@ static int ensure_water_targets(PMDevice *d, NSUInteger w, NSUInteger h, bool ss
         d->shWaterDirty = 1;
     }
     if (ssr && d->shWaterHizLevels == 0) {
-        NSUInteger bw = w > 1 ? w >> 1 : 1, bh = h > 1 ? h >> 1 : 1;
         int levels = 1;
         while (levels < PM_WATER_HIZ_LEVELS && ((w >> levels) >= 2 || (h >> levels) >= 2)) levels++;
-        // levels: pyramid levels including 0 (the snapshot); textures hold mips 0 .. levels - 2
-        NSUInteger mips = (NSUInteger)(levels > 1 ? levels - 1 : 1);
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:bw height:bh mipmapped:YES];
-        td.mipmapLevelCount = mips;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:w height:h mipmapped:YES];
+        td.mipmapLevelCount = (NSUInteger)levels;
         td.storageMode = MTLStorageModePrivate;
-        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-        id<MTLTexture> a = [DEV_MTL(d) newTextureWithDescriptor:td];
-        id<MTLTexture> b = [DEV_MTL(d) newTextureWithDescriptor:td];
-        if (!a || !b || levels < 2) {
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> sd = [DEV_MTL(d) newTextureWithDescriptor:td];
+        if (!sd || levels < 2) {
             NSLog(@"Pure Metal: could not allocate the water Hi-Z (%lux%lu); the water reflections fall back to the sky", (unsigned long)w, (unsigned long)h);
             return 1; // the water itself still runs (shWaterHizLevels stays 0: no SSR)
         }
-        a.label = @"Pure Metal water hiz odd";
-        b.label = @"Pure Metal water hiz even";
-        d->shWaterHiz = pm_retain(a);
-        d->shWaterHiz2 = pm_retain(b);
-        for (int n = 1; n < levels; n++) {
-            id<MTLTexture> t = (n & 1) ? a : b;
-            id<MTLTexture> v = [t newTextureViewWithPixelFormat:MTLPixelFormatR32Float textureType:MTLTextureType2D levels:NSMakeRange((NSUInteger)(n - 1), 1)
+        sd.label = @"Pure Metal water snapshot depth";
+        for (int n = 0; n < levels; n++) {
+            id<MTLTexture> v = [sd newTextureViewWithPixelFormat:MTLPixelFormatR32Float textureType:MTLTextureType2D levels:NSMakeRange((NSUInteger)n, 1)
                                                          slices:NSMakeRange(0, 1)];
-            if (!v) { for (int i = 0; i < 14; i++) { pm_release(d->shWaterHizView[i]); d->shWaterHizView[i] = NULL; }
-                pm_release(d->shWaterHiz); pm_release(d->shWaterHiz2); d->shWaterHiz = d->shWaterHiz2 = NULL; return 1; }
+            if (!v) { for (int i = 0; i < 14; i++) { pm_release(d->shWaterHizView[i]); d->shWaterHizView[i] = NULL; } return 1; }
             d->shWaterHizView[n] = pm_retain(v);
         }
+        pm_release(d->shWaterSnapD);
+        d->shWaterSnapD = pm_retain(sd);
         d->shWaterHizLevels = levels;
     }
     return 1;
@@ -13373,14 +16565,16 @@ PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthVie
         uint32_t sz[4] = { (uint32_t)color.width, (uint32_t)color.height, 0, 0 };
         bind_texture(d, e, PM_STAGE_FRAGMENT, color, 0);
         bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 1);
-        bool m4Bound = false;
-        PM_IF_M4(d) {
-            m4_use(d, (id<MTL4CommandEncoder>)e, (__bridge void *)mark, MTLStageFragment, true, true, "water mark clear");
-            m4_set_buffer(d, 0, mark, 0);
-            m4Bound = true;
+        if (clear) {
+            bool m4Bound = false;
+            PM_IF_M4(d) {
+                m4_use(d, (id<MTL4CommandEncoder>)e, (__bridge void *)mark, MTLStageFragment, true, true, "water mark clear");
+                m4_set_buffer(d, 0, mark, 0);
+                m4Bound = true;
+            }
+            if (!m4Bound) [e setFragmentBuffer:mark offset:0 atIndex:0];
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, sz, sizeof(sz), 1);
         }
-        if (!m4Bound) [e setFragmentBuffer:mark offset:0 atIndex:0];
-        bind_bytes(d, e, PM_STAGE_FRAGMENT, sz, sizeof(sz), 1);
         sun_close_pass(d, e);
         }
         d->shWaterDirty = 0;
@@ -13478,13 +16672,13 @@ PM_EXPORT int pm_pass_bind_wave(PMDevice *d) {
     }
 }
 
-// Distant Horizons LOD shader params (28 floats: sunDir, sunCol, ambCol, hazeCol, glowCol, cam, skyCol). NULL clears.
+// Distant Horizons LOD shader params (32 floats: sunDir, sunCol, ambCol, hazeCol, glowCol, cam, skyCol, haze). NULL clears.
 PM_EXPORT int pm_dh_params(PMDevice *d, const float *params) {
     if (!d) return 0;
     d->dhParamsOk = 0;
     if (!params) return 0;
     const uint32_t *w = (const uint32_t *)params;
-    for (int i = 0; i < 28; i++) if ((w[i] & 0x7f800000u) == 0x7f800000u) return 0;
+    for (int i = 0; i < 32; i++) if ((w[i] & 0x7f800000u) == 0x7f800000u) return 0;
     memcpy(d->dhParams, params, sizeof(d->dhParams));
     d->dhParamsOk = 1;
     return 1;
@@ -13518,7 +16712,10 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
         bool ssr = d->shWater.misc[3] != 0.0f && d->shWaterHizLevels >= 2;
         bool hemiClouds = d->shWaterClouds && d->shCloudShape && d->shCloudWeather;
         id<MTLRenderPipelineState> hemiPipe = ensure_water_pipeline(d, hemiClouds ? 1 : 0);
-        id<MTLRenderPipelineState> hizPipe = ssr ? ensure_water_pipeline(d, 4) : nil;
+        // Positive SSR distance selects Ultra. High, underwater and the existing indirect gate are unchanged.
+        bool gather = ssr && d->shWaterHizGather && d->shWater.misc[3] > 0.0f;
+        id<MTLRenderPipelineState> hizPipe = gather ? ensure_water_pipeline(d, 25) : nil;
+        if (ssr && !hizPipe) hizPipe = ensure_water_pipeline(d, 4);
         if (!hemiPipe || (ssr && !hizPipe)) return 0;
         end_blit(d);
         id<MTLCommandBuffer> cb = current_cb(d);
@@ -13539,6 +16736,36 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
             // layer's own interior (rain look: the lake lost a quarter of its light within 20 blocks of climbing into the layer).
             PMCloudParams hc = d->shCloud;
             hc.cam[1] = hc.slab[0] - 64.0f;
+            struct { float ambTop[4], ambBot[4], lt[3][4]; } hf;
+            memset(&hf, 0, sizeof(hf));
+            if (hemiClouds) {
+                float lhx = hc.light[0], lhz = hc.light[2];
+                float ilh = 1.0f / sqrtf(fmaxf(lhx * lhx + lhz * lhz, 1e-8f));
+                lhx *= ilh; lhz *= ilh;
+                float ilow = 1.0f / sqrtf(lhx * lhx + 0.25f * 0.25f + lhz * lhz);
+                float skyUp[3], skyLow[3];
+                cloud_sky_color_cpu(0.0f, 1.0f, 0.0f, &d->shWaterSky, skyUp);
+                cloud_sky_color_cpu(lhx * ilow, 0.25f * ilow, lhz * ilow, &d->shWaterSky, skyLow);
+                float amb[3];
+                for (int i = 0; i < 3; i++) amb[i] = 0.6f * skyUp[i] + 0.4f * skyLow[i];
+                float lum = amb[0] * 0.2126f + amb[1] * 0.7152f + amb[2] * 0.0722f;
+                for (int i = 0; i < 3; i++) {
+                    hf.ambTop[i] = (lum * 0.35f + amb[i] * 0.65f) * hc.lightCol[3];
+                    hf.ambBot[i] = hf.ambTop[i] * hc.misc[1];
+                }
+                hf.ambTop[3] = 1.0f / (1.0f + hc.misc[2] * (0.68f + 0.4624f));
+                hf.ambBot[3] = hc.slab[1] > 0.0f ? 1.0f / hc.slab[1] : 0.0f;
+                float total = hc.haze[2];
+                float kk = fminf(fmaxf(log2f(12.0f / fmaxf(total, 1e-6f)) / log2f(1.0f / 3.0f), 2.0f), 3.0f);
+                for (int j = 0; j < 3; j++) {
+                    float a0 = powf((float)j / 3.0f, kk);
+                    float a1 = powf((float)(j + 1) / 3.0f, kk);
+                    float tm = total * 0.5f * (a0 + a1);
+                    float dl = total * (a1 - a0);
+                    float ramp = fminf(fmaxf(200.0f / fmaxf(dl, 1e-6f), 1.5f), 24.0f);
+                    hf.lt[j][0] = tm; hf.lt[j][1] = dl; hf.lt[j][2] = ramp; hf.lt[j][3] = 0.0f;
+                }
+            }
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &hc, sizeof(PMCloudParams), 0);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shWaterSky, sizeof(PMSkyParams), 1);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &wp, sizeof(wp), 2);
@@ -13549,17 +16776,17 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
                 m4Gate = true;
             }
             if (!m4Gate) [e setFragmentBuffer:gate offset:0 atIndex:3];
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, &hf, sizeof(hf), 4);
             sun_close_pass(d, e);
         }
         d->shWaterHizBuilt = 0;
         if (ssr) {
             // The Hi-Z draws through the gate's indirect block (3 vertices within PM_WATER_GATE_HOLD frames of shaded water, else none: no fragment work, and the
             // shading then reflects the sky only, never this stale pyramid).
-            id<MTLTexture> snapD = PM_OBJ(id<MTLTexture>, d->shWaterSnapD);
             int n = 1;
             for (; n < d->shWaterHizLevels; n++) {
                 id<MTLTexture> dst = PM_OBJ(id<MTLTexture>, d->shWaterHizView[n]);
-                id<MTLTexture> src = n == 1 ? snapD : PM_OBJ(id<MTLTexture>, d->shWaterHizView[n - 1]);
+                id<MTLTexture> src = PM_OBJ(id<MTLTexture>, d->shWaterHizView[n - 1]);
                 id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, dst, nil, false, "Pure Metal water ssr", hizPipe);
                 if (!e) break;
                 uint32_t lv[4] = { (uint32_t)dst.width, (uint32_t)dst.height, 0, 0 };
@@ -13613,7 +16840,13 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
             bool ssr = d->shWater.misc[3] != 0.0f && d->shWaterHizBuilt;
             bool clouds = d->shWaterClouds && d->shCloudShape && d->shCloudHistC[d->shCloudCur] && d->shCloudHistD[d->shCloudCur];
             bool under = d->shWater.blk[3] > 0.5f;
-            for (int f = 0; f < 4; f++) if (!ensure_water_pipeline(d, under ? 21 + f : 5 + ((f << 2) | (ssr ? 2 : 0) | (clouds ? 1 : 0)))) return 0;
+            int base = (int)(d->shWater.misc[0] + 0.5f) == 0 ? (d->shWater.moonCol[3] > 0.01f ? 42 : 26) : 5;
+            for (int f = 0; f < 4; f++) {
+                int v = (f << 2) | (ssr ? 2 : 0) | (clouds ? 1 : 0);
+                id<MTLRenderPipelineState> p = ensure_water_pipeline(d, under ? 21 + f : base + v);
+                if (!p && !under && base != 5) p = ensure_water_pipeline(d, 5 + v);
+                if (!p) return 0;
+            }
             return water_depth_state(d) ? 1 : 0;
         }
         int prepared = d->shWaterPrepared, sky = d->shWaterSkyDone;
@@ -13638,7 +16871,9 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         int v = (depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? 8 : 0) | (color.pixelFormat == MTLPixelFormatRGBA16Float ? 4 : 0)
             | (ssr ? 2 : 0) | (clouds ? 1 : 0);
         bool under = d->shWater.blk[3] > 0.5f;
-        id<MTLRenderPipelineState> shade = ensure_water_pipeline(d, under ? 21 + (v >> 2) : 5 + v);
+        int shadeBase = (int)(d->shWater.misc[0] + 0.5f) == 0 ? (d->shWater.moonCol[3] > 0.01f ? 42 : 26) : 5;
+        id<MTLRenderPipelineState> shade = ensure_water_pipeline(d, under ? 21 + (v >> 2) : shadeBase + v);
+        if (!shade && !under && shadeBase != 5) shade = ensure_water_pipeline(d, 5 + v);
         if (!shade || !water_depth_state(d)) return 0;
         PMWaterParams wp = d->shWater;
         if (!(flags & 1)) wp.misc[1] = 0.0f;
@@ -13655,12 +16890,10 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         [e setCullMode:MTLCullModeNone];
         [e setTriangleFillMode:MTLTriangleFillModeFill];
         bind_texture(d, e, PM_STAGE_FRAGMENT, snapC, 1);
-        bind_texture(d, e, PM_STAGE_FRAGMENT, snapD, 2);
+        bind_texture(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, snapD, 2);
         bind_texture(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, hemi, 3);
         bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shWaterTile), 4);
         bind_texture(d, e, PM_STAGE_FRAGMENT, cloudSh, 5);
-        bind_texture(d, e, PM_STAGE_FRAGMENT, ssr ? PM_OBJ(id<MTLTexture>, d->shWaterHiz) : snapD, 6);
-        bind_texture(d, e, PM_STAGE_FRAGMENT, ssr ? PM_OBJ(id<MTLTexture>, d->shWaterHiz2) : snapD, 9);
         bind_texture(d, e, PM_STAGE_FRAGMENT, clouds ? PM_OBJ(id<MTLTexture>, d->shCloudHistC[d->shCloudCur]) : hemi, 7);
         bind_texture(d, e, PM_STAGE_FRAGMENT, clouds ? PM_OBJ(id<MTLTexture>, d->shCloudHistD[d->shCloudCur]) : snapD, 8);
         id<MTLBuffer> mark = PM_OBJ(id<MTLBuffer>, d->shWaterMark);
@@ -13683,7 +16916,7 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &wp, sizeof(wp), 0);
         bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &d->shWaterSky, sizeof(PMSkyParams), 1);
         bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloud, sizeof(PMCloudParams), 2);
-        bind_bytes(d, e, PM_STAGE_FRAGMENT, lv, sizeof(lv), 4);
+        bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, lv, sizeof(lv), 4);
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         // Nothing the binding cache knew about the encoder holds any more: pipeline, depth state, cull, fill, bindings, inline bytes. The viewport and scissor go back to
         // the pass's.
@@ -13727,7 +16960,7 @@ struct AtP {
     float4 size; float4 mode; float4 cam; float4 haze; float4 hazeCol; float4 glow; float4 sun; float4 sunCol; float4 fog; float4 bloom;
     float4 dim; float4 dim2; float4 shaft;
 };
-struct AtV { float4 pos [[position]]; float4 a [[center_no_perspective]]; float4 b [[center_no_perspective]]; };
+struct AtV { float4 pos [[position]]; float4 a [[center_no_perspective]]; float3 ray [[center_no_perspective]]; };
 struct AtSV { float4 pos [[position]]; };
 struct AtCompEx {
     float4 uvScale;   // xy: bloom uv scale, zw: shaft uv scale
@@ -13735,7 +16968,7 @@ struct AtCompEx {
     float4 shaftCol;  // xyz: sunCol * (sun.w * shaft.w), w: 0
 };
 struct AtBlurP {
-    float4 st;        // x: step, y: unused, zw: 1 / dstSize
+    float4 st;        // x: what one tap leaves of the distance to the sun, y: unused, zw: 1 / dstSize
     float4 w[3];      // 12 pre-normalized radial blur weights
 };
 constant bool fc_at_light [[function_constant(40)]];
@@ -13762,13 +16995,17 @@ vertex AtV pm_at_vs(uint vid [[vertex_id]], constant AtP &p [[buffer(0)]]) {
     AtV o; o.pos = float4(q * 2.0 - 1.0, 0.0, 1.0);
     // The game's ndc has pixel row 0 at y -1: clip y flipped (as the phase 6 sky).
     float2 ndc = float2(o.pos.x, -o.pos.y);
-    o.a = p.invVP * float4(ndc, 0.0, 1.0); o.b = p.invVP * float4(ndc, 0.5, 1.0);
+    o.a = p.invVP * float4(ndc, 0.0, 1.0);
+    float4 c2 = p.invVP[2];
+    float4 ac = p.invVP * float4(0.0, 0.0, 0.0, 1.0);
+    float4 bc = ac + 0.5 * c2;
+    float sgn = (ac.w * bc.w) < 0.0 ? -1.0 : 1.0;
+    o.ray = (o.a.xyz * c2.w - c2.xyz * o.a.w) * sgn;
     return o;
 }
-// The view ray from two points of it (directions only: the view bob's translation cancels, w 0 rule).
-float3 at_ray(float4 a, float4 b) {
-    float3 d = (a.xyz * b.w - b.xyz * a.w) * (a.w * b.w < 0.0 ? -1.0 : 1.0);
-    return d * rsqrt(max(dot(d, d), 1e-30));
+// The view ray from the vertex-interpolated linear ray (directions only: the view bob's translation cancels, w 0 rule).
+float3 at_ray(float3 ray) {
+    return ray * rsqrt(max(dot(ray, ray), 1e-30));
 }
 // Henyey-Greenstein shape with peak 1 toward the body.
 float at_lobe(float c, float g) { float r = rsqrt(max(1.0 + g * g - 2.0 * g * c, 1e-6)); float a = 1.0 - g; return a * a * a * r * r * r; }
@@ -13881,6 +17118,32 @@ fragment float4 pm_at_bloom_pre_fs(AtSV in [[stage_in]], texture2d<float> src [[
 fragment float4 pm_at_bloom_down_fs(AtSV in [[stage_in]], texture2d<float> src [[texture(0)]], constant float4 &st [[buffer(1)]]) {
     float2 uv = in.pos.xy * st.zw;
     float2 t = st.xy, t2 = t * 2.0;
+    if (all(abs(st.zw - t2) < 1e-6)) {
+        uint2 qxy = uint2(floor(in.pos.xy)) & 1u;
+        At13 s = at_13_quad(src, uv, t, qxy, at_tap_f(src, uv), false);
+        float3 o = s.e * 0.125 + (s.a + s.c + s.g + s.i) * 0.03125 + (s.b + s.d + s.f + s.h) * 0.0625 + (s.j + s.k + s.l + s.m) * 0.125;
+        return float4(at_sane(o), 1.0);
+    }
+    if (abs(st.z - t2.x) < 1e-6) {
+        uint qx = uint(floor(in.pos.x)) & 1u;
+        float sx = qx == 0u ? -t2.x : t2.x;
+        float3 se = at_tap_f(src, uv);
+        float3 sb = at_tap_f(src, uv + float2(0.0, -t2.y));
+        float3 sh = at_tap_f(src, uv + float2(0.0, t2.y));
+        float3 soM = at_tap_f(src, uv + float2(sx, 0.0));
+        float3 soT = at_tap_f(src, uv + float2(sx, -t2.y));
+        float3 soB = at_tap_f(src, uv + float2(sx, t2.y));
+        float3 pE = quad_shuffle_xor(se, 1u);
+        float3 pB = quad_shuffle_xor(sb, 1u);
+        float3 pH = quad_shuffle_xor(sh, 1u);
+        float3 sa = qx == 0u ? soT : pB, sc = qx == 0u ? pB : soT;
+        float3 sd = qx == 0u ? soM : pE, sf = qx == 0u ? pE : soM;
+        float3 sg = qx == 0u ? soB : pH, si = qx == 0u ? pH : soB;
+        float3 sj = at_tap_f(src, uv + float2(-t.x, -t.y)); float3 sk = at_tap_f(src, uv + float2(t.x, -t.y));
+        float3 sl = at_tap_f(src, uv + float2(-t.x, t.y));  float3 sm = at_tap_f(src, uv + float2(t.x, t.y));
+        float3 o = se * 0.125 + (sa + sc + sg + si) * 0.03125 + (sb + sd + sf + sh) * 0.0625 + (sj + sk + sl + sm) * 0.125;
+        return float4(at_sane(o), 1.0);
+    }
     float3 sa = at_tap_f(src, uv + float2(-t2.x, -t2.y)); float3 sb = at_tap_f(src, uv + float2(0.0, -t2.y)); float3 sc = at_tap_f(src, uv + float2(t2.x, -t2.y));
     float3 sd = at_tap_f(src, uv + float2(-t2.x, 0.0));   float3 se = at_tap_f(src, uv);                      float3 sf = at_tap_f(src, uv + float2(t2.x, 0.0));
     float3 sg = at_tap_f(src, uv + float2(-t2.x, t2.y));  float3 sh = at_tap_f(src, uv + float2(0.0, t2.y));  float3 si = at_tap_f(src, uv + float2(t2.x, t2.y));
@@ -13926,7 +17189,7 @@ fragment half4 pm_at_mask_fs(AtV in [[stage_in]], texture2d<float> depth [[textu
     }
     half v = n * (1.0h / 1024.0h);
     if (v > 0.0h && cfg.z != 0u) {
-        float3 dir = at_ray(in.a, in.b);
+        float3 dir = at_ray(in.ray);
         float4 clip = p.cloudVP * float4(dir, 0.0);
         if (clip.w > 1e-6) v *= saturate(hc.sample(at_lin, clip.xy / clip.w * 0.5 + 0.5).a);
     }
@@ -13935,40 +17198,38 @@ fragment half4 pm_at_mask_fs(AtV in [[stage_in]], texture2d<float> depth [[textu
 // Radial blur toward the sun: uses CPU-precomputed normalized weights (eliminates 8-12 exp2s + divide per pixel) and unrolled tap counts.
 fragment half4 pm_at_shaft_blur_fs(AtSV in [[stage_in]], texture2d<half> src [[texture(0)]], constant AtP &p [[buffer(0)]], constant AtBlurP &bp [[buffer(1)]]) {
     float2 uv = in.pos.xy * bp.st.zw;
-    float2 duv = (p.shaft.xy - uv) * bp.st.x;
+    float2 v = uv - p.shaft.xy;
     half acc = 0.0h;
     if (fc_at_taps == 8u) {
-        float2 q = uv;
-        acc += half(bp.w[0].x) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[0].y) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[0].z) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[0].w) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[1].x) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[1].y) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[1].z) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[1].w) * src.sample(at_lin, q).r;
+        acc += half(bp.w[0].x) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[0].y) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[0].z) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[0].w) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[1].x) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[1].y) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[1].z) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[1].w) * src.sample(at_lin, p.shaft.xy + v).r;
     } else if (fc_at_taps == 12u) {
-        float2 q = uv;
-        acc += half(bp.w[0].x) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[0].y) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[0].z) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[0].w) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[1].x) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[1].y) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[1].z) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[1].w) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[2].x) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[2].y) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[2].z) * src.sample(at_lin, q).r; q += duv;
-        acc += half(bp.w[2].w) * src.sample(at_lin, q).r;
+        acc += half(bp.w[0].x) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[0].y) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[0].z) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[0].w) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[1].x) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[1].y) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[1].z) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[1].w) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[2].x) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[2].y) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[2].z) * src.sample(at_lin, p.shaft.xy + v).r; v *= bp.st.x;
+        acc += half(bp.w[2].w) * src.sample(at_lin, p.shaft.xy + v).r;
     } else {
         int taps = max(int(p.dim2.z + 0.5), 8);
-        float accf = 0.0, ws = 0.0;
+        float accf = 0.0, ws = 0.0, f = 1.0;
         for (int j = 0; j < taps; j++) {
-            float t = float(j) * bp.st.x;
-            float w = exp2(-p.sunCol.w * t);
-            accf += w * float(src.sample(at_lin, uv + (p.shaft.xy - uv) * t).r);
+            float w = exp2(-p.sunCol.w * (1.0 - f)) * f;
+            accf += w * float(src.sample(at_lin, p.shaft.xy + v * f).r);
             ws += w;
+            f *= bp.st.x;
         }
         acc = half(accf / ws);
     }
@@ -14044,23 +17305,22 @@ float at_vfog_pre(float3 P, float dist, constant AtP &p, float2 fogInv) {
 
 // Composite. Specialized for Overworld production (fc_at_ow) to strip Nether/End/Underwater/Debug registers and branches;
 // uses vertex-interpolated invVP for 1-FMA position reconstruction and CPU-precomputed rhoEff / fogInv / shaftCol.
-fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
-                                   texture2d<half> bloomT [[texture(1)]], texture2d<half> shaftT [[texture(2)]], texture2d<uint, access::read> light [[texture(3)]],
-                                   constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], constant AtCompEx &ex [[buffer(2)]]) {
+fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
+                                  texture2d<half> bloomT [[texture(1)]], texture2d<half> shaftT [[texture(2)]], texture2d<uint, access::read> light [[texture(3)]],
+                                  constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], constant AtCompEx &ex [[buffer(2)]]) {
     uint2 pix = uint2(in.pos.xy);
     float z = depth.read(pix).r;
     bool sky = !(z > 0.0);
-    float3 c = dst.rgb;
     if (fc_at_ow) {
         if (sky && !fc_at_shafts && !fc_at_bloom) return dst;
-        float3 c = dst.rgb;
+        half3 c = dst.rgb;
         if (sky && !fc_at_shafts) {
-            float3 B = float3(bloomT.sample(at_lin, in.pos.xy * ex.uvScale.xy).rgb);
-            c = mix(c, B, p.bloom.x);
-            if (!at_fin3(c)) c = dst.rgb;
-            return float4(c, dst.a);
+            half3 B = bloomT.sample(at_lin, in.pos.xy * ex.uvScale.xy).rgb;
+            c = mix(c, B, half(p.bloom.x));
+            if (!at_fin3h(c)) c = dst.rgb;
+            return half4(c, dst.a);
         }
-        float3 dir = at_ray(in.a, in.b);
+        float3 dir = at_ray(in.ray);
         float cosS = dot(dir, p.sun.xyz);
         float dist = 1.0e5;
         float vf = 1.0;
@@ -14075,30 +17335,31 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
                 if (vis > 0.0) {
                     float od = ex.fogInv.z > 0.0 ? at_od_pre(ex.fogInv.z, p.haze.y, P.y, dist) : 0.0;
                     if (ex.fogInv.w > 0.0) od += at_od_pre(ex.fogInv.w, p.haze.w, P.y, dist);
-                    float a = (1.0 - exp(-od)) * (1.0 - vf) * vis;
-                    float3 H = p.hazeCol.rgb + p.glow.rgb * at_lobe(cosS, p.glow.w);
-                    c = mix(c, H, min(a, 0.97));
+                    half a = half(min((1.0 - exp2(-od * 1.44269504f)) * (1.0 - vf) * vis, 0.97));
+                    half3 H = half3(p.hazeCol.rgb + p.glow.rgb * at_lobe(cosS, p.glow.w));
+                    c = mix(c, H, a);
                 }
             }
         }
         if (fc_at_shafts) {
-            float sh = float(shaftT.sample(at_lin, in.pos.xy * ex.uvScale.zw).r);
-            if (sh > 0.02) {
-                float air = sky ? 0.6 : mix(0.6 + 0.4 * (1.0 - exp(-dist * (1.0 / 40.0))), 0.6, vf);
-                float ph = 0.6 * at_lobe(cosS, 0.70) + 0.4 * at_lobe(cosS, 0.35);
-                sh = smoothstep(0.02, 0.5, sh);
-                c += ex.shaftCol.rgb * (sh * ph * air);
+            half sh = shaftT.sample(at_lin, in.pos.xy * ex.uvScale.zw).r;
+            if (sh > 0.02h) {
+                half air = sky ? 0.6h : half(mix(0.6 + 0.4 * (1.0 - exp2(-dist * (1.44269504f / 40.0))), 0.6, vf));
+                half ph = half(0.6 * at_lobe(cosS, 0.70) + 0.4 * at_lobe(cosS, 0.35));
+                sh = smoothstep(0.02h, 0.5h, sh);
+                c += half3(ex.shaftCol.rgb) * (sh * ph * air);
             }
         }
         if (fc_at_bloom) {
-            float3 B = float3(bloomT.sample(at_lin, in.pos.xy * ex.uvScale.xy).rgb);
-            c = mix(c, B, p.bloom.x);
+            half3 B = bloomT.sample(at_lin, in.pos.xy * ex.uvScale.xy).rgb;
+            c = mix(c, B, half(p.bloom.x));
         }
-        if (!at_fin3(c)) c = dst.rgb;
-        return float4(c, dst.a);
+        if (!at_fin3h(c)) c = dst.rgb;
+        return half4(c, dst.a);
     }
+    float3 c = float3(dst.rgb);
     uint mode = uint(p.mode.x + 0.5), fl = cfg.x, dbg = uint(p.mode.z + 0.5);
-    float3 dir = at_ray(in.a, in.b);
+    float3 dir = at_ray(in.ray);
     float3 P = dir * 1.0e5;
     float dist = 1.0e5;
     if (!sky) {
@@ -14140,8 +17401,9 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
     }
     if ((fl & 8u) != 0u && sky) {
         float3 e = at_end_sky(dir, p.cam.z, p);
-        float wv = smoothstep(0.22, 0.45, at_luma(dst.rgb));
-        c = mix(e + max(dst.rgb, 0.0) * p.dim.z, dst.rgb, wv);
+        float3 d3 = float3(dst.rgb);
+        float wv = smoothstep(0.22, 0.45, at_luma(d3));
+        c = mix(e + max(d3, 0.0) * p.dim.z, d3, wv);
     }
     float sh = 0.0;
     if ((fl & 2u) != 0u) {
@@ -14157,8 +17419,8 @@ fragment float4 pm_at_composite_fs(AtV in [[stage_in]], float4 dst [[color(0)]],
         c = dbg == 1u ? B : mix(c, B, p.bloom.x);
     }
     if (dbg == 2u) c = float3(sh);
-    if (!at_fin3(c)) c = dst.rgb;
-    return float4(c, dst.a);
+    if (!at_fin3(c)) c = float3(dst.rgb);
+    return half4(half3(c), dst.a);
 }
 );
 
@@ -14475,20 +17737,24 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
             bind_bytes(d, e, PM_STAGE_FRAGMENT, cfg, sizeof(cfg), 1);
             sun_close_pass(d, e);
             float reach = fminf(fmaxf(p.shaft[2], 0.0f), 1.0f);
-            float nt = (float)ntInt; // the taps per pass: each pass steps nt times farther than the one before (a gapless nt^3 tap average)
-            float steps[3] = { reach / (nt * nt * nt), reach / (nt * nt), reach / nt };
+            // The taps of each pass shrink the distance to the sun by a constant factor, the nt-th root of the next pass's factor: together a gapless nt^3 tap average.
+            // With even steps the spans of the finer passes shrink near the sun while the last pass's spacing does not: the gaps between its taps drew every tree and
+            // roof against the sky nt times, as evenly spaced lines across the ground.
+            float nt = (float)ntInt, left = log2f(fmaxf(1.0f - reach, 0.02f));
+            float shrink[3] = { exp2f(left / (nt * nt * nt)), exp2f(left / (nt * nt)), exp2f(left / nt) };
             int src = 0;
             for (int k = 0; k < 3; k++) {
                 int dstI = src == 1 ? 2 : 1;
                 PMAtBlurP bp;
                 memset(&bp, 0, sizeof(bp));
-                bp.st[0] = steps[k];
+                bp.st[0] = shrink[k];
                 bp.st[1] = p.sunCol[3];
                 bp.st[2] = 1.0f / (float)S[dstI].width;
                 bp.st[3] = 1.0f / (float)S[dstI].height;
                 if (ntInt <= 12) {
-                    float ws = 0.0f;
-                    for (int j = 0; j < ntInt; j++) { bp.w[j] = exp2f(-p.sunCol[3] * ((float)j * steps[k])); ws += bp.w[j]; }
+                    // The decay along the way, times the length one tap stands for (taps crowd toward the sun).
+                    float ws = 0.0f, f = 1.0f;
+                    for (int j = 0; j < ntInt; j++) { bp.w[j] = exp2f(-p.sunCol[3] * (1.0f - f)) * f; ws += bp.w[j]; f *= shrink[k]; }
                     float invWs = ws > 0.0f ? 1.0f / ws : 0.0f;
                     for (int j = 0; j < ntInt; j++) bp.w[j] *= invWs;
                 }
@@ -14553,7 +17819,7 @@ static NSString *const SHADERS_RESOLVE_SHADER =
      // luminance (the toe), vibrance, the cool tint of the shade, then the tone curve (knee PM_GRADE_KNEE, white point 2 - knee).
      "struct G { float4 wb; float4 cool; float4 tone; };\n"
      "float pm_ramp(float x, float e0, float inv) { float t = clamp((x - e0) * inv, 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }\n"
-     "float3 pm_grade(float3 x, constant G &g) {\n"
+     "float3 pm_grade_scene(float3 x, constant G &g) {\n"
      "  const float3 lw = float3(0.2126, 0.7152, 0.0722);\n"
      "  x = max(x, 0.0);\n"
      // Chroma of the input: vibrance spares colors that are already strong, and the warm white balance caps its red gain at 1.12 on them (badlands, desert).
@@ -14574,7 +17840,7 @@ static NSString *const SHADERS_RESOLVE_SHADER =
      "  float warm = (x.r - x.b) * (il * il);\n"
      "  float shade = (1.0 - pm_ramp(l, 0.10, 1.0 / 0.50)) * pm_ramp(l, 0.005, 1.0 / 0.035) * (1.0 - pm_ramp(warm, 0.05, 1.0 / 0.30));\n"
      "  x *= 1.0 + (g.cool.w * shade) * (g.cool.rgb - 1.0);\n"
-     "  return pm_grade_curve(x);\n"
+     "  return x;\n"
      "}\n"
      "vertex V pm_sh_resolve_vs(uint vid [[vertex_id]]) {\n"
      "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
@@ -14599,9 +17865,9 @@ static NSString *const SHADERS_RESOLVE_SHADER =
      "  uint2 c = uint2(in.pos.xy);\n"
      // +inf is white: 1 for the plain clamp, above the curve's white point when graded.
      "  float4 s = pm_sh_sanitize(src.read(c), r.grade != 0u ? 2.0 : 1.0);\n"
-     "  float3 rgb = r.grade != 0u ? clamp(pm_grade(s.rgb, g), 0.0, 1.0) : clamp(s.rgb, 0.0, 1.0);\n"
+     "  float3 scene = r.grade != 0u ? pm_grade_scene(s.rgb, g) : s.rgb;\n"
+     "  float3 rgb = clamp(r.grade != 0u ? pm_grade_curve(scene) : scene, 0.0, 1.0);\n"
      "  float a = clamp(s.a, 0.0, 1.0);\n"
-     "  float3 pre = rgb;\n"
      // One triangular value in (-amp, amp) per pixel and frame, shared by the three channels (no color speckle). Values already at
      // the ends of the range stay exactly there so black and white are never speckled.
      "  uint h = pm_pcg(c.x + pm_pcg(c.y + pm_pcg(r.frame)));\n"
@@ -14610,12 +17876,9 @@ static NSString *const SHADERS_RESOLVE_SHADER =
      "  float n = (u1 + u2 - 1.0) * r.amp;\n"
      "  float3 inner = float3(rgb.r > 0.0 && rgb.r < 1.0, rgb.g > 0.0 && rgb.g < 1.0, rgb.b > 0.0 && rgb.b < 1.0);\n"
      "  rgb = clamp(rgb + n * inner, 0.0, 1.0);\n"
-     // The weight is taken from the value the 8-bit store will hold, so it equals what a separate alpha pass over the stored target gives. Graded: from the
-     // value before the dither (quantized the same way), because inverting the curve's shoulder amplifies the frame-varying dither near white (a steady
-     // pixel would flicker between weights); it still equals the separate pass whenever the dither is 0.
+     // Use the undithered FP16 scene for HDR. Only the legacy mask matches the quantized RGB store.
      "  if (r.zeroAlpha != 0u) {\n"
-     "    float3 q = round((r.grade != 0u ? pre : rgb) * 255.0) / 255.0;\n"
-     "    a = 1.0 - (r.grade != 0u ? pm_hdr_world_weight_graded(q) : pm_hdr_world_weight(q));\n"
+     "    a = 1.0 - (r.grade != 0u ? pm_hdr_scene_weight(scene) : pm_hdr_world_weight(round(rgb * 255.0) / 255.0));\n"
      "  }\n"
      "  return float4(rgb, a);\n"
      "}\n";
@@ -14754,14 +18017,10 @@ static NSString *const SHADERS_GRADE_FAST_SHADER =
      "  float3 omt = 1.0 - t;\n"
      "  float3 rgb = saturate(select(x, 0.70 + 0.30 * (1.0 - omt * omt), x > 0.70));\n"
      "  float a = saturate(float(sh.a));\n"
-     "  float3 pre = rgb;\n"
      "  float n = float(dtex.read((c + g.dither.xy) & 63u).x) * g.tone.z;\n"
      "  float3 inner = select(float3(0.0), float3(1.0), rgb > 0.0 && rgb < 1.0);\n"
      "  rgb = saturate(rgb + n * inner);\n"
-     "  if (pm_fg_zeroAlpha) {\n"
-     "    float3 q = round(pre * 255.0) * (1.0 / 255.0);\n"
-     "    a = 1.0 - pm_hdr_world_weight_graded(q);\n"
-     "  }\n"
+     "  if (pm_fg_zeroAlpha) a = 1.0 - pm_hdr_scene_weight(x);\n"
      "  return half4(half3(rgb), half(a));\n"
      "}\n";
 
@@ -14868,6 +18127,131 @@ static bool draw_grade_fast(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTe
     return true;
 }
 
+// Builds the pipelines the shaders will need on background threads, so that entering a world does not wait for them. macOS keeps every compiled pipeline on disk
+// for the app, so the first build after an update is the slow one; this does it while the title screen loads. The same functions build them as on the render
+// thread, with a separate empty device struct that is thrown away after: what counts is that macOS then has them.
+// quality: 1 Medium, 2 High, 3 Ultra. flags: 1 shadows, 2 ambient occlusion, 4 clouds, 8 water, 16 haze, shafts and bloom.
+typedef struct { uint8_t kind, a, b; } PMPrewarmItem; // kind: 0 sun, 1 clouds, 2 water, 3 atmosphere, 4 fast sky, 5 fast light, 6 light, 7 resolve, 8 grade
+
+static void prewarm_build(PMDevice *w, PMPrewarmItem it) {
+    @autoreleasepool {
+        const MTLPixelFormat hdr = MTLPixelFormatRGBA16Float;
+        switch (it.kind) {
+            case 0: ensure_sun_pipeline(w, it.a, it.b); break;
+            case 1: ensure_cloud_pipeline(w, it.a); break;
+            case 2: ensure_water_pipeline(w, it.a); break;
+            case 3: ensure_atmos_pipeline(w, it.a); break;
+            case 4: ensure_sky_fast_pipeline(w, hdr, it.a, it.b); break;
+            case 5: ensure_sky_light_depth_pipeline(w, hdr, MTLPixelFormatDepth32Float); break;
+            case 6: ensure_shaders_light_pipeline(w, hdr, it.a); break;
+            case 7: ensure_shaders_resolve_pipeline(w, MTLPixelFormatRGBA8Unorm); break;
+            case 8: ensure_grade_fast_pipeline(w, MTLPixelFormatRGBA8Unorm, false, it.b); break;
+        }
+    }
+}
+
+static void prewarm_free(PMDevice *w) {
+#define PM_DROP(p) do { pm_release(p); (p) = NULL; } while (0)
+    for (int i = 0; i < (int)(sizeof(w->shSunPipe) / sizeof(void *)); i++) PM_DROP(w->shSunPipe[i]);
+    for (int i = 0; i < (int)(sizeof(w->shCloudPipe) / sizeof(void *)); i++) {
+        PM_DROP(w->shCloudPipe[i]);
+        if (w->shCloudPipeJob[i]) async_pipe_job_drop(w->shCloudPipeJob[i]);
+    }
+    for (int i = 0; i < (int)(sizeof(w->shWaterPipe) / sizeof(void *)); i++) {
+        PM_DROP(w->shWaterPipe[i]);
+        if (w->shWaterJob[i]) async_pipe_job_drop(w->shWaterJob[i]);
+    }
+    for (int i = 0; i < (int)(sizeof(w->shAtPipe) / sizeof(void *)); i++) PM_DROP(w->shAtPipe[i]);
+    for (int i = 0; i < 2 * 5 * 16; i++) PM_DROP((&w->shSkyFastPipe[0][0][0])[i]);
+    for (int i = 0; i < 2 * 2; i++) PM_DROP((&w->shSkyLightDepthPipe[0][0])[i]);
+    for (int i = 0; i < 2 * 4; i++) PM_DROP((&w->shLightPipeline[0][0])[i]);
+    for (int i = 0; i < 2 * 16; i++) PM_DROP((&w->shGradeFastPipe[0][0])[i]);
+    PM_DROP(w->shResolvePipeline);
+    PM_DROP(w->shSunLibrary); PM_DROP(w->shCloudLibrary); PM_DROP(w->shWaterLibrary); PM_DROP(w->shWaterGatherLibrary); PM_DROP(w->shAtLibrary);
+    PM_DROP(w->shSkyFastLibrary); PM_DROP(w->shLightLibrary); PM_DROP(w->shResolveLibrary); PM_DROP(w->shGradeFastLib);
+#undef PM_DROP
+    if (w->device) CFRelease(w->device);
+    if (w->mtl4Compiler) CFRelease(w->mtl4Compiler);
+    free(w);
+}
+
+static void shaders_prewarm_stop(PMDevice *d) {
+    if (!d || !d->shPrewarm) return;
+    atomic_store(&d->shPrewarmStop, 1);
+    dispatch_group_wait(PM_OBJ(dispatch_group_t, d->shPrewarm), DISPATCH_TIME_FOREVER);
+    CFRelease(d->shPrewarm);
+    d->shPrewarm = NULL;
+}
+
+// Called on the render thread. While an earlier one still runs nothing starts (0); 1: started.
+PM_EXPORT int pm_shaders_prewarm(PMDevice *d, int quality, int flags) {
+    @autoreleasepool {
+        if (!d || quality < 1 || quality > 3) return 0;
+        if (d->shPrewarm) {
+            if (dispatch_group_wait(PM_OBJ(dispatch_group_t, d->shPrewarm), DISPATCH_TIME_NOW) != 0) return 0;
+            CFRelease(d->shPrewarm);
+            d->shPrewarm = NULL;
+        }
+        PMDevice *w = calloc(1, sizeof(PMDevice));
+        if (!w) return 0;
+        w->device = (void *)CFRetain(d->device);
+        w->mtl4Compiler = d->mtl4Compiler ? (void *)CFRetain(d->mtl4Compiler) : NULL;
+        atomic_store(&w->mtl4On, w->mtl4Compiler ? atomic_load(&d->mtl4On) : 0);
+        w->m4Pipelines = d->m4Pipelines;
+        // The first item of each kind also compiles its library, so those come first, one thread each.
+        PMPrewarmItem *it = calloc(128, sizeof(PMPrewarmItem));
+        if (!it) { prewarm_free(w); return 0; }
+        __block int n = 0;
+        void (^add)(int, int, int) = ^(int kind, int a, int b) { if (n < 128) it[n++] = (PMPrewarmItem){ (uint8_t)kind, (uint8_t)a, (uint8_t)b }; };
+        bool sun = flags & 1, ao = flags & 2, clouds = flags & 4, water = flags & 8, atmos = flags & 16;
+        if (sun) add(0, 9, 0);
+        if (clouds) add(1, 9, 0);
+        if (water) add(2, 4, 0);
+        if (atmos) add(3, PM_AT_DOWN, 0);
+        add(5, 0, 0); add(6, 2, 0); add(7, 0, 0); add(8, 0, 0);
+        int libs = n;
+        if (sun) {
+            // What pm_shaders_sun_pass_lit picks for the preset: without and with cloud shadows; Ultra also has its stained glass versions.
+            for (int glass = 0; glass <= (quality == 3 ? 8 : 0); glass += 8) {
+                int relight = ao ? (quality >= 2 ? 3 : 2) : 1;
+                add(0, 3, glass + relight);
+                if (clouds) add(0, 3, glass + relight + 4);
+                add(0, ao && quality == 1 ? 4 : 0, glass);
+                add(0, 1, glass | (quality == 3 ? 2 : 1));
+            }
+            if (ao) {
+                if (quality >= 2) add(0, 8, 0);
+                add(0, 5, quality >= 2); add(0, 6, quality >= 2);
+            }
+            add(0, 9, 1); add(0, 9, 2); add(0, 9, 3);
+        }
+        for (int s = 0; s < 4; s++) { add(4, 1, s); add(4, 3, s); }
+        if (clouds) { add(1, 0, 0); add(1, 1, 0); add(1, 2, 0); add(1, 6, 0); add(1, 7, 0); add(1, 8, 0); }
+        if (atmos) {
+            static const uint8_t at[] = { PM_AT_PRE, PM_AT_PRE_NOLIGHT, PM_AT_UP, PM_AT_MASK, PM_AT_BLUR_8, PM_AT_BLUR_12, PM_AT_COMP_OW_H, PM_AT_COMP_OW_HB, PM_AT_COMP_OW_HS, PM_AT_COMP_OW_HSB };
+            for (size_t i = 0; i < sizeof(at); i++) add(3, at[i], 0);
+        }
+        if (water) {
+            add(2, 2, 0); add(2, 3, 0); add(2, 0, 0); add(2, 1, 0);
+            if (d->shWaterHizGather) add(2, 25, 0);
+            for (int v = 0; v < 16; v++) if (clouds || !(v & 1)) { add(2, 5 + v, 0); add(2, 26 + v, 0); }
+        }
+        if (sun) add(0, 7, 0);
+        int count = n;
+        dispatch_group_t g = dispatch_group_create();
+        atomic_store(&d->shPrewarmStop, 0);
+        d->shPrewarm = (void *)CFBridgingRetain(g);
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+        dispatch_group_async(g, q, ^{
+            dispatch_apply((size_t)libs, q, ^(size_t i) { if (!atomic_load(&d->shPrewarmStop)) prewarm_build(w, it[i]); });
+            dispatch_apply((size_t)(count - libs), q, ^(size_t i) { if (!atomic_load(&d->shPrewarmStop)) prewarm_build(w, it[libs + (int)i]); });
+            prewarm_free(w);
+            free(it);
+        });
+        return 1;
+    }
+}
+
 // Builds the resolve pipeline for the 8-bit main target format (RGBA8Unorm) ahead of the first HDR frame, so a failure turns the HDR
 // target off before anything is drawn into it. Returns 1 when ready.
 PM_EXPORT int pm_shaders_resolve_prepare(PMDevice *d) {
@@ -14902,6 +18286,7 @@ PM_EXPORT int pm_shaders_resolve_graded(PMDevice *d, void *srcView, void *dstVie
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
         if (!d || !srcView || !dstView) return 0;
+        clean_clear_invalidate(dstView);
         d->shGradeOn = 0;
         d->shLightFresh = d->shCloudFresh = d->shAtSnapFresh = 0; // phase 9: the frame ends; marks the atmosphere pass did not consume never reach the next frame
         if (grade) {
@@ -15159,6 +18544,7 @@ PM_EXPORT int pm_temporal_upscale(PMDevice *d, void *srcView, void *handDepthVie
         id<MTLTexture> src = PM_OBJ(id<MTLTexture>, srcView);
         id<MTLTexture> dst = PM_OBJ(id<MTLTexture>, dstView);
         if (d->txInW != src.width || d->txInH != src.height || d->txDstW != dst.width || d->txDstH != dst.height) return 0;
+        clean_clear_invalidate(dstView);
         end_blit(d);
         if (d->txDiag) { diag_stage(d, 2, false, d->txPiece); d->txPiece = -1; }
         id<MTLCommandBuffer> cb = current_cb(d);
@@ -15283,6 +18669,7 @@ PM_EXPORT int pm_upscale(PMDevice *d, void *srcView, void *dstView, int metalfx,
             reset_temporal(d);
         }
         end_blit(d);
+        clean_clear_invalidate(dstView);
         // The world pass that drew `src` is the last user of its depth: RenderScale.end runs after the world, its post effects and the
         // hand, this path reads only color (MetalFX Temporal has its own entry point and keeps depth), and the next frame clears the
         // world textures first. Same rule as the presented image's last pass; end_parked_actions still keeps depth for opt-in probes.
@@ -15323,8 +18710,9 @@ PM_EXPORT int pm_upscale(PMDevice *d, void *srcView, void *dstView, int metalfx,
         [e setViewport:(MTLViewport){ 0.0, 0.0, (double)dst.width, (double)dst.height, 0.0, 1.0 }];
         [e setRenderPipelineState:PM_OBJ(id<MTLRenderPipelineState>, d->upscalePipeline)];
         bind_texture(d, e, PM_STAGE_FRAGMENT, fx ? fx : src, 0);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, fx ? fx : src, 1);
         bind_sampler(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLSamplerState>, d->upscaleSampler), 0);
-        float params[4] = { 1.0f / (float)dst.width, 1.0f / (float)dst.height, sharpness, 0.0f };
+        float params[8] = { 1.0f / (float)dst.width, 1.0f / (float)dst.height, sharpness, 0.0f };
         bind_bytes(d, e, PM_STAGE_FRAGMENT, params, sizeof(params), 0);
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
@@ -15349,7 +18737,7 @@ static void present_bind_hdr(PMSurface *s, int slot, id<MTLRenderCommandEncoder>
     int pending;                      // pendingSpace is new and not yet applied
     atomic_uint headroomBits;         // float bits, 1.0f = no headroom
     atomic_uint maxHeadroomBits;      // float bits, the most headroom the screen could ever offer (at full range of brightness)
-    atomic_int screenNoHdr;           // 1 when the screen cannot do HDR at all (potential headroom <= 1.0): the layer stays untagged
+    atomic_int screenNoHdr;           // 1 when the screen cannot do HDR at all (potential headroom <= 1.0): the layer stays in SDR
 }
 - (instancetype)initWithLayer:(CAMetalLayer *)layer;
 - (void)refresh;
@@ -15419,7 +18807,7 @@ static void present_bind_hdr(PMSurface *s, int slot, id<MTLRenderCommandEncoder>
         CGFloat edr = screen ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
         CGColorSpaceRef base = screen.colorSpace.CGColorSpace;
         CGFloat potentialEdr = screen ? screen.maximumPotentialExtendedDynamicRangeColorComponentValue : 1.0;
-        // A screen with no HDR (potential headroom <= 1.0) stays untagged: the extended linear space exists for any RGB profile,
+        // A screen with no HDR (potential headroom <= 1.0) stays in SDR: the extended linear space exists for any RGB profile,
         // but using it there would only change the picture. No extended linear space either: HDR stays off (passthrough present).
         bool noHdr = !(potentialEdr > 1.0);
         CGColorSpaceRef space = (base && !noHdr) ? CGColorSpaceCreateExtendedLinearized(base) : NULL;
@@ -15482,7 +18870,7 @@ static void present_bind_hdr(PMSurface *s, int slot, id<MTLRenderCommandEncoder>
 }
 @end
 
-// hdr bit 1 asks for the experimental HDR highlights layer (RGBA16Float, extended linear version of the display's own colorspace,
+// hdr bit 1 asks for the experimental HDR highlights layer (RGBA16Float, extended linear color,
 // EDR on); if its pipeline cannot be built the layer silently stays the normal BGRA8 one.
 PM_EXPORT PMSurface *pm_surface_create(PMDevice *d, void *layer, int hdr) {
     @autoreleasepool {
@@ -15531,6 +18919,7 @@ PM_EXPORT PMSurface *pm_surface_create(PMDevice *d, void *layer, int hdr) {
             atomic_init(&s->shownContext->refs, 1);
         }
         s->layer = layer;
+        if (!hdr && l.colorspace) s->defaultSdrSpace = CGColorSpaceRetain(l.colorspace);
         s->device = d;
         s->vsync = 1;
         s->hdr = hdr ? 1 : 0;
@@ -15574,6 +18963,16 @@ static void drop_stale_staging(PMSurface *s, int slot) {
     }
 }
 
+// Only reinterpret the final drawable. SDR keeps the encoded bytes, and the HDR shader already
+// decodes the shared sRGB/P3 transfer curve once. Extended linear P3 preserves values above white.
+// The watcher still determines EDR eligibility and headroom on every screen.
+static void pm_tag_layer(CAMetalLayer *layer, bool displayP3, bool linear, CGColorSpaceRef original) {
+    CGColorSpaceRef p3 = displayP3 ? CGColorSpaceCreateWithName(
+        linear ? kCGColorSpaceExtendedLinearDisplayP3 : kCGColorSpaceDisplayP3) : NULL;
+    layer.colorspace = p3 ?: original;
+    if (p3) CGColorSpaceRelease(p3);
+}
+
 // On the present queue, before it takes the next drawable, so the layer never changes while that thread is inside nextDrawable.
 static void apply_layer_config(PMSurface *s, float slotBoost) {
     pthread_mutex_lock(&s->cfgLock);
@@ -15581,6 +18980,9 @@ static void apply_layer_config(PMSurface *s, float slotBoost) {
     int width = s->cfgWidth, height = s->cfgHeight, displaySync = s->cfgDisplaySync;
     int hdrPending = s->cfgHdrPending;
     int wantHdr = s->cfgHdr;
+    int displayP3 = s->cfgDisplayP3;
+    bool colorChanged = displayP3 != s->appliedDisplayP3;
+    s->appliedDisplayP3 = displayP3;
     s->cfgPending = 0;
     s->cfgHdrPending = 0;
     pthread_mutex_unlock(&s->cfgLock);
@@ -15617,7 +19019,10 @@ static void apply_layer_config(PMSurface *s, float slotBoost) {
                     PM_BEGIN_TX();
                     l.pixelFormat = MTLPixelFormatRGBA16Float;
                     l.wantsExtendedDynamicRangeContent = NO;
-                    l.colorspace = nil;
+                    // The original HDR path returns to an untagged SDR layer when disabled.
+                    if (s->defaultSdrSpace) CGColorSpaceRelease(s->defaultSdrSpace);
+                    s->defaultSdrSpace = NULL;
+                    pm_tag_layer(l, displayP3, false, NULL);
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
                     if (@available(macOS 26.0, *)) {
                         l.preferredDynamicRange = CADynamicRangeStandard;
@@ -15642,7 +19047,7 @@ static void apply_layer_config(PMSurface *s, float slotBoost) {
             PM_BEGIN_TX();
             l.pixelFormat = MTLPixelFormatBGRA8Unorm;
             l.wantsExtendedDynamicRangeContent = NO;
-            l.colorspace = nil;
+            colorChanged = true;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
             if (@available(macOS 26.0, *)) {
                 l.preferredDynamicRange = CADynamicRangeStandard;
@@ -15668,9 +19073,9 @@ static void apply_layer_config(PMSurface *s, float slotBoost) {
             CGColorSpaceRef space = w->pendingSpace ? CGColorSpaceRetain(w->pendingSpace) : NULL;
             w->pending = 0;
             pthread_mutex_unlock(&w->lock);
-            if (spacePending) {
+            if (spacePending || colorChanged) {
                 PM_BEGIN_TX();
-                l.colorspace = space;
+                pm_tag_layer(l, displayP3, space != NULL, space);
                 l.wantsExtendedDynamicRangeContent = space ? YES : NO;
                 float want = space ? targetHeadroom : 0.0f;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
@@ -15696,6 +19101,9 @@ static void apply_layer_config(PMSurface *s, float slotBoost) {
 #endif
             s->appliedHeadroom = targetHeadroom;
         }
+    } else if (colorChanged) {
+        PM_BEGIN_TX();
+        pm_tag_layer(l, displayP3, false, s->defaultSdrSpace);
     }
     #undef PM_BEGIN_TX
     if (txOpen) {
@@ -16176,6 +19584,17 @@ static int surface_wait_stat(PMDevice *d, void *sem, uint64_t blockNs) {
 PM_EXPORT int pm_surface_blit(PMDevice *d, PMSurface *s, void *texture, char *err, int errCap, int allowDirect) {
     @autoreleasepool {
         id<MTLTexture> src = PM_OBJ(id<MTLTexture>, texture);
+        // The pass drawing the presented image is the frame's last use of its depth: the next frame clears it
+        // before drawing, so it is never written back to memory, and any pending clear of that depth buffer left
+        // over from an empty 3D HUD/hand pass is dead work (even on frames whose present is dropped by slotsBusy).
+        if (d->parked && d->parkedColors[0] && root_texture(d->parkedColors[0]) == root_texture(texture)) {
+            void *discardedDepth = d->parkedDepth;
+            end_parked_store(d, MTLStoreActionDontCare);
+            if (discardedDepth) {
+                int ci = find_clear(d, discardedDepth);
+                if (ci >= 0) drop_clear(d, ci);
+            }
+        }
         pthread_mutex_lock(&s->cfgLock);
         int vsync = s->vsync;
         uint64_t slotGen = s->pacingState.gen;
@@ -16213,7 +19632,7 @@ PM_EXPORT int pm_surface_blit(PMDevice *d, PMSurface *s, void *texture, char *er
         // again until pm_surface_texture_busy says the slot is done with it (it rotates to a spare texture instead).
         if (allowDirect && (src.usage & MTLTextureUsageShaderRead) && src.textureType == MTLTextureType2D
             && src.mipmapLevelCount == 1 && src.sampleCount == 1) {
-            if (d->parked && d->parkedColors[0] == texture) end_parked_store(d, MTLStoreActionDontCare);
+            if (d->parked && d->parkedColors[0] && root_texture(d->parkedColors[0]) == root_texture(texture)) end_parked_store(d, MTLStoreActionDontCare);
             end_blit(d);
             id<MTLCommandBuffer> cb = current_cb(d);
             if (!cb) {
@@ -16252,8 +19671,8 @@ PM_EXPORT int pm_surface_blit(PMDevice *d, PMSurface *s, void *texture, char *er
         }
         // The pass drawing the presented image is the frame's last use of its depth: the next frame clears it
         // before drawing, so it is never written back to memory.
-        if (d->parked && d->parkedColors[0] == texture) end_parked_store(d, MTLStoreActionDontCare);
-        id<MTLBlitCommandEncoder> blit = blit_encoder(d, 4);
+        if (d->parked && d->parkedColors[0] && root_texture(d->parkedColors[0]) == root_texture(texture)) end_parked_store(d, MTLStoreActionDontCare);
+        id<MTLBlitCommandEncoder> blit = blit_encoder_for(d, 4, texture, NULL, false);
         if (!blit) {
             release_slot(s, slot);
             pm_copy_string(@"could not create the present blit encoder", err, errCap);
@@ -16333,6 +19752,12 @@ PM_EXPORT int pm_surface_display_sync(PMSurface *s) {
     return displaySync;
 }
 
+PM_EXPORT void pm_surface_set_display_p3(PMSurface *s, int enable) {
+    pthread_mutex_lock(&s->cfgLock);
+    s->cfgDisplayP3 = enable ? 1 : 0;
+    pthread_mutex_unlock(&s->cfgLock);
+}
+
 // Requests switching the layer between SDR (BGRA8Unorm) and HDR (RGBA16Float) on the present queue before the next drawable.
 PM_EXPORT void pm_surface_set_hdr(PMSurface *s, int enable) {
     pthread_mutex_lock(&s->cfgLock);
@@ -16348,12 +19773,12 @@ PM_EXPORT void pm_surface_set_hdr_boost(PMSurface *s, float boost) {
     atomic_store_explicit(&s->hdrBoostBits, bits, memory_order_relaxed);
 }
 
-// 1 when the layer is tagged with the display's extended linear colorspace and EDR is on, 0 while it is untagged (passthrough).
+// 1 for extended linear EDR, 0 for encoded passthrough.
 PM_EXPORT int pm_surface_hdr_linear(PMSurface *s) {
     return atomic_load_explicit(&s->hdrLinear, memory_order_relaxed);
 }
 
-// 0 = HDR layer not applied yet (or this layer is not HDR), 1 = HDR active, 2 = the screen the window is on has no HDR (layer untagged,
+// 0 = HDR layer not applied yet (or this layer is not HDR), 1 = HDR active, 2 = the screen the window is on has no HDR (SDR,
 // picture as in SDR). Any thread, safe against live HDR toggling.
 PM_EXPORT int pm_surface_hdr_state(PMSurface *s) {
     pthread_mutex_lock(&s->cfgLock);
@@ -16494,6 +19919,7 @@ PM_EXPORT int pm_surface_destroy(PMSurface *s) {
         void *direct = atomic_exchange(&s->direct[i], NULL);
         if (direct) pm_release(direct);
     }
+    if (s->defaultSdrSpace) CGColorSpaceRelease(s->defaultSdrSpace);
     if (s->hdrWatcher) CFRelease(s->hdrWatcher);
     pm_release(s->sdrPipeline);
     pm_release(s->hdrPipeline);

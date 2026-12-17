@@ -218,6 +218,29 @@ public final class ScaleOptions {
         };
     }
 
+    public static Component colorSpaceName() {
+        return Lang.text("puremetal.options.colorSpace");
+    }
+
+    public static Component colorSpaceLabel(final ScaleConfig.ColorSpace value) {
+        return Lang.text("puremetal.options.colorSpace." + value.name().toLowerCase(Locale.ROOT));
+    }
+
+    public static Component colorSpaceTooltip() {
+        return Lang.experimentalTooltip(Lang.text("puremetal.options.colorSpace.tooltip"), null);
+    }
+
+    public static OptionInstance<ScaleConfig.ColorSpace> vanillaColorSpace() {
+        return Lang.withCaption(new OptionInstance<>(
+            "puremetal.options.colorSpace",
+            value -> Tooltip.create(colorSpaceTooltip()),
+            (caption, value) -> colorSpaceLabel(value),
+            new OptionInstance.Enum<>(List.of(ScaleConfig.ColorSpace.values()), enumCodec(ScaleConfig.ColorSpace.class)),
+            ScaleConfig.colorSpace(),
+            ScaleConfig::setColorSpace
+        ), colorSpaceName());
+    }
+
     /** Built on each call so the initial value is read from the live Metal 4 config. */
     public static OptionInstance<Boolean> vanillaMetal4() {
         return Lang.withCaption(new OptionInstance<>(

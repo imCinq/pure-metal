@@ -5,6 +5,7 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
 import com.mojang.renderpearl.backend.api.GpuSurfaceBackend;
 import io.github.imcinq.puremetal.bench.PresentationProfile;
+import io.github.imcinq.puremetal.scale.ScaleConfig;
 import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.List;
@@ -36,6 +37,7 @@ final class MetalSurface implements GpuSurfaceBackend {
     private int configuredWidth, configuredHeight;
     private boolean configuredVsync;
     private boolean hdrLayerEnabled;
+    private boolean displayP3;
     private long hdrCheckedNs;
     private float hdrHeadroom = 1.0F;
     private float hdrSentBoost = -1.0F;
@@ -98,6 +100,11 @@ final class MetalSurface implements GpuSurfaceBackend {
                 io.github.imcinq.puremetal.perf.FramePacing.pacingIntervalNs(),
                 io.github.imcinq.puremetal.perf.FramePacing.expectedIntervalNs(),
                 io.github.imcinq.puremetal.perf.FramePacing.pacing(), io.github.imcinq.puremetal.perf.FramePacing.allowTearing());
+        }
+        boolean wantP3 = ScaleConfig.colorSpace() == ScaleConfig.ColorSpace.DISPLAY_P3;
+        if (wantP3 != this.displayP3) {
+            MetalNative.surfaceSetDisplayP3(this.surface, wantP3 ? 1 : 0);
+            this.displayP3 = wantP3;
         }
         io.github.imcinq.puremetal.perf.HdrHighlights.beginFrame();
         boolean wantHdr = io.github.imcinq.puremetal.perf.HdrHighlights.enabled();

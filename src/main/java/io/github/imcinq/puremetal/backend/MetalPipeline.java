@@ -174,9 +174,19 @@ final class MetalPipeline implements BackendRenderPipeline {
     private volatile boolean closed;
 
     /** Where each frontend uniform index lands in Metal's argument tables. */
-    record Bindings(UniformType[] types, int[] buffers, int[] textures, int[] samplers, int[] spvBindings) {
+    record Bindings(UniformType[] types, int[] buffers, int[] textures, int[] samplers, int[] spvBindings, boolean[] directTexel) {
+        private static final boolean DIRECT_TEXEL_ENABLED = !Boolean.getBoolean("puremetal.disableDirectTexelBuffer");
+
         int count() {
             return this.types.length;
+        }
+
+        boolean directTexel(final int i) {
+            return this.directTexel[i];
+        }
+
+        void disableDirectTexel() {
+            java.util.Arrays.fill(this.directTexel, false);
         }
 
         int bufferIndex(final int i) {
@@ -198,6 +208,7 @@ final class MetalPipeline implements BackendRenderPipeline {
             int[] textures = new int[n];
             int[] samplers = new int[n];
             int[] spvBindings = new int[n];
+            boolean[] directTexel = new boolean[n];
             int b = 0, t = 0, s = 0;
             for (int i = 0; i < n; i++) {
                 types[i] = uniforms.get(i).type();
@@ -212,10 +223,20 @@ final class MetalPipeline implements BackendRenderPipeline {
                 }
                 spvBindings[i] = uniforms.get(i).binding();
             }
+            if (DIRECT_TEXEL_ENABLED) {
+                for (int i = 0; i < n; i++) {
+                    if (types[i] == UniformType.TEXEL_BUFFER
+                        && uniforms.get(i).gpuFormat() == com.mojang.renderpearl.api.GpuFormat.RGBA32_UINT
+                        && b < MAX_UNIFORM_BUFFERS) {
+                        buffers[i] = b++;
+                        directTexel[i] = true;
+                    }
+                }
+            }
             if (b > MAX_UNIFORM_BUFFERS || t > MAX_TEXTURES || s > MAX_SAMPLERS) {
                 throw new IllegalStateException("Too many bindings for Metal: " + b + " buffers, " + t + " textures, " + s + " samplers");
             }
-            return new Bindings(types, buffers, textures, samplers, spvBindings);
+            return new Bindings(types, buffers, textures, samplers, spvBindings, directTexel);
         }
     }
 
@@ -307,8 +328,15 @@ final class MetalPipeline implements BackendRenderPipeline {
         try {
             Bindings bindings = Bindings.of(info.uniforms());
             boolean points = info.primitiveTopology() == PrimitiveTopology.POINTS;
-            for (SpvModule shader : info.shaders()) {
-                MetalShaderTranslator.Result msl = MetalShaderTranslator.translate(shader, bindings, points && shader.type() == ShaderType.VERTEX);
+            List<SpvModule> shaders = info.shaders();
+            List<MetalShaderTranslator.Result> translated = new java.util.ArrayList<>(shaders.size());
+            for (SpvModule shader : shaders) {
+                translated.add(MetalShaderTranslator.translate(shader, bindings, points && shader.type() == ShaderType.VERTEX));
+            }
+            MetalShaderTranslator.promoteDirectTexelBuffers(translated, bindings);
+            for (int si = 0; si < shaders.size(); si++) {
+                SpvModule shader = shaders.get(si);
+                MetalShaderTranslator.Result msl = translated.get(si);
                 String label = info.name() + " (" + shader.name() + ") " + shader.type();
                 int constant = shader.type() != ShaderType.VERTEX
                     && msl.source().contains("function_constant(" + io.github.imcinq.puremetal.lod.LodTextureRepeat.EARLY_OUT_CONSTANT_ID + ")")

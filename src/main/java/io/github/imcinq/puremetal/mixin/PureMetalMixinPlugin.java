@@ -108,6 +108,13 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
             || mixinClassName.endsWith(".perf.LevelExtractorEarlyUploadMixin")) {
             return !SODIUM && !Boolean.getBoolean("puremetal.disableEarlyTerrainUpload");
         }
+        if (mixinClassName.endsWith(".perf.ByteBufferBuilderAccessor")
+            || mixinClassName.endsWith(".perf.MeshDataBucketsMixin")
+            || mixinClassName.endsWith(".perf.SectionBufferBuilderCullingMixin")
+            || mixinClassName.endsWith(".perf.CompiledSectionMeshCullingMixin")
+            || mixinClassName.endsWith(".perf.LevelRendererFaceCullingMixin")) {
+            return !SODIUM && io.github.imcinq.puremetal.perf.TerrainFaceCulling.ENABLED;
+        }
         if (mixinClassName.endsWith(".MinecraftBenchMixin")) {
             return Integer.getInteger("puremetal.bench", 0) > 0 || Boolean.getBoolean("puremetal.bench.shaders") || Boolean.getBoolean("puremetal.profile")
                 || Boolean.getBoolean("puremetal.terrainDiagnostics") || Boolean.getBoolean("puremetal.terrainOcclusionProbe");

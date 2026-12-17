@@ -20,6 +20,7 @@
 //      the frame to frame change printed (PM_SUN_TERRACE_ONLY=1 runs only this, PM_SUN_TERRACE_VERBOSE=1 prints every step).
 //  12. relight face flicker: the terraces with thin stalks under a still camera with the MetalFX Halton jitter and under sub-pixel camera motion, Medium and High: the
 //      same block face keeps its luminance from frame to frame (PM_SUN_JFLICKER_ONLY=1 runs only this).
+//  13. PM_SUN_GLASS_ONLY=1 checks a red skylight and a blue pane on Ultra and identical clear/window frames on High.
 // clang -fobjc-arc -O2 -mmacosx-version-min=14.0 -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface tools/test_shaders_sun.m -o /tmp/pm-shaders-sun
 // MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog /tmp/pm-shaders-sun
 #include "../src/main/native/puremetal.m"
@@ -35,7 +36,8 @@
 #define VOL_BYTES ((size_t)VX * VZ * VY)
 
 static int g_checks = 0;
-#define CHECK(cond, ...) do { g_checks++; if (!(cond)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); exit(1); } } while (0)
+static int g_failed; // PM_KEEP_GOING=1: report every failed check instead of stopping at the first; the exit code still says it
+#define CHECK(cond, ...) do { g_checks++; if (!(cond)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); g_failed++; if (!getenv("PM_KEEP_GOING")) exit(1); } } while (0)
 
 static void submit_and_wait(PMDevice *d, uint64_t *seq) {
     pm_submit(d, ++(*seq));
@@ -84,11 +86,21 @@ static int get(int wx, int wy, int wz) {
     return g_vox[tex_index(lx, wy - g_win[1], lz)];
 }
 static void finish_scene(void) {
+    const char *mode = getenv("PUREMETAL_SHADOW_TOPS");
+    bool tops = !(mode && strcmp(mode, "0") == 0);
     memset(g_coarse, 0, 32 * 32 * 48);
     for (int y = 0; y < VY; y++) for (int lz = 0; lz < 256; lz++) for (int lx = 0; lx < 256; lx++) {
-        if (!g_vox[tex_index(lx, y, lz)]) continue;
+        unsigned id = g_vox[tex_index(lx, y, lz)];
+        if (!id) continue;
         int tx = ((g_win[0] >> 3) + (lx >> 3)) & 31, tz = ((g_win[2] >> 3) + (lz >> 3)) & 31;
-        g_coarse[((size_t)(y >> 3) * 32 + tz) * 32 + tx] = 1;
+        uint8_t *cell = g_coarse + ((size_t)(y >> 3) * 32 + tz) * 32 + tx;
+        if (!tops) { *cell = 1; continue; }
+        // Ascending Y, same two bounds as VoxelMath. Include panes in the stationary walk.
+        unsigned packed = *cell ? *cell - 1u : 0u;
+        unsigned height = (y & 7) + 1u;
+        if (id == 2 || (id >= 64 && id < 95) || id >= 240) packed = (packed & 15u) | (height << 4);
+        if (id != 2 && (id < 64 || id >= 95)) packed = (packed & 240u) | height;
+        *cell = (uint8_t)(packed + 1u);
     }
     memset(g_filled, 0xFF, sizeof(g_filled));
 }
@@ -173,7 +185,7 @@ static int ref_box(int id, const double ro[3], const double inv[3], const double
 }
 // Benchmark realism (test_perf only): grass cells (id 26) are drawn as two crossed cutout quads and leaf faces have transparent texels, so the depth buffer has the
 // silhouettes of a real frame (the voxel volume, and so every shadow trace, is unchanged).
-static int g_plantQuads = 0;
+static int g_plantQuads = 0, g_flatCover = 0;
 static uint32_t ref_hash3(int a, int b, int c) { uint32_t h = (uint32_t)a * 73856093u ^ (uint32_t)b * 19349663u ^ (uint32_t)c * 83492791u; h ^= h >> 13; h *= 0x5bd1e995u; return h ^ (h >> 15); }
 static const uint32_t *g_leafCutMask = NULL; // when set (tools/test_shaders_flicker.m): leaf cutouts follow this 16 x 16 mask (slot layout of SunP.masks) on the entry face
 static double g_leafPixRad = 0.0; // when set (tools/test_shaders_flicker.m game-like case): pixel angle in radians, cutouts use the mipmapped alpha
@@ -229,6 +241,31 @@ static int ref_plant(const double ro[3], const double dd[3], double tLo, double 
     *tHit = best;
     return best < 1e29;
 }
+// The free space of g_vox per 4 x 4 x 4 cell: 0 the cell holds a block, else the size (4, 8 or 32) of the largest aligned empty cube around it. The frame's rays
+// jump over those cubes (only set while make_frame casts them).
+static const uint8_t *g_refCells;
+static inline size_t ref_cell(int x, int y, int z) { return ((size_t)(y >> 2) * 64 + (size_t)(z >> 2)) * 64 + (size_t)(x >> 2); }
+static uint8_t *build_ref_cells(void) {
+    uint8_t *cells = malloc(64 * 64 * 96);
+    const uint8_t *vox = g_vox;
+    // One slab of 32 layers per job: no cube crosses it.
+    dispatch_apply(12, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t slab) {
+        int y0 = (int)slab * 32;
+        uint8_t full8[4][32][32], full32[8][8];
+        memset(cells + ref_cell(0, y0, 0), 4, 64 * 64 * 8);
+        memset(full8, 0, sizeof(full8)); memset(full32, 0, sizeof(full32));
+        for (int y = y0; y < y0 + 32; y++) for (int z = 0; z < 256; z++) for (int x = 0; x < 256; x += 4) {
+            uint32_t row;
+            memcpy(&row, vox + tex_index(x, y, z), 4); // the window origin is a multiple of 4: the run never wraps
+            if (row) { cells[ref_cell(x, y, z)] = 0; full8[(y - y0) >> 3][z >> 3][x >> 3] = 1; full32[z >> 5][x >> 5] = 1; }
+        }
+        for (int y = y0; y < y0 + 32; y += 4) for (int z = 0; z < 256; z += 4) for (int x = 0; x < 256; x += 4) {
+            if (!full32[z >> 5][x >> 5]) cells[ref_cell(x, y, z)] = 32;
+            else if (!full8[(y - y0) >> 3][z >> 3][x >> 3]) cells[ref_cell(x, y, z)] = 8;
+        }
+    });
+    return cells;
+}
 // o in the voxel frame (window minimum at the origin).
 static RefHit ref_trace(const double o[3], const double d[3], double tMax) {
     RefHit r = { 0, 0, tMax, { 0, 1, 0 }, 0 };
@@ -257,8 +294,37 @@ static RefHit ref_trace(const double o[3], const double d[3], double tMax) {
     }
     double nrm[3] = { 0, 1, 0 };
     for (int i = 0; i < 4000; i++) {
+        int size = g_refCells ? g_refCells[ref_cell(v[0], v[1], v[2])] : 0;
+        if (size) {
+            // An empty cube: go to its far side in one step. The crossed axis enters the next cube; the others stay inside this one.
+            double te[3];
+            int lo[3];
+            for (int a = 0; a < 3; a++) { lo[a] = v[a] & ~(size - 1); te[a] = ((lo[a] + (stp[a] > 0 ? size : 0)) - o[a]) * inv[a]; }
+            int ax = (te[0] <= te[1] && te[0] <= te[2]) ? 0 : (te[1] <= te[2] ? 1 : 2);
+            if (te[ax] >= tOut) break;
+            t = te[ax];
+            for (int a = 0; a < 3; a++) {
+                if (a == ax) v[a] = stp[a] > 0 ? lo[a] + size : lo[a] - 1;
+                else {
+                    int q = (int)floor(o[a] + dd[a] * t);
+                    v[a] = q < lo[a] ? lo[a] : (q > lo[a] + size - 1 ? lo[a] + size - 1 : q);
+                }
+                tn[a] = ((v[a] + (stp[a] > 0 ? 1 : 0)) - o[a]) * inv[a];
+            }
+            nrm[0] = nrm[1] = nrm[2] = 0;
+            nrm[ax] = -(double)stp[ax];
+            if (v[ax] < 0 || v[ax] > lim[ax]) break;
+            continue;
+        }
         int id = g_vox[tex_index(v[0], v[1], v[2])];
-        if (id == 26 && g_plantQuads) { // the benchmark's grass: two crossed cutout quads per cell, as the game draws them (the shadow trace sees the cell as empty)
+        if (id == 27 && g_flatCover && dd[1] < 0) {
+            // Leaf litter sits 0.25 model units above the floor, with gaps.
+            double th = (v[1] + 1.0/64 - o[1]) / dd[1];
+            int x = (int)floor((o[0] + th*dd[0])*16), z = (int)floor((o[2] + th*dd[2])*16);
+            if (th >= t && th < fmin(tn[0], tn[2]) && ((x + 3*z) & 3) == 0) {
+                r.hit = 1; r.t = th; r.n[1] = 1; r.id = id; return r;
+            }
+        } else if (id == 26 && g_plantQuads) { // the benchmark's grass: two crossed cutout quads per cell, as the game draws them (the shadow trace sees the cell as empty)
             double ro[3] = { o[0] - v[0], o[1] - v[1], o[2] - v[2] }, th, nh[3];
             if (ref_plant(ro, dd, t, fmin(fmin(tn[0], tn[1]), tn[2]), v, &th, nh)) { r.hit = 1; r.t = th; memcpy(r.n, nh, sizeof(nh)); r.id = id; return r; }
         } else if (id == 2 && g_plantQuads && !ref_leaf_opaque(o, dd, t, v)) {
@@ -329,6 +395,7 @@ typedef struct {
     double *hit;             // voxel frame hit position, 3 per pixel
     double *nrm;             // axis normal of the hit, 3 per pixel
     double *view;            // view depth w per pixel
+    uint8_t *material;       // CPU ray hit, independent of GPU surface classification
     uint8_t *sky, *blk;      // per pixel light data (sky 255 = none)
     float vp[16], inv[16];
     float jit[2];            // clip-space jitter of vp (2 j / size), sent to the sun pass like TemporalUpscaler.levelJitterClip (0 without jitter)
@@ -389,6 +456,7 @@ static void make_frame(Frame *f, int W, int H, const Cam *cam, double jx, double
     f->hit = calloc((size_t)W * H * 3, 8);
     f->nrm = calloc((size_t)W * H * 3, 8);
     f->view = calloc((size_t)W * H, 8);
+    f->material = calloc((size_t)W * H, 1);
     f->sky = malloc((size_t)W * H);
     f->blk = calloc((size_t)W * H, 1);
     memset(f->sky, 15, (size_t)W * H);
@@ -398,6 +466,9 @@ static void make_frame(Frame *f, int W, int H, const Cam *cam, double jx, double
     double o[3] = { cam->pos[0] - g_win[0], cam->pos[1] - g_win[1], cam->pos[2] - g_win[2] };
     // Rows in parallel (the CPU ray cast only reads the scene).
     const double *invP = invD, *vpP = vpD, *oP = o;
+    assert((g_win[0] & 3) == 0 && (g_win[2] & 3) == 0);
+    uint8_t *cells = build_ref_cells();
+    g_refCells = getenv("PM_SUN_REF_PLAIN") ? NULL : cells;
     dispatch_apply((size_t)H, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t yy) {
     int y = (int)yy;
     for (int x = 0; x < W; x++) {
@@ -414,6 +485,7 @@ static void make_frame(Frame *f, int W, int H, const Cam *cam, double jx, double
         double org[3] = { oP[0] + pa[0], oP[1] + pa[1], oP[2] + pa[2] };
         RefHit r = ref_trace(org, dir, 1000.0);
         size_t i = (size_t)y * W + x;
+        f->material[i] = r.id;
         if (!r.hit) { f->sky[i] = 0; continue; }
         double hp[3] = { org[0] + dir[0] * r.t, org[1] + dir[1] * r.t, org[2] + dir[2] * r.t };
         double cr[4] = { hp[0] - oP[0], hp[1] - oP[1], hp[2] - oP[2], 1.0 };
@@ -424,8 +496,10 @@ static void make_frame(Frame *f, int W, int H, const Cam *cam, double jx, double
         for (int k = 0; k < 3; k++) { f->hit[i * 3 + k] = hp[k]; f->nrm[i * 3 + k] = r.n[k]; }
     }
     });
+    g_refCells = NULL;
+    free(cells);
 }
-static void free_frame(Frame *f) { free(f->depth); free(f->hit); free(f->nrm); free(f->view); free(f->sky); free(f->blk); }
+static void free_frame(Frame *f) { free(f->depth); free(f->hit); free(f->material); free(f->nrm); free(f->view); free(f->sky); free(f->blk); }
 
 // ---- GPU side -------------------------------------------------------------------------------------------------------------------------
 
@@ -439,7 +513,7 @@ typedef struct {
     int taps, passes, top, div, htop;
     float rain, rainSeconds;
     void *blockGrid;
-    int blockStrength;
+    int blockStrength, opaqueLeaves;
     float tangent;
 } SunCfg;
 static SunCfg default_cfg(void) {
@@ -458,9 +532,10 @@ static void set_light_elevation(SunCfg *c, double elevDeg, double azDeg) {
 }
 
 typedef struct { void *vol, *crs, *hgt, *stage; } Scene;
+static uint8_t *paneBits;
 static Scene upload_scene(PMDevice *d, uint64_t *seq) {
     Scene s;
-    s.vol = pm_texture3d_create(d, 0, VX, VZ, VY);
+    s.vol = pm_texture3d_create(d, 0, VX, VZ, VY + 48);
     s.crs = pm_texture3d_create(d, 0, 32, 32, 48);
     s.hgt = pm_texture3d_create(d, 1, 512, 512, 0);
     s.stage = pm_buffer_create(d, VOL_BYTES);
@@ -469,6 +544,12 @@ static Scene upload_scene(PMDevice *d, uint64_t *seq) {
     PMCopy3D all = copy3d(0, VX, VX * VZ, 0, 0, 0, VX, VZ, VY);
     assert(pm_copy_buffer_to_texture3d_batch(d, s.stage, &all, 1, s.vol) == 1);
     submit_and_wait(d, seq);
+    if (paneBits) {
+        memcpy(pm_buffer_contents(s.stage), paneBits, VOL_BYTES / 8);
+        PMCopy3D arms = copy3d(0, VX, VX * VZ, 0, 0, VY, VX, VZ, VY / 8);
+        assert(pm_copy_buffer_to_texture3d_batch(d, s.stage, &arms, 1, s.vol) == 1);
+        submit_and_wait(d, seq);
+    }
     memcpy(pm_buffer_contents(s.stage), g_coarse, 32 * 32 * 48);
     PMCopy3D call = copy3d(0, 32, 32 * 32, 0, 0, 0, 32, 32, 48);
     assert(pm_copy_buffer_to_texture3d_batch(d, s.stage, &call, 1, s.crs) == 1);
@@ -555,6 +636,7 @@ static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, P
     sp->fogColor[0] = sp->fogColor[1] = sp->fogColor[2] = 0.5f; sp->fogColor[3] = 0.4f;
     build_lut(c->brightness, sp->lut);
     build_masks(sp->masks);
+    if (c->opaqueLeaves) memset(sp->masks, 0xff, sizeof(sp->masks));
     sp->hMin[0] = g_win[0] - 128; sp->hMin[1] = 1; sp->hMin[2] = g_win[2] - 128; sp->hMin[3] = c->top > 0 ? c->top : 384;
     sp->dims[0] = f->W; sp->dims[1] = f->H; sp->dims[2] = (f->W + c->div - 1) / c->div; sp->dims[3] = (f->H + c->div - 1) / c->div;
 }
@@ -576,7 +658,8 @@ static Out run_sun(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f, con
     void *cbuf = pm_buffer_create(d, (size_t)W * H * 8);
     void *zbuf = pm_buffer_create(d, (size_t)W * H * 4);
     _Float16 *ch = (_Float16 *)pm_buffer_contents(cbuf);
-    for (size_t i = 0; i < (size_t)W * H; i++) {
+    dispatch_apply((size_t)H, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t row) {
+    for (size_t i = row * W; i < (row + 1) * W; i++) {
         float r = rgbIn ? rgbIn[i * 3] : 0.5f, g = rgbIn ? rgbIn[i * 3 + 1] : 0.5f, b = rgbIn ? rgbIn[i * 3 + 2] : 0.5f;
         float a = 0.0f;
         if (f->depth[i] > 0.0f && f->sky[i] != 255) {
@@ -588,6 +671,7 @@ static Out run_sun(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f, con
         }
         ch[i * 4] = (_Float16)r; ch[i * 4 + 1] = (_Float16)g; ch[i * 4 + 2] = (_Float16)b; ch[i * 4 + 3] = (_Float16)a;
     }
+    });
     memcpy(pm_buffer_contents(zbuf), f->depth, (size_t)W * H * 4);
     if (sixteen) {
         pm_copy_buffer_to_texture(d, cbuf, 0, W * 8, H, color, 0, 0, 0, 0, W, H);
@@ -614,12 +698,15 @@ static Out run_sun(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f, con
     (void)gpuMs;
     Out out = { malloc((size_t)W * H * 4 * sizeof(float)), W, H };
     const uint8_t *base = pm_buffer_contents(rb);
-    for (size_t i = 0; i < (size_t)W * H; i++) {
+    float *rgba = out.rgba;
+    dispatch_apply((size_t)H, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t row) {
+    for (size_t i = row * W; i < (row + 1) * W; i++) {
         for (int k = 0; k < 4; k++) {
-            if (sixteen) out.rgba[i * 4 + k] = half_to_float(((const uint16_t *)base)[i * 4 + k]);
-            else out.rgba[i * 4 + k] = base[i * 4 + k] / 255.0f;
+            if (sixteen) rgba[i * 4 + k] = half_to_float(((const uint16_t *)base)[i * 4 + k]);
+            else rgba[i * 4 + k] = base[i * 4 + k] / 255.0f;
         }
     }
+    });
     free(vp); free(sp);
     pm_release(color); pm_release(depth); pm_release(rb); pm_release(cbuf); pm_release(zbuf);
     return out;
@@ -657,16 +744,20 @@ static void test_shadow_vs_reference(PMDevice *d, uint64_t *seq, Scene *scene) {
     int W = f.W, H = f.H;
     signed char *ref = calloc((size_t)W * H, 1); // -1 no receiver, 0 shadow, 1 lit
     const double L[3] = { c.light[0], c.light[1], c.light[2] };
-    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
-        size_t i = (size_t)y * W + x;
+    const double *Lp = L;
+    const Frame *fp = &f;
+    dispatch_apply((size_t)H, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t y) {
+    for (int x = 0; x < W; x++) {
+        size_t i = y * W + x;
         ref[i] = -1;
-        if (f.depth[i] <= 0.0f || f.sky[i] == 0) continue;
-        const double *N = &f.nrm[i * 3];
-        if (N[0] * L[0] + N[1] * L[1] + N[2] * L[2] <= 0.0) continue;
-        if (f.hit[i * 3 + 1] < 63.9) continue;
-        if (f.hit[i * 3] + g_win[0] < -15.0 && f.hit[i * 3 + 2] + g_win[2] > 3.0) continue; // the leaf cluster and its shadow: dappled on purpose, the reference treats leaves as solid
-        ref[i] = (signed char)(ref_shadow(&f.hit[i * 3], N, L, f.view[i]) ? 0 : 1);
+        if (fp->depth[i] <= 0.0f || fp->sky[i] == 0) continue;
+        const double *N = &fp->nrm[i * 3];
+        if (N[0] * Lp[0] + N[1] * Lp[1] + N[2] * Lp[2] <= 0.0) continue;
+        if (fp->hit[i * 3 + 1] < 63.9) continue;
+        if (fp->hit[i * 3] + g_win[0] < -15.0 && fp->hit[i * 3 + 2] + g_win[2] > 3.0) continue; // the leaf cluster and its shadow: dappled on purpose, the reference treats leaves as solid
+        ref[i] = (signed char)(ref_shadow(&fp->hit[i * 3], N, Lp, fp->view[i]) ? 0 : 1);
     }
+    });
     long shadowed = 0, lit = 0, checkedShadow = 0, checkedLit = 0, bad = 0;
     for (int y = 4; y < H - 4; y++) for (int x = 4; x < W - 4; x++) {
         size_t i = (size_t)y * W + x;
@@ -696,6 +787,209 @@ static void test_shadow_vs_reference(PMDevice *d, uint64_t *seq, Scene *scene) {
 
 // Floor receivers: pixels whose hit is on the floor top (normal up, y 64).
 static int is_floor(const Frame *f, int i) { return f->depth[i] > 0.0f && f->sky[i] != 0 && f->nrm[i * 3 + 1] > 0.5 && fabs(f->hit[i * 3 + 1] - 64.0) < 1e-6; }
+
+static void put_blue_pane(int x, int wy, int z, int arms) {
+    put(x, wy, z, 112 + 11 + 16 * (arms & 7));
+    int y = wy - g_win[1];
+    if (arms & 8) paneBits[tex_index(x - g_win[0], y >> 3, z - g_win[2])] |= 1 << (y & 7);
+}
+static void test_glass(PMDevice *d, uint64_t *seq) {
+    paneBits = calloc(VOL_BYTES / 8, 1);
+    build_flat_floor();
+    finish_scene();
+    fill_heightmap();
+    Scene clear = upload_scene(d, seq);
+    Frame f;
+    Cam cam = stage_cam();
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    // Keep the opaque camera depth identical. At 45 degrees the ray advances
+    // one block along X per block of height. The pane runs along Z at x=4.5.
+    for (int z = -6; z < 6; ++z) {
+        for (int x = -3; x < 4; ++x) put(x, 68, z, 96 + 14);
+        put_blue_pane(4, 68, z, 12);
+    }
+    finish_scene();
+    Scene window = upload_scene(d, seq);
+    for (int ultra = 1; ultra >= 0; --ultra) {
+        SunCfg c = default_cfg();
+        set_light_elevation(&c, 45, 90);
+        c.taps = ultra ? 16 : 12;
+        c.passes = ultra ? 2 : 1;
+        int a, b;
+        Out base = run_sun(d, seq, &clear, &f, &c, NULL, &a, NULL);
+        Out lit = run_sun(d, seq, &window, &f, &c, NULL, &b, NULL);
+        CHECK(a == 1 && b == 1, "glass pass refused");
+        assert_finite(&lit, "glass");
+        if (!ultra) {
+            CHECK(!memcmp(base.rgba, lit.rgba, (size_t)f.W * f.H * 4 * sizeof(float)), "High changed through glass");
+        } else {
+            // A second blue pane filters the already red patch. Neutral glass
+            // covers a separate strip that received unfiltered sun.
+            for (int z = -6; z < 6; ++z) {
+                put_blue_pane(2, 70, z, 12);
+                for (int x = 7; x < 11; ++x) put(x, 68, z, 95);
+            }
+            finish_scene();
+            Scene extra = upload_scene(d, seq);
+            Out stack = run_sun(d, seq, &extra, &f, &c, NULL, &b, NULL);
+            CHECK(b == 1, "stacked glass pass refused");
+            assert_finite(&stack, "stacked glass");
+            int red = 0, blue = 0, outside = 0, dark = 0, stacked = 0;
+            for (int i = 0; i < f.W * f.H; ++i) {
+                if (!is_floor(&f, i) || fabs(f.hit[i * 3 + 2] + g_win[2]) > 4) continue;
+                double x = f.hit[i * 3] + g_win[0];
+                const float *u = base.rgba + 4 * i, *v = lit.rgba + 4 * i;
+                if (x > -6 && x < -2 && v[0] > v[1] && v[0] > v[2] && u[1] - v[1] > .05) ++red;
+                if (fabs(x) < .3 && v[2] > v[0] && v[2] > v[1] && u[0] - v[0] > .05) ++blue;
+                if (x > 2 && x < 6 && !memcmp(u, v, 4 * sizeof(float))) ++outside;
+                const float *w = stack.rgba + 4 * i;
+                if (fabs(x + 4) < .3 && v[0] - w[0] > .05 && w[2] <= v[2] + .001) ++stacked;
+                if (x > 3 && x < 5 && v[0] - w[0] > .05 && v[1] - w[1] > .05 && v[2] - w[2] > .05) ++dark;
+            }
+            printf("  %s Ultra glass: %d red, %d blue pane, %d unchanged outside\n", mode_name(d), red, blue, outside);
+            printf("  %s Ultra glass: %d stacked, %d neutral darkened\n", mode_name(d), stacked, dark);
+            CHECK(stacked > 20 && dark > 100, "glass did not stack or darken");
+            free_out(&stack);
+            free_scene(&extra);
+            CHECK(red > 100 && blue > 20 && outside > 100, "missing or misplaced glass patch");
+        }
+        free_out(&base);
+        free_out(&lit);
+    }
+    // A solid roof around a red opening. Subtract the sealed roof so the cool
+    // ambient term cannot be mistaken for white light at a faint shadow edge.
+    SunCfg c = default_cfg();
+    set_light_elevation(&c, 45, 90);
+    c.passes = 2;
+    c.tangent = 0.10f;
+    Out roof[4];
+    for (int k = 0; k < 4; k++) {
+        build_flat_floor();
+        for (int z = -12; z < 12; z++) for (int x = -12; x < 12; x++)
+            put(x, 68, z, (x >= -3 && x < 4 && z >= -4 && z < 4) ? (int[]){1, 110, 0, 95}[k] : 1);
+        finish_scene();
+        Scene framed = upload_scene(d, seq);
+        int ok;
+        roof[k] = run_sun(d, seq, &framed, &f, &c, NULL, &ok, NULL);
+        CHECK(ok == 1, "framed window refused");
+        free_scene(&framed);
+    }
+    int ring = 0, white = 0, black = 0;
+    for (int i = 0; i < f.W * f.H; i++) {
+        if (!is_floor(&f, i)) continue;
+        double x = fabs(f.hit[i*3] + g_win[0] + 4), z = fabs(f.hit[i*3+2] + g_win[2]);
+        if (x > 4 || z > 5 || (x < 2 && z < 3)) continue;
+        const float *dark = roof[0].rgba + 4*i, *red = roof[1].rgba + 4*i, *clear = roof[2].rgba + 4*i;
+        float dr = clear[0] - dark[0], dg = clear[1] - dark[1];
+        if (dr < .005f || dg < .005f || dr > .18f) continue;
+        ring++;
+        // At 45 degrees a ray can cross two tinted blocks (0.16 squared).
+        if (dr > .05f && roof[3].rgba[4*i] - dark[0] < .01f * dr) black++;
+        if (red[1] - dark[1] > .65f * dg && red[0] - dark[0] > .65f * dr) white++;
+    }
+    printf("  %s red window: %d near-white of %d penumbra pixels\n", mode_name(d), white, ring);
+    printf("  %s tinted window: %d black edge pixels\n", mode_name(d), black);
+    CHECK(!black, "tinted glass blocked the edge retrace");
+    CHECK(ring > 10 && !white, "white fringe or missing penumbra");
+    for (int k = 0; k < 4; k++) free_out(&roof[k]);
+    // Send rays along X through the north and south halves of a pane.
+    // Adding the west arm to a north arm must not create a south arm.
+    free_frame(&f);
+    build_flat_floor();
+    finish_scene();
+    cam = (Cam){ {0.5, 67.5, 1.5}, 0, -85, 75 };
+    make_frame(&f, 480, 320, &cam, 0, 0);
+    int masks[] = {4, 8, 5, 0};
+    for (int k = 0; k < 4; k++) {
+        build_flat_floor();
+        memset(paneBits, 0, VOL_BYTES / 8);
+        for (int z = -10; z < 10; z++) put_blue_pane(4, 68, z, masks[k]);
+        finish_scene();
+        Scene row = upload_scene(d, seq);
+        int ok;
+        Out plain = run_sun(d, seq, &clear, &f, &c, NULL, &ok, NULL);
+        Out pane = run_sun(d, seq, &row, &f, &c, NULL, &ok, NULL);
+        int hit = 0, miss = 0, wrong = 0;
+        for (int i = 0; i < f.W * f.H; i++) {
+            if (!is_floor(&f, i) || fabs(f.hit[i*3] + g_win[0]) > .3) continue;
+            double z = f.hit[i*3+2] + g_win[2], dz = z - floor(z);
+            if (fabs(z) > 9 || fabs(dz - .5) < .17 || fabs(dz - .5) > .33) continue;
+            bool expected = (masks[k] & (dz < .5 ? 4 : 8)) != 0;
+            float diff = plain.rgba[4*i] - pane.rgba[4*i];
+            if (expected) hit++; else miss++;
+            if (expected != (diff > .05f)) wrong++;
+        }
+        printf("  %s pane mask %d: %d hits, %d misses, %d wrong\n", mode_name(d), masks[k], hit, miss, wrong);
+        CHECK(miss > 5 && (!masks[k] || hit > 5) && !wrong, "incorrect pane arm");
+        free_out(&plain);
+        free_out(&pane);
+        free_scene(&row);
+    }
+    // A diagonal ray with x-z = 0.3 spans both post axes but misses the square.
+    build_flat_floor();
+    put_blue_pane(4, 68, 4, 0);
+    finish_scene();
+    Scene post = upload_scene(d, seq);
+    set_light_elevation(&c, 35.26438968, 45);
+    int ok;
+    Out plain = run_sun(d, seq, &clear, &f, &c, NULL, &ok, NULL);
+    Out diagonal = run_sun(d, seq, &post, &f, &c, NULL, &ok, NULL);
+    int through = 0, beside = 0;
+    for (int i = 0; i < f.W * f.H; i++) {
+        if (!is_floor(&f, i)) continue;
+        double x = f.hit[i*3] + g_win[0], z = f.hit[i*3+2] + g_win[2];
+        if (fabs(x) > .3 || fabs(z) > .3) continue;
+        float diff = plain.rgba[4*i] - diagonal.rgba[4*i];
+        if (fabs(x-z) < .035) { through++; CHECK(diff > .05f, "missed diagonal post"); }
+        if (fabs(x-z) > .25) { beside++; CHECK(diff < .005f, "false diagonal post hit"); }
+    }
+    CHECK(through > 10 && beside > 10, "missing diagonal rays");
+    printf("  %s diagonal post: %d through, %d beside\n", mode_name(d), through, beside);
+    free_out(&plain);
+    free_out(&diagonal);
+    free_scene(&post);
+    // Gate re-entry: after many frames with no glass in view, bringing glass
+    // back into view must transmit colored light on the very first frame.
+    {
+        Frame fView, fAway;
+        Cam camView = stage_cam();
+        Cam camAway = { {-40.0, 67.5, -40.0}, 0, -85, 75 };
+        make_frame(&fView, 480, 320, &camView, 0, 0);
+        make_frame(&fAway, 480, 320, &camAway, 0, 0);
+        SunCfg rc = default_cfg();
+        set_light_elevation(&rc, 45, 90);
+        rc.taps = 16;
+        rc.passes = 2;
+        Out baseView = run_sun(d, seq, &clear, &fView, &rc, NULL, &ok, NULL);
+        CHECK(ok == 1, "re-entry base refused");
+        // 130 frames looking away on the volume that holds glass.
+        for (int n = 0; n < 130; n++) {
+            Out away = run_sun(d, seq, &window, &fAway, &rc, NULL, &ok, NULL);
+            CHECK(ok == 1, "re-entry away refused");
+            free_out(&away);
+        }
+        Out first = run_sun(d, seq, &window, &fView, &rc, NULL, &ok, NULL);
+        CHECK(ok == 1, "re-entry first refused");
+        int red = 0;
+        for (int i = 0; i < fView.W * fView.H; ++i) {
+            if (!is_floor(&fView, i) || fabs(fView.hit[i * 3 + 2] + g_win[2]) > 4) continue;
+            double x = fView.hit[i * 3] + g_win[0];
+            const float *u = baseView.rgba + 4 * i, *v = first.rgba + 4 * i;
+            if (x > -6 && x < -2 && v[0] > v[1] && v[0] > v[2] && u[1] - v[1] > .05) ++red;
+        }
+        printf("  %s glass gate re-entry: %d red on first frame\n", mode_name(d), red);
+        CHECK(red > 100, "glass gate missed first re-entry frame");
+        free_out(&first);
+        free_out(&baseView);
+        free_frame(&fAway);
+        free_frame(&fView);
+    }
+    free(paneBits);
+    paneBits = NULL;
+    free_frame(&f);
+    free_scene(&window);
+    free_scene(&clear);
+}
 
 static void test_acne(PMDevice *d, uint64_t *seq) {
     build_flat_floor();
@@ -769,9 +1063,16 @@ static void test_unknown(PMDevice *d, uint64_t *seq) {
     c.debug = 1;
     c.flags = 1;
     set_light_elevation(&c, 30.0, 90.0);
-    double meanKnown = 0, meanUnknown = 0; long n = 0;
-    for (int pass = 0; pass < 2; pass++) {
+    // Unknown columns are not empty air: their rays go on in the heightmap, so the wall's shadow stays while its voxels load. Only a column the heightmap
+    // does not know either (pass 2) casts nothing.
+    double meanKnown = 0, meanUnknown = 0, meanNoHeight = 0; long n = 0;
+    for (int pass = 0; pass < 3; pass++) {
         if (pass == 1) { set_column_known(0, -1, 0); set_column_known(0, 0, 0); }
+        if (pass == 2) {
+            for (int wz = -16; wz < 16; wz++) for (int wx = 0; wx < 16; wx++) g_height[(wz & 511) * 512 + (wx & 511)] = 0;
+            free_scene(&scene);
+            scene = upload_scene(d, seq);
+        }
         int r = 0;
         Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
         CHECK(r == 1, "sun pass result %d", r);
@@ -782,13 +1083,13 @@ static void test_unknown(PMDevice *d, uint64_t *seq) {
             if (hx > 3.0 && hx < 7.0 && hz > -3.0 && hz < 3.0) { cnt++; sum += o.rgba[i * 4]; }
         }
         CHECK(cnt > 200, "too few pixels in the shadow region (%ld)", cnt);
-        if (pass == 0) meanKnown = sum / cnt; else meanUnknown = sum / cnt;
+        if (pass == 0) meanKnown = sum / cnt; else if (pass == 1) meanUnknown = sum / cnt; else meanNoHeight = sum / cnt;
         n = cnt;
         free_out(&o);
     }
     set_column_known(0, -1, 1); set_column_known(0, 0, 1);
-    printf("  %s unknown columns cast nothing: the wall's shadow region (%ld px) has mean visibility %.3f known and %.3f unknown\n", mode_name(d), n, meanKnown, meanUnknown);
-    CHECK(meanKnown < 0.1 && meanUnknown > 0.97, "known %.3f unknown %.3f", meanKnown, meanUnknown);
+    printf("  %s unknown columns keep the heightmap's shadow: the wall's shadow region (%ld px) has mean visibility %.3f known, %.3f unknown and %.3f without heights\n", mode_name(d), n, meanKnown, meanUnknown, meanNoHeight);
+    CHECK(meanKnown < 0.1 && meanUnknown < 0.1 && meanNoHeight > 0.97, "known %.3f unknown %.3f without heights %.3f", meanKnown, meanUnknown, meanNoHeight);
     free_frame(&f);
     free_scene(&scene);
 }
@@ -969,10 +1270,74 @@ static void test_block_light(PMDevice *d, uint64_t *seq, Scene *scene) {
             if (f.depth[i] > 0 && on.rgba[4*i] > base.rgba[4*i] + 0.02 && on.rgba[4*i+1] < base.rgba[4*i+1]) tinted++;
         }
         CHECK(tinted > 1000, "red light did not tint nearby cave surfaces (%d)", tinted);
+        // The default stays on the linear part of the slider. Above it,
+        // increase colour separation without increasing the brightness slope.
+        double contrast[4] = {0}, luma[4] = {0}, maxLift = 0;
+        const int strengths[] = {30, 60, 80, 100};
+        for (int k = 0; k < 4; k++) {
+            c.blockStrength = strengths[k];
+            Out sample = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "slider render failed");
+            for (int i = 0; i < f.W*f.H; i++) {
+                if (on.rgba[4*i] <= base.rgba[4*i] + 0.02) continue;
+                float *a = sample.rgba + 4*i, *b = base.rgba + 4*i;
+                contrast[k] += (a[0]-b[0]) - (a[1]-b[1]);
+                double lift = 0.25*(a[0]-b[0]) + 0.55*(a[1]-b[1]) + 0.20*(a[2]-b[2]);
+                luma[k] += lift;
+                if (k == 1) maxLift = fmax(maxLift, lift);
+            }
+            free_out(&sample);
+        }
+        double previousLift = 0.25 * 0.187 * 0.60 * (n == 24 ? 0.68 : 1.0);
+        CHECK(fabs(maxLift - 1.12 * previousLift) < 0.001, "unexpected red light lift %.5f", maxLift);
+        CHECK(fabs(contrast[0] / contrast[1] - 0.5) < 0.01, "low slider response changed");
+        CHECK(contrast[2] > contrast[1] * 1.34 && contrast[3] > contrast[2], "missing upper slider colour control");
+        CHECK(fabs(luma[3] / luma[1] - 100.0/60.0) < 0.02, "extra colour changed light intensity");
+        // Toggle only the material marker on a saturated vein. The outer
+        // light field is identical, so the difference isolates the highlight.
+        float *rgb = calloc(f.W*f.H*3, sizeof(float));
+        for (int i = 0; i < f.W*f.H; i++) rgb[3*i] = 0.12f;
+        Out plain = run_sun(d, seq, scene, &f, &c, rgb, &r, NULL);
+        for (int i = 0; i < n*n*n; i++) cells[i] = 0xff0000ffu;
+        CHECK(pm_copy_buffer_to_texture3d_batch(d, src, &desc, 1, c.blockGrid) == 1, "ore upload");
+        Out ore = run_sun(d, seq, scene, &f, &c, rgb, &r, NULL);
+        double accent = 0;
+        for (int i = 0; i < f.W*f.H; i++) accent = fmax(accent, ore.rgba[4*i] - plain.rgba[4*i]);
+        CHECK(fabs(accent - 0.672 * (n == 24 ? 0.68 : 1.0)) < 0.002, "ore highlight %.5f", accent);
+        free(rgb);
+        free_out(&plain);
+        free_out(&ore);
         c.div = 4;
         Out medium = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
         CHECK(!memcmp(base.rgba, medium.rgba, f.W*f.H*4*sizeof(float)), "Medium accepted colored light");
         printf("  %s block light %d: %d tinted, Off and Medium unchanged\n", mode_name(d), n, tinted);
+        // A lava-lit wall crosses the 13 -> 14 packing boundary. Level 14
+        // shares the same code as lava itself, but the wall must stay warm.
+        c.div = 2;
+        for (int i = 0; i < n*n*n; i++) cells[i] = 0x402573ffu;
+        CHECK(pm_copy_buffer_to_texture3d_batch(d, src, &desc, 1, c.blockGrid) == 1, "lava light upload");
+        memset(f.blk, 13, f.W*f.H);
+        Out warm = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        memset(f.blk, 14, f.W*f.H);
+        Out near = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        int wall = 0;
+        for (int i = 0; i < f.W*f.H; i++) {
+            if (warm.rgba[4*i] - warm.rgba[4*i+2] < 0.1) continue;
+            wall++;
+            CHECK(fabs(near.rgba[4*i] - warm.rgba[4*i]) < 0.002, "lava tint cut out at level 14");
+        }
+        CHECK(wall > 1000, "missing lava-lit wall");
+        // Source cells lack the solid receiver marker and keep vanilla RGB.
+        for (int i = 0; i < n*n*n; i++) cells[i] = 0x002573ffu;
+        CHECK(pm_copy_buffer_to_texture3d_batch(d, src, &desc, 1, c.blockGrid) == 1, "lava source upload");
+        memset(f.blk, 15, f.W*f.H);
+        Out lava = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        c.blockStrength = 0;
+        Out reference = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        CHECK(!memcmp(lava.rgba, reference.rgba, f.W*f.H*4*sizeof(float)), "lava tinted itself");
+        printf("  %s lava: %d wall pixels continuous, source unchanged\n", mode_name(d), wall);
+        free_out(&warm); free_out(&near); free_out(&lava); free_out(&reference);
+        memset(f.blk, 8, f.W*f.H);
         free_out(&base); free_out(&off); free_out(&on); free_out(&medium);
         pm_release(src); pm_release(c.blockGrid);
     }
@@ -1173,6 +1538,143 @@ static int ref_leaf_mask(int slot, double u, double v) {
     uint32_t m[256]; build_masks(m);
     return (m[slot * 8 + (iy >> 1)] >> (((iy & 1) << 4) + ix)) & 1;
 }
+static void test_flat_cover(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    for (int x = -12; x <= 12; x++) for (int z = -18; z <= -2; z++) put(x, 64, z, 27);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    SunCfg c = default_cfg();
+    set_light_elevation(&c, 7, 90);
+    c.debug = 2;
+    c.passes = 2;
+    int bad = 0, count = 0, r = 0;
+    for (int j = 0; j < 3; j++) {
+        Cam cam = {{0.5 + 0.07*j, 65.6, 0}, 0, -10, 55};
+        Frame f;
+        g_flatCover = 1;
+        make_frame(&f, 960, 540, &cam, 0, 0);
+        g_flatCover = 0;
+        Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+        for (int i = 0; i < f.W*f.H; i++) {
+            if (fabs(f.hit[i*3+1] + g_win[1] - (64 + 1.0/64)) > 1e-6) continue;
+            count++;
+            if (o.rgba[4*i+1] < 0.99) bad++;
+        }
+        free_out(&o);
+        free_frame(&f);
+    }
+    printf("  %s flat cover wrong normals %d/%d\n", mode_name(d), bad, count);
+    CHECK(count > 10000 && !bad, "sunset flat cover changed face");
+    free_scene(&scene);
+}
+
+static void test_leaf_wind(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    for (int x = 31; x <= 37; x++) for (int z = -3; z <= 3; z++) put(x, 65, z, 64);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    Frame f;
+    Cam cam = { { 29.5, 72.0, 6.0 }, 0.0, -55.0, 35.0 };
+    make_frame(&f, 960, 640, &cam, 0, 0);
+    SunCfg c = default_cfg();
+    c.debug = 1;
+    set_light_elevation(&c, 30.0, 90.0);
+    int W = f.W, H = f.H, r = 0;
+    // Keep the entire scene and camera fixed. Only the terrain wind block
+    // changes. Both trace paths must move the dapple and ignore stale wind.
+    uint8_t leaf = 128;
+    CHECK(pm_wave_grid(d, &leaf, 1, 1), "wind grid");
+    for (int tier = 1; tier <= 2; tier++) {
+        g_aoMode = tier;
+        c.div = tier == 1 ? 4 : 2;
+        c.flags = 1 | 4 | 16;
+        Out frames[6];
+        for (int j = 0; j < 6; j++) {
+            float t = (j & 1) ? 0.6f : 0.0f;
+            float phase = -2.0f * M_PI * t / 4096.0f;
+            float params[] = {1100*phase, 2250*phase, 3900*phase, 420*phase,
+                              j < 2 ? 0.0f : j < 4 ? 0.5f : 1.5f, 1, 0, 0, 29.5f, 0, 6, 0};
+            CHECK(pm_wave_params(d, params), "wind params");
+            frames[j] = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "wind pass");
+        }
+        double change[3] = {0};
+        int count = 0;
+        for (int i = 0; i < W * H; i++) {
+            if (!is_floor(&f, i)) continue;
+            for (int k = 0; k < 3; k++)
+                change[k] += fabs(frames[2*k].rgba[4*i] - frames[2*k+1].rgba[4*i]);
+            count++;
+        }
+        printf("  %s wind tier %d: mean visibility change off %.5f, half %.5f, strong %.5f\n",
+               mode_name(d), tier, change[0]/count, change[1]/count, change[2]/count);
+        CHECK(change[0] == 0 && change[1] > 0.001 * count && change[2] > change[1], "wind response");
+        c.flags &= ~16;
+        Out still = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+        for (int i = 0; i < W * H; i++) if (is_floor(&f, i))
+            CHECK(still.rgba[4*i] == frames[0].rgba[4*i], "stale wind moved floor shadow");
+        free_out(&still);
+        for (int j = 0; j < 6; j++) free_out(&frames[j]);
+    }
+    // Opaque leaves remove every hole in the mask. Only movement of the
+    // canopy boundary can change the shadow on this strip of floor.
+    c.opaqueLeaves = 1;
+    c.flags = 7 | 16;
+    c.passes = 2;
+    c.taps = 16;
+    c.debug = 0;
+    set_light_elevation(&c, 60.0, 90.0);
+    for (int solid = 0; solid <= 1; solid++) {
+        if (solid) {
+            free_scene(&scene);
+            build_flat_floor();
+            for (int x = 31; x <= 37; x++) for (int z = -3; z <= 3; z++) put(x, 65, z, 1);
+            finish_scene();
+            fill_heightmap();
+            scene = upload_scene(d, seq);
+        }
+        double edge[2] = {0};
+        int soft[2] = {0};
+        for (int k = 0; k < 2; k++) {
+            // Opposite gusts at the leading edge, centred on x=31, z=0.
+            float p = (k ? 1 : -1) * M_PI_2;
+            float q = 31.0 * 2 * M_PI / 256;
+            float params[] = {p-5*q, p-11*q, p+3*q, M_PI_2-2*q, 1, 1, 0, 0, 29.5f, 0, 6, 0};
+            CHECK(pm_wave_params(d, params), "edge wind params");
+            Out frame = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            int count = 0;
+            for (int i = 0; i < W * H; i++) {
+                if (!is_floor(&f, i)) continue;
+                double x = f.hit[i*3] + g_win[0], z = f.hit[i*3+2] + g_win[2];
+                if (fabs(x - (31.0 - 2.0 / sqrt(3.0))) < 0.15 && fabs(z) < 1.0) {
+                    edge[k] += frame.rgba[4*i];
+                    if (frame.rgba[4*i] > 0.25 && frame.rgba[4*i] < 0.49) soft[k]++;
+                    count++;
+                }
+            }
+            CHECK(r && count > 100, "canopy edge coverage %d", count);
+            edge[k] /= count;
+            free_out(&frame);
+        }
+        // The intermediate tones should move with the edge, not disappear
+        // when the moving canopy crosses the original static voxel boundary.
+        if (!solid) {
+            printf("  %s penumbra pixels %d -> %d\n", mode_name(d), soft[0], soft[1]);
+            CHECK(soft[0] > 100 && abs(soft[0] - soft[1]) < 0.15 * soft[0], "wind clipped the penumbra");
+        }
+        printf("  %s %s edge: %.5f -> %.5f\n", mode_name(d), solid ? "solid" : "opaque canopy", edge[0], edge[1]);
+        if (solid) { CHECK(fabs(edge[1] - edge[0]) < 0.00001, "wind displaced a solid shadow"); }
+        else { CHECK(edge[1] > edge[0] + 0.015, "outer shadow did not follow leaf wind"); }
+    }
+    g_aoMode = 0;
+    pm_wave_params(d, NULL);
+    pm_wave_grid(d, NULL, 0, 0);
+    free_frame(&f);
+    free_scene(&scene);
+}
+
 static void test_leaf_texture(PMDevice *d, uint64_t *seq) {
     build_flat_floor();
     for (int x = 31; x <= 37; x++) for (int z = -3; z <= 3; z++) put(x, 65, z, 64);
@@ -1305,6 +1807,45 @@ static void test_thin(PMDevice *d, uint64_t *seq) {
     free_scene(&scene);
 }
 
+// The shadow of a lone leaf block on open ground, some blocks below it, seen from far above: whatever the coarse texels hit, it must not lose pieces as the camera moves.
+static void test_lone_leaf_shadow(PMDevice *d, uint64_t *seq) {
+    const double reach[6] = { 4.0, 7.0, 9.0, 11.0, 13.0, 20.0 };
+    for (int div = 4; div >= 2; div -= 2) for (int jit = 0; jit <= 1; jit++) for (int k = 0; k < 6; k++) {
+        build_stage();
+        memset(g_vox, 0, VOL_BYTES);
+        for (int z = -100; z < 100; z++) for (int x = -100; x < 100; x++) put(x, 63, z, 1);
+        SunCfg c = default_cfg();
+        c.debug = 1; c.flags = 1; c.div = div;
+        set_light_elevation(&c, 40.0, 110.0);
+        int h = (int)floor(reach[k] * c.light[1] + 0.5);
+        put(0, 64 + h, 0, 2);
+        finish_scene();
+        fill_heightmap();
+        Scene scene = upload_scene(d, seq);
+        double mid = (h + 0.5) / c.light[1], cx = 0.5 - c.light[0] * mid, cz = 0.5 - c.light[2] * mid;
+        double sum = 0.0, dev = 0.0, prev = -1.0; long n = 0, lit = 0;
+        for (int i = 0; i < 24; i++) {
+            Cam cam = { { cx + 0.5 + 0.037 * i, 64.0 + 52.0, cz + 30.0 - 0.11 * i }, 0.0, -60.0, 70.0 };
+            Frame f;
+            make_frame(&f, 640, 400, &cam, jit ? fmod(i * 0.5, 1.0) - 0.25 : 0.0, jit ? fmod(i / 3.0, 1.0) - 0.33 : 0.0);
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            double s = 0.0; long m = 0;
+            for (int q = 0; q < f.W * f.H; q++) {
+                if (f.depth[q] <= 0.0f || f.nrm[q * 3 + 1] < 0.5f) continue;
+                double x = f.hit[q * 3] + g_win[0] - cx, z = f.hit[q * 3 + 2] + g_win[2] - cz;
+                if (fabs(f.hit[q * 3 + 1] - 64.0) > 0.01 || fabs(x) > 0.3 || fabs(z) > 0.3) continue;
+                s += o.rgba[q * 4]; m++; lit += o.rgba[q * 4] > 0.75f;
+            }
+            if (m) { s /= m; sum += s; if (prev >= 0.0) dev = fmax(dev, fabs(s - prev)); prev = s; n += m; }
+            free_out(&o); free_frame(&f);
+        }
+        printf("  %s lone leaf shadow, %s, %s, %.0f blocks below: mean light %.3f, largest step %.3f, %ld of %ld lit\n", mode_name(d), div == 4 ? "Medium" : "High", jit ? "jitter" : "no jitter", reach[k], sum / 24.0, dev, lit, n);
+        CHECK(n > 100 && lit * 5 < n, "a leaf shadow loses pieces (%ld of %ld lit)", lit, n);
+        free_scene(&scene);
+    }
+}
+
 // A leaf layer above a solid slab: the floor under the slab stays fully dark whatever the leaf texture lets through (the leaf floor applies to foliage alone).
 static void test_leaf_behind_solid(PMDevice *d, uint64_t *seq) {
     build_stage();
@@ -1321,6 +1862,7 @@ static void test_leaf_behind_solid(PMDevice *d, uint64_t *seq) {
     float L[3] = { c.light[0], c.light[1], c.light[2] };
     int r = 0;
     Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+    double worst = 0.0;
     long n = 0, bad = 0;
     for (int i = 0; i < f.W * f.H; i++) {
         if (f.depth[i] <= 0.0f || f.nrm[i * 3 + 1] < 0.5f) continue;
@@ -1330,9 +1872,9 @@ static void test_leaf_behind_solid(PMDevice *d, uint64_t *seq) {
         double qx = hx + L[0] * t, qz = hz + L[2] * t;
         double t2 = (67.5 - hy) / L[1];
         double lx = hx + L[0] * t2, lz = hz + L[2] * t2;
-        if (qx > -3.0 && qx < 4.0 && qz > -11.0 && qz < -2.0 && lx > -7.0 && lx < 8.0 && lz > -11.0 && lz < 2.0) { n++; bad += o.rgba[i * 4] > 0.03f; }
+        if (qx > -3.0 && qx < 4.0 && qz > -11.0 && qz < -2.0 && lx > -7.0 && lx < 8.0 && lz > -11.0 && lz < 2.0) { n++; bad += o.rgba[i * 4] > 0.03f; worst = fmax(worst, o.rgba[i * 4]); }
     }
-    printf("  %s leaf layer above a solid slab: %ld floor pixels behind both, %ld not fully dark\n", mode_name(d), n, bad);
+    printf("  %s leaf layer above a solid slab: %ld floor pixels behind both, %ld not fully dark, brightest %.3f\n", mode_name(d), n, bad, worst);
     CHECK(n > 100 && bad == 0, "foliage hides a solid blocker (%ld of %ld)", bad, n);
     free_out(&o); free_frame(&f); free_scene(&scene);
 }
@@ -1460,6 +2002,7 @@ static double g_base = 64.0;
 static double terrain_h(int wx, int wz) {
     return g_base + 9.0 * sin(wx * 0.045) * cos(wz * 0.06) + 4.0 * sin(0.11 * wx + 0.09 * wz);
 }
+static int g_imageMismatch;
 static void test_perf(PMDevice *d, uint64_t *seq) {
     // Realistic by default (PM_SUN_SIMPLE=1 gives the old synthetic scene): the ground sits at volume y 128 like the real Overworld, the shape table is exercised (slabs,
     // stairs, posts), grass-like thin casters cover a share of the ground, the frame is ray cast at the full size (every pixel has its own depth, so silhouettes defeat the
@@ -1708,6 +2251,18 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
             if (fi) fclose(fi);
             CHECK(got == (size_t)W * H, "reference %s missing or short", nm);
             if (got == (size_t)W * H) {
+                if (realistic) {
+                    size_t plants = 0, other = 0;
+                    for (size_t i = 0; i < (size_t)W * H; ++i) {
+                        if (!memcmp(px + 4*i, ref + 4*i, 8)) continue;
+                        if (f.material[i] == 26 || f.material[i] == 27) plants++;
+                        else {
+                            if (other < 3) printf("    changed material %u at %zu,%zu hit %.5f %.5f %.5f\n", f.material[i], i%W, i/W, f.hit[3*i], f.hit[3*i+1], f.hit[3*i+2]);
+                            other++;
+                        }
+                    }
+                    printf("  %s %s changed pixels: %zu plants, %zu other\n", mode_name(d), vname[k], plants, other);
+                }
                 double maxAbs = 0.0; size_t diffHalf = 0, diff8 = 0, n8x = 0, nonFinite = 0;
                 // PM_SUN_REF_MAXW=w compares only pixels nearer than view depth w (a change meant for far pixels must leave the near range as it was).
                 double maxW = getenv("PM_SUN_REF_MAXW") && realistic ? atof(getenv("PM_SUN_REF_MAXW")) : 0.0;
@@ -1736,8 +2291,8 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
                 // The 8-bit resolve adds a triangular dither of one step, so a difference far below one step (1/255) is invisible; two steps never pass.
                 double tolAbs = getenv("PM_SUN_REF_TOL") ? atof(getenv("PM_SUN_REF_TOL")) : 0.0;
                 CHECK(nonFinite == 0, "image %s: %zu differing channels are not finite in this build or the reference", vname[k], nonFinite);
-                CHECK(n8x == 0 && maxAbs <= tolAbs, "image %s differs from the reference: max abs %.6f (tolerance %.6f), %zu channels off by two or more 8-bit steps",
-                      vname[k], maxAbs, tolAbs, n8x);
+                // Report every view on both backends before failing a strict comparison.
+                if (n8x || maxAbs > tolAbs) g_imageMismatch = 1;
             }
             free(ref);
         }
@@ -1904,13 +2459,65 @@ static void test_waving_leaf_layers(PMDevice *d, uint64_t *seq) {
 // world, and the change of the means of 4 x 4 block world patches (slow moire bands) against the exact patch means. PM_SUN_TERRACE_PGM=prefix writes the
 // visibility view of the first two steps; PM_SUN_DIV and PM_SUN_PASSES override the Ultra settings.
 static int g_terrZ0 = -40;
+// A snow layer on a swaying leaf block moves with it, off the voxel and 1/16 grids (the voxels stay). Its top must stay one face: the face recovery for snow
+// and slab edges once drew every 1/16 grid line and block border on it while the wind moved it.
+static void test_swaying_snow(PMDevice *d, uint64_t *seq) {
+    memset(g_vox, 0, VOL_BYTES);
+    for (int x = -3; x <= 3; x++) for (int z = -3; z <= 3; z++) { put(x, 65, z, 2); put(x, 66, z, 3); }
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    long worst = 0, count = 0;
+    for (int far = 0; far < 2; far++) {
+        Cam cam = { { far ? 4.3 : 1.7, far ? 76.2 : 69.1, far ? 9.4 : 4.2 }, -24, -42, 50 };
+        Frame f;
+        make_frame(&f, 480, 320, &cam, 0, 0);
+        SunCfg c = default_cfg();
+        c.div = 2; c.taps = 16; c.passes = 2; c.debug = 2; c.flags |= 16;
+        for (int phase = -8; phase <= 8; phase++) {
+            f.cam = cam;
+            f.cam.pos[0] += phase * 0.0061;
+            f.cam.pos[1] += phase * 0.0017;
+            f.cam.pos[2] += phase * 0.0029;
+            int res = 0;
+            Out out = run_sun(d, seq, &scene, &f, &c, NULL, &res, NULL);
+            long wrong = 0; count = 0;
+            for (int i = 0; i < f.W * f.H; i++) {
+                if (!f.depth[i] || f.material[i] != 3 || f.nrm[i * 3 + 1] < 0.5) continue;
+                count++;
+                if (out.rgba[i * 4 + 1] < 0.9f) wrong++;
+            }
+            if (wrong > worst) worst = wrong;
+            if (getenv("PM_SUN_SNOW_VERBOSE")) printf("    far %d phase %d: %ld of %ld\n", far, phase, wrong, count);
+            free_out(&out);
+            CHECK(res == 1 && count > 5000, "swaying snow: no snow in view");
+        }
+        free_frame(&f);
+    }
+    printf("  %s swaying snow on leaves: at most %ld snow top pixels take another face\n", mode_name(d), worst);
+    CHECK(worst <= 60, "swaying snow: %ld top pixels take another face", worst);
+    free_scene(&scene);
+}
 static int terrace_stalk(int wx, int wz);
-static int terrace_h(int wx, int wz) {
+static int g_terrStalks;
+static int terrace_h_at(int wx, int wz) {
     double s = (double)(g_terrZ0 - wz) + 5.0 * sin(wx * 0.06) + 3.0 * sin(wx * 0.17 + 1.0);
     int st = terrace_stalk(wx, wz) ? 4 : 0;
     if (s < 0.0) return 128 + st;
     if (s > 50.0) s = 50.0;
     return 128 + (int)floor(s / 2.0) + st;
+}
+// The same from a table: the exact visibility walks ask for millions of columns.
+static int terrace_h(int wx, int wz) {
+    static int16_t *table;
+    static int z0, stalks;
+    if (wx < -512 || wx >= 512 || wz < -512 || wz >= 512) return terrace_h_at(wx, wz);
+    if (!table || z0 != g_terrZ0 || stalks != g_terrStalks) {
+        if (!table) table = malloc(1024 * 1024 * sizeof(int16_t));
+        for (int z = 0; z < 1024; z++) for (int x = 0; x < 1024; x++) table[z * 1024 + x] = (int16_t)terrace_h_at(x - 512, z - 512);
+        z0 = g_terrZ0; stalks = g_terrStalks;
+    }
+    return table[(wz + 512) * 1024 + wx + 512];
 }
 // Exact visibility of a world point on the heightfield (top block of column (x, z) is terrace_h): the ray toward the sun is blocked when it enters a column below its top.
 static int terrace_lit(const double P[3], const double N[3], const double L[3]) {
@@ -1958,20 +2565,31 @@ static void terrace_volume(int winX, int winZ) {
         g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)(terrace_h(wx, wz) + 2); // first free layer + 1
     if (g_terrTrees) terrace_trees(winX, winZ);
 }
-typedef struct { double avgBlock, worstJump, worstBias, meanIn, meanOut, truthIn, truthOut; long flips, samples, topN, topFlips, truthFlips, lumFlips, patchN; double lumChange, lumMean, patchVis, patchLum, patchTruth; } TerraceStats;
+typedef struct { double avgBlock, worstJump, worstBias, meanIn, meanOut, truthIn, truthOut; long flips, samples, topN, topFlips, truthFlips, lumFlips, patchN, errN[2][2]; double err[2][2], lumChange, lumMean, patchVis, patchLum, patchTruth; } TerraceStats;
+// The far slide (test_far_terraces): the camera 140 blocks before the hill's foot (all of it beyond the volume) moving a part of a pixel per step. 1: Medium, 2: Ultra.
+static int g_terrSlide = 0;
 static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int jitter, int verbose) {
     TerraceStats st; memset(&st, 0, sizeof(st));
     const int W = 960, H = 600;
-    const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
+    const double zoom = getenv("PM_SUN_TERRACE_ZOOM") ? atof(getenv("PM_SUN_TERRACE_ZOOM")) : 1.0; // _ZOOM: pixels per block against the game's 70 degree view at 1846 rows
+    const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0 / zoom) * 180.0 / M_PI;
     SunCfg c = default_cfg();
     c.div = 2; c.taps = 16; c.passes = 2; // Ultra
+    if (g_terrSlide == 1) { c.div = 4; c.taps = 12; c.passes = 1; }
     if (getenv("PM_SUN_DIV")) c.div = atoi(getenv("PM_SUN_DIV"));
     if (getenv("PM_SUN_PASSES")) c.passes = atoi(getenv("PM_SUN_PASSES"));
+    if (getenv("PM_SUN_TAPS")) c.taps = atoi(getenv("PM_SUN_TAPS"));
+    // PM_SUN_TERRACE_AO (the AO mode: 1 Medium, 2 High), _AZ (sun azimuth), _DZ and _DX (camera move per step in blocks; small values slide the hill by a part of
+    // a pixel), _Z (camera distance from the hill's foot): the far hill as a preset shows it. PM_SUN_TERRACE_ELEV runs that one sun height only.
+    const int aoWas = g_aoMode;
+    if (g_terrSlide == 1) g_aoMode = 1;
+    if (getenv("PM_SUN_TERRACE_AO")) g_aoMode = atoi(getenv("PM_SUN_TERRACE_AO"));
     c.debug = 1; c.flags = 3; c.top = 180; c.htop = 180;
-    set_light_elevation(&c, elev, 150.0);
+    set_light_elevation(&c, elev, getenv("PM_SUN_TERRACE_AZ") ? atof(getenv("PM_SUN_TERRACE_AZ")) : 150.0);
     double L[3] = { c.light[0], c.light[1], c.light[2] };
-    const int steps = getenv("PM_SUN_TERRACE_STEPS") ? atoi(getenv("PM_SUN_TERRACE_STEPS")) : 128;
-    const double z0 = g_terrZ0 + 70.0, dz = 0.5; // camera from 70 to 134 blocks before the hill's foot: the hill leaves the volume window by window on the way
+    const int steps = getenv("PM_SUN_TERRACE_STEPS") ? atoi(getenv("PM_SUN_TERRACE_STEPS")) : (g_terrSlide ? 48 : 128);
+    const double z0 = g_terrZ0 + (getenv("PM_SUN_TERRACE_Z") ? atof(getenv("PM_SUN_TERRACE_Z")) : (g_terrSlide ? 140.0 : 70.0)), dz = getenv("PM_SUN_TERRACE_DZ") ? atof(getenv("PM_SUN_TERRACE_DZ")) : (g_terrSlide ? 0.02 : 0.5);
+    const double dxStep = getenv("PM_SUN_TERRACE_DX") ? atof(getenv("PM_SUN_TERRACE_DX")) : (g_terrSlide ? 0.013 : 0.0); // camera from 70 to 134 blocks before the hill's foot: the hill leaves the volume window by window on the way
     float *prev = NULL, *prevHit = NULL, *prevT = NULL, *prevL = NULL, prevVp[16];
     double prevPV[260], prevPN[260], prevPL[260], prevPT[260];
     double prevCam[3] = { 0, 0, 0 };
@@ -1986,7 +2604,7 @@ static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int ji
     g_vox = gameVox0;
     for (int k = 0; k < steps; k++) {
         double camZ = z0 + dz * k;
-        Cam cam = { { 0.5, 196.5, camZ }, 0.0, -20.0, fovy };
+        Cam cam = { { 0.5 + dxStep * k, 196.5, camZ }, 0.0, -20.0, fovy };
         int winZ = (((int)floor(camZ) >> 4) - 8) * 16;
         // The depth comes from a window holding the whole hill and the camera (built once); the sun pass then sees the game's window.
         uint8_t *gameVox = g_vox;
@@ -2011,17 +2629,29 @@ static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int ji
         double sumV = 0, sumT = 0; long n = 0;
         double patchV[260] = { 0 }, patchN[260] = { 0 }, patchL[260] = { 0 }, patchT[260] = { 0 };
         int farEdge = g_terrZ0 - 50;
+        (void)terrace_h(0, 0); // fills the height table before the rows run in parallel
+        const Frame *fp = &f;
+        const float *visIn = o.rgba;
+        const double *Lp = L;
+        dispatch_apply((size_t)H, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t row) {
+            for (int i = (int)row * W; i < ((int)row + 1) * W; i++) {
+                vis[i] = -1.0f; tv[i] = -1.0f;
+                if (fp->depth[i] <= 0.0f) continue;
+                double P[3] = { fp->hit[i * 3] - 128.0, fp->hit[i * 3 + 1], fp->hit[i * 3 + 2] + rwz };
+                if (P[2] > g_terrZ0 + 0.5 || P[2] < farEdge || fabs(P[0]) > 40.0) continue;
+                if (P[1] < 128.5) continue;
+                vis[i] = visIn[i * 4];
+                const double Nn[3] = { fp->nrm[i * 3], fp->nrm[i * 3 + 1], fp->nrm[i * 3 + 2] };
+                tv[i] = (float)terrace_lit(P, Nn, Lp);
+            }
+        });
         for (int i = 0; i < W * H; i++) {
-            vis[i] = -1.0f; tv[i] = -1.0f;
-            if (f.depth[i] <= 0.0f) continue;
+            if (tv[i] < 0.0f) continue;
             double P[3] = { f.hit[i * 3] - 128.0, f.hit[i * 3 + 1], f.hit[i * 3 + 2] + rwz };
-            if (P[2] > g_terrZ0 + 0.5 || P[2] < farEdge || fabs(P[0]) > 40.0) continue;
-            if (P[1] < 128.5) continue;
-            vis[i] = o.rgba[i * 4];
-            const double Nn[3] = { f.nrm[i * 3], f.nrm[i * 3 + 1], f.nrm[i * 3 + 2] };
-            tv[i] = (float)terrace_lit(P, Nn, L);
             { int bx = (int)floor((P[0] + 40.0) / 4.0), bz = (int)floor((P[2] - farEdge) / 4.0); if (bx >= 0 && bx < 20 && bz >= 0 && bz < 13) { int b = bz * 20 + bx; patchV[b] += vis[i]; patchN[b] += 1.0; patchL[b] += lum[i]; patchT[b] += tv[i]; } }
             sumV += vis[i]; sumT += tv[i]; n++;
+            int traced = (i % W) % c.div == 0 && (i / W) % c.div == 0, top = f.nrm[i * 3 + 1] > 0.5;
+            st.errN[traced][top]++; st.err[traced][top] += fabs(vis[i] - tv[i]);
         }
         if (getenv("PM_SUN_TERRACE_PGM") && k < 2 && !jitter && elev > 25.0) { // PM_SUN_TERRACE_PGM=prefix: the visibility view of the first two steps as PGM files
             char path[512];
@@ -2030,6 +2660,13 @@ static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int ji
             if (pf) {
                 fprintf(pf, "P5 %d %d 255\n", W, H);
                 for (int y = H - 1; y >= 0; y--) for (int x = 0; x < W; x++) { float v = o.rgba[(y * W + x) * 4]; fputc((int)(fminf(fmaxf(v, 0.0f), 1.0f) * 255.0f + 0.5f), pf); }
+                fclose(pf);
+            }
+            snprintf(path, sizeof(path), "%sexact%d.pgm", getenv("PM_SUN_TERRACE_PGM"), k); // the exact point samples (grey: not on the hill)
+            pf = fopen(path, "wb");
+            if (pf) {
+                fprintf(pf, "P5 %d %d 255\n", W, H);
+                for (int y = H - 1; y >= 0; y--) for (int x = 0; x < W; x++) { float v = tv[y * W + x]; fputc(v < 0.0f ? 96 : (int)(v * 255.0f + 0.5f), pf); }
                 fclose(pf);
             }
         }
@@ -2099,6 +2736,7 @@ static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int ji
     st.meanIn = nIn ? sIn / nIn : -1; st.truthIn = nIn ? tIn / nIn : -1;
     st.meanOut = nOut ? sOut / nOut : -1; st.truthOut = nOut ? tOut / nOut : -1;
     g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+    g_aoMode = aoWas;
     return st;
 }
 // Before the fix (7bbd71e), sun 30 degrees: in the volume 0.130, beyond it 0.239 (exact 0.116), worst step jump 0.098 (the hill brightened by about 0.1 each time
@@ -2106,16 +2744,559 @@ static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int ji
 static void test_far_terraces(PMDevice *d, uint64_t *seq) {
     const double elevs[3] = { 30.0, 30.0, 18.0 };
     const int jit[3] = { 0, 1, 0 };
-    for (int k = 0; k < 3; k++) {
-        TerraceStats s = run_terraces(d, seq, elevs[k], jit[k], getenv("PM_SUN_TERRACE_VERBOSE") != NULL);
+    for (int k = 0; k < (getenv("PM_SUN_TERRACE_ELEV") ? 1 : 3); k++) {
+        const double elev = getenv("PM_SUN_TERRACE_ELEV") ? atof(getenv("PM_SUN_TERRACE_ELEV")) : elevs[k];
+        TerraceStats s = run_terraces(d, seq, elev, jit[k], getenv("PM_SUN_TERRACE_VERBOSE") != NULL);
         printf("  %s far terraces, sun %.0f deg%s: world point change per step %.4f, %.2f %% flip by more than 0.25 (tops %.2f %% of %ld; exact point samples %.2f %%); hill mean in the volume %.3f (exact %.3f), beyond it %.3f (exact %.3f); worst step jump %.3f, worst bias %.3f; final luminance change %.4f of mean %.3f, %.2f %% change by more than 10 %%; 4x4 block patches: visibility change %.4f (exact %.4f), luminance change %.4f\n",
-               mode_name(d), elevs[k], jit[k] ? ", jittered" : "", s.avgBlock, s.samples ? 100.0 * s.flips / s.samples : 0.0, s.topN ? 100.0 * s.topFlips / s.topN : 0.0, s.topN, s.samples ? 100.0 * s.truthFlips / s.samples : 0.0, s.meanIn, s.truthIn, s.meanOut, s.truthOut, s.worstJump, s.worstBias,
+               mode_name(d), elev, jit[k] ? ", jittered" : "", s.avgBlock, s.samples ? 100.0 * s.flips / s.samples : 0.0, s.topN ? 100.0 * s.topFlips / s.topN : 0.0, s.topN, s.samples ? 100.0 * s.truthFlips / s.samples : 0.0, s.meanIn, s.truthIn, s.meanOut, s.truthOut, s.worstJump, s.worstBias,
                s.samples ? s.lumChange / s.samples : 0.0, s.samples ? s.lumMean / s.samples : 0.0, s.samples ? 100.0 * s.lumFlips / s.samples : 0.0,
                s.patchN ? s.patchVis / s.patchN : 0.0, s.patchN ? s.patchTruth / s.patchN : 0.0, s.patchN ? s.patchLum / s.patchN : 0.0);
+        if (getenv("PM_SUN_TERRACE_VERBOSE")) printf("    mean distance from the exact point sample: traced pixels tops %.4f sides %.4f, other pixels tops %.4f sides %.4f\n",
+            s.err[1][1] / fmax(s.errN[1][1], 1), s.err[1][0] / fmax(s.errN[1][0], 1), s.err[0][1] / fmax(s.errN[0][1], 1), s.err[0][0] / fmax(s.errN[0][0], 1));
         // The same hill shades the same inside the volume and beyond it (heightmap), and does not jump when the window moves.
         CHECK(fabs(s.meanOut - s.meanIn) < 0.03 && s.worstBias < 0.06, "far terraces: hill mean %.3f in the volume, %.3f beyond it (exact %.3f / %.3f)", s.meanIn, s.meanOut, s.truthIn, s.truthOut);
         if (!jit[k]) CHECK(s.worstJump < 0.03, "far terraces: the hill's mean visibility jumps by %.3f between two camera steps", s.worstJump);
     }
+    // The far slide: the hill beyond the volume, the camera moving a part of a pixel per step. Its treads are lit along a strip one or two pixels wide, thinner
+    // than a shadow texel. Before the fix every texel traced one point of its tread and the strip came and went as the grid slid: 2.66 % of the tread points
+    // changed by more than 0.25 per step on Medium and 2.07 % on Ultra, against 0.63 % for exact point samples (the same hill inside the volume: 1.0 and 1.2 %).
+    // Now 1.47 and 0.52 %. Skipped when the environment overrides the run.
+    if (!getenv("PM_SUN_TERRACE_ELEV") && !getenv("PM_SUN_DIV")) for (int m = 1; m <= 2; m++) {
+        g_terrSlide = m;
+        TerraceStats s = run_terraces(d, seq, 30.0, 0, 0);
+        g_terrSlide = 0;
+        double tops = s.topN ? 100.0 * s.topFlips / s.topN : 0.0;
+        printf("  %s far slide, %s: %.2f %% of the tread points change by more than 0.25 per step (exact point samples %.2f %% of all points); hill mean %.3f (exact %.3f); final luminance change %.4f, %.2f %% change by more than 10 %%\n",
+               mode_name(d), m == 1 ? "Medium" : "Ultra", tops, s.samples ? 100.0 * s.truthFlips / s.samples : 0.0, s.meanOut, s.truthOut, s.samples ? s.lumChange / s.samples : 0.0, s.samples ? 100.0 * s.lumFlips / s.samples : 0.0);
+        CHECK(tops < (m == 1 ? 2.0 : 1.2), "far slide: %.2f %% of the tread points of a hill beyond the volume flicker", tops);
+        CHECK(fabs(s.meanOut - s.truthOut) < 0.04, "far slide: hill mean %.3f, exact %.3f", s.meanOut, s.truthOut);
+    }
+}
+
+// The same ground inside the voxel window and beyond it, seen by the same camera: every lighting step must agree, or the window shows as a straight edge that
+// moves 16 blocks at a time with the player. cover: the box table id on top of every column (0 none, 3 one snow layer, 6 a slab). PM_SUN_EDGE_ONLY=1 runs only this.
+static int g_edgeFlat = 0;
+static int edge_h(int wx, int wz) { return g_edgeFlat ? 140 : terrace_h(wx, wz); }
+static void edge_volume(int winZ, int cover) {
+    g_win[0] = -128; g_win[2] = winZ;
+    memset(g_vox, 0, VOL_BYTES);
+    for (int wz = winZ; wz < winZ + 256; wz++) for (int wx = -128; wx < 128; wx++) {
+        int h = edge_h(wx, wz);
+        for (int y = 104; y <= h; y++) put(wx, y, wz, 1);
+        if (cover) put(wx, h + 1, wz, cover);
+    }
+    finish_scene();
+    for (int wz = winZ - 128; wz < winZ + 384; wz++) for (int wx = -256; wx < 256; wx++)
+        g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)(edge_h(wx, wz) + 2 + (cover > 3 ? 1 : 0)); // like the game: the heightmap skips a thin snow layer
+}
+static void test_window_edge(PMDevice *d, uint64_t *seq) {
+    const int covers[3] = { 0, 3, 6 };
+    const char *names[3] = { "full blocks", "snow layer", "slab" };
+    const int W = 960, H = 600;
+    int bad = 0;
+    for (int flat = 0; flat < 2; flat++) for (int az = 0; az < 2 - flat; az++) for (int k = 0; k < 3; k++) for (int e = 0; e < 3; e++) {
+        g_edgeFlat = flat;
+        const double elev = e == 0 ? 20.0 : (e == 1 ? 35.0 : 60.0);
+        const int inZ = g_terrZ0 - 56, outZ = g_terrZ0 + 16;
+        uint8_t *vox = g_vox;
+        edge_volume(inZ, covers[k]);
+        Cam cam = { { 0.5, 196.5, g_terrZ0 + 90.0 }, 0.0, -20.0, 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI };
+        Frame f; make_frame(&f, W, H, &cam, 0, 0);
+        Scene in = upload_scene(d, seq);
+        SunCfg c = default_cfg();
+        c.div = 2; c.taps = 16; c.passes = 2; c.top = c.htop = 180;
+        set_light_elevation(&c, elev, az ? 150.0 : 30.0);
+        double mean[2][4][2] = { 0 }; long n[2] = { 0 };
+        Out o[2][4];
+        const int dbg[4] = { 1, 2, 3, 0 }, flg[4] = { 3, 7, 7, 7 };
+        int r = 0;
+        for (int m = 0; m < 4; m++) { c.debug = dbg[m]; c.flags = flg[m]; o[0][m] = run_sun(d, seq, &in, &f, &c, NULL, &r, NULL); }
+        edge_volume(outZ, covers[k]);
+        Scene out = upload_scene(d, seq);
+        for (int m = 0; m < 4; m++) { c.debug = dbg[m]; c.flags = flg[m]; o[1][m] = run_sun(d, seq, &out, &f, &c, NULL, &r, NULL); }
+        for (int i = 0; i < W * H; i++) {
+            if (f.depth[i] <= 0.0f) continue;
+            double z = f.hit[i * 3 + 2] + inZ, x = f.hit[i * 3] - 128.0;
+            if (z > outZ - 4 || z < inZ + 12 || fabs(x) > 60.0) continue;
+            int side = f.nrm[i * 3 + 1] > 0.5 ? 0 : 1;
+            n[side]++;
+            for (int w = 0; w < 2; w++) for (int m = 0; m < 4; m++) mean[side][m][w] += o[w][m].rgba[i * 4 + 1];
+        }
+        for (int side = 0; side < 2; side++) if (n[side] > 500) {
+            double *v = mean[side][0], *nr = mean[side][1], *R = mean[side][2], *col = mean[side][3];
+            printf("  %s window edge, %s %s, sun %.0f%s, %s (%ld px): visibility %.3f in, %.3f beyond; normal %.3f / %.3f; ratio %.3f / %.3f; color %.3f / %.3f\n", mode_name(d),
+                   flat ? "flat" : "hill", names[k], elev, az ? " behind" : "", side ? "sides" : "tops", n[side], v[0] / n[side], v[1] / n[side], nr[0] / n[side], nr[1] / n[side],
+                   R[0] / n[side], R[1] / n[side], col[0] / n[side], col[1] / n[side]);
+            if (fabs(col[0] - col[1]) >= 0.06 * fmax(col[0], col[1])) { bad++; printf("    ^ differs by %.1f %%\n", 100.0 * (col[1] / col[0] - 1.0)); }
+        }
+        for (int w = 0; w < 2; w++) for (int m = 0; m < 4; m++) free_out(&o[w][m]);
+        free_scene(&in); free_scene(&out); free_frame(&f);
+        g_vox = vox;
+    }
+    CHECK(bad == 0, "window edge: %d cases change brightness where the voxel window ends", bad);
+    g_edgeFlat = 0;
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+}
+
+// Grass plants on a terraced hillside, once inside the voxel shadow window and once beyond it (heightmap only,
+// which omits plants), plus a camera stepping forward across the chunk boundary where the window moves over them.
+static void plant_edge_volume(int winZ) {
+    g_win[0] = -128; g_win[2] = winZ;
+    memset(g_vox, 0, VOL_BYTES);
+    for (int wz = winZ; wz < winZ + 256; wz++) for (int wx = -128; wx < 128; wx++) {
+        int h = terrace_h(wx, wz);
+        for (int y = 104; y <= h; y++) put(wx, y, wz, 1);
+        if (((wx + wz) & 1) == 0) put(wx, h + 1, wz, 26);
+    }
+    finish_scene();
+    for (int wz = winZ - 128; wz < winZ + 384; wz++) for (int wx = -256; wx < 256; wx++)
+        g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)(terrace_h(wx, wz) + 2);
+}
+// The window has just moved a chunk and its new strip is still loading (a few frames): the hillside in it must look as it did just before the move, not fully lit.
+static void test_loading_strip(PMDevice *d, uint64_t *seq) {
+    const int W = 960, H = 600, winZ = g_terrZ0 - 40, farZ = g_terrZ0 - 56;
+    for (int e = 0; e < 2; e++) {
+        g_edgeFlat = 0;
+        edge_volume(farZ, 0);
+        Cam cam = { { 0.5, 196.5, g_terrZ0 + 90.0 }, 0.0, -20.0, 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI };
+        Frame f; make_frame(&f, W, H, &cam, 0, 0);
+        SunCfg c = default_cfg();
+        c.div = 2; c.taps = 16; c.passes = 2; c.top = c.htop = 180; c.debug = 1; c.flags = 3;
+        set_light_elevation(&c, e ? 35.0 : 20.0, 150.0);
+        double mean[4] = { 0 }; long n = 0;
+        for (int k = 0; k < 4; k++) { // before the move, no column loaded, half of them loaded, all loaded
+            edge_volume(k == 0 ? winZ + 16 : winZ, 0);
+            Scene sc = upload_scene(d, seq);
+            for (int cx = -8; cx < 8; cx++) if (k == 1 || (k == 2 && (cx & 1))) set_column_known(cx, winZ >> 4, 0);
+            int r = 0;
+            Out o = run_sun(d, seq, &sc, &f, &c, NULL, &r, NULL);
+            for (int cx = -8; cx < 8; cx++) set_column_known(cx, winZ >> 4, 1);
+            n = 0;
+            for (int i = 0; i < W * H; i++) {
+                double z = f.hit[i * 3 + 2] + farZ, x = f.hit[i * 3] - 128.0;
+                if (f.depth[i] <= 0.0f || z < winZ + 1 || z > winZ + 15 || fabs(x) > 60.0) continue;
+                mean[k] += o.rgba[i * 4 + 1]; n++;
+            }
+            free_out(&o); free_scene(&sc);
+        }
+        for (int k = 0; k < 4; k++) mean[k] /= n;
+        printf("  %s loading strip, sun %d (%ld px): visibility %.3f before the window moves, %.3f loading, %.3f half loaded, %.3f loaded\n", mode_name(d), e ? 35 : 20, n, mean[0], mean[1], mean[2], mean[3]);
+        CHECK(n > 5000 && fabs(mean[1] - mean[0]) < 0.02 && fabs(mean[2] - mean[0]) < 0.02, "loading strip: the new strip blinks (%.3f before, %.3f loading, %.3f half loaded)", mean[0], mean[1], mean[2]);
+        free_frame(&f);
+    }
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+}
+// A camera crossing a chunk border over rolling hills with trees and rock pillars: every window state the Java side (VoxelWindow, VoxelFeed, HeightWindow) can
+// produce on the way (before the move; the new strips zeroed and unknown; filled nearest first; only a corner column missing; all filled) is traced with the same
+// camera, and no far pixel may be brighter than it is both before the move and after the loading ends (a flash of light). The corner column is in two strips: it
+// once took the loaded strip beside the new one out of the volume too, and that strip's shadows changed and came back at every crossing (seen looking sideways).
+// PM_SUN_CROSS_ONLY=1 runs only this, PM_SUN_CROSS_CASE=n one case, PM_SUN_CROSS_VERBOSE=1..3 prints the suns that flash, every sun, sample pixels.
+static int16_t *g_crossTop;
+static int cross_ground(int x, int z) { return 124 + (int)floor(9.0 * sin(x * 0.047) * cos(z * 0.039) + 5.0 * sin(x * 0.013 + z * 0.021) + 3.0 * sin(z * 0.11)); }
+static uint32_t cross_hash(int x, int z) { uint32_t h = (uint32_t)x * 374761393u + (uint32_t)z * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return h ^ (h >> 16); }
+static int cross_kind(int x, int z) { uint32_t h = cross_hash(x, z); return h % 61u == 0u ? 1 : (h % 1499u == 1u ? 2 : 0); }
+static void cross_put(int wx, int wy, int wz, int id) {
+    int lx = wx - g_win[0], lz = wz - g_win[2];
+    if (lx < 0 || lx >= 256 || lz < 0 || lz >= 256) return;
+    size_t i = tex_index(lx, wy, lz);
+    if (id == 1 || g_vox[i] == 0) g_vox[i] = (uint8_t)id;
+}
+// unknownX / unknownZ: bit i = chunk i of the low x / low z strip is not loaded yet (its texture slot is zero and its filled bit clear).
+static void cross_world(int winX, int winZ, unsigned unknownX, unsigned unknownZ, int hzeroX, int hzeroZ) {
+    if (!g_crossTop) {
+        g_crossTop = malloc(1024 * 1024 * sizeof(int16_t));
+        for (int z = -512; z < 512; z++) for (int x = -512; x < 512; x++) g_crossTop[(z + 512) * 1024 + x + 512] = (int16_t)cross_ground(x, z);
+        for (int z = -508; z < 508; z++) for (int x = -508; x < 508; x++) {
+            int k = cross_kind(x, z), g = cross_ground(x, z);
+            if (k == 1) { int16_t *t = &g_crossTop[(z + 512) * 1024 + x + 512]; if (*t < g + 5) *t = (int16_t)(g + 5); }
+            if (k == 2) for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) { int16_t *t = &g_crossTop[(z + dz + 512) * 1024 + x + dx + 512]; if (*t < g + 14) *t = (int16_t)(g + 14); }
+        }
+    }
+    g_win[0] = winX; g_win[1] = 0; g_win[2] = winZ;
+    memset(g_vox, 0, VOL_BYTES);
+    for (int wz = winZ; wz < winZ + 256; wz++) for (int wx = winX; wx < winX + 256; wx++) {
+        int g = cross_ground(wx, wz);
+        for (int y = 96; y <= g; y++) put(wx, y, wz, 1);
+    }
+    for (int wz = winZ - 3; wz < winZ + 259; wz++) for (int wx = winX - 3; wx < winX + 259; wx++) {
+        int k = cross_kind(wx, wz), g = cross_ground(wx, wz);
+        if (k == 1) {
+            for (int y = g + 1; y <= g + 5; y++) cross_put(wx, y, wz, 1);
+            for (int y = g + 4; y <= g + 7; y++) { int r = y <= g + 5 ? 2 : 1; for (int dz = -r; dz <= r; dz++) for (int dx = -r; dx <= r; dx++) cross_put(wx + dx, y, wz + dz, 2); }
+        } else if (k == 2) {
+            for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) for (int y = g - 2; y <= g + 14; y++) cross_put(wx + dx, y, wz + dz, 1);
+        }
+    }
+    for (int i = 0; i < 16; i++) {
+        if (unknownZ >> i & 1) for (int y = 0; y < VY; y++) for (int lz = 0; lz < 16; lz++) memset(&g_vox[tex_index(i * 16, y, lz)], 0, 16);
+        if (unknownX >> i & 1) for (int y = 0; y < VY; y++) for (int lz = 0; lz < 16; lz++) memset(&g_vox[tex_index(0, y, i * 16 + lz)], 0, 16);
+    }
+    finish_scene();
+    for (int i = 0; i < 16; i++) {
+        if (unknownZ >> i & 1) set_column_known((winX >> 4) + i, winZ >> 4, 0);
+        if (unknownX >> i & 1) set_column_known(winX >> 4, (winZ >> 4) + i, 0);
+    }
+    for (int wz = winZ - 128; wz < winZ + 384; wz++) for (int wx = winX - 128; wx < winX + 384; wx++) {
+        int zero = (hzeroZ && wz < winZ - 112) || (hzeroX && wx < winX - 112); // the heightmap strip the window just reached: zeroed, its values come a few frames later
+        g_height[(wz & 511) * 512 + (wx & 511)] = zero ? 0 : (uint16_t)(g_crossTop[(wz + 512) * 1024 + wx + 512] + 2);
+    }
+}
+#define CROSS_STATES 5
+typedef struct { long far, bright, dark, band, bandBright; double mean[CROSS_STATES], worst; } CrossStat;
+static long test_window_cross_case(PMDevice *d, uint64_t *seq, int diag, double yaw, int high, int verbose) {
+    const int W = 960, H = 600;
+    const double camX = diag ? -0.01 : 8.5, camZ = -0.01;
+    // The camera is in chunk (0 or -1 after a diagonal move, -1): the window was at -128, -128 before the move.
+    const int win0X = -128, win0Z = -128, win1X = diag ? -144 : -128, win1Z = -144;
+    // Nearest first: the columns next to the camera's own row or column load first.
+    const unsigned none = 0xFFFFu, half = 0xF00Fu, one = 0x0001u;
+    const unsigned unk[CROSS_STATES] = { 0u, none, half, one, 0u };
+    Scene sc[CROSS_STATES]; uint32_t filled[CROSS_STATES][8];
+    for (int k = 0; k < CROSS_STATES; k++) {
+        cross_world(k == 0 ? win0X : win1X, k == 0 ? win0Z : win1Z, diag ? unk[k] : 0u, unk[k], diag && (k == 1 || k == 2), k == 1 || k == 2);
+        sc[k] = upload_scene(d, seq);
+        memcpy(filled[k], g_filled, sizeof(g_filled));
+    }
+    double yr = yaw * M_PI / 180.0;
+    const int fwX = win1X + (int)lround(104.0 * sin(yr) / 16.0) * 16, fwZ = -128 + (int)lround(-104.0 * cos(yr) / 16.0) * 16;
+    cross_world(fwX, fwZ, 0u, 0u, 0, 0);
+    Cam cam = { { camX, cross_ground((int)floor(camX), -1) + (high ? 30.62 : 2.62), camZ }, yaw, high ? -18.0 : -4.0, 60.0 };
+    Frame f; make_frame(&f, W, H, &cam, 0, 0);
+    long total = 0;
+    for (int mode = 0; mode < 2; mode++) for (int e = 0; e < 3; e++) for (int a = 0; a < 8; a++) {
+        SunCfg c = default_cfg();
+        c.div = 2; c.taps = 16; c.passes = 2; c.top = c.htop = 200;
+        c.debug = mode ? 0 : 1; c.flags = mode ? 7 : 3;
+        const double elev = e == 0 ? 10.0 : (e == 1 ? 25.0 : 45.0), az = 20.0 + 45.0 * a;
+        set_light_elevation(&c, elev, az);
+        Out o[CROSS_STATES];
+        for (int k = 0; k < CROSS_STATES; k++) {
+            g_win[0] = k == 0 ? win0X : win1X; g_win[2] = k == 0 ? win0Z : win1Z;
+            memcpy(g_filled, filled[k], sizeof(g_filled));
+            int r = 0;
+            o[k] = run_sun(d, seq, &sc[k], &f, &c, NULL, &r, NULL);
+        }
+        CrossStat s; memset(&s, 0, sizeof(s));
+        long hist[8] = { 0 };
+        for (int i = 0; i < W * H; i++) {
+            if (f.depth[i] <= 0.0f) continue;
+            double x = f.hit[i * 3] + fwX - camX, z = f.hit[i * 3 + 2] + fwZ - camZ, dist = sqrt(x * x + z * z);
+            if (dist < 40.0) continue;
+            double v[CROSS_STATES];
+            for (int k = 0; k < CROSS_STATES; k++) v[k] = mode ? (o[k].rgba[i * 4] + o[k].rgba[i * 4 + 1] + o[k].rgba[i * 4 + 2]) / 3.0 : o[k].rgba[i * 4 + 1];
+            double hi = fmax(v[0], v[4]), lo = fmin(v[0], v[4]), tol = mode ? 0.04 : 0.2;
+            int band = dist >= 96.0 && dist < 150.0;
+            s.far++; s.band += band;
+            for (int k = 0; k < CROSS_STATES; k++) if (band) s.mean[k] += v[k];
+            double up = fmax(fmax(v[1], v[2]), v[3]) - hi, down = lo - fmin(fmin(v[1], v[2]), v[3]);
+            if (up > tol && verbose > 2 && s.bright % 97 == 0) printf("      px world %.1f %.1f %.1f n %.0f %.0f %.0f: %.2f %.2f %.2f %.2f %.2f\n", f.hit[i * 3] + fwX, f.hit[i * 3 + 1], f.hit[i * 3 + 2] + fwZ, f.nrm[i * 3], f.nrm[i * 3 + 1], f.nrm[i * 3 + 2], v[0], v[1], v[2], v[3], v[4]);
+            if (up > tol) { s.bright++; s.bandBright += band; int b = (int)(dist / 25.0); hist[b > 7 ? 7 : b]++; if (up > s.worst) s.worst = up; }
+            if (down > tol) s.dark++;
+        }
+        for (int k = 0; k < CROSS_STATES; k++) { s.mean[k] /= s.band > 0 ? s.band : 1; free_out(&o[k]); }
+        total += s.bright;
+        if (verbose && (s.bright * 1000 > s.far || verbose > 1))
+            printf("    %s sun %2.0f az %3.0f: %ld of %ld far px flash brighter (worst +%.2f; %ld of %ld in 96..150), %ld darker; band mean before %.3f, zeroed %.3f, half %.3f, one missing %.3f, loaded %.3f; by 25 blocks: %ld %ld %ld %ld %ld %ld %ld %ld\n",
+                   mode ? "color" : "visibility", elev, az, s.bright, s.far, s.worst, s.bandBright, s.band, s.dark, s.mean[0], s.mean[1], s.mean[2], s.mean[3], s.mean[4],
+                   hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7]);
+    }
+    for (int k = 0; k < CROSS_STATES; k++) free_scene(&sc[k]);
+    free_frame(&f);
+    return total;
+}
+static void test_window_cross(PMDevice *d, uint64_t *seq) {
+    uint8_t *vox = g_vox;
+    const int verbose = getenv("PM_SUN_CROSS_VERBOSE") ? atoi(getenv("PM_SUN_CROSS_VERBOSE")) : 0;
+    const struct { int diag; double yaw; int high; const char *name; } cases[] = {
+        { 0, 0.0, 0, "straight, looking ahead" }, { 0, 0.0, 1, "straight, looking ahead from above" }, { 0, 90.0, 1, "straight, looking sideways from above" },
+        { 0, 180.0, 1, "straight, looking back from above" }, { 1, -45.0, 0, "diagonal, looking ahead" }, { 1, -45.0, 1, "diagonal, looking ahead from above" },
+    };
+    long total = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (getenv("PM_SUN_CROSS_CASE") && atoi(getenv("PM_SUN_CROSS_CASE")) != (int)i) continue;
+        long n = test_window_cross_case(d, seq, cases[i].diag, cases[i].yaw, cases[i].high, verbose);
+        printf("  %s chunk crossing, %s: %ld pixel flashes over 48 suns and views\n", mode_name(d), cases[i].name, n);
+        total += n;
+    }
+    g_vox = vox;
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+    memset(g_filled, 0xFF, sizeof(g_filled));
+    CHECK(total < 3000, "chunk crossing: %ld far pixels flash brighter than before and after while the new strip loads", total);
+}
+// Flat ground and a low sun ahead: a ridge at the edge of the loaded world shows up a chunk at a time and must not throw a shadow across the whole view at once.
+// far: the z of its near side. The ridge in view distance keeps its shadow. PM_SUN_HORIZON_ONLY=1 runs only this.
+static void horizon_heights(int ridgeZ) {
+    for (int z = -256; z < 256; z++) for (int x = -256; x < 256; x++)
+        g_height[(z & 511) * 512 + (x & 511)] = (uint16_t)((z <= ridgeZ && z > ridgeZ - 16 ? 170 : 128) + 2);
+}
+static void test_horizon_shadow(PMDevice *d, uint64_t *seq) {
+    const int W = 960, H = 600;
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+    memset(g_vox, 0, VOL_BYTES);
+    for (int z = -128; z < 128; z++) for (int x = -128; x < 128; x++) for (int y = 120; y <= 128; y++) put(x, y, z, 1);
+    finish_scene();
+    Cam cam = { { 0.5, 162.5, 0.0 }, 0.0, -20.0, 50.0 };
+    Frame f; make_frame(&f, W, H, &cam, 0, 0);
+    SunCfg c = default_cfg();
+    c.div = 2; c.taps = 16; c.passes = 2; c.top = 130; c.htop = 175; c.debug = 1; c.flags = 3;
+    set_light_elevation(&c, 6.5, 180.0);
+    const int ridge[6] = { -1000, -240, -200, -190, -180, -115 }; // none, new at the edge, then coming closer
+    double mean[6] = { 0 };
+    for (int k = 0; k < 6; k++) {
+        horizon_heights(ridge[k]);
+        Scene sc = upload_scene(d, seq);
+        int r = 0; long n = 0;
+        Out o = run_sun(d, seq, &sc, &f, &c, NULL, &r, NULL);
+        for (int i = 0; i < W * H; i++) {
+            double z = f.hit[i * 3 + 2] - 128.0;
+            if (f.depth[i] <= 0.0f || z > -20.0 || z < -60.0) continue;
+            mean[k] += o.rgba[i * 4 + 1]; n++;
+        }
+        mean[k] /= n > 0 ? n : 1;
+        free_out(&o); free_scene(&sc);
+    }
+    printf("  %s horizon shadow: visibility %.3f without a ridge, %.3f at 240, %.3f at 200, %.3f at 190, %.3f at 180, %.3f at 115 blocks\n", mode_name(d), mean[0], mean[1], mean[2],
+           mean[3], mean[4], mean[5]);
+    CHECK(mean[0] > 0.95 && fabs(mean[1] - mean[0]) < 0.02 && mean[2] < mean[0] - 0.02 && mean[3] < mean[2] && mean[4] < mean[3] && mean[2] - mean[4] < 0.5 && mean[5] < 0.1,
+          "horizon shadow: %.3f, %.3f, %.3f, %.3f, %.3f, %.3f", mean[0], mean[1], mean[2], mean[3], mean[4], mean[5]);
+    free_frame(&f);
+}
+static void test_plant_window_edge(PMDevice *d, uint64_t *seq) {
+    const int W = 960, H = 600;
+    const int savedPQ = g_plantQuads;
+    g_plantQuads = 1;
+    int bad = 0;
+    const int inZ = g_terrZ0 - 56, outZ = g_terrZ0 + 16;
+    plant_edge_volume(inZ);
+    Cam cam = { { 0.5, 196.5, g_terrZ0 + 90.0 }, 0.0, -20.0, 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI };
+    Frame f; make_frame(&f, W, H, &cam, 0, 0);
+    Scene in = upload_scene(d, seq);
+    plant_edge_volume(outZ);
+    Scene out = upload_scene(d, seq);
+    for (int az = 0; az < 2; az++) for (int e = 0; e < 2; e++) {
+        const double elev = e == 0 ? 20.0 : 35.0;
+        SunCfg c = default_cfg();
+        c.div = 2; c.taps = 16; c.passes = 2; c.top = c.htop = 180;
+        set_light_elevation(&c, elev, az ? 150.0 : 30.0);
+        int r = 0;
+        Out oiV, ooV, oiC, ooC;
+        g_win[2] = inZ;
+        c.debug = 1; c.flags = 3;
+        oiV = run_sun(d, seq, &in, &f, &c, NULL, &r, NULL);
+        c.debug = 0; c.flags = 7;
+        oiC = run_sun(d, seq, &in, &f, &c, NULL, &r, NULL);
+        g_win[2] = outZ;
+        c.debug = 1; c.flags = 3;
+        ooV = run_sun(d, seq, &out, &f, &c, NULL, &r, NULL);
+        c.debug = 0; c.flags = 7;
+        ooC = run_sun(d, seq, &out, &f, &c, NULL, &r, NULL);
+        double visIn = 0.0, visOut = 0.0, colIn = 0.0, colOut = 0.0;
+        long n = 0;
+        for (int i = 0; i < W * H; i++) {
+            if (f.depth[i] <= 0.0f || f.material[i] != 26) continue;
+            double z = f.hit[i * 3 + 2] + inZ, x = f.hit[i * 3] - 128.0;
+            if (z > outZ - 4 || z < inZ + 12 || fabs(x) > 60.0) continue;
+            n++;
+            visIn += oiV.rgba[i * 4 + 1];
+            visOut += ooV.rgba[i * 4 + 1];
+            colIn += oiC.rgba[i * 4 + 1];
+            colOut += ooC.rgba[i * 4 + 1];
+        }
+        CHECK(n > 5000, "plant window edge: too few plant pixels (%ld)", n);
+        double c0 = colIn / n, c1 = colOut / n;
+        printf("  %s plant window edge, sun %.0f%s (%ld px): visibility %.3f in, %.3f beyond; color %.3f / %.3f (%.1f %%)\n",
+               mode_name(d), elev, az ? " behind" : "", n, visIn / n, visOut / n, c0, c1, 100.0 * (c1 / fmax(c0, 1.0e-6) - 1.0));
+        if (fabs(c0 - c1) >= 0.06 * fmax(c0, c1)) bad++;
+        free_out(&oiV); free_out(&ooV); free_out(&oiC); free_out(&ooC);
+    }
+    free_scene(&in); free_scene(&out); free_frame(&f);
+    // Moving camera crossing the chunk boundary so the hillside plants enter the voxel window.
+    int baseChunkZ = (int)floor((g_terrZ0 + 98.0) / 16.0);
+    int splitZ = (baseChunkZ - 8) * 16; // plants in [splitZ - 16, splitZ) enter the window when cam crosses baseChunkZ * 16
+    double prevCol = -1.0, worstRel = 0.0;
+    for (int step = 0; step < 6; step++) {
+        double cz = baseChunkZ * 16.0 + 4.0 - step * 2.0; // crosses chunk edge at baseChunkZ * 16
+        int camChunkZ = (int)floor(cz / 16.0);
+        int winZ = (camChunkZ - 8) * 16;
+        // Render geometry from a volume that covers the full hillside, shade with the camera's live window.
+        plant_edge_volume(inZ);
+        Cam sc = { { 0.5, 196.5, cz }, 0.0, -20.0, 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI };
+        Frame sf; make_frame(&sf, W, H, &sc, 0, 0);
+        plant_edge_volume(winZ);
+        Scene ssc = upload_scene(d, seq);
+        SunCfg c = default_cfg();
+        c.div = 2; c.taps = 16; c.passes = 2; c.top = c.htop = 180;
+        c.debug = 0; c.flags = 7;
+        set_light_elevation(&c, 20.0, 150.0);
+        int r = 0;
+        Out so = run_sun(d, seq, &ssc, &sf, &c, NULL, &r, NULL);
+        double col = 0.0; long n = 0;
+        for (int i = 0; i < W * H; i++) {
+            if (sf.depth[i] <= 0.0f || sf.material[i] != 26) continue;
+            double z = sf.hit[i * 3 + 2] + inZ, x = sf.hit[i * 3] - 128.0;
+            if (z < splitZ - 15.0 || z > splitZ - 1.0 || fabs(x) > 60.0) continue;
+            col += so.rgba[i * 4 + 1]; n++;
+        }
+        if (n > 1000) {
+            double cur = col / n;
+            if (prevCol > 0.0) worstRel = fmax(worstRel, fabs(cur - prevCol) / fmax(cur, prevCol));
+            prevCol = cur;
+        }
+        free_out(&so); free_scene(&ssc); free_frame(&sf);
+    }
+    printf("  %s plant window walk (crossing chunk edge): worst step change %.1f %%\n", mode_name(d), 100.0 * worstRel);
+    if (worstRel >= 0.06) bad++;
+    CHECK(bad == 0, "plant window edge: %d cases jump when the voxel window passes over plants", bad);
+    g_plantQuads = savedPQ;
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+}
+
+// A forest seen by one camera just before and just after the voxel window moves a chunk (low sun ahead): the far rows must not start casting leaf shadows at once.
+static void test_canopy_step(PMDevice *d, uint64_t *seq) {
+    const int W = 960, H = 600;
+    for (int e = 0; e < 2; e++) {
+        Out o[2]; Frame f; memset(&f, 0, sizeof(f));
+        for (int w = 1; w >= 0; w--) { // the moved window first: it holds every tree the frame shows
+            const int winZ = w ? -144 : -128;
+            g_win[0] = -128; g_win[2] = winZ;
+            memset(g_vox, 0, VOL_BYTES);
+            for (int z = winZ; z < winZ + 256; z++) for (int x = -128; x < 128; x++) {
+                for (int y = 120; y < 128; y++) put(x, y, z, 1);
+                int tx = ((x % 9) + 9) % 9, tz = ((z % 9) + 9) % 9;
+                if (tx == 4 && tz == 4) for (int y = 128; y < 133; y++) put(x, y, z, 1);
+                if (abs(tx - 4) <= 2 && abs(tz - 4) <= 2) for (int y = 132; y < 136; y++) if (get(x, y, z) == 0) put(x, y, z, 2);
+            }
+            finish_scene();
+            for (int z = winZ - 128; z < winZ + 384; z++) for (int x = -256; x < 256; x++)
+                g_height[(z & 511) * 512 + (x & 511)] = (uint16_t)((((x % 9) + 9) % 9 == 4 && ((z % 9) + 9) % 9 == 4 ? 133 : 128) + 1); // trunks, no leaves
+            if (w) {
+                Cam cam = { { 0.5, 168.5, 0.0 }, 0.0, -22.0, 50.0 };
+                make_frame(&f, W, H, &cam, 0, 0);
+            }
+            Scene sc = upload_scene(d, seq);
+            SunCfg c = default_cfg();
+            c.div = 2; c.taps = 16; c.passes = 2; c.top = c.htop = 140; c.debug = 1; c.flags = 3;
+            set_light_elevation(&c, e ? 40.0 : 20.0, 180.0);
+            int r = 0;
+            o[w] = run_sun(d, seq, &sc, &f, &c, NULL, &r, NULL);
+            free_scene(&sc);
+        }
+        double sum[2] = { 0 }, nearV = 0.0; long n = 0, flips = 0, nearN = 0;
+        for (int i = 0; i < W * H; i++) {
+            if (f.depth[i] <= 0.0f) continue;
+            double ahead = -(f.hit[i * 3 + 2] - 144.0);
+            double a = o[0].rgba[i * 4], b = o[1].rgba[i * 4];
+            if (ahead > 40.0 && ahead < 70.0) { nearV += b; nearN++; }
+            if (ahead < 80.0 || ahead > 140.0) continue;
+            sum[0] += a; sum[1] += b; n++;
+            if (fabs(a - b) > 0.1) flips++;
+        }
+        printf("  %s canopy step, sun %.0f: far forest visibility %.3f before the window moves, %.3f after, %.2f %% of %ld pixels jump; near forest %.3f\n", mode_name(d),
+               e ? 40.0 : 20.0, sum[0] / n, sum[1] / n, 100.0 * flips / n, n, nearV / nearN);
+        CHECK(n > 5000 && flips < 0.01 * n, "canopy step: %.2f %% of the far forest changes when the window moves", 100.0 * flips / n);
+        free_out(&o[0]); free_out(&o[1]); free_frame(&f);
+    }
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+}
+
+// Low sun ahead over gentle ground, a sparse forest (trunks and leaf canopies) and a distant ridge beyond the voxel window, stepping the camera forward across
+// chunk boundaries. The heightmap walk beyond the volume must visit every column instead of taking coarse steps tied to the volume exit, which striped the
+// ground with parallel shadow lines that jumped every 16-block window step. PM_SUN_LINES_ONLY=1 runs only this.
+static int low_sun_ground_h(int x, int z) {
+    int h = 128;
+    if (abs(x) > 8 && abs(x) < 70) {
+        int dz = abs(z - (-212));
+        if (dz <= 1) h = 148;
+        else if (dz <= 4) h = 140;
+        else if (dz <= 8) h = 135;
+        else if (dz <= 14) h = 131;
+    }
+    return h;
+}
+static void low_sun_world(int winZ) {
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = winZ;
+    memset(g_vox, 0, VOL_BYTES);
+    for (int z = winZ; z < winZ + 256; z++) for (int x = -128; x < 128; x++) {
+        int gh = low_sun_ground_h(x, z);
+        for (int y = 120; y <= gh; y++) put(x, y, z, 1);
+        int tx = ((x % 13) + 13) % 13, tz = ((z % 13) + 13) % 13;
+        if (abs(x) >= 72 && tx == 6 && tz == 6)
+            for (int y = gh + 1; y <= gh + 6; y++) put(x, y, z, 1);
+        if (abs(x) >= 72 && abs(tx - 6) <= 2 && abs(tz - 6) <= 2)
+            for (int y = gh + 5; y <= gh + 8; y++) if (get(x, y, z) == 0) put(x, y, z, 2);
+    }
+    finish_scene();
+    for (int z = winZ - 128; z < winZ + 384; z++) for (int x = -256; x < 256; x++) {
+        int gh = low_sun_ground_h(x, z);
+        int tx = ((x % 13) + 13) % 13, tz = ((z % 13) + 13) % 13;
+        int top = (abs(x) >= 72 && tx == 6 && tz == 6) ? gh + 6 : gh;
+        g_height[(z & 511) * 512 + (x & 511)] = (uint16_t)(top + 2);
+    }
+}
+static void test_low_sun_lines(PMDevice *d, uint64_t *seq) {
+    const int W = 960, H = 600;
+    double worstFlips = 0.0, worstColDiff = 0.0;
+    int worstTransitions = 0;
+    for (int step = 0; step < 3; step++) {
+        const int camZ = -step * 16;
+        const int winBefore = camZ - 128, winAfter = camZ - 144;
+        low_sun_world(winAfter);
+        Cam cam = { { 0.5, 162.5, (double)camZ }, 0.0, -20.0, 50.0 };
+        Frame f;
+        make_frame(&f, W, H, &cam, 0, 0);
+        SunCfg c = default_cfg();
+        c.div = 2; c.taps = 16; c.passes = 2; c.top = 155; c.htop = 155;
+        set_light_elevation(&c, 7.5, 180.0);
+        Out oVis[2], oCol[2];
+        for (int w = 0; w < 2; w++) {
+            low_sun_world(w ? winAfter : winBefore);
+            Scene sc = upload_scene(d, seq);
+            int r = 0;
+            c.debug = 1; c.flags = 3;
+            oVis[w] = run_sun(d, seq, &sc, &f, &c, NULL, &r, NULL);
+            c.debug = 0; c.flags = 7;
+            oCol[w] = run_sun(d, seq, &sc, &f, &c, NULL, &r, NULL);
+            free_scene(&sc);
+        }
+        long n = 0, flips = 0;
+        double colSum = 0.0;
+        for (int i = 0; i < W * H; i++) {
+            if (f.depth[i] <= 0.0f) continue;
+            double ahead = (double)camZ - (f.hit[i * 3 + 2] + winAfter);
+            double wx = f.hit[i * 3] - 128.0;
+            if (ahead < 20.0 || ahead > 110.0 || fabs(wx) < 12.0 || fabs(wx) > 65.0) continue;
+            double a = oVis[0].rgba[i * 4], b = oVis[1].rgba[i * 4];
+            if (fabs(a - b) > 0.1) flips++;
+            double la = 0.299 * oCol[0].rgba[i * 4] + 0.587 * oCol[0].rgba[i * 4 + 1] + 0.114 * oCol[0].rgba[i * 4 + 2];
+            double lb = 0.299 * oCol[1].rgba[i * 4] + 0.587 * oCol[1].rgba[i * 4 + 1] + 0.114 * oCol[1].rgba[i * 4 + 2];
+            colSum += fabs(lb - la);
+            n++;
+        }
+        // Count horizontal shadow-line transitions vertically down the left shaded corridor (x = W / 4)
+        int transitions = 0, prevLit = -1;
+        for (int y = H / 2; y < H; y++) {
+            int idx = y * W + W / 4;
+            if (f.depth[idx] <= 0.0f) continue;
+            double ahead = (double)camZ - (f.hit[idx * 3 + 2] + winAfter);
+            if (ahead < 20.0 || ahead > 110.0) continue;
+            int lit = oVis[0].rgba[idx * 4] > 0.5f ? 1 : 0;
+            if (prevLit >= 0 && lit != prevLit) transitions++;
+            prevLit = lit;
+        }
+        double flipPct = n > 0 ? 100.0 * flips / n : 0.0;
+        double meanCol = n > 0 ? colSum / n : 0.0;
+        if (flipPct > worstFlips) worstFlips = flipPct;
+        if (meanCol > worstColDiff) worstColDiff = meanCol;
+        if (transitions > worstTransitions) worstTransitions = transitions;
+        printf("  %s low sun lines step %d (camZ=%d, %ld px): vis flips %.2f %%, mean color jump %.4f, corridor transitions %d\n",
+               mode_name(d), step, camZ, n, flipPct, meanCol, transitions);
+        for (int w = 0; w < 2; w++) { free_out(&oVis[w]); free_out(&oCol[w]); }
+        free_frame(&f);
+    }
+    CHECK(worstFlips < 1.0 && worstColDiff < 0.002 && worstTransitions <= 2,
+          "low sun lines: worst vis flips %.2f %%, mean color jump %.4f, corridor transitions %d",
+          worstFlips, worstColDiff, worstTransitions);
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
 }
 
 // Still camera jitter flicker (MetalFX Temporal) and sub-pixel camera motion (Bilinear) over the stair-stepped hill with 1 x 1 stalks 4 blocks tall on it: the same
@@ -2439,6 +3620,245 @@ static void test_plant_distance(PMDevice *d, uint64_t *seq) {
     free_scene(&scene);
 }
 
+// Plants in the shadow of a roof of slabs or stairs, or of a full block behind dense leaves: the tufts that no shadow texel met must be as dark as the others.
+static void test_plant_roof(PMDevice *d, uint64_t *seq) {
+    const char *names[4] = { "slab roof", "stair roof", "full roof", "leaves before a full roof" };
+    g_plantQuads = 1;
+    for (int kind = 0; kind < 4; kind++) {
+        memset(g_vox, 0, VOL_BYTES);
+        for (int z = -40; z <= 40; z++) for (int x = -40; x <= 40; x++) put(x, 63, z, 1);
+        for (int z = 0; z <= 3; z++) for (int x = -8; x <= 8; x++) put(x, 64, z, 26);
+        for (int z = -14; z <= -1; z++) for (int x = -20; x <= 20; x++) {
+            put(x, 67, z, kind == 0 ? 6 : kind == 1 ? 12 : 1);
+            if (kind == 3) { put(x, 66, z, 2); put(x, 65, z, 2); }
+        }
+        finish_scene();
+        fill_heightmap();
+        Scene scene = upload_scene(d, seq);
+        SunCfg c = default_cfg();
+        c.debug = 1; c.taps = 12; c.top = c.htop = 90;
+        set_light_elevation(&c, 35.0, 180.0);
+        for (int dist = 32; dist <= 62; dist += 30) for (c.div = 4; c.div >= 2; c.div -= 2) {
+            long n = 0, lit = 0; double sum = 0.0;
+            for (int i = 0; i < 12; i++) {
+                double pitch = 35.0 * M_PI / 180.0;
+                Cam cam = { { 0.5 + 0.043 * i, 64.5 + sin(pitch) * dist + 0.031 * i, 2.0 + cos(pitch) * dist }, 0, -35, 24 };
+                Frame f;
+                make_frame(&f, 480, 320, &cam, 0, 0);
+                int r = 0;
+                Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+                for (int q = 0; q < f.W * f.H; q++) {
+                    if (f.depth[q] <= 0 || fabs(f.nrm[3*q]) < 0.6 || fabs(f.nrm[3*q+2]) < 0.6) continue;
+                    n++; sum += o.rgba[4*q]; lit += o.rgba[4*q] > 0.1f;
+                }
+                free_out(&o); free_frame(&f);
+            }
+            printf("  %s plants under a %s, %d blocks, divisor %d: mean light %.4f, %ld of %ld lit\n", mode_name(d), names[kind], dist, c.div, n ? sum / n : 0.0, lit, n);
+            CHECK(n > 1000 && lit * 500 < n, "plants under a %s are lit (%ld of %ld)", names[kind], lit, n);
+        }
+        free_scene(&scene);
+    }
+    g_plantQuads = 0;
+}
+
+// Render one narrow strip of a cross quad over a real depth buffer. Its tip
+// can leave the voxel, so a ray cast clipped to the voxel cannot generate it.
+static void test_blade_strip(PMDevice *d, uint64_t *seq, int edge) {
+    memset(g_vox, 0, VOL_BYTES);
+    for (int z = -8; z <= 8; ++z) for (int x = -8; x <= 8; ++x) {
+        put(x, 63, z, 1);
+        if (edge ? x < 0 : z < 0) put(x, 64, z, 1);
+    }
+    put(0, 64, 0, 26);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    SunCfg c = default_cfg();
+    c.debug = 1; c.passes = 2; c.top = c.htop = 90;
+    uint8_t sprite = 127;
+    CHECK(pm_wave_grid(d, &sprite, 1, 1), "blade grid");
+    // The offset cross ends 0.003 blocks inside an open Z boundary.
+    // The step on the left casts the same shadow, with sky behind the blade.
+    const double cx = edge ? 0.78 : 0.94, cz = edge ? 0.024 : 0.06;
+    const int size = 128;
+    const double focal = 920;
+    double fovy = 360 / M_PI * atan(size / (2 * focal));
+    for (int wind = 1; wind >= 0; --wind) for (int dist = 12; dist <= (wind ? 36 : 84); dist += 24) {
+        int bad = 0, total = 0, across = 0;
+        // The centre just clears the step at 58 degrees. At 56.4 both
+        // anchors are blocked. Check individual pixels, never a tuft mean.
+        for (int j = 0; j < 8; ++j) {
+            double amp = wind * (j + 1) / 8.0;
+            double dx = 0.09 * amp * (0.9063 * 1.25 - 0.4226 * 0.14);
+            double dz = 0.09 * amp * (0.4226 * 1.25 + 0.9063 * 0.14);
+            double dy = -0.6 * (dx*dx + dz*dz);
+            Cam cam = { {cx + (wind && !edge ? 0 : (j - 4.0) * 0.25 * dist / focal), 64.5, dist + cz}, 0, 0, fovy };
+            float params[] = {1.57,1.57,1.57,1.57, amp,1,0,0,cam.pos[0],0,cam.pos[2],0};
+            CHECK(pm_wave_params(d, params), "blade wind");
+            c.flags = 7 | (wind ? 16 : 0);
+            Frame f;
+            make_frame(&f, size, size, &cam, 0, 0);
+            // Intersect x + z = cx + cz + (dx + dz) * height, with a pinned base.
+            for (int y = 0; y < size; ++y) for (int x = 0; x < size; ++x) {
+                double rx = (x + 0.5 - size/2) / focal, ry = (size/2 - y - 0.5) / focal;
+                double bend = (dx + dz) / (1 + dy);
+                double t = (cam.pos[0] + cam.pos[2] - (cx + cz) - 0.5*bend) / (1 - rx + ry*bend);
+                double h = (0.5 + ry*t) / (1 + dy), wx = cam.pos[0] + rx*t;
+                if (h < 0.15 || h > 0.94 || fabs(wx - dx*h - cx) > (edge ? 0.021 : 0.010)) continue;
+                int i = y*size + x;
+                f.depth[i] = 0.05 / t;
+                f.sky[i] = 15;
+                f.material[i] = 26;
+                across += wx > 1;
+            }
+            for (int lit = 0; lit <= 1; ++lit) {
+                set_light_elevation(&c, lit ? 58.0 : 56.4, edge ? 300 : 150);
+                int r = 0;
+                Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+                CHECK(r == 1, "blade sun pass");
+                for (int i = 0; i < size*size; ++i) if (f.material[i] == 26) {
+                    ++total;
+                    bad += !(fabs(o.rgba[4*i] - 0.5 * lit) <= 0.01);
+                }
+                free_out(&o);
+            }
+            free_frame(&f);
+        }
+        if (edge) printf("  %s blade edge wind %d distance %d: %d/%d unstable\n", mode_name(d), wind, dist, bad, total);
+        CHECK(total > 0 && (edge || !wind || across > 0) && !bad, "blade wind %d distance %d: %d/%d unstable, %d across", wind, dist, bad, total, across);
+    }
+    pm_wave_params(d, NULL);
+    pm_wave_grid(d, NULL, 0, 0);
+    free_scene(&scene);
+}
+
+static void test_blade_motion(PMDevice *d, uint64_t *seq) {
+    test_blade_strip(d, seq, 0);
+    test_blade_strip(d, seq, 1);
+}
+
+// ---- snow staircase edges (PM_SUN_SNOW_ONLY=1 runs only this) --------------------------------------------------------------------------------
+// Bright albedo staircase terrain in shade: 2/16 snow layers on top of full blocks, a bottom slab and a 14/16 snow layer (partial heights),
+// plus a full block staircase as the control, seen close and at mid distance from several sub-pixel camera positions on Metal 3 and Metal 4.
+// Metric: edge pixels on a convex top/side boundary that are brighter or darker by more than 4 codes (8 bit) than both neighbouring faces.
+static int snow_height(int wz) { return 64 + (wz + 24) / 5; }
+static void build_snow_scene(int topId) {
+    memset(g_vox, 0, VOL_BYTES);
+    for (int wz = -24; wz <= 60; wz++) {
+        int h = snow_height(wz);
+        for (int wx = -24; wx <= 24; wx++) {
+            for (int y = 54; y <= h; y++) put(wx, y, wz, 1);
+            put(wx, h + 1, wz, topId);
+        }
+    }
+    finish_scene();
+    fill_heightmap();
+}
+static int snow_face(const double *n) { // 0 sky, 1 top, 2 side (horizontal), 3 bottom
+    if (n[1] > 0.7) return 1;
+    if (n[1] < -0.7) return 3;
+    return 2;
+}
+static void test_snow_edges(PMDevice *d, uint64_t *seq) {
+    const int thresh = 4;
+    const int W = 960, H = 600;
+    const Cam cams[2] = {
+        { { 0.5, 70.3, -27.5 }, 180.0, -24.0, 70.0 }, // close
+        { { 0.5, 76.1, -34.7 }, 180.0, -15.0, 70.0 }, // mid
+    };
+    const char *camNames[2] = { "close", "mid" };
+    const double offs[4][3] = { { 0, 0, 0 }, { 0.011, 0.007, 0.004 }, { 0.023, 0.013, 0.009 }, { 0.005, 0.029, 0.002 } };
+    const int ids[4] = { 3, 6, 9, 1 };
+    const char *shapeNames[4] = { "snow 2/16", "slab 8/16", "snow 14/16", "full control" };
+    for (int si = 0; si < 4; si++) {
+        build_snow_scene(ids[si]);
+        Scene scene = upload_scene(d, seq);
+        SunCfg c = default_cfg();
+        c.div = 2; c.taps = 16; c.passes = 2; c.top = 120;
+        set_light_elevation(&c, -120.0, 45.0); // fully shaded: every face normal faces away from the sun
+        int oldAo = g_aoMode; g_aoMode = 2;
+        for (int ci = 0; ci < 2; ci++) {
+            for (int oi = 0; oi < 4; oi++) {
+                Cam cam = cams[ci];
+                cam.pos[0] += offs[oi][0]; cam.pos[1] += offs[oi][1]; cam.pos[2] += offs[oi][2];
+                Frame f; make_frame(&f, W, H, &cam, 0, 0);
+                for (size_t i = 0; i < (size_t)W * H; i++) { f.sky[i] = 15; f.blk[i] = 0; }
+                float *alb = malloc((size_t)W * H * 3 * sizeof(float));
+                for (size_t i = 0; i < (size_t)W * H; i++) {
+                    // Bright snow albedo with the vanilla directional face shade baked in, as the world target holds it.
+                    const double *n = &f.nrm[i * 3];
+                    float fsh = 1.0f;
+                    if (fabs(n[1]) >= fabs(n[0]) && fabs(n[1]) >= fabs(n[2])) fsh = n[1] > 0.0 ? 1.0f : 0.5f;
+                    else if (fabs(n[0]) >= fabs(n[2])) fsh = 0.6f;
+                    else fsh = 0.8f;
+                    alb[i*3] = 0.90f * fsh; alb[i*3+1] = 0.93f * fsh; alb[i*3+2] = 0.97f * fsh;
+                }
+                int r = 0;
+                Out out = run_sun(d, seq, &scene, &f, &c, alb, &r, NULL);
+                CHECK(r == 1, "snow edges sun pass");
+                assert_finite(&out, "snow edges");
+                uint8_t *fc = calloc((size_t)W * H, 1);
+                uint8_t *edge = calloc((size_t)W * H, 1);
+                uint8_t *bnd = calloc((size_t)W * H, 1);
+                for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                    size_t i = (size_t)y * W + x;
+                    if (f.depth[i] <= 0.0f || f.material[i] == 0) continue;
+                    fc[i] = (uint8_t)snow_face(&f.nrm[i * 3]);
+                }
+                for (int y = 1; y < H - 1; y++) for (int x = 1; x < W - 1; x++) {
+                    size_t i = (size_t)y * W + x;
+                    if (fc[i] != 1 && fc[i] != 2) continue;
+                    int other = fc[i] == 1 ? 2 : 1;
+                    const int off4[4] = { -1, 1, -W, W };
+                    for (int d4 = 0; d4 < 4; d4++) {
+                        size_t j = (size_t)((long)i + off4[d4]);
+                        if (fc[j] != other) continue;
+                        bnd[i] = 1;
+                        // Convex only: the top face pixel lies behind the side face plane (into the block), not in front of a wall foot.
+                        size_t pt = fc[i] == 1 ? i : j, ps = fc[i] == 2 ? i : j;
+                        const double *n = &f.nrm[ps * 3];
+                        double d3 = 0.0;
+                        for (int k = 0; k < 3; k++) d3 += (f.hit[pt * 3 + k] - f.hit[ps * 3 + k]) * n[k];
+                        if (d3 < -0.0005) edge[i] = 1;
+                    }
+                }
+                long edgePix = 0, checked = 0, bad = 0;
+                for (int y = 20; y < H - 20; y++) for (int x = 20; x < W - 20; x++) {
+                    size_t i = (size_t)y * W + x;
+                    if (!edge[i]) continue;
+                    edgePix++;
+                    float l = 0.2126f * out.rgba[i*4] + 0.7152f * out.rgba[i*4+1] + 0.0722f * out.rgba[i*4+2];
+                    int code = (int)lroundf(fminf(fmaxf(l, 0.0f), 1.0f) * 255.0f);
+                    // Local medians of the non-boundary top and side pixels around this edge pixel.
+                    int bt[128], bs[128], nt = 0, ns = 0;
+                    for (int dy = -7; dy <= 7; dy++) for (int dx = -7; dx <= 7; dx++) {
+                        size_t j = (size_t)(y + dy) * W + x + dx;
+                        if (bnd[j]) continue;
+                        if (fc[j] == 1 && nt < 128) { float lj = 0.2126f*out.rgba[j*4]+0.7152f*out.rgba[j*4+1]+0.0722f*out.rgba[j*4+2]; bt[nt++] = (int)lroundf(fminf(fmaxf(lj,0.0f),1.0f)*255.0f); }
+                        if (fc[j] == 2 && ns < 128) { float lj = 0.2126f*out.rgba[j*4]+0.7152f*out.rgba[j*4+1]+0.0722f*out.rgba[j*4+2]; bs[ns++] = (int)lroundf(fminf(fmaxf(lj,0.0f),1.0f)*255.0f); }
+                    }
+                    if (nt < 12 || ns < 4) continue;
+                    checked++;
+                    for (int a = 0; a < nt; a++) for (int b2 = a + 1; b2 < nt; b2++) if (bt[b2] < bt[a]) { int t = bt[a]; bt[a] = bt[b2]; bt[b2] = t; }
+                    for (int a = 0; a < ns; a++) for (int b2 = a + 1; b2 < ns; b2++) if (bs[b2] < bs[a]) { int t = bs[a]; bs[a] = bs[b2]; bs[b2] = t; }
+                    int mt = bt[nt / 2], ms = bs[ns / 2];
+                    if ((code > mt + thresh && code > ms + thresh) || (code < mt - thresh && code < ms - thresh)) {
+                        bad++;
+                        if (bad <= 5) printf("    %s %s %s off %d pixel %d,%d code %d (top %d side %d)\n",
+                                             mode_name(d), shapeNames[si], camNames[ci], oi, x, y, code, mt, ms);
+                    }
+                }
+                CHECK(edgePix > 1000 && checked > 500, "%s %s %s off %d: too few edge pixels (%ld, %ld)", mode_name(d), shapeNames[si], camNames[ci], oi, edgePix, checked);
+                CHECK(bad == 0, "%s %s %s off %d: %ld isolated edge pixels brighter or darker than both faces", mode_name(d), shapeNames[si], camNames[ci], oi, bad);
+                free(bnd); free(edge); free(fc); free(alb); free_out(&out); free_frame(&f);
+            }
+        }
+        g_aoMode = oldAo;
+        free_scene(&scene);
+    }
+    printf("  %s snow edges: 4 shapes, close and mid, 4 sub-pixel positions\n", mode_name(d));
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
@@ -2449,13 +3869,32 @@ int main(void) {
         for (int m4 = 0; m4 <= 1; m4++) {
             PMDevice *d = pm_device_create(1, m4);
             if (!d) { printf("SKIP %s (Metal unavailable)\n", m4 ? "Metal 4" : "Metal 3"); continue; }
+            if (!m4 && getenv("PM_SUN_M4_ONLY")) { pm_device_destroy(d); continue; }
             if (m4 && getenv("PM_SUN_M3_ONLY")) { pm_device_destroy(d); continue; }
             if (m4 && !d->m4) { printf("SKIP Metal 4 (%s)\n", d->m4Reason); pm_device_destroy(d); continue; }
             uint64_t seq = 0;
+            if (getenv("PM_SUN_LONE_ONLY")) { test_lone_leaf_shadow(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_ROOF_ONLY")) { test_plant_roof(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_SNOW_ONLY")) { test_snow_edges(d, &seq); test_swaying_snow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SFLICKER_ONLY")) { test_moving_shadow_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_JFLICKER_ONLY")) { test_jitter_flicker(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_STRIP_ONLY")) { test_loading_strip(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_CROSS_ONLY")) { test_window_cross(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_HORIZON_ONLY")) { test_horizon_shadow(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_PLANT_EDGE_ONLY")) { test_plant_window_edge(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_EDGE_ONLY")) { test_window_edge(d, &seq); test_plant_window_edge(d, &seq); test_canopy_step(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_LINES_ONLY")) { test_low_sun_lines(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_TERRACE_ONLY")) { test_far_terraces(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_PERF_ONLY")) { test_perf(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_BLADE_ONLY")) { test_blade_motion(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_WIND_ONLY")) {
+                test_blade_motion(d, &seq);
+                test_leaf_texture(d, &seq);
+                test_leaf_wind(d, &seq);
+                test_flat_cover(d, &seq);
+                pm_device_destroy(d);
+                continue;
+            }
             if (getenv("PM_SUN_RAIN_ONLY")) {
                 build_stage();
                 Scene rainy = upload_scene(d, &seq);
@@ -2465,6 +3904,9 @@ int main(void) {
                 pm_device_destroy(d);
                 continue;
             }
+            test_glass(d, &seq);
+            if (getenv("PM_SUN_GLASS_ONLY")) { pm_device_destroy(d); continue; }
+            test_blade_motion(d, &seq);
             test_plant_distance(d, &seq);
             test_waving_leaf_edges(d, &seq);
             test_waving_leaf_layers(d, &seq);
@@ -2490,15 +3932,29 @@ int main(void) {
 #endif
             test_fog(d, &seq, &scene);
             test_thin(d, &seq);
+            test_plant_roof(d, &seq);
+            test_lone_leaf_shadow(d, &seq);
             test_leaf_behind_solid(d, &seq);
             test_leaf_texture(d, &seq);
+            test_leaf_wind(d, &seq);
+            test_flat_cover(d, &seq);
             test_tone_presets(d, &seq, &scene);
             if (!getenv("PM_SKIP_GARBAGE")) test_garbage(d, &seq, &scene);
             free_scene(&scene);
-            test_perf(d, &seq);
-            printf("PASS shaders sun (%s), %d checks\n", d->m4 ? "Metal 4" : "Metal 3", g_checks);
+            test_snow_edges(d, &seq);
+            test_swaying_snow(d, &seq);
+            test_window_edge(d, &seq);
+            test_plant_window_edge(d, &seq);
+            test_loading_strip(d, &seq);
+            test_window_cross(d, &seq);
+            test_horizon_shadow(d, &seq);
+            test_canopy_step(d, &seq);
+            test_low_sun_lines(d, &seq);
+            if (!getenv("PM_SUN_SKIP_PERF")) test_perf(d, &seq);
+            printf("%s shaders sun (%s), %d checks\n", g_failed ? "FAILED" : "PASS", d->m4 ? "Metal 4" : "Metal 3", g_checks);
             pm_device_destroy(d);
         }
     }
-    return 0;
+    CHECK(!g_imageMismatch, "image differs from reference beyond tolerance");
+    return g_failed ? 1 : 0;
 }

@@ -80,10 +80,13 @@ static void run(PMDevice *d, uint64_t *seq, int mode, const State *st, void *col
         // mode 2 passes a color view of another size: the probe refuses before it encodes or ends anything.
         assert(out->probeResult == (mode == 2 ? 0 : 1));
         assert(pm_pass_begin(d, 1, colors, keepLoad, clears, depthH, mode == 3 ? 1 : 0, 0.0, W, H, 0, 0, W, H, "Solid") == 1);
-        // The native caches are reset by the new (or merged) logical pass: nothing is assumed to be bound already.
-        assert(d->bindings.pipeline == NULL && d->bindings.depth == NULL && d->stateSet == 0 && d->inlineValid == 0);
-        assert(d->indexBuffer == NULL && d->bindings.vertexBufferSet == 0 && d->bindings.fragmentBufferSet == 0);
-        assert(d->bindings.textureSet == 0 && d->bindings.samplerSet == 0);
+        // A new encoder starts with empty native caches: nothing is assumed to be bound already. A merged pass (mode 2) goes on with the same encoder, so what
+        // is bound stays valid and the caches may keep it.
+        if (mode != 2) {
+            assert(d->bindings.pipeline == NULL && d->bindings.depth == NULL && d->stateSet == 0 && d->inlineValid == 0);
+            assert(d->indexBuffer == NULL && d->bindings.vertexBufferSet == 0 && d->bindings.fragmentBufferSet == 0);
+            assert(d->bindings.textureSet == 0 && d->bindings.samplerSet == 0);
+        }
         set_state(d, st, mode != 4);
         bind_all(d, st);
     }

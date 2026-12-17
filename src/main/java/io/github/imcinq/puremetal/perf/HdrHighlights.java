@@ -5,6 +5,7 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import io.github.imcinq.puremetal.backend.MetalUpscaler;
 import io.github.imcinq.puremetal.scale.ScaleConfig;
 import java.util.Properties;
+import org.jspecify.annotations.Nullable;
 
 /**
  * HDR highlights: on a screen with extended dynamic range (EDR) headroom, the present pass lets near-clipping world pixels
@@ -36,12 +37,20 @@ public final class HdrHighlights {
         return enabled && shownNoHdr;
     }
 
+    // Owned by WorldHdr. Only valid between the world resolve and HUD of one frame.
+    private static @Nullable GpuTextureView gradedScene;
+
+    public static void resolvedScene(final @Nullable GpuTextureView source) {
+        gradedScene = source;
+    }
+
     private HdrHighlights() {
     }
 
     /** Called at frame start so frames that skip world rendering (splash/loading/title screens) always stay SDR. */
     public static void beginFrame() {
         worldRendered = false;
+        gradedScene = null;
     }
 
     /**
@@ -49,16 +58,18 @@ public final class HdrHighlights {
      * landed in {@code main} and before {@code GuiRenderer} draws the 2D HUD and menus. Computes each world pixel's highlight
      * weight into {@code main}'s alpha channel as {@code 1 - w} so HUD alpha writes attenuate it without creating new highlights.
      */
-    public static void endWorld(final RenderTarget main, final boolean renderedLevel) {
-        worldRendered = renderedLevel;
-        // Shaders phase 6: the P2b resolve graded this frame's world, so the weight is the pre-tonemap one (one static read; false with Shaders Off).
-        boolean graded = io.github.imcinq.puremetal.visual.ShaderPasses.consumeGradedFrame();
-        if (!renderedLevel || !enabled || !MetalUpscaler.active()) {
+    public static void endWorld(final RenderTarget main, final boolean renderedLevel, final boolean postEffects) {
+        GpuTextureView scene = gradedScene;
+        gradedScene = null;
+        if (!renderedLevel || !enabled || !MetalUpscaler.active() || BatterySaver.enabled() || screenHasNoHdr()) {
             return;
         }
         GpuTextureView color = main.getColorTextureView();
         if (color != null) {
-            MetalUpscaler.clearHdrWorldAlpha(color, graded);
+            worldRendered = true;
+            // Vanilla effects can move or replace pixels. Never project the
+            // original highlights through a transformed image.
+            MetalUpscaler.clearHdrWorldAlpha(color, scene != null, postEffects ? null : scene);
         }
     }
 

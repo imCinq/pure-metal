@@ -10,11 +10,11 @@ import org.jspecify.annotations.Nullable;
  * tilted sun relighting, hemisphere sky ambient, subtle water sheen, and BSL atmospheric haze.
  *
  * <p>Only used when Shaders is on (Medium/High/Ultra or Low); with Shaders Off the stock DH pipeline
- * draws untouched. Reads one 28-float constant block at fragment buffer {@link #PARAM_INDEX}.
+ * draws untouched. Reads one 32-float constant block at fragment buffer {@link #PARAM_INDEX}.
  */
 public final class DhShaderPatch {
     public static final int PARAM_INDEX = 27;
-    public static final int PARAM_FLOATS = 28;
+    public static final int PARAM_FLOATS = 32;
 
     private static final Pattern FRAG_SIG = Pattern.compile("(fragment\\s+[A-Za-z_][A-Za-z0-9_]*\\s+main0\\s*\\()");
     private static final Pattern RETURN_OUT = Pattern.compile("(\\n\\s*return\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*;)");
@@ -29,6 +29,7 @@ public final class DhShaderPatch {
             float4 glowCol;  // xyz: sun forward glow color, w: invFogEnd
             float4 cam;      // x: camX (wrapped), y: camZ (wrapped), z: animated time (s), w: fogEnd
             float4 skyCol;   // xyz: zenith sky color (sRGB) for DH water reflection, w: exposureMax
+            float4 haze;     // x: haze rate (per block), y: haze cap, z: desaturation (all by Shaders preset), w: unused
         };
         static inline float3 pm_dh_knee(float3 xs) {
             return select(xs, 1.0 + (xs - 1.0) / (1.0 + (xs - 1.0)), xs > 1.0);
@@ -95,8 +96,17 @@ public final class DhShaderPatch {
                 float3 R = clamp(xk / fsh, 0.05, 4.0);
                 col = mix(col, col * R, day);
             }
+            // Aerial perspective: LODs fade toward the horizon color and lose some saturation with distance, so they
+            // blend with the near terrain and the sky instead of looking flat and sharp. Measured in blocks from the camera.
+            float hzD = max(dist - 96.0, 0.0); // blocks, not the fog end: with DH the fog end can sit at the LOD edge
+            float hz = (1.0 - exp(-hzD * p.haze.x)) * min(p.haze.y * mix(1.25, 1.0, p.hazeCol.w), 0.85);
+            if (hz > 0.001) {
+                float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
+                col = mix(col, float3(lum), hz * p.haze.z);
+                col = mix(col, p.hazeCol.rgb, hz);
+            }
             // Subtle warm sun forward-scatter at long distance (DH's own fog pass handles base distance fog).
-            float farT = saturate((dist - p.cam.w * 0.85) * p.glowCol.w * 0.45);
+            float farT = saturate((dist - 96.0) * p.haze.x * 0.45);
             if (farT > 0.001) {
                 float cosS = dot(dir, p.sunDir.xyz);
                 float g = 0.72;

@@ -607,6 +607,41 @@ static void test_random_faces(PMDevice *d, uint64_t *seq, Scene *scene, Frame *f
     CHECK(vis.blk <= kv, "%s: far foliage visibility depends on the face (8x8 block change %.4f)", pn, vis.blk);
 }
 
+// Moving across the diagonal of a leaf used to switch its shadow ray
+// between the -X and +Z faces. Only one of those rays hits the neighbour.
+static void test_leaf_diagonal(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    put(0, 70, 0, 2);
+    put(1, 70, 0, 1);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    SunCfg c = default_cfg();
+    c.debug = 1;
+    set_light_elevation(&c, 35, 90);
+    double mean[2] = {0};
+    for (int k = 0; k < 2; k++) {
+        Cam cam = { { -19.5 + (k ? 0.05 : -0.05), 70.5, 20.5 }, 45, 0, 70 };
+        Frame f; make_frame(&f, 960, 600, &cam, 0, 0);
+        int r = 0, n = 0;
+        Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+        for (int i = 0; i < f.W * f.H; i++) {
+            double *q = f.hit + 3*i;
+            if (f.depth[i] <= 0 || fabs(q[1] + g_win[1] - 70.5) > 0.32 ||
+                fabs(q[0] + g_win[0]) > 1e-5 || fabs(q[2] + g_win[2] - 0.5) > 0.32) continue;
+            mean[k] += o.rgba[4*i];
+            n++;
+        }
+        CHECK(r && n > 20, "leaf diagonal coverage %d", n);
+        mean[k] /= n;
+        free_out(&o);
+        free_frame(&f);
+    }
+    printf("  %s leaf diagonal visibility %.3f -> %.3f\n", mode_name(d), mean[0], mean[1]);
+    CHECK(fabs(mean[0] - mean[1]) < 0.05, "leaf shadow blink");
+    free_scene(&scene);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     setenv("PM_SUN_MIP", "1", 1); // leaf coverage on, as the game sends it (SunPass res.y)
@@ -712,8 +747,9 @@ int main(void) {
             for (int preset = 1; preset <= 2; preset++) test_review(d, &seq, &scene, &rf, preset);
             free_frame(&rf);
             free_scene(&scene);
-            build_forest();
             ran++;
+            test_leaf_diagonal(d, &seq);
+            build_forest();
             printf("PASS shaders flicker (%s), %d checks\n", d->m4 ? "Metal 4" : "Metal 3", g_checks);
             pm_device_destroy(d);
         }

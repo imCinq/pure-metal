@@ -10,7 +10,7 @@ import org.lwjgl.system.MemoryUtil;
 /**
  * Native resources and the upload path of the Shaders voxel volume (phase 3). Render thread only, never touched with Shaders Off or Low.
  *
- * <p>Three private textures: the volume (R8Uint 256 x 256 x 384, texel (x, z, y)), the coarse grid (R8Uint 32 x 32 x 48) and the heightmap (R16Uint
+ * <p>Three private textures: the volume (R8Uint 256 x 256 x 432 including 48 slices of packed pane arms, texel (x, z, y)), the coarse grid (R8Uint 32 x 32 x 48) and the heightmap (R16Uint
  * 512 x 512, 2D). Uploads are batched copies from a staging ring of shared buffers into them on the frame's blit encoder, ahead of the world passes
  * that read them (the native copy path takes care of the Metal 4 barriers and residency exactly like the other texture uploads). One staging slot
  * is open per frame; a slot may be reused once the GPU has finished the submit that last recorded copies from it ({@code MetalNative.completed}).
@@ -26,6 +26,7 @@ public final class MetalVoxels {
     public static final int VOLUME_X = 256;
     public static final int VOLUME_Z = 256;
     public static final int VOLUME_Y = 384;
+    private static final int STORAGE_Y = VOLUME_Y + VOLUME_Y / 8;
     public static final int COARSE_X = 32;
     public static final int COARSE_Z = 32;
     public static final int COARSE_Y = 48;
@@ -77,7 +78,7 @@ public final class MetalVoxels {
 
     /** Bytes of GPU and shared memory this feature holds while active (textures + staging + zero buffer). */
     public static long memoryBytes() {
-        return active() ? 256L * 256 * 384 + 32 * 32 * 48 + 512L * 512 * 2 + (long)SLOTS * SLOT_BYTES + ZERO_BYTES : 0L;
+        return active() ? 256L * 256 * STORAGE_Y + 32 * 32 * 48 + 512L * 512 * 2 + (long)SLOTS * SLOT_BYTES + ZERO_BYTES : 0L;
     }
 
     /**
@@ -91,7 +92,7 @@ public final class MetalVoxels {
         }
         device = dev.handle();
         try {
-            volume = MetalNative.texture3dCreate(device, 0, VOLUME_X, VOLUME_Z, VOLUME_Y);
+            volume = MetalNative.texture3dCreate(device, 0, VOLUME_X, VOLUME_Z, STORAGE_Y);
             coarse = MetalNative.texture3dCreate(device, 0, COARSE_X, COARSE_Z, COARSE_Y);
             height = MetalNative.texture3dCreate(device, 1, HEIGHT_XZ, HEIGHT_XZ, 0);
             zeroBuffer = MetalNative.bufferCreate(device, ZERO_BYTES);
@@ -116,7 +117,7 @@ public final class MetalVoxels {
                     pendingCount[t][s] = 0;
                 }
             }
-            touched[TARGET_VOLUME] = new long[(256 * 24 + 63) / 64];
+            touched[TARGET_VOLUME] = new long[(2 * 256 * 24 + 63) / 64];
             touched[TARGET_COARSE] = new long[(256 * 24 + 63) / 64];
             touched[TARGET_HEIGHT] = new long[(1024 + 63) / 64];
             debugParams = MemoryUtil.nmemAlloc(DEBUG_PARAM_BYTES);

@@ -1,5 +1,9 @@
 package io.github.imcinq.puremetal.visual.voxel;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
+
 /**
  * Pure integer math of the voxel volume (Shaders phase 3), no Minecraft or Metal types so it is testable offline.
  *
@@ -143,11 +147,51 @@ public final class VoxelMath {
         return dx * dx + dz * dz;
     }
 
-    /**
-     * Fills the coarse bytes (2 x 2 x 2, x fastest then z then y) of one section from its 4096 shape ids (y * 256 + z * 16 + x): a cell is 1 when
-     * any of its 512 voxels is not 0. Never reports empty over a nonzero voxel (an OR over every voxel of the cell).
-     */
+    // On by default; PUREMETAL_SHADOW_TOPS=0 restores the legacy occupied byte. Must match the native trace.
+    private static final boolean SHADOW_TOPS = !"0".equals(System.getenv("PUREMETAL_SHADOW_TOPS"));
+
+    // Coarse grid with per-cell top heights. Zero is still empty, 1 is the legacy occupied byte. Otherwise
+    // subtract 1, then read the highest occupied Y + 1 in each class (0 = class absent).
+    // Low nibble: stationary, including ALL glass and panes. High nibble: wind-displaced leaves.
+    // Debug probes only test nonzero. No texture, staging layout or extra upload is needed.
+    private static final class ShadowTops {
+        private static final VarHandle ROW = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.nativeOrder());
+
+        private static int cell(byte[] data, int at) {
+            int fixed = 0, leaves = 0;
+            for (int y = 7; y >= 0; y--) {
+                int row = at + (y << 8);
+                for (int z = 0; z < 8; z++, row += 16) {
+                    long ids = (long) ROW.get(data, row);
+                    if (ids == 0L) continue;
+                    if (ids == 0x0101010101010101L) {
+                        if (fixed == 0) fixed = y + 1;
+                    } else {
+                        // Byte order is immaterial: every id on the row has the same Y.
+                        while (ids != 0L) {
+                            int id = (int) ids & 255;
+                            ids >>>= 8;
+                            if (id == 0) continue;
+                            if (leaves == 0 && (id == 2 || (id >= 64 && id < 95) || id >= 240)) leaves = y + 1;
+                            if (fixed == 0 && id != 2 && (id < 64 || id >= 95)) fixed = y + 1;
+                        }
+                    }
+                    if (fixed != 0 && leaves != 0) return 1 + (leaves << 4) + fixed;
+                }
+            }
+            return fixed == 0 && leaves == 0 ? 0 : 1 + (leaves << 4) + fixed;
+        }
+    }
+
+    /** Fills 2 x 2 x 2 coarse bytes, x fastest, then z and y. Nonzero iff any of the cell's 512 ids is nonzero. */
     public static void coarseOfSection(final byte[] data, final int offset, final byte[] coarse, final int coarseOffset) {
+        if (SHADOW_TOPS) {
+            for (int i = 0; i < SECTION_COARSE_BYTES; i++) {
+                int base = offset + (i & 1) * 8 + ((i >> 1) & 1) * 128 + (i >> 2) * 2048;
+                coarse[coarseOffset + i] = (byte) ShadowTops.cell(data, base);
+            }
+            return;
+        }
         int bits = 0;
         for (int y = 0; y < 16; y++) {
             int cy = y >> 3;
@@ -171,5 +215,15 @@ public final class VoxelMath {
         for (int i = 0; i < SECTION_COARSE_BYTES; i++) {
             coarse[coarseOffset + i] = (byte)((bits >> i) & 1);
         }
+    }
+
+    // Keep the existing peak falloff and range. Subtracting the same amount
+    // from every channel turned orange torchlight red and cyan light blue.
+    static int attenuateLight(int r, int g, int b, int falloff) {
+        int peak = Math.max(r, Math.max(g, b));
+        int next = peak - falloff;
+        if (next <= 0) return 0;
+        int half = peak / 2;
+        return ((r * next + half) / peak << 16) | ((g * next + half) / peak << 8) | (b * next + half) / peak;
     }
 }

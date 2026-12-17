@@ -1013,6 +1013,68 @@ static void bench(PMDevice *d, uint64_t *seq, Pipes *P) {
     free_targets(d, &T);
 }
 
+// A thin gap of sky near the sun: the rays must match a brute force average along the way to the sun, with one smooth streak. Gaps between the taps drew
+// each outline again and again as evenly spaced lines. PM_ATMOS_LINES_ONLY=1 runs only this.
+static void test_shaft_lines(PMDevice *d, uint64_t *seq, Pipes *P) {
+    size_t n = (size_t)VW * VH;
+    Targets T = make_targets(d, VW, VH);
+    PMAtmosParams at;
+    void *db = pm_buffer_create(d, n * 4), *snap = pm_retain(make_tex(d, MTLPixelFormatR32Float, VW, VH));
+    float *dz = pm_buffer_contents(db), *img = malloc(n * 12);
+    for (int taps = 8; taps <= 12; taps += 4) {
+        render_world(d, seq, P, GOLDEN, VW, VH, 0, 0, T.color, T.depth, T.hist, &at, 0.0f);
+        const float *m = at.viewProj;
+        float cw = m[3] * at.sun[0] + m[7] * at.sun[1] + m[11] * at.sun[2];
+        float su = (m[0] * at.sun[0] + m[4] * at.sun[1] + m[8] * at.sun[2]) / cw * 0.5f + 0.5f, sv = (m[1] * at.sun[0] + m[5] * at.sun[1] + m[9] * at.sun[2]) / cw * 0.5f + 0.5f;
+        CHECK(cw > 0.0f && su > 0.0f && su < 1.0f && sv > 0.0f && sv < 1.0f, "the sun is off the screen");
+        for (int y = 0; y < VH; y++) for (int x = 0; x < VW; x++) {
+            float dx = x - su * VW, dy = y - sv * VH, r = sqrtf(dx * dx + dy * dy);
+            dz[(size_t)y * VW + x] = r > 60.0f && r < 72.0f ? 0.0f : 0.01f; // a thin ring of sky: every ray to the sun crosses it once
+        }
+        pm_copy_buffer_to_texture(d, db, 0, VW * 4, VH, snap, 0, 0, 0, 0, VW, VH);
+        submit_and_wait(d, seq);
+        render_world(d, seq, P, GOLDEN, VW, VH, 0, 0, T.color, T.depth, T.hist, &at, 0.0f);
+        at.mode[1] = 3; at.mode[2] = 2; at.dim2[2] = (float)taps;
+        void *oldS = d->shWaterSnapD; NSUInteger oldW = d->shWaterW, oldH = d->shWaterH;
+        d->shWaterSnapD = snap; d->shWaterW = VW; d->shWaterH = VH; d->shAtSnapFresh = 1; d->shCloudFresh = 0;
+        CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) & 2, "shaft lines: no shafts");
+        readback16(d, seq, T.color, VW, VH, img);
+        d->shWaterSnapD = oldS; d->shWaterW = oldW; d->shWaterH = oldH;
+        // Along 64 rays away from the sun: the shaft value against the brute force average, and how often it turns around (a single streak turns at most twice).
+        double worst = 0.0, sum = 0.0; long cnt = 0; int turnsWorst = 0;
+        for (int a = 0; a < 64; a++) {
+            float ca = cosf(a * 0.0981748f), sa = sinf(a * 0.0981748f), prev = -1.0f, ext = 0.0f;
+            int dir = 0, turns = 0;
+            for (float r = 90.0f; r < 900.0f; r += 4.0f) {
+                int x = (int)(su * VW + ca * r), y = (int)(sv * VH + sa * r);
+                if (x < 8 || y < 8 || x >= VW - 8 || y >= VH - 8) break;
+                float v = img[((size_t)y * VW + x) * 3];
+                double acc = 0.0, ws = 0.0;
+                for (int j = 0; j < 4000; j++) {
+                    double t = 0.92 * (j + 0.5) / 4000.0, w = exp2(-at.sunCol[3] * t), q = r * (1.0 - t);
+                    acc += w * (q > 60.0 && q < 72.0 ? 1.0 : 0.0); ws += w;
+                }
+                double want = fmin(fmax((acc / ws - 0.02) / 0.48, 0.0), 1.0); // the composite's own curve
+                want = want * want * (3.0 - 2.0 * want);
+                double e = fabs(v - want);
+                if (e > worst) worst = e;
+                if (getenv("PM_ATMOS_WHERE") && a % 16 == 0) printf("    angle %d r %.0f: %.3f (want %.3f)\n", a, r, v, want);
+                sum += e; cnt++;
+                if (prev < 0.0f) ext = v;
+                else if (fabsf(v - ext) > 0.004f) { int s = v > ext ? 1 : -1; if (dir && s != dir) turns++; dir = s; ext = v; }
+                else if ((dir > 0 && v > ext) || (dir < 0 && v < ext)) ext = v;
+                prev = v;
+            }
+            if (turns > turnsWorst) turnsWorst = turns;
+        }
+        printf("  %s shaft lines, %d taps: against the brute force average %.4f mean, %.4f max; the streak turns around %d times at most\n", d->m4 ? "Metal 4" : "Metal 3", taps,
+               sum / cnt, worst, turnsWorst);
+        CHECK(turnsWorst <= 2 && sum / cnt < 0.02 && worst < 0.06, "shaft lines: %d turns, %.4f mean, %.4f max", turnsWorst, sum / cnt, worst);
+    }
+    free(img); pm_release(db); pm_release(snap);
+    free_targets(d, &T);
+}
+
 int main(void) {
     @autoreleasepool {
         const char *dir = getenv("PM_ATMOS_DIR");
@@ -1030,6 +1092,8 @@ int main(void) {
             P.scene = pipeline(d, lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
             P.hist = pipeline(d, lib, @"cloudhist_fs", MTLPixelFormatRGBA16Float, false);
             P.ds = pm_depth_state_create(d, 1, 0, 1);
+            test_shaft_lines(d, &seq, &P);
+            if (getenv("PM_ATMOS_LINES_ONLY")) { pm_release(P.ds); pm_wait_idle(d); pm_device_destroy(d); continue; }
             test_looks(d, &seq, &P, m4 ? NULL : dir);
             test_haze(d, &seq, &P);
             test_bloom(d, &seq, &P);

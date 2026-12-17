@@ -28,8 +28,10 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 | **Ultra** | Maximum quality everywhere | Highest |
 
 - **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
-- **Colored Block Lighting** (High and Ultra with Shader Shadows on, 60% by default): torches, lava and other light sources tint the blocks around them. Set it to 0% to turn it off.
-- **Wind Strength** adjusts how much leaves, vines and plants sway on Low through Ultra. Set it to 0% for Off, 100% for default movement or up to 200% for stronger wind.
+- **Indirect lighting** (High and Ultra with Shader Shadows on): nearby walls and floors softly reflect their color onto each other in daylight. The tint reaches farther on Ultra. Only surfaces visible on screen contribute.
+- **Stained glass** (Ultra with Shader Shadows on): sunlight takes on the color of the glass it passes through.
+- **Colored Block Lighting** (High and Ultra with Shader Shadows on, 60% by default): torches, lava and other light sources tint the blocks around them. Above 60%, the slider emphasizes color contrast. Set it to 0% to turn it off.
+- **Wind Strength** adjusts how much leaves, vines and plants sway on Low through Ultra. With Shader Shadows on, the dappled light under trees moves with the leaves. Set it to 0% for Off, 100% for default movement or up to 200% for stronger wind.
 - **Lighting, clouds and water:** Soft lighting, natural colors and volumetric clouds that cast shadows. Water has ripples, reflections and lighting that responds to the surface, from calm pools to flowing streams and waterfalls.
 - Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
 
@@ -47,20 +49,20 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 
 ## Performance
 
-![Pure Metal vs Vulkan vs OpenGL with Sodium: 270 vs 207 vs 124 FPS average, 178 vs 84 vs 72 FPS 1% low](docs/gallery/1-sodium.webp)
+![Pure Metal vs Vulkan vs OpenGL with Sodium: 365 vs 262 vs 164 FPS average, 209 vs 151 vs 105 FPS 1% low](docs/gallery/1-sodium.webp)
 
-**Minecraft 26.4, Pure Metal 1.1.2, MacBook Air M5, 2940x1846 fullscreen**
+**Minecraft 26.4, Pure Metal 1.3.0, MacBook Air M5, 2940x1846 fullscreen**
 
-**270 / 178** = 270 FPS average, 178 FPS 1% low (the frame rate of the slowest 1% of frames). Higher is better.
+**365 / 209** = 365 FPS average, 209 FPS 1% low (the frame rate of the slowest 1% of frames). Higher is better.
 
 *Default settings, render distance 16, VSync off, no FPS cap, Improved Transparency off. Same seed and flight route as the [benchmark JAR](docs/BENCHMARKING.md#benchmark-your-mac): a 50 second warm-up flight, then the same route measured for 30 seconds. One run each.*
 
 | Setup | Pure Metal | Vulkan | OpenGL |
 | --- | --- | --- | --- |
-| Without Sodium | <strong>242</strong> / <strong>204</strong> | 248 / 168 | 62 / 47 |
-| With Sodium 0.9.4 | <strong>270</strong> / <strong>178</strong> | 207 / 84 | 124 / 72 |
+| Without Sodium | <strong>357</strong> / <strong>224</strong> | 246 / 107 | 68 / 46 |
+| With Sodium 0.9.4 | <strong>365</strong> / <strong>209</strong> | 262 / 151 | 164 / 105 |
 
-With Sodium, Pure Metal averages 31% more FPS than vanilla Vulkan. Without Sodium, this route (which keeps loading new chunks) is limited by the CPU, so average FPS is close to Vulkan. The biggest lead is in the slowest frames: 1% lows are 21% higher than Vulkan without Sodium and more than twice as high with Sodium, so flying and exploring feel smoother.
+With Sodium, Pure Metal averages 39% more FPS than vanilla Vulkan. Without Sodium, it averages 45% more. 1% lows are more than twice as high as Vulkan without Sodium and 39% higher with Sodium, so flying and exploring feel smoother.
 
 **[Benchmark your Mac](docs/BENCHMARKING.md#benchmark-your-mac)**
 
@@ -114,10 +116,11 @@ Optional, off by default. Draws the 3D world at fewer pixels and scales it up. M
 Miscellaneous:
 - **Faster World Generation** (singleplayer): caps FPS while nearby chunks are still loading, so they build faster.
 - **Battery Saver:** caps FPS at 60, or 30 while your Mac is hot.
-- **HDR Highlights:** makes the sun, bright sky, lava and glowing blocks brighter than normal white on screens with HDR headroom, without boosting menus or the HUD. Toggles live without restarting, and turns itself off on screens without HDR and while Battery Saver is on.
+- **HDR Highlights:** makes the sun, bright sky, lava and glowing blocks brighter than normal white on screens with HDR headroom, without boosting menus or the HUD. With Shaders on, highlights of every color respond to scene brightness. Native rendering and upscaling can retain differences between lights that look equally white in SDR. Toggles live without restarting, and turns itself off on screens without HDR and while Battery Saver is on.
 - **Smooth Frame Pacing** (needs VSync): shows frames at an even pace.
 
 Experimental:
+- **Color Space:** sRGB keeps Minecraft's standard colors. Display P3 can bring back the more saturated look from before 26.2 on wide-gamut screens.
 - **Metal 4** (macOS 26): Metal 3 is currently faster.
 - **High Refresh Boost** (200 Hz+ displays, VSync off): shows frames as soon as they are ready. May tear.
 

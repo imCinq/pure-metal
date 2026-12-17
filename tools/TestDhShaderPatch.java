@@ -50,7 +50,7 @@ public final class TestDhShaderPatch {
             public CachedIncludeSource getInclude(Identifier id) { return CachedIncludeSource.createError("Missing " + id); }
             public void close() {}
         };
-        var bindings = new MetalPipeline.Bindings(new UniformType[0], new int[0], new int[0], new int[0], new int[0]);
+        var bindings = new MetalPipeline.Bindings(new UniformType[0], new int[0], new int[0], new int[0], new int[0], new boolean[0]);
         String name = "distanthorizons:terrain/blaze";
         String vertex, fragment;
         try (var compiler = new GlslCompiler()) {

@@ -91,7 +91,12 @@ final class ColoredLight {
                             int rgb = COLORS.getOrDefault(state.getBlock(), 0);
                             int light = state.getLightEmission();
                             boolean ore = (rgb & ORE) != 0;
-                            if (!ore && light == 0) continue;
+                            if (!ore && light == 0) {
+                                // The lightmap packs levels 14 and 15 together. Distinguish
+                                // lit walls from actual emitters without another texture.
+                                if (solid[i]) rgba[4*i+3] = 64;
+                                continue;
+                            }
                             if (rgb == 0) rgb = 0xffa648;
                             int power = ore ? (ultra ? 115 : 80) : Math.min(255, light * 18);
                             for (int k = 0; k < 3; k++) rgba[4*i+k] = (byte)(((rgb >> (16-8*k)) & 255) * power / 255);
@@ -112,12 +117,15 @@ final class ColoredLight {
         while (head < tail) {
             int i = queue[head++ & (queue.length - 1)];
             queued[i] = false;
-            if (i % n > 0) spread(i, i-1);
-            if (i % n < n-1) spread(i, i+1);
-            if (i / n % n > 0) spread(i, i-n);
-            if (i / n % n < n-1) spread(i, i+n);
-            if (i >= n*n) spread(i, i-n*n);
-            if (i < cells-n*n) spread(i, i+n*n);
+            // Attenuate once per cell, before visiting its six neighbours.
+            int rgb = VoxelMath.attenuateLight(rgba[4*i] & 255, rgba[4*i+1] & 255, rgba[4*i+2] & 255, falloff);
+            if (rgb == 0) continue;
+            if (i % n > 0) spread(rgb, i-1);
+            if (i % n < n-1) spread(rgb, i+1);
+            if (i / n % n > 0) spread(rgb, i-n);
+            if (i / n % n < n-1) spread(rgb, i+n);
+            if (i >= n*n) spread(rgb, i-n*n);
+            if (i < cells-n*n) spread(rgb, i+n*n);
         }
         if (!MetalVoxels.uploadColoredLight(rgba, n, x, y, z)) {
             MetalVoxels.disableColoredLight();
@@ -131,10 +139,10 @@ final class ColoredLight {
         queue[tail++ & (queue.length - 1)] = i;
     }
 
-    private void spread(int from, int to) {
+    private void spread(int rgb, int to) {
         if (solid[to]) return;
         for (int k = 0; k < 3; k++) {
-            int v = (rgba[4*from+k] & 255) - falloff;
+            int v = (rgb >> (16 - 8*k)) & 255;
             if (v > (rgba[4*to+k] & 255)) {
                 rgba[4*to+k] = (byte)v;
                 enqueue(to);
