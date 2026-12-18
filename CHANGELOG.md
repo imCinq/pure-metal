@@ -9,9 +9,6 @@
 - Metal 4 is about 25% faster with shaders off and now about as fast as Metal 3, because the GPU can work on several passes and frames at once instead of one after another.
 - Metal 4 also skips saving screen buffers that are about to be cleared anyway.
 
-**Experimental**
-- The Metal 4 tooltip now says it runs about as fast as Metal 3. It stays experimental and off by default.
-
 ## 1.3.0
 
 ![Pure Metal 1.3.0 Shaders: colored sunlight through stained glass](docs/gallery/8-shaders-1.3.0.webp)
