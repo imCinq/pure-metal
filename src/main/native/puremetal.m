@@ -319,6 +319,7 @@ static MTLPrimitiveTopologyClass topology_class(int c) {
 // Metal 4 path: command allocators and inline-constant chunks are kept per frame slot. Java waits for submit N - 4 at most, so a
 // slot's previous frame has finished by the time it is reused.
 #define PM_M4_FRAMES 6
+#define PM_M4_PASS_FENCES 128
 
 // Completion counters (completed, m4Done) are prefixes, not high-water marks: Java recycles a buffer, runs a deferred action and
 // returns from pm_wait on `tag <= completed`, so a single commit's feedback may only move the counter to an index every index at or
@@ -384,21 +385,21 @@ typedef struct PMQueryBatch {
 
 enum { PM_STAGE_VERTEX = 1, PM_STAGE_FRAGMENT = 2 };
 
-// -Dpuremetal.m4PreciseBarriers: which shader stages of one pipeline can read each bound slot, from the pipeline's reflection.
-// 0 for a slot means the reflection said nothing about it (or there is none), and callers fall back to both stages: a hazard
-// is never dropped for a slot the reflection does not describe.
+// Which shader stages of one pipeline can read each bound slot, from the pipeline's reflection.
+// A zero slot falls back to both stages unless the vertex binding list excludes that texture slot.
 typedef struct PMBindMask {
     uint8_t buffer[PM_BUFFER_BINDINGS], texture[PM_TEXTURE_BINDINGS];
+    uint32_t noVertexTexture; // slots outside every declared vertex texture range
 } PMBindMask;
 
 // Borrowed identities of resources retained by the render encoder/command buffer. This cache belongs to one
 // encoder, never to a pipeline: switching shaders doesn't clear Metal's argument tables.
 typedef struct PMBindingState {
     void *pipeline, *depth;
-    // -Dpuremetal.m4PreciseBarriers: a pipeline set after the binds were recorded may narrow or move their stages (the same
+    // A pipeline set after the binds were recorded may narrow or move their stages (the same
     // table slot is still bound), so the first draw after a pipeline change re-registers them with that pipeline's masks.
     bool stageMaskStale;
-    // -Dpuremetal.m4PreciseBarriers: the masks of the pipeline that is set, resolved once when it is set (pm_pass_set_pipeline)
+    // The masks of the pipeline that is set, resolved once when it is set (pm_pass_set_pipeline)
     // so a bind that changes nothing pays no associated-object fetch. False when the pipeline carries no reflection.
     PMBindMask bindMask;
     bool bindMaskKnown;
@@ -479,16 +480,29 @@ typedef struct PMBlitHazard {
 typedef struct PMM4Use {
     void *res;
     uint64_t frame, wframe, rframe, frameWSeq;
+    // A fresh copy must not keep an old fragment dependency alive (or vice versa).
+    uint64_t fragmentWriteFrame, blitWriteFrame, dispatchWriteFrame;
+    uint64_t fragmentPass; // last fragment writer, also the base pass for attachmentPasses
+    // Bit zero is the attachment writer, higher bits are all subsequent reader passes relative to it.
+    // Zero means the chain is incomplete and the next overwrite must use queue ordering.
+    uint64_t attachmentPasses;
     uint32_t gen, enc, prevW, prevR, curW, curR;
     uint32_t ordR, ordW;
     uint32_t pubV, pubA, pubQ, pendV;
     uint8_t ordered;
-    bool readAtVertex;  // a vertex stage read it: its fragment writes are published as the encoder that wrote them ends
+    bool readAtVertex;  // a vertex stage read it: prefer publishing its fragment writes at pass end
+    bool readAtFragment; // fragment shader reader, excluding attachment loads
     bool upW;           // the early-upload encoder wrote it: end_uploads publishes that write to every consumer stage
 } PMM4Use;
+typedef struct PMM4FencedPass {
+    uint64_t pass, frame, waitedPass;
+    void *fence;
+    unsigned pool, stages, waitedStages;
+} PMM4FencedPass;
 typedef struct PMM4Track {
     PMM4Use *uses;
     uint32_t gen, serial, count, fullStages; // fullStages: the stages a full-barrier fallback of this encoder covers (reset at each encoder start)
+    uint32_t uploadWaitStages; // frame encoder stages already waiting on this submit's upload fence
     bool started, poisoned;
     bool pendV; // an entry has fragment writes waiting for the producer barrier m4_publish_fragment_writes owes them
 } PMM4Track;
@@ -851,12 +865,34 @@ typedef struct PMDevice {
     int m4ChunkCount[PM_M4_FRAMES], m4ChunkCur;
     uint32_t m4ChunkUsed;
     uint64_t m4ChunkSeq;
+    // The active shared chunk stays mapped. Each nonempty allocation is immutable until its frame slot is recycled.
+    bool m4SingleCopy;
+    char *m4ChunkContents;
+    uint64_t m4ChunkAddress;
+    const void *m4InlineContents[PM_BUFFER_BINDINGS];
+    uint64_t m4InlineAddress[PM_BUFFER_BINDINGS];
     PMBlitHazard blitHaz, uploadHaz;
     PMTableCache m4Cache;    // contents of m4Table (render thread)
-    // Barrier tracking for the frame's command buffer; the early-upload one keeps a full barrier unless m4TrackedUploads takes it
-    // through the tracker as well. Its resource history survives the frame boundary (m4_prune trims it), so an encoder only waits
-    // for what earlier frames still have in flight.
+    // Frame and early-upload resource history survives submit until the GPU finishes (m4_prune).
+    bool m4UploadFences;
+    void *m4UploadFence[PM_M4_FRAMES]; // owned per allocator slot, reused only after m4_slot_ready
+    uint64_t m4UploadFenceFrame;
+    NSUInteger m4UploadOrdered; // prior queue stages already ordered before this upload encoder's copies
     PMM4Track m4Track;
+    bool m4RetireCompleted;
+    bool m4PassFences;
+    bool m4ReflectedStages;
+    bool m4DedupPassWaits;
+    bool m4VertexTextureMask;
+    bool m4AttachmentFences;
+    bool m4DiscardStores;
+    bool m4PassNeedsFence, m4PassVertexReader;
+    uint64_t m4FenceLastWait[PM_M4_FRAMES][PM_M4_PASS_FENCES];
+    uint64_t m4PassId; // increasing across frames, independent of interleaved early-upload encoders
+    void *m4PassEncoder; // non-owning identity of the tracked render encoder that received m4PassId
+    unsigned m4PassFenceCount;
+    PMM4FencedPass m4FencedPass[PM_M4_PASS_FENCES];
+    void *m4PassFence[PM_M4_FRAMES][PM_M4_PASS_FENCES]; // id<MTLFence>, owned until teardown
     bool m4FullBarriers;     // A/B switch (-Dpuremetal.m4FullBarriers=true): every encoder waits for the whole queue
     bool m4PreciseBarriers;  // A/B switch (-Dpuremetal.m4PreciseBarriers=true): barriers name only the stages that really touch the resource,
                              // using each pipeline's binding reflection; it also implies the tracked upload path (m4_uploads_tracked)
@@ -1041,7 +1077,13 @@ static void clean_clear_set(void *texture, const float *color, double depth, boo
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-// -Dpuremetal.m4PreciseBarriers: the pipeline reflection names the slots each stage actually reads (MTLBinding.index, .used),
+// Only the pass-fence and precise paths track waits separately per consumer stage.
+// Precise mode keeps its original reflection behavior independent of the default mode switch.
+static inline bool m4_reflected_stages(const PMDevice *d) {
+    return d->m4PreciseBarriers || (d->m4 && d->m4PassFences && d->m4ReflectedStages && !d->m4FullBarriers);
+}
+
+// The pipeline reflection names the slots each stage actually reads (MTLBinding.index, .used),
 // which is what lets pm_pass_bind register a texture the fragment shader alone samples for MTLStageFragment only. Buffers and
 // textures have separate index spaces in the reflection, just as in the argument table. The mask lives on the pipeline state as
 // an associated object: the objects handed to Java are the MTLRenderPipelineStates themselves, so there is nowhere else to keep
@@ -1051,7 +1093,18 @@ static void pm_pipeline_attach_mask(id<MTLRenderPipelineState> state, MTLRenderP
     if (!state) return;
     PMBindMask mask;
     memset(&mask, 0, sizeof(mask));
+    // BindingInfo enumerates the pipeline's arguments. A stale table entry carried over from
+    // another pipeline cannot be sampled by a vertex function with no corresponding argument.
+    // Keep even unused declarations and every element of arrays in the conservative set.
+    if (reflection.vertexBindings && (reflection.vertexBindings.count || reflection.fragmentBindings.count))
+        mask.noVertexTexture = UINT32_MAX;
     for (id<MTLBinding> b in reflection.vertexBindings) {
+        if (b.type == MTLBindingTypeTexture && b.index < PM_TEXTURE_BINDINGS) {
+            NSUInteger count = ((id<MTLTextureBinding>)b).arrayLength;
+            if (!count) mask.noVertexTexture = 0;
+            for (NSUInteger i = b.index; i < PM_TEXTURE_BINDINGS && i - b.index < count; i++)
+                mask.noVertexTexture &= ~(1u << i);
+        }
         if (!b.used) continue;
         if (b.type == MTLBindingTypeBuffer) {
             if (b.index < PM_BUFFER_BINDINGS) mask.buffer[b.index] |= PM_STAGE_VERTEX;
@@ -1164,8 +1217,8 @@ static id<MTLRenderPipelineState> pm_new_render_pipeline(PMDevice *d, MTLRenderP
                     }
                 }
                 NSError *e4 = nil;
-                // -Dpuremetal.m4PreciseBarriers: ask for the binding reflection the masks on the pipeline are built from.
-                if (d->m4PreciseBarriers) {
+                // Ask for the binding reflection the masks on the pipeline are built from.
+                if (m4_reflected_stages(d)) {
                     MTL4PipelineOptions *opts = [MTL4PipelineOptions new];
                     opts.shaderReflection = MTL4ShaderReflectionBindingInfo;
                     rd.options = opts;
@@ -1173,14 +1226,14 @@ static id<MTLRenderPipelineState> pm_new_render_pipeline(PMDevice *d, MTLRenderP
                 id<MTLRenderPipelineState> state = [PM_OBJ(id<MTL4Compiler>, d->mtl4Compiler) newRenderPipelineStateWithDescriptor:rd
                                                                                                                compilerTaskOptions:nil error:&e4];
                 if (state) {
-                    if (d->m4PreciseBarriers && state.reflection) pm_pipeline_attach_mask(state, state.reflection);
+                    if (m4_reflected_stages(d) && state.reflection) pm_pipeline_attach_mask(state, state.reflection);
                     return state;
                 }
                 pm_mtl4_failed(d, @"render pipeline", e4);
             }
         }
     }
-    if (d->m4PreciseBarriers) {
+    if (m4_reflected_stages(d)) {
         // Metal 3 fallback with the same reflection, so the masks do not depend on which path built the pipeline.
         MTLAutoreleasedRenderPipelineReflection reflection = nil;
         id<MTLRenderPipelineState> state = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p options:MTLPipelineOptionBindingInfo
@@ -1268,11 +1321,14 @@ PM_EXPORT int pm_metal4_enable(PMDevice *d, int enable, char *reason, int cap) {
 //    root texture in PMM4Track. The tracker keeps its history across frame boundaries: it tags an entry with the frame that last
 //    used the resource and drops it once that frame has finished, so consecutive frames overlap and an encoder only waits for what
 //    is still in flight. Anything the tracker cannot follow (MetalFX passes, table overflow) ends in a new epoch with a fence.
-//    The early-upload command buffer keeps a full barrier per encoder unless -Dpuremetal.m4TrackedUploads takes it through the
-//    tracker too, in which case it is committed in the same queue commit as the frame's own buffer, ahead of it, so the copies run
-//    before the frame without an event the frame would have to wait for; a fence makes the next early copy wait for the whole queue
-//    instead, since it cannot lean on a barrier that comes after it in queue order. The present queue also keeps full barriers, as
-//    does -Dpuremetal.m4FullBarriers.
+//    Early uploads share the frame commit and signal a fence for readers. They execute before the frame's own encoders,
+//    so losing history at a frame barrier forces a full wait on the next upload. -Dpuremetal.m4UploadFences=false
+//    restores separate submission and a queue event unless tracked uploads or precise barriers were explicitly enabled.
+//    The present queue and -Dpuremetal.m4FullBarriers retain full barriers.
+//    By default attachment accesses are fragment-only and a parked pass can signal a fence for later render readers.
+//    -Dpuremetal.m4ReflectedStages=false restores both shader stages for bound reads outside precise mode.
+//    -Dpuremetal.m4PassFences=false restores the original queue barriers and attachment masks.
+//    -Dpuremetal.m4RetireCompleted=false disables retirement of completed accesses at encoder transitions.
 //    -Dpuremetal.m4PreciseBarriers narrows each tracked barrier to the stages that actually touch the resource (an attachment is
 //    fragment work, a vertex attribute buffer or index buffer is vertex work, a fragment-only texture is fragment work) and lets
 //    one encoder take a second barrier for a stage an earlier one did not cover.
@@ -1467,6 +1523,11 @@ static id<MTL4CommandBuffer> m4_begin_cb(PMDevice *d, bool upload) {
     }
     id<MTL4CommandBuffer> cb = PM_OBJ(id<MTL4CommandBuffer>, upload ? d->m4UploadCb[slot] : d->m4Cb[slot]);
     if (!upload) {
+        // Only the frame buffer may consume pass fences. Its slot is idle (m4_slot_ready), so reuse is safe.
+        if (d->m4PassFences) {
+            d->m4PassFenceCount = 0;
+            if (!d->m4AttachmentFences) memset(d->m4FencedPass, 0, sizeof(d->m4FencedPass));
+        }
         // No span is open when a frame's command buffer begins. Set it unconditionally: with profiling off the heap pointers are
         // nil, and a close must find nothing to write into. The sample lists of the slot reset only when they are used: the
         // previous frame on this slot has already resolved them (m4_slot_ready).
@@ -1663,13 +1724,79 @@ static PMM4Use *m4_track_find(PMM4Track *t, void *res) {
     return NULL;
 }
 
+// The tracker unions stages across encoders. Keep the newest write per producer stage so a recurring blit into
+// a sampled texture cannot force every reader to wait for unrelated fragments from the rest of the queue.
+API_AVAILABLE(macos(26.0))
+static inline void m4_stamp_write(PMM4Use *u, MTLStages stages, uint64_t frame) {
+    u->wframe = frame;
+    if (stages & MTLStageFragment) u->fragmentWriteFrame = frame;
+    if (stages & MTLStageBlit) u->blitWriteFrame = frame;
+    if (stages & MTLStageDispatch) u->dispatchWriteFrame = frame;
+}
+
+// m4Done is a finished prefix. Only the render thread stamps accesses, and its current frame cannot be
+// in that prefix. Leave unknown stages (including the legacy vertex attachment mask) until all writes
+// finish. Keep all read stages until the last reader finishes, independently of the writes.
+API_AVAILABLE(macos(26.0))
+static inline void m4_retire_completed(PMM4Use *u, uint64_t done) {
+    if (u->wframe <= done) {
+        u->prevW = 0;
+    } else {
+        if (u->fragmentWriteFrame && u->fragmentWriteFrame <= done) u->prevW &= ~(uint32_t)MTLStageFragment;
+        if (u->blitWriteFrame && u->blitWriteFrame <= done) u->prevW &= ~(uint32_t)MTLStageBlit;
+        if (u->dispatchWriteFrame && u->dispatchWriteFrame <= done) u->prevW &= ~(uint32_t)MTLStageDispatch;
+    }
+    if (u->rframe <= done) u->prevR = 0;
+}
+
+// A fence update covers the whole producer pass. A wait covers all subsequent accesses in
+// this physical consumer encoder at the named stages, even through different texture slots.
+API_AVAILABLE(macos(26.0))
+static void m4_wait_pass(PMDevice *d, id<MTL4CommandEncoder> e, PMM4FencedPass *f, MTLStages wait,
+                         const char *role, void *res, bool attachment) {
+    if ((attachment || d->m4DedupPassWaits) && d->m4PassEncoder == (__bridge void *)e) {
+        if (f->waitedPass != d->m4PassId) {
+            f->waitedPass = d->m4PassId;
+            f->waitedStages = 0;
+        }
+        wait &= ~f->waitedStages;
+        if (!wait) return;
+        f->waitedStages |= wait;
+    }
+    [e waitForFence:PM_OBJ(id<MTLFence>, f->fence) beforeEncoderStages:wait];
+    if (attachment) d->m4FenceLastWait[f->frame % PM_M4_FRAMES][f->pool] = d->m4Seq;
+    PM_ENC_COUNT(PM_ENC_BARRIERS, 1);
+    if (d->m4BarrierLog) m4_log_barrier(d, e, "fence-wait", "m4_use", role, res, f->stages, wait, false);
+}
+
+// All frame command buffers commit to the same Metal 4 queue. Validate the entire writer/reader
+// set before issuing any waits. A missing update (including standalone passes), hash collision or
+// recycled allocator slot leaves the original queue barrier intact.
+API_AVAILABLE(macos(26.0))
+static bool m4_wait_attachment(PMDevice *d, id<MTL4CommandEncoder> e, PMM4Use *u, const char *role) {
+    uint64_t passes = u->attachmentPasses, frame = d->m4Seq;
+    if (!passes) return false;
+    for (uint64_t bits = passes; bits; bits &= bits - 1) {
+        uint64_t pass = u->fragmentPass + __builtin_ctzll(bits);
+        const PMM4FencedPass *f = &d->m4FencedPass[pass % PM_M4_PASS_FENCES];
+        if (f->pass != pass || frame - f->frame >= PM_M4_FRAMES) return false;
+    }
+    for (uint64_t bits = passes; bits; bits &= bits - 1) {
+        uint64_t pass = u->fragmentPass + __builtin_ctzll(bits);
+        PMM4FencedPass *f = &d->m4FencedPass[pass % PM_M4_PASS_FENCES];
+        m4_wait_pass(d, e, f, MTLStageFragment, role, u->res, true);
+    }
+    return true;
+}
+
 // Records that the encoder being recorded (`e`, running `stages`) reads and/or writes `res`, and first encodes a barrier if an
 // earlier encoder (of this command buffer or of a frame still in flight) wrote it, or, for a write, read it: waiting only for the
 // stages of those accesses, only for the stages of this encoder, and only once per encoder, stage and kind of access. When the
 // table is full the encoder gets a full barrier instead (once per stage it has not covered yet) and the next encoder starts a new
 // epoch. `role` only names the resource's part in the pass for -Dpuremetal.m4BarrierLog.
 API_AVAILABLE(macos(26.0))
-static void m4_use(PMDevice *d, id<MTL4CommandEncoder> e, void *res, MTLStages stages, bool read, bool write, const char *role) {
+static void m4_use_resource(PMDevice *d, id<MTL4CommandEncoder> e, void *res, MTLStages stages,
+                            bool read, bool write, const char *role, bool attachment) {
     PMM4Track *t = &d->m4Track;
     PMM4Use *u = m4_track_find(t, res);
     if (!u) {
@@ -1688,12 +1815,31 @@ static void m4_use(PMDevice *d, id<MTL4CommandEncoder> e, void *res, MTLStages s
         u->prevW |= u->curW;
         u->prevR |= u->curR;
         u->curW = u->curR = 0;
+        // A frame may have finished since m4_prune, even if this entry is sampled every frame.
+        if (d->m4RetireCompleted && (u->prevW || (write && u->prevR))) {
+            m4_retire_completed(u, atomic_load(&d->m4Done));
+        }
         u->enc = t->serial;
         u->ordered = 0;
         u->ordR = u->ordW = 0;
     }
     uint32_t need = write ? (u->prevW | u->prevR) : u->prevW;
-    if (d->m4PreciseBarriers) {
+    // Only the upload encoder can have stamped this frame's blit write if no frame encoder wrote it.
+    // Its update follows every copy and the waits for older destination accesses. A single wait per
+    // consumer stage covers all uploaded buffers. Keep queue ordering for overwrites and mixed writers.
+    if (!write && (need & MTLStageBlit) && d->m4UploadFenceFrame == d->m4Seq
+            && u->blitWriteFrame == d->m4Seq && u->frameWSeq != d->m4Seq) {
+        MTLStages wait = stages & ~t->uploadWaitStages;
+        if (wait) {
+            void *fence = d->m4UploadFence[d->m4Seq % PM_M4_FRAMES];
+            [e waitForFence:PM_OBJ(id<MTLFence>, fence) beforeEncoderStages:wait];
+            PM_ENC_COUNT(PM_ENC_BARRIERS, 1);
+            if (d->m4BarrierLog) m4_log_barrier(d, e, "fence-wait", "m4_use", role, res, MTLStageBlit, wait, false);
+            t->uploadWaitStages |= (uint32_t)wait;
+        }
+        need &= ~(uint32_t)MTLStageBlit;
+    }
+    if (d->m4PreciseBarriers || d->m4PassFences) {
         // m4PreciseBarriers: part of the earlier writes may already be ordered for the reader by a producer barrier
         // (m4_publish_fragment_writes, end_uploads): those writes are complete and visible at the reader's stages, so this read
         // waits only for the rest. A write still waits for everything (it needs the earlier readers and writers out of the way).
@@ -1710,6 +1856,23 @@ static void m4_use(PMDevice *d, id<MTL4CommandEncoder> e, void *res, MTLStages s
         // Hold back only the stages of this access that no barrier of this encoder covers yet: an earlier barrier issued for a
         // fragment read does not order a vertex read, and this access needs nothing at the stages it already waited for.
         uint32_t wait = (uint32_t)stages & ~(write ? u->ordW : u->ordR);
+        if (attachment && d->m4PassFences && d->m4AttachmentFences && wait == MTLStageFragment
+                && need && !(need & ~(MTLStageVertex | MTLStageFragment)) && m4_wait_attachment(d, e, u, role)) {
+            u->ordW |= wait;
+            u->ordR |= wait;
+            need = 0;
+        }
+        // The last fragment writer itself waited for earlier conflicting uses. Its fence covers just that
+        // chain, never other writer stages, reads before writes, or the separately submitted early uploads.
+        if (need && wait && !write && d->m4PassFences && (need & MTLStageFragment)
+                && !(wait & ~(MTLStageVertex | MTLStageFragment)) && u->fragmentPass) {
+            unsigned index = u->fragmentPass % PM_M4_PASS_FENCES;
+            if (d->m4FencedPass[index].pass == u->fragmentPass && d->m4FencedPass[index].frame == d->m4Seq) {
+                m4_wait_pass(d, e, &d->m4FencedPass[index], wait, role, res, false);
+                need &= ~(uint32_t)MTLStageFragment;
+                u->ordR |= wait;
+            }
+        }
         if (need && wait) {
             [e barrierAfterQueueStages:(MTLStages)need beforeStages:(MTLStages)wait visibilityOptions:MTL4VisibilityOptionDevice];
             PM_ENC_COUNT(PM_ENC_BARRIERS, 1);
@@ -1726,9 +1889,26 @@ static void m4_use(PMDevice *d, id<MTL4CommandEncoder> e, void *res, MTLStages s
             u->ordered |= write ? 3 : 1;
         }
     }
+    if (d->m4PassFences && d->m4AttachmentFences) {
+        bool trackedPass = d->m4PassEncoder == (__bridge void *)e;
+        if (write) {
+            // This overwrite just ordered every earlier conflict. Its pass now represents that chain.
+            u->attachmentPasses = attachment && trackedPass ? 1 : 0;
+            if (u->attachmentPasses) d->m4PassNeedsFence = true;
+        } else if (read && u->attachmentPasses) {
+            uint64_t delta = d->m4PassId - u->fragmentPass;
+            if (!trackedPass || delta >= 64 || (stages & ~(MTLStageVertex | MTLStageFragment))) {
+                u->attachmentPasses = 0;
+            } else {
+                u->attachmentPasses |= UINT64_C(1) << delta;
+                d->m4PassNeedsFence = true;
+                if (stages & MTLStageVertex) d->m4PassVertexReader = true;
+            }
+        }
+    }
     if (write) {
         u->curW |= (uint32_t)stages;
-        u->wframe = d->m4Seq;
+        m4_stamp_write(u, stages, d->m4Seq);
         // A fresh write has not been published by any producer barrier yet.
         u->pubV &= ~(uint32_t)stages;
         u->pubA &= ~(uint32_t)stages;
@@ -1739,7 +1919,12 @@ static void m4_use(PMDevice *d, id<MTL4CommandEncoder> e, void *res, MTLStages s
         if ((__bridge void *)e != d->uploadBlit) u->frameWSeq = d->m4Seq;
         // A fragment write of a resource vertex shaders read is published when the encoder recording it ends, so a later encoder's
         // vertex stage is ordered behind it without a queue barrier of its own (m4_publish_fragment_writes).
-        if (d->m4PreciseBarriers && u->readAtVertex && (stages & MTLStageFragment)) {
+        if (d->m4PassFences && (stages & MTLStageFragment)) {
+            u->fragmentPass = d->m4PassEncoder == (__bridge void *)e ? d->m4PassId : 0;
+            // Keep signaling for sampled outputs even when reflection removes their vertex read.
+            // These hints select a fence only. Actual reader stages remain in curR / prevR for overwrites.
+            if (u->fragmentPass && (u->readAtVertex || u->readAtFragment)) d->m4PassNeedsFence = true;
+        } else if (d->m4PreciseBarriers && u->readAtVertex && (stages & MTLStageFragment)) {
             u->pendV |= (uint32_t)stages & (uint32_t)MTLStageFragment;
             t->pendV = true;
         }
@@ -1749,28 +1934,36 @@ static void m4_use(PMDevice *d, id<MTL4CommandEncoder> e, void *res, MTLStages s
         u->rframe = d->m4Seq;
         // Sticky: from now on the fragment writes of this resource are published for vertex readers as the writing encoder ends.
         if (stages & MTLStageVertex) u->readAtVertex = true;
+        if (!write && (stages & MTLStageFragment) && !d->m4PreciseBarriers && d->m4ReflectedStages) {
+            u->readAtFragment = true;
+        }
     }
     u->frame = d->m4Seq; // the entry now belongs to this frame's history: m4_prune keeps it until that frame has finished
+}
+
+API_AVAILABLE(macos(26.0))
+static inline void m4_use(PMDevice *d, id<MTL4CommandEncoder> e, void *res, MTLStages stages,
+                          bool read, bool write, const char *role) {
+    m4_use_resource(d, e, res, stages, read, write, role, false);
 }
 
 // A draw's read of a buffer or root texture, `stages` being the stages whose bindings made it reachable (a vertex attribute buffer
 // is read by the vertex stage only, a sampled texture bound to the fragment stage only by that stage).
 API_AVAILABLE(macos(26.0))
 static inline void m4_read(PMDevice *d, id e, void *res, MTLStages stages) {
-    // Without m4PreciseBarriers every read is a read by both shader stages, whatever stage the binding that made it reachable named.
-    if (!d->m4PreciseBarriers) stages = MTLStageVertex | MTLStageFragment;
+    if (!m4_reflected_stages(d)) stages = MTLStageVertex | MTLStageFragment;
     if (res && !d->m4FullBarriers) m4_use(d, (id<MTL4CommandEncoder>)e, res, stages, true, false, "bound");
 }
 
 // Attachment load and store traffic is the work of the pass's fragments: the vertex stage never reads or writes an attachment, so
-// under m4PreciseBarriers a dependency on one only has to wait for (and hold back) MTLStageFragment, which lets the next pass's
-// vertex work start while the previous pass's fragments drain. With the switch off, both stages, as before it existed.
+// with pass fences or precise barriers, order just MTLStageFragment. This lets the next pass's vertex work start
+// while the previous pass's fragments drain. With both switches off, keep the original two-stage masks.
 API_AVAILABLE(macos(26.0))
 static void m4_attachment(PMDevice *d, id<MTL4CommandEncoder> e, MTLRenderPassAttachmentDescriptor *a) {
     id<MTLTexture> texture = a.texture;
-    MTLStages stages = d->m4PreciseBarriers ? MTLStageFragment : (MTLStageVertex | MTLStageFragment);
-    if (texture) m4_use(d, e, tex_key(texture), stages, a.loadAction == MTLLoadActionLoad, true,
-                        a.loadAction == MTLLoadActionLoad ? "attachment load" : "attachment store");
+    MTLStages stages = (d->m4PassFences || d->m4PreciseBarriers) ? MTLStageFragment : (MTLStageVertex | MTLStageFragment);
+    if (texture) m4_use_resource(d, e, tex_key(texture), stages, a.loadAction == MTLLoadActionLoad, true,
+                        a.loadAction == MTLLoadActionLoad ? "attachment load" : "attachment store", true);
 }
 
 // Drops the history of frames the GPU has finished: nothing they recorded can still be running, so the barriers this frame emits
@@ -1818,6 +2011,33 @@ static void m4_prune(PMDevice *d) {
     }
 }
 
+// Precise mode already publishes uploads with a producer barrier. Keep that diagnostic path intact.
+static bool m4_fenced_uploads(PMDevice *d) {
+    return d->m4UploadFences && !d->m4FullBarriers && !d->m4PreciseBarriers;
+}
+
+// The upload buffer executes first, even when a frame encoder is open while we record copies.
+// Inspect both history masks without advancing that encoder's serial or borrowing its barrier state.
+// An upload stage wait applies to all subsequent copies, including those for other resources.
+API_AVAILABLE(macos(26.0))
+static void m4_order_upload(PMDevice *d, PMM4Use *u, void *res, bool write) {
+    MTLStages need = MTLStageAll;
+    if (u && !d->m4UploadNeedsFull) {
+        uint64_t done = atomic_load(&d->m4Done);
+        need = u->wframe > done ? u->prevW | u->curW : 0;
+        if (write && u->rframe > done) need |= u->prevR | u->curR;
+    }
+    d->m4UploadNeedsFull = false;
+    if (!(need & ~d->m4UploadOrdered)) return;
+    MTLStages wait = need == MTLStageAll ? MTLStageAll : need & ~d->m4UploadOrdered;
+    id<MTL4CommandEncoder> e = PM_OBJ(id<MTL4CommandEncoder>, d->uploadBlit);
+    [e barrierAfterQueueStages:wait beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    d->m4UploadOrdered |= wait;
+    PM_ENC_COUNT(PM_ENC_BARRIERS, 1);
+    if (d->m4BarrierLog) m4_log_barrier(d, e, "consumer", "m4_order_upload", write ? "destination" : "source",
+                                       res, wait, MTLStageBlit, need == MTLStageAll);
+}
+
 // Records a copy in the early-upload command buffer, which is committed before the frame's: its copies are earlier work on the
 // queue for every encoder of the frame, whichever order they were recorded in. Recording them here is what makes the frame's reads
 // of an uploaded resource wait for the copy (m4_use) now that the frame no longer starts with a fence.
@@ -1826,15 +2046,24 @@ static void m4_early_use(PMDevice *d, void *res, bool write) {
     if (!res || d->m4FullBarriers) return;
     PMM4Track *t = &d->m4Track;
     PMM4Use *u = m4_track_find(t, res);
+    bool fenced = m4_fenced_uploads(d);
+    if (fenced) m4_order_upload(d, u, res, write);
     if (!u) {
         // No room to remember it: commit_uploads orders the whole frame behind the uploads instead, with a queue-wide barrier.
         d->m4UploadOrderAll = true;
         t->poisoned = true;
         return;
     }
+    u->attachmentPasses = 0;
+    if (fenced) {
+        // Prior waits in an already open frame encoder predate this access.
+        u->ordW = 0;
+        u->ordered &= 1;
+        if (write) u->ordR = u->ordered = 0;
+    }
     if (write) {
         u->prevW |= (uint32_t)MTLStageBlit;
-        u->wframe = d->m4Seq;
+        m4_stamp_write(u, MTLStageBlit, d->m4Seq);
     } else {
         u->prevR |= (uint32_t)MTLStageBlit;
         u->rframe = d->m4Seq;
@@ -1842,17 +2071,41 @@ static void m4_early_use(PMDevice *d, void *res, bool write) {
     u->frame = d->m4Seq;
 }
 
-// -Dpuremetal.m4PreciseBarriers: publishes the fragment writes this encoder just ended made to resources that some vertex shader
-// reads, with a producer barrier before its endEncoding. `barrierAfterStages:beforeQueueStages:` (the SDK has no encoder-stages
-// variant of it) waits for the stages named by afterStages of the commands encoded before it (this encoder's and, per
-// MTL4CommandEncoder, the ones before it) and holds back the stages named by beforeQueueStages of every later encoder: the next
-// encoder's vertex work is therefore ordered behind this write without a `barrierAfterQueueStages:MTLStageFragment
-// beforeStages:MTLStageVertex` of its own, which would have waited for the fragment work of *every* encoder on the queue. m4_use
-// sees the write in pubV and drops it from the read's wait. A fragment read of the same resource still waits (pubV covers the
-// vertex stage only).
+// A pass fence orders readers of its outputs and subsequent attachment overwrites. Without pass fences, precise mode publishes
+// pending fragment writes to every later vertex stage with a queue barrier and records them in pubV.
 API_AVAILABLE(macos(26.0))
 static void m4_publish_fragment_writes(PMDevice *d, id<MTL4CommandEncoder> e, const char *site) {
     PMM4Track *t = &d->m4Track;
+    if (d->m4PassFences) {
+        // Only publish at the actual end of a parked render encoder. Standalone clears and other
+        // short passes get their own IDs but no publication, so their readers keep queue barriers.
+        if (!d->m4PassNeedsFence || d->m4PassEncoder != (__bridge void *)e) return;
+        unsigned index = d->m4PassId % PM_M4_PASS_FENCES;
+        // Each bucket filled this frame consumes one pool entry. Collisions fall back to queue waits, so allocate densely
+        // to reuse the same few fences across varying pass IDs.
+        uint64_t frame = d->m4Seq;
+        if (d->m4FencedPass[index].frame == frame) return;
+        unsigned slotIndex = frame % PM_M4_FRAMES;
+        // A later frame may still be consuming this slot's old updates. Do not recycle those
+        // fences until the last waiting frame has also retired.
+        if (d->m4AttachmentFences) {
+            uint64_t done = atomic_load(&d->m4Done);
+            while (d->m4PassFenceCount < PM_M4_PASS_FENCES &&
+                   d->m4FenceLastWait[slotIndex][d->m4PassFenceCount] > done) d->m4PassFenceCount++;
+            if (d->m4PassFenceCount == PM_M4_PASS_FENCES) return;
+        }
+        void **slot = &d->m4PassFence[slotIndex][d->m4PassFenceCount];
+        if (!*slot) *slot = pm_retain([DEV_MTL(d) newFence]);
+        if (!*slot) return;
+        MTLStages stages = MTLStageFragment | (d->m4PassVertexReader ? MTLStageVertex : 0);
+        [e updateFence:PM_OBJ(id<MTLFence>, *slot) afterEncoderStages:stages];
+        d->m4FencedPass[index] = (PMM4FencedPass){
+            .pass = d->m4PassId, .frame = frame, .fence = *slot, .pool = d->m4PassFenceCount++, .stages = stages
+        };
+        PM_ENC_COUNT(PM_ENC_BARRIERS, 1);
+        if (d->m4BarrierLog) m4_log_barrier(d, e, "fence-update", site, "render pass", NULL, stages, 0, false);
+        return;
+    }
     if (!d->m4PreciseBarriers || !t->pendV) return;
     t->pendV = false;
     uint32_t published = 0, live = t->count, seen = 0;
@@ -1920,6 +2173,7 @@ static void m4_prepare(PMDevice *d, id<MTL4CommandBuffer> cb) {
     PMM4Track *t = &d->m4Track;
     // Every encoder starts with no fallback barrier of its own, whatever encoder a previous serial number belonged to.
     t->fullStages = 0;
+    t->uploadWaitStages = 0;
     bool first = !t->started;
     if (first) {
         t->started = true;
@@ -2214,22 +2468,25 @@ static void m4_prepare_encoder(PMDevice *d) {
     d->m4Track.serial++;
 }
 
-// -Dpuremetal.m4PreciseBarriers implies the tracked upload path (-Dpuremetal.m4TrackedUploads): a full-barrier upload encoder
-// orders every stage of the queue behind its copies, which also serializes the next pass's vertex work behind the previous
-// pass's fragments. With it, the frame's own command buffer is committed together with the uploads (pm_submit), so they still
-// execute first without the queue-wide barrier.
-static bool m4_uploads_tracked(PMDevice *d) { return d->m4TrackedUploads || d->m4PreciseBarriers; }
+// Both tracking strategies pair the buffers in one commit. Only the legacy untracked path
+// needs a separate event to cover staging lifetime even when the frame has no encoders.
+static bool m4_uploads_tracked(PMDevice *d) { return m4_fenced_uploads(d) || d->m4TrackedUploads || d->m4PreciseBarriers; }
 
-// The early-upload buffer's copy encoder. `tracked`: its copies wait only for the earlier accesses to the resources they touch
-// (m4_use), so the uploads of one frame start while the previous one is still rendering instead of after it; otherwise the encoder
-// waits for everything before it in the queue, as before.
+// Fenced uploads keep their own ordering state so an interleaved copy cannot change the active frame encoder's serial.
 API_AVAILABLE(macos(26.0))
 static id<MTL4ComputeCommandEncoder> m4_upload_encoder(PMDevice *d, id<MTL4CommandBuffer> cb, bool tracked) {
     tracked = tracked && !d->m4FullBarriers;
-    if (tracked) m4_prepare_encoder(d);
     id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
-    if (e && d->m4BarrierLog) m4_log_encoder(d, e, true, "compute", "upload");
-    if (e && !tracked) m4_full_barrier(d, e, "consumer", "m4_upload_encoder", "none", NULL, MTLStageDispatch | MTLStageBlit);
+    if (!e) return nil;
+    if (m4_fenced_uploads(d)) {
+        d->m4UploadOrdered = 0;
+        void **slot = &d->m4UploadFence[d->m4Seq % PM_M4_FRAMES];
+        if (!*slot) *slot = pm_retain([DEV_MTL(d) newFence]);
+        // Without a fence, frame consumers retain their ordinary queue barriers against blit writes.
+        d->m4UploadFenceFrame = *slot ? d->m4Seq : 0;
+    } else if (tracked) m4_prepare_encoder(d);
+    if (d->m4BarrierLog) m4_log_encoder(d, e, true, "compute", "upload");
+    if (!tracked) m4_full_barrier(d, e, "consumer", "m4_upload_encoder", "none", NULL, MTLStageDispatch | MTLStageBlit);
     return e;
 }
 
@@ -2249,6 +2506,11 @@ static id<MTLRenderCommandEncoder> m4_render_encoder(PMDevice *d, id<MTL4Command
     if (!e) return nil;
     if (d->m4BarrierLog) m4_log_encoder(d, e, frameCb, "render", label);
     if (tracked) {
+        if (d->m4PassFences) {
+            d->m4PassId++;
+            d->m4PassEncoder = (__bridge void *)e;
+            d->m4PassNeedsFence = d->m4PassVertexReader = false;
+        }
         // Attachments are read (when loaded) and written by the whole pass: their barriers go in before any draw.
         for (NSUInteger i = 0; i < PM_MAX_COLOR; i++) m4_attachment(d, e, rp.colorAttachments[i]);
         m4_attachment(d, e, rp.depthAttachment);
@@ -2299,7 +2561,7 @@ static id<MTLRenderCommandEncoder> new_render_encoder(PMDevice *d, id<MTLCommand
 
 // Copies `length` bytes into this frame's inline-constant chunks (Metal 4 has no setBytes) and returns their GPU address.
 API_AVAILABLE(macos(26.0))
-static MTLGPUAddress m4_inline(PMDevice *d, const void *data, NSUInteger length) {
+static MTLGPUAddress m4_inline(PMDevice *d, const void *data, NSUInteger length, const void **snapshot) {
     // A value larger than one chunk would overflow the chunk after rolling to a new one, so reject it up front.
     if (length > PM_M4_CHUNK_BYTES) { set_error(d, @"inline constant is larger than an inline constant buffer"); return 0; }
     int slot = (int)(d->m4Seq % PM_M4_FRAMES);
@@ -2322,10 +2584,16 @@ static MTLGPUAddress m4_inline(PMDevice *d, const void *data, NSUInteger length)
         d->m4ChunkCur = next;
         offset = 0;
     }
-    id<MTLBuffer> chunk = PM_OBJ(id<MTLBuffer>, d->m4Chunks[slot][d->m4ChunkCur]);
-    memcpy((char *)chunk.contents + offset, data, length);
+    if (!d->m4SingleCopy || !offset) {
+        id<MTLBuffer> chunk = PM_OBJ(id<MTLBuffer>, d->m4Chunks[slot][d->m4ChunkCur]);
+        d->m4ChunkContents = chunk.contents;
+        d->m4ChunkAddress = chunk.gpuAddress;
+    }
+    char *dst = d->m4ChunkContents + offset;
+    if (length) memcpy(dst, data, length);
+    if (snapshot) *snapshot = dst;
     d->m4ChunkUsed = offset + (uint32_t)length;
-    return chunk.gpuAddress + offset;
+    return d->m4ChunkAddress + offset;
 }
 
 // Writes of the render table (d->m4Table), skipped when the slot already holds the value. Counted when they reach Metal.
@@ -2372,7 +2640,7 @@ static void m4_set_buffer(PMDevice *d, NSUInteger index, id<MTLBuffer> buffer, u
 // Binds inline bytes at a buffer slot through the frame's constant chunks.
 API_AVAILABLE(macos(26.0))
 static void m4_set_bytes(PMDevice *d, NSUInteger index, const void *data, NSUInteger length) {
-    m4_table_address(d, index, m4_inline(d, data, length));
+    m4_table_address(d, index, m4_inline(d, data, length, NULL));
 }
 
 // Before a copy in a blit encoder: a barrier if it reads something an earlier copy in the encoder wrote, or writes something it used;
@@ -2599,6 +2867,15 @@ static bool m4_setup(PMDevice *d, id<MTLDevice> device, NSString **why) {
     d->m4CompletionListener = pm_retain(completionListener);
     d->m4EventCompletion = true;
     d->m4EarlyUploads = true;
+    d->m4RetireCompleted = true;
+    d->m4PassFences = true;
+    d->m4ReflectedStages = true;
+    d->m4DedupPassWaits = true;
+    d->m4VertexTextureMask = true;
+    d->m4AttachmentFences = true;
+    d->m4DiscardStores = true;
+    d->m4UploadFences = true;
+    d->m4SingleCopy = true;
     d->m4TrackedUploads = false; // -Dpuremetal.m4TrackedUploads: the early-upload encoder tracks its copies instead of waiting for the queue
     d->m4TileSize = 0;           // -Dpuremetal.m4TileSize: 0 lets Metal pick the tile size, as the Metal 3 path does
     d->m4Table = pm_retain(table);
@@ -2642,7 +2919,9 @@ static void m4_teardown(PMDevice *d) {
     g_m4Device = NULL;
     for (int i = 0; i < PM_M4_FRAMES; i++) {
         for (int c = 0; c < d->m4ChunkCount[i]; c++) pm_release(d->m4Chunks[i][c]);
+        for (int j = 0; j < PM_M4_PASS_FENCES; j++) pm_release(d->m4PassFence[i][j]);
         pm_release(d->m4Alloc[i]);
+        pm_release(d->m4UploadFence[i]);
         pm_release(d->m4UploadAlloc[i]);
         pm_release(d->m4Cb[i]);
         pm_release(d->m4UploadCb[i]);
@@ -3347,7 +3626,16 @@ PM_EXPORT PMDevice *pm_device_create(int debugLabels, int metal4) {
 // 5 = Metal 4 barriers that name only the stages that touch the resource (also enables 6), 6 = Metal 4 early-upload copies tracked like
 // the frame's and committed together with the frame, 7 = Metal 4 pipeline compile path (0 = build libraries and pipelines on Metal 3 instead),
 // 8 = Metal 4 render pass tile size, 9 = Metal 4 barrier/fence dump for N frames (diagnostics only, 0 = off),
-// 10 = first frame that dump covers (diagnostics only, default PM_M4_LOG_SKIP)
+// 10 = first frame that dump covers (diagnostics only, default PM_M4_LOG_SKIP), 11 = Metal 4 render pass fences,
+// 12 = use Metal 4 inline allocations as the pass snapshots (-Dpuremetal.m4SingleCopy=false restores separate copies),
+// 13 = retire completed Metal 4 resource accesses before ordering the next encoder (-Dpuremetal.m4RetireCompleted=false to disable),
+// 14 = pair early Metal 4 uploads with the frame and fence consumers (-Dpuremetal.m4UploadFences=false to disable),
+// 15 = use reflected shader stages with Metal 4 pass fences (-Dpuremetal.m4ReflectedStages=false to disable),
+// 16 = order Metal 4 attachment overwrites with pass fences (-Dpuremetal.m4AttachmentFences=false to disable),
+// 17 = exclude unreferenced Metal 4 vertex texture slots (-Dpuremetal.m4VertexTextureMask=false to disable),
+// 18 = reuse Metal 4 pass waits for bound resources within a consumer encoder (-Dpuremetal.m4DedupPassWaits=false to disable;
+// attachment waits are always reused, as part of option 16),
+// 20 = skip Metal 4 attachment stores before full overwrites (-Dpuremetal.m4DiscardStores=false to disable)
 // (set once at startup, before any frame).
 PM_EXPORT void pm_set_option(PMDevice *d, int which, int value) {
     if (which == 0) d->foldDepthClears = value != 0;
@@ -3358,6 +3646,15 @@ PM_EXPORT void pm_set_option(PMDevice *d, int which, int value) {
     if (which == 5) d->m4PreciseBarriers = value != 0;
     if (which == 6) d->m4TrackedUploads = value != 0;
     if (which == 7) d->m4Pipelines = value != 0;
+    if (which == 11) d->m4PassFences = value != 0;
+    if (which == 12) d->m4SingleCopy = value != 0;
+    if (which == 13) d->m4RetireCompleted = value != 0;
+    if (which == 14) d->m4UploadFences = value != 0;
+    if (which == 15) d->m4ReflectedStages = value != 0;
+    if (which == 16) d->m4AttachmentFences = value != 0;
+    if (which == 17) d->m4VertexTextureMask = value != 0;
+    if (which == 18) d->m4DedupPassWaits = value != 0;
+    if (which == 20) d->m4DiscardStores = value != 0;
     if (which == 9) d->m4BarrierLog = value > 0 ? value : 0;
     if (which == 10) d->m4LogSkip = value > 0 ? (uint64_t)value : 0;
     if (which == 8) {
@@ -3517,8 +3814,7 @@ static void end_parked_actions(PMDevice *d, MTLStoreAction depthStore, uint32_t 
         set_color_store(d, PM_OBJ(id<MTLRenderCommandEncoder>, d->parked), d->parkedColors, colorDiscard);
         set_depth_store(d, PM_OBJ(id<MTLRenderCommandEncoder>, d->parked), d->parkedDepth, depthStore);
         trace_finish(d, colorDiscard, d->parkedDepth ? depthStore : MTLStoreActionDontCare);
-        // -Dpuremetal.m4PreciseBarriers: the fragment writes this encoder made to resources vertex shaders read are published
-        // here, as this encoder ends, so a later pass's vertex work is ordered behind them without waiting for the queue.
+        // Publish once per physical encoder, after every logical pass merged into it.
         PM_IF_M4(d) m4_publish_fragment_writes(d, (id<MTL4CommandEncoder>)PM_OBJ(id<MTLRenderCommandEncoder>, d->parked), "pass end");
         [PM_OBJ(id<MTLRenderCommandEncoder>, d->parked) endEncoding];
         pm_release(d->parked);
@@ -3645,9 +3941,30 @@ static int find_clear(PMDevice *d, void *texture) {
     return -1;
 }
 
+// Only consider clears about to be encoded, never ones that remain deferred across other work.
+// pm_clear_texture queues whole single-level 2D textures. Match the exact object, not an alias.
+// A pending backdrop runs before the clears and may still need the old pixels.
+static void end_before_clears(PMDevice *d, int first, int count, MTLStoreAction depthStore, uint32_t colorDiscard) {
+    if (d->m4 && d->m4DiscardStores && d->parked && !d->bgDst) {
+        for (int i = first; i < first + count; i++) {
+            void *texture = d->clears[i].texture;
+            if (texture == d->parkedDepth) {
+                MTLPixelFormat format = PM_OBJ(id<MTLTexture>, texture).pixelFormat;
+                if (has_depth_aspect(format) && !is_stencil_format(format)) depthStore = MTLStoreActionDontCare;
+            } else {
+                for (int j = 0; j < PM_MAX_COLOR; j++) {
+                    if (texture == d->parkedColors[j]) colorDiscard |= 1u << j;
+                }
+            }
+        }
+    }
+    // end_parked_actions still forces a depth store for a pending probe.
+    end_parked_actions(d, depthStore, colorDiscard);
+}
+
 // Everything that records into the command buffer goes through here, which keeps encoder order correct.
 static id<MTLCommandBuffer> current_cb(PMDevice *d) {
-    end_parked(d);
+    end_before_clears(d, 0, d->clearCount, MTLStoreActionStore, 0);
     flush_clears(d);
     return raw_cb(d);
 }
@@ -3663,9 +3980,6 @@ static void end_blit(PMDevice *d) {
 
 static id<MTLBlitCommandEncoder> new_blit_encoder(PMDevice *d, id<MTLCommandBuffer> cb, MTLBlitPassDescriptor *bp, bool upload) {
     PM_IF_M4(d) {
-        // Metal 4 copies run on the compute encoder. The frame's copies are always tracked; the early-upload ones only with
-        // -Dpuremetal.m4TrackedUploads or -Dpuremetal.m4PreciseBarriers (they otherwise wait for the whole queue, which serializes
-        // consecutive frames).
         if (upload) return (id)m4_upload_encoder(d, (id<MTL4CommandBuffer>)cb, m4_uploads_tracked(d));
         return (id)m4_compute_encoder(d, (id<MTL4CommandBuffer>)cb, true, true, "blit");
     }
@@ -3678,7 +3992,7 @@ static void flush_clear_for(PMDevice *d, void *texture) {
     int i = find_clear(d, texture);
     if (i < 0) return;
     end_blit(d);
-    end_parked(d);
+    end_before_clears(d, i, 1, MTLStoreActionStore, 0);
     PMPendingClear c = d->clears[i];
     d->clears[i] = d->clears[--d->clearCount];
     encode_clear(d, PM_OBJ(id<MTLTexture>, c.texture), 0, 0, c.color, c.depth);
@@ -3789,6 +4103,13 @@ static void gpu_failed(PMDevice *d, NSString *failure) {
 static bool end_uploads(PMDevice *d) {
     if (!d->uploadCb) return false;
     PM_IF_M4(d) {
+        if (d->m4UploadFenceFrame == d->m4Seq) {
+            id<MTL4CommandEncoder> e = PM_OBJ(id<MTL4CommandEncoder>, d->uploadBlit);
+            void *fence = d->m4UploadFence[d->m4Seq % PM_M4_FRAMES];
+            [e updateFence:PM_OBJ(id<MTLFence>, fence) afterEncoderStages:MTLStageBlit];
+            PM_ENC_COUNT(PM_ENC_BARRIERS, 1);
+            if (d->m4BarrierLog) m4_log_barrier(d, e, "fence-update", "end_uploads", "uploads", NULL, MTLStageBlit, 0, false);
+        }
         bool orderedAll = false;
         if (d->m4UploadOrderAll) {
             // The tracker had no room for an upload's written resource, so order every later encoder on the queue behind this
@@ -4209,7 +4530,7 @@ PM_EXPORT void pm_submit(PMDevice *d, uint64_t index) {
     d->recSubmit = index;
     @autoreleasepool {
         end_blit(d);
-        // -Dpuremetal.m4TrackedUploads: the uploads go into the frame's own commit, ahead of its command buffer, instead of a commit of
+        // Paired submission: the uploads go into the frame's own commit, ahead of its command buffer, instead of a commit of
         // their own that the frame waits for. A queue signal runs after everything committed before it, so that wait only ended once
         // the previous frame had finished on the GPU and consecutive frames could not overlap.
         bool paired = false;
@@ -4309,7 +4630,7 @@ PM_EXPORT void pm_submit(PMDevice *d, uint64_t index) {
         }
         if (ucb) {
             // One commit, the uploads first: the GPU runs them in that order, so every encoder of the frame sees the copies as earlier
-            // work on the queue (its tracked barriers wait for Blit) while nothing makes the frame wait for them to finish. The frame's
+            // work on the queue. Consumers wait via the upload fence or a tracked barrier. The frame's
             // completion is the one that frees their allocator, staging memory and deferred releases, so m4Done still only advances
             // past a frame once its uploads have run. The commit feedback covers both buffers, so the upload's GPU time is part of
             // the frame's span instead of a separate figure.
@@ -4326,6 +4647,7 @@ PM_EXPORT void pm_submit(PMDevice *d, uint64_t index) {
         PM_IF_M4(d) {
             m4_flush_signals(d);
             m4_signal_frame(d, frame, index, eventQueries);
+            if (d->m4SingleCopy) d->inlineValid = 0; // No snapshot may follow the ring into another frame.
             atomic_fetch_add(&d->m4Seq, 1);
         }
         PM_ENC_COUNT(PM_ENC_CBS_COMMITTED, 1);
@@ -5060,8 +5382,7 @@ PM_EXPORT void pm_copy_buffer(PMDevice *d, void *src, uint64_t srcOffset, void *
 // this frame uses `dst` (the Java side tracks that).
 PM_EXPORT void pm_copy_buffer_early(PMDevice *d, void *src, uint64_t srcOffset, void *dst, uint64_t dstOffset, uint64_t size) {
     if (size == 0) return;
-    // -Dpuremetal.m4EarlyUploads=false: the separate buffer waits for the whole queue before the frame can be committed. Fall
-    // back to the frame's own command buffer, where the copy is ordered by the tracked barriers.
+    // -Dpuremetal.m4EarlyUploads=false keeps copies in the frame command buffer.
     if (d->m4 && !d->m4EarlyUploads) { pm_copy_buffer(d, src, srcOffset, dst, dstOffset, size); return; }
     PM_ENC_SCOPE(PM_ENC_COPY);
     @autoreleasepool {
@@ -5080,7 +5401,7 @@ PM_EXPORT void pm_copy_buffer_early(PMDevice *d, void *src, uint64_t srcOffset, 
             PM_ENC_COUNT(PM_ENC_ENCODERS, 1);
         }
         PM_IF_M4(d) {
-            if (m4_uploads_tracked(d)) {
+            if (m4_uploads_tracked(d) && !m4_fenced_uploads(d)) {
                 // A fence recorded in the frame's command buffer (MetalFX, an overflow, -Dpuremetal.m4FrameFence) forgot what the frames
                 // still in flight touched. This upload is committed ahead of the whole frame buffer, so it runs before that fence and
                 // cannot lean on it: wait for everything already on the queue (including a frame whose read of the destination the
@@ -5622,7 +5943,10 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
         uint32_t colorDiscard = 0;
         if (d->parked) {
             for (int i = 0; i < colorCount && i < PM_MAX_COLOR; i++) {
-                if (!usedColors[i] || usedColors[i] != d->parkedColors[i] || !(colorLoad[i] == 1 || foldColor[i])) continue;
+                // Full-area transient attachments explicitly waive their old contents (load 2).
+                // Only apply this after the merge opportunity above, so it never splits an encoder.
+                bool noLoad = d->m4 && d->m4DiscardStores && !partial && !d->bgDst && colorLoad[i] == 2;
+                if (!usedColors[i] || usedColors[i] != d->parkedColors[i] || !(colorLoad[i] == 1 || foldColor[i] || noLoad)) continue;
                 id<MTLTexture> t = PM_OBJ(id<MTLTexture>, usedColors[i]);
                 if (t.textureType != MTLTextureType2D || t.sampleCount != 1
                         || width != (int)t.width || height != (int)t.height) continue;
@@ -5635,7 +5959,7 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
                 && has_depth_aspect(PM_OBJ(id<MTLTexture>, depth).pixelFormat)
                 && !is_stencil_format(PM_OBJ(id<MTLTexture>, depth).pixelFormat);
         if (colorDiscard || depthDiscard) {
-            end_parked_actions(d, depthDiscard ? MTLStoreActionDontCare : MTLStoreActionStore, colorDiscard);
+            end_before_clears(d, 0, d->clearCount, depthDiscard ? MTLStoreActionDontCare : MTLStoreActionStore, colorDiscard);
         }
         memcpy(d->passColors, usedColors, sizeof(usedColors));
         d->passDepth = depth;
@@ -5795,7 +6119,7 @@ PM_EXPORT void pm_pass_set_pipeline(PMDevice *d, void *pipeline, void *depthStat
             // The argument table keeps what earlier pipelines had bound; the stage masks of those resources may now be different.
             d->bindings.stageMaskStale = true;
             // The reflection is read once per pipeline change here; the bind paths read the cached masks inline.
-            PM_IF_M4(d) d->bindings.bindMaskKnown = d->m4PreciseBarriers && pm_pipeline_bind_mask(pipeline, &d->bindings.bindMask);
+            PM_IF_M4(d) d->bindings.bindMaskKnown = m4_reflected_stages(d) && pm_pipeline_bind_mask(pipeline, &d->bindings.bindMask);
         }
         if (depthState && d->bindings.depth != depthState) {
             [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, depthState)];
@@ -5878,16 +6202,23 @@ PM_EXPORT void pm_pass_set_index_buffer(PMDevice *d, void *buffer, int is32) {
 // kinds: 0 buffer (obj = MTLBuffer, offset), 1 texture (obj = MTLTexture), 2 sampler (obj = MTLSamplerState).
 // Bound to both vertex and fragment stages at `index`.
 //
-// -Dpuremetal.m4PreciseBarriers: the stages a binding at this slot makes its resource reachable to, from the current pipeline's
-// reflection (pm_pipeline_attach_mask). Anything the reflection does not describe - no pipeline set yet, a slot it does not name,
-// a pipeline built without it - stays on both stages, so a hazard is never dropped on a guess.
+// Only narrow the both-stage fallback with positive binding information. Keep the fragment
+// dependency even for stale slots. A later pipeline change rechecks the table before drawing.
+static int m4_texture_stages(PMDevice *d, const PMBindMask *mask, NSUInteger index) {
+    if (mask && mask->texture[index]) return mask->texture[index];
+    if (mask && d->m4VertexTextureMask && d->m4PassFences && (mask->noVertexTexture & (1u << index)))
+        return PM_STAGE_FRAGMENT;
+    return PM_STAGE_VERTEX | PM_STAGE_FRAGMENT;
+}
+
 static int m4_bind_stages(PMDevice *d, int kind, NSUInteger index) {
     int both = PM_STAGE_VERTEX | PM_STAGE_FRAGMENT;
-    if (!d->m4 || !d->m4PreciseBarriers) return both;
+    if (!d->m4 || !m4_reflected_stages(d)) return both;
     // Resolved when the pipeline was set, and after the caller's unchanged-slot check, so a bind that writes no table slot
     // never looks the reflection up at all.
     if (!d->bindings.bindMaskKnown) return both;
-    int stages = kind == 1 ? d->bindings.bindMask.texture[index] : d->bindings.bindMask.buffer[index];
+    if (kind == 1) return m4_texture_stages(d, &d->bindings.bindMask, index);
+    int stages = d->bindings.bindMask.buffer[index];
     return stages ? stages : both;
 }
 
@@ -5977,7 +6308,7 @@ static void split_depthless_pass(PMDevice *d) {
         [enc setRenderPipelineState:PM_OBJ(id<MTLRenderPipelineState>, origPipe)];
         d->bindings.pipeline = origPipe;
         d->bindings.stageMaskStale = true;
-        PM_IF_M4(d) d->bindings.bindMaskKnown = d->m4PreciseBarriers && pm_pipeline_bind_mask(origPipe, &d->bindings.bindMask);
+        PM_IF_M4(d) d->bindings.bindMaskKnown = m4_reflected_stages(d) && pm_pipeline_bind_mask(origPipe, &d->bindings.bindMask);
     }
     if (stateSet) {
         [enc setCullMode:cull ? MTLCullModeBack : MTLCullModeNone];
@@ -6002,7 +6333,12 @@ static void split_depthless_pass(PMDevice *d) {
     for (NSUInteger i = 0; i < PM_BUFFER_BINDINGS; i++) {
         uint32_t bit = 1u << i;
         if (!(prevInline & bit) || (prevBuffers & bit)) continue;
-        bind_bytes(d, enc, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, d->inlineBytes[i], d->inlineLengths[i], i);
+        // The split stays in the same frame. Restore the address even if another binding changed the table.
+        if (d->m4 && d->m4SingleCopy) {
+            PM_IF_M4(d) m4_table_address(d, i, d->m4InlineAddress[i]);
+        } else {
+            bind_bytes(d, enc, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, d->inlineBytes[i], d->inlineLengths[i], i);
+        }
         d->inlineValid |= bit;
     }
 }
@@ -6089,14 +6425,14 @@ PM_EXPORT void pm_pass_bind(PMDevice *d, int count, const int *kinds, const int 
     }
 }
 
-// -Dpuremetal.m4PreciseBarriers: re-registers the encoder's currently bound resources with the stage masks of the pipeline that
+// Re-registers the encoder's currently bound resources with the stage masks of the pipeline that
 // is now set. Two cases need it: a bind recorded before any pipeline was set (registered for both stages by m4_bind_stages), and
 // a slot whose bind was skipped because the same resource was already there while the pipeline changed (its old registration may
 // not cover a stage the new pipeline reads). m4_use only emits barriers for stages the encoder has not waited for yet, so the
 // extra registration costs a lookup and never a duplicate barrier; it runs once per pipeline change, at the next draw.
 API_AVAILABLE(macos(26.0))
 static void m4_resolve_bindings(PMDevice *d) {
-    if (!d->m4 || !d->m4PreciseBarriers || !d->render || !d->bindings.stageMaskStale) return;
+    if (!d->m4 || !m4_reflected_stages(d) || !d->render || !d->bindings.stageMaskStale) return;
     PMBindingState *b = &d->bindings;
     b->stageMaskStale = false;
     const PMBindMask *mask = b->bindMaskKnown ? &b->bindMask : NULL;
@@ -6122,9 +6458,13 @@ static void m4_resolve_bindings(PMDevice *d) {
         // its root texture and a texel buffer its backing buffer. Registering the bound view itself would open a second entry
         // with no history, losing the barrier for this read and hiding it from later writes.
         void *res = tex_key_ptr(b->textures[i]);
-        int stages = mask && mask->texture[i] ? mask->texture[i] : (PM_STAGE_VERTEX | PM_STAGE_FRAGMENT);
+        int stages = m4_texture_stages(d, mask, i);
         m4_read(d, e, res, pm_m4_stages(stages));
-        if (d->m4BarrierLog) m4_log_bind(d, "bound texture", i, res, stages);
+        if (d->m4BarrierLog) {
+            const char *kind = !mask ? "bound texture (no reflection)" : mask->texture[i] ? "bound texture"
+                : stages == PM_STAGE_FRAGMENT ? "bound texture (vertex excluded)" : "bound texture (fallback)";
+            m4_log_bind(d, kind, i, res, stages);
+        }
     }
 }
 
@@ -6135,14 +6475,25 @@ PM_EXPORT void pm_pass_set_bytes(PMDevice *d, const void *data, int length, int 
             set_error(d, @"invalid inline buffer binding"); return;
         }
         uint32_t bit = 1u << index;
+        bool singleCopy = d->m4 && d->m4SingleCopy;
+        const void *previous = singleCopy ? d->m4InlineContents[index] : d->inlineBytes[index];
         if ((d->inlineValid & bit) && !(d->bindings.vertexBufferSet & bit) && !(d->bindings.fragmentBufferSet & bit)
-                && d->inlineLengths[index] == length && (length == 0 || memcmp(d->inlineBytes[index], data, (size_t)length) == 0)) {
+                && d->inlineLengths[index] == length && (length == 0 || memcmp(previous, data, (size_t)length) == 0)) {
             return;
         }
-        id<MTLRenderCommandEncoder> e = REN(d);
-        PM_ENC_COUNT(PM_ENC_BUFFER_BINDS, d->m4 ? 0 : 1);
-        bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, data, (NSUInteger)length, (NSUInteger)index);
-        if (length > 0) memcpy(d->inlineBytes[index], data, (size_t)length);
+        if (singleCopy) {
+            PM_IF_M4(d) {
+                MTLGPUAddress address = m4_inline(d, data, (NSUInteger)length, &d->m4InlineContents[index]);
+                if (!address) { d->inlineValid &= ~bit; return; }
+                d->m4InlineAddress[index] = address;
+                m4_table_address(d, (NSUInteger)index, address);
+            }
+        } else {
+            id<MTLRenderCommandEncoder> e = REN(d);
+            PM_ENC_COUNT(PM_ENC_BUFFER_BINDS, d->m4 ? 0 : 1);
+            bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, data, (NSUInteger)length, (NSUInteger)index);
+            if (length > 0) memcpy(d->inlineBytes[index], data, (size_t)length);
+        }
         d->inlineLengths[index] = (uint16_t)length;
         d->inlineValid |= bit;
         // Inline bytes replace both buffer bindings. Compare contents so writes through the same address are detected.
@@ -16691,7 +17042,7 @@ PM_EXPORT int pm_pass_bind_dh(PMDevice *d) {
         if (!d || !d->render || !d->dhParamsOk) return 0;
         id<MTLRenderCommandEncoder> e = REN(d);
         PM_IF_M4(d) {
-            MTLGPUAddress addr = m4_inline(d, d->dhParams, sizeof(d->dhParams));
+            MTLGPUAddress addr = m4_inline(d, d->dhParams, sizeof(d->dhParams), NULL);
             if (!addr) return 0;
             m4_table_address(d, 27, addr);
             return 1;

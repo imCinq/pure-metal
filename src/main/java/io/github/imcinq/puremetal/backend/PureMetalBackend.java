@@ -161,7 +161,7 @@ public final class PureMetalBackend implements GpuBackend {
         }
         long handle;
         try {
-            handle = MetalNative.deviceCreate(debugOptions.useLabels() ? 1 : 0, Metal4Config.effective() ? 1 : 0);
+            handle = MetalNative.deviceCreate(DebugLabels.enabled(debugOptions) ? 1 : 0, Metal4Config.effective() ? 1 : 0);
         } catch (Throwable t) {
             fallback = true;
             LOGGER.warn("Pure Metal could not create a Metal device: {}", Redact.error(t));

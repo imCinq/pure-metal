@@ -71,7 +71,8 @@ public class TestFluidCarrierCost {
     long a=bean.getThreadAllocatedBytes(id),t=System.nanoTime();
     for(int i=0;i<1000000;i++)one(BUILDER,COLLECTOR);
     long ns=System.nanoTime()-t,n=bean.getThreadAllocatedBytes(id)-a;
-    long limit=disabled || Boolean.getBoolean("fluidProbe.fallback") ? 56 : 24;
+    // Stock and fallback callers: 56 B on 26.4; on 26.4.1 C2 sometimes keeps one more 24 B object, also with our callback off.
+    long limit=disabled || Boolean.getBoolean("fluidProbe.fallback") ? 80 : 24;
     if(n>limit*1000000L+4096)throw new AssertionError("Fluid caller allocation regression: "+n/1000000.0+" bytes/call");
     System.out.printf("ACTUAL-FABRIC mode=%s round=%d ns/call=%.3f allocatedBytes/call=%.3f%n",disabled?"original":"reused",round,ns/1000000.0,n/1000000.0);
    }

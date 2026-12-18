@@ -69,7 +69,7 @@ With Sodium, Pure Metal averages 39% more FPS than vanilla Vulkan. Without Sodiu
 ## Requirements
 
 - macOS 14 or newer on Apple Silicon (tested on M2). Fast Terrain needs macOS 15. The optional Metal 4 mode needs macOS 26.
-- Minecraft 26.4 with Fabric or NeoForge (NeoForge 26.4.0.2-beta or newer; NeoForge 26.4 is still in beta)
+- Minecraft 26.4 or 26.4.1 with Fabric or NeoForge (NeoForge 26.4.0.2-beta or newer; NeoForge 26.4 is still in beta)
 - Java 25 (ARM64 / Apple Silicon build, not Intel/Rosetta)
 - Sodium and Sodium Extra (optional)
 
@@ -121,7 +121,7 @@ Miscellaneous:
 
 Experimental:
 - **Color Space:** sRGB keeps Minecraft's standard colors. Display P3 can bring back the more saturated look from before 26.2 on wide-gamut screens.
-- **Metal 4** (macOS 26): Metal 3 is currently faster.
+- **Metal 4** (macOS 26): about as fast as Metal 3 with shaders off since 1.3.1. Still experimental.
 - **High Refresh Boost** (200 Hz+ displays, VSync off): shows frames as soon as they are ready. May tear.
 
 ## Distant Horizons
@@ -138,7 +138,7 @@ If a DH version changes those parts, Pure Metal falls back to the normal backend
 
 - Iris and other shader mods are not supported, including together with Distant Horizons. Use the built-in [Shaders](#shaders) instead.
 - Shaders need the Metal renderer; they are unavailable while another mod has turned Metal off.
-- Metal 4 is optional and off by default. Metal 3 is the recommended mode and is currently the faster one.
+- Metal 4 is optional, experimental and off by default. Since 1.3.1 it is about as fast as Metal 3 with shaders off; Metal 3 stays the recommended mode.
 - Pure Metal is an independent project and is not affiliated with Mojang, Microsoft or Apple.
 
 ## JVM options

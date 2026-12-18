@@ -107,7 +107,7 @@ On by default. Keeps FPS steady while flying or exploring without Sodium, especi
 
 **Experimental**
 
-*   **Metal 4:** off by default, needs macOS 26. Metal 3 is currently faster.
+*   **Metal 4:** experimental, off by default, needs macOS 26. About as fast as Metal 3.
 *   **High Refresh Boost:** off by default, for 200 Hz+ displays with VSync off. Shows frames as soon as they are ready instead of waiting for the next refresh. May tear.
 
 ## How it's built 🔧
@@ -137,7 +137,7 @@ On by default. Keeps FPS steady while flying or exploring without Sodium, especi
 ## Requirements
 
 *   Apple Silicon Mac (M1 or newer), macOS 14 or newer (macOS 15+ for Fast Terrain)
-*   Minecraft 26.4, Fabric or NeoForge (NeoForge 26.4.0.2-beta or newer; NeoForge 26.4 is still in beta), Java 25 (ARM64 / Apple Silicon build, not Intel/Rosetta)
+*   Minecraft 26.4 or 26.4.1, Fabric or NeoForge (NeoForge 26.4.0.2-beta or newer; NeoForge 26.4 is still in beta), Java 25 (ARM64 / Apple Silicon build, not Intel/Rosetta)
 *   Sodium is optional but recommended, Sodium Extra works with it
 
 Still on Minecraft 26.3? Use [Pure Metal 1.1.1](https://github.com/imCinq/pure-metal/releases/tag/v1.1.1).
