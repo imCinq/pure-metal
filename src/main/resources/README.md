@@ -137,7 +137,7 @@ On by default. Keeps FPS steady while flying or exploring without Sodium, especi
 ## Requirements
 
 *   Apple Silicon Mac (M1 or newer), macOS 14 or newer (macOS 15+ for Fast Terrain)
-*   Minecraft 26.4, Fabric or NeoForge (NeoForge 26.4.0.2-beta or newer; NeoForge 26.4 is still in beta), Java 25 (ARM64 / Apple Silicon build, not Intel/Rosetta)
+*   Minecraft 26.4 or 26.4.1, Fabric or NeoForge (NeoForge 26.4.0.2-beta or newer; NeoForge 26.4 is still in beta), Java 25 (ARM64 / Apple Silicon build, not Intel/Rosetta)
 *   Sodium is optional but recommended, Sodium Extra works with it
 
 Still on Minecraft 26.3? Use [Pure Metal 1.1.1](https://github.com/imCinq/pure-metal/releases/tag/v1.1.1).

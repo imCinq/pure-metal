@@ -69,7 +69,7 @@ With Sodium, Pure Metal averages 39% more FPS than vanilla Vulkan. Without Sodiu
 ## Requirements
 
 - macOS 14 or newer on Apple Silicon (tested on M2). Fast Terrain needs macOS 15. The optional Metal 4 mode needs macOS 26.
-- Minecraft 26.4 with Fabric or NeoForge (NeoForge 26.4.0.2-beta or newer; NeoForge 26.4 is still in beta)
+- Minecraft 26.4 or 26.4.1 with Fabric or NeoForge (NeoForge 26.4.0.2-beta or newer; NeoForge 26.4 is still in beta)
 - Java 25 (ARM64 / Apple Silicon build, not Intel/Rosetta)
 - Sodium and Sodium Extra (optional)
 

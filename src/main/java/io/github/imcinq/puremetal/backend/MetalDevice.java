@@ -172,7 +172,7 @@ final class MetalDevice implements GpuDeviceBackend {
         if (!Boolean.parseBoolean(System.getProperty("puremetal.m4EarlyUploads", "true"))) {
             MetalNative.setOption(handle, 4, 0); // Metal 4 only: early copies go into the frame's command buffer instead of their own (A/B against the separate upload buffer)
         }
-        this.debugLabels = debugOptions.useLabels();
+        this.debugLabels = DebugLabels.enabled(debugOptions);
         String name;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             ByteBuffer out = stack.calloc(256);
@@ -256,6 +256,15 @@ final class MetalDevice implements GpuDeviceBackend {
             encodingReason = MemoryUtil.memUTF8(MemoryUtil.memAddress(out));
         }
         this.metal4Encoding = encoding;
+        boolean passFences = m4Switch(encoding, "m4PassFences", 11);
+        boolean singleCopy = m4Switch(encoding, "m4SingleCopy", 12);
+        boolean retireCompleted = m4Switch(encoding, "m4RetireCompleted", 13);
+        boolean discardStores = m4Switch(encoding, "m4DiscardStores", 20);
+        boolean uploadFences = m4Switch(encoding, "m4UploadFences", 14);
+        boolean reflectedStages = m4Switch(encoding, "m4ReflectedStages", 15);
+        boolean attachmentFences = m4Switch(encoding, "m4AttachmentFences", 16);
+        boolean vertexTextureMask = m4Switch(encoding, "m4VertexTextureMask", 17);
+        boolean dedupPassWaits = m4Switch(encoding, "m4DedupPassWaits", 18);
         String source = Metal4Config.override() != null ? "-Dpuremetal.metal4" : "Video Settings";
         // The device asked for Metal 4 at startup when it uses it or recorded why it could not.
         boolean askedAtStartup = encoding || !encodingReason.isEmpty();
@@ -273,6 +282,11 @@ final class MetalDevice implements GpuDeviceBackend {
                 + " frameFence=" + Boolean.getBoolean("puremetal.m4FrameFence")
                 + " eventCompletion=" + Boolean.parseBoolean(System.getProperty("puremetal.m4EventCompletion", "true"))
                 + " earlyUploads=" + Boolean.parseBoolean(System.getProperty("puremetal.m4EarlyUploads", "true"))
+                + (encoding ? " passFences=" + passFences + " singleCopy=" + singleCopy + " retireCompleted=" + retireCompleted
+                    + " discardStores=" + discardStores + " uploadFences=" + uploadFences + " reflectedStages=" + reflectedStages
+                    + " attachmentFences=" + attachmentFences
+                    + " vertexTextureMask=" + vertexTextureMask
+                    + " dedupPassWaits=" + dedupPassWaits : "")
                 + " preciseBarriers=" + Boolean.getBoolean("puremetal.m4PreciseBarriers")
                 + " trackedUploads=" + Boolean.getBoolean("puremetal.m4TrackedUploads")
                 + " pipelines=" + Boolean.parseBoolean(System.getProperty("puremetal.m4Pipelines", "true"))
@@ -836,5 +850,12 @@ final class MetalDevice implements GpuDeviceBackend {
         } catch (RuntimeException error) {
             LOGGER.warn("Pure Metal: could not close {} at shutdown", what, error);
         }
+    }
+
+    // A Metal 4 speed switch: on by default, -Dpuremetal.<name>=false turns it off in native code (set once, before any frame).
+    private boolean m4Switch(boolean encoding, String name, int option) {
+        boolean on = encoding && Boolean.parseBoolean(System.getProperty("puremetal." + name, "true"));
+        if (encoding && !on) MetalNative.setOption(this.handle, option, 0);
+        return on;
     }
 }
