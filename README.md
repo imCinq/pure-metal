@@ -22,7 +22,7 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 | Preset | What you get | FPS cost |
 | --- | --- | --- |
 | **Off** | Vanilla | None |
-| **Low** | A real sky with sunrise and sunset glow, plus color grading | Tiny |
+| **Low** | A real sky with sunrise and sunset glow, color grading and soft corner shadows (AO) | Tiny |
 | **Medium** | + sun shadows and AO, volumetric clouds with cloud shadows, shaded water | Moderate |
 | **High** | + sharper shadows, glow, haze and light shafts, the land reflects in water, aurora nights, rainbows, wet ground in rain, colored block lighting | Bigger |
 | **Ultra** | Maximum quality everywhere | Highest |
@@ -30,7 +30,8 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 - **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
 - **Indirect lighting** (High and Ultra with Shader Shadows on): nearby walls and floors softly reflect their color onto each other in daylight. The tint reaches farther on Ultra. Only surfaces visible on screen contribute.
 - **Stained glass** (Ultra with Shader Shadows on): sunlight takes on the color of the glass it passes through.
-- **Colored Block Lighting** (High and Ultra with Shader Shadows on, 60% by default): torches, lava and other light sources tint the blocks around them. Above 60%, the slider emphasizes color contrast. Set it to 0% to turn it off.
+- **Colored Block Lighting** (High and Ultra with Shader Shadows on, 60% by default): torches, lanterns, exposed ores and other light sources tint the blocks around them. Above 60%, the slider emphasizes color contrast. Set it to 0% to turn it off.
+- **Glowing ores** (High and Ultra): ore veins glow brighter.
 - **Wind Strength** adjusts how much leaves, vines and plants sway on Low through Ultra. With Shader Shadows on, the dappled light under trees moves with the leaves. Set it to 0% for Off, 100% for default movement or up to 200% for stronger wind.
 - **Lighting, clouds and water:** Soft lighting, natural colors and volumetric clouds that cast shadows. Water has ripples, reflections and lighting that responds to the surface, from calm pools to flowing streams and waterfalls.
 - Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
