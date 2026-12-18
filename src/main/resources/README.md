@@ -6,7 +6,7 @@ Pure Metal is a client-side performance mod for Minecraft Java on Apple Silicon 
 
 ## Shaders ✨
 
-![Cherry blossoms at sunset with Pure Metal shaders](assets/puremetal/gallery/pure-metal-shaders-sakura-2mb.jpg)
+![Cherry blossoms at sunset with Pure Metal shaders](https://raw.githubusercontent.com/imCinq/pure-metal/main/src/main/resources/assets/puremetal/gallery/pure-metal-shaders-sakura-2mb.jpg)
 
 New in 1.0.0. Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris needed.
 
@@ -36,33 +36,20 @@ New in 1.0.0. Video Settings → **Shaders**. Built into Pure Metal, no shader p
 
 ## Performance 📊
 
-Default settings, render distance 16, VSync off, no FPS cap. Every run starts at the same spot and view: 8 seconds of warm-up, then 20 seconds measured. Medians of 3 runs in alternating order.
+![Pure Metal vs Vulkan vs OpenGL with Sodium: 365 vs 262 vs 164 FPS average, 209 vs 151 vs 105 FPS 1% low](https://raw.githubusercontent.com/imCinq/pure-metal/main/docs/gallery/1-sodium.webp)
 
-**With Sodium (v0.6.0, M5 Air, 2940x1846)**
+**Minecraft 26.4, Pure Metal 1.3.0, MacBook Air M5, 2940x1846 fullscreen**
 
-| Renderer   | Avg FPS              | 1-in-50 slowest frame (p98) | 1-in-200 slowest frame (p99.5) |
-| ---------- | -------------------- | --------------------------- | ------------------------------ |
-| Pure Metal | <strong>315</strong> | <strong>5.2 ms</strong>     | <strong>6.4 ms</strong>        |
-| OpenGL     | 117                  | 11.0 ms                     | 11.9 ms                        |
+**365 / 209** = 365 FPS average, 209 FPS 1% low (the frame rate of the slowest 1% of frames). Higher is better.
 
-**Without Sodium (v0.4.5, M2 Air, 3420x2148)**
+| Setup             | Pure Metal                                  | Vulkan    | OpenGL    |
+| ----------------- | ------------------------------------------- | --------- | --------- |
+| Without Sodium    | <strong>357</strong> / <strong>224</strong> | 246 / 107 | 68 / 46   |
+| With Sodium 0.9.4 | <strong>365</strong> / <strong>209</strong> | 262 / 151 | 164 / 105 |
 
-| Renderer   | Avg FPS              | 1-in-50 slowest frame (p98) |
-| ---------- | -------------------- | --------------------------- |
-| Pure Metal | <strong>147</strong> | <strong>7.1 ms</strong>     |
-| OpenGL     | 58                   | 25.0 ms                     |
+With Sodium, Pure Metal averages 39% more FPS than vanilla Vulkan. Without Sodium, it averages 45% more. 1% lows are more than twice as high as Vulkan without Sodium and 39% higher with Sodium, so flying and exploring feel smoother.
 
-**Pure Metal vs mcopt (v0.4.5, M2 Air, 1920x1080)**
-
-| Renderer                       | Avg FPS              | 1-in-200 slowest frame (p99.5) |
-| ------------------------------ | -------------------- | ------------------------------ |
-| Pure Metal + Sodium, 50% scale | <strong>453</strong> | <strong>3.0 ms</strong>        |
-| mcopt                          | 438                  | 3.2 ms                         |
-| Pure Metal + Sodium            | 352                  | 3.3 ms                         |
-| Pure Metal                     | 216                  | 5.0 ms                         |
-| OpenGL (no Sodium)             | 60                   | 23.7 ms                        |
-
-*mcopt runs without Sodium, since the two are incompatible.*
+*Default settings, render distance 16, VSync off, no FPS cap, Improved Transparency off. Same seed and flight route as the [benchmark JAR](https://github.com/imCinq/pure-metal/blob/main/docs/BENCHMARKING.md#benchmark-your-mac): a 50 second warm-up flight, then the same route measured for 30 seconds. One run each.*
 
 ## Render Scale 🎚️
 
