@@ -107,7 +107,7 @@ On by default. Keeps FPS steady while flying or exploring without Sodium, especi
 
 **Experimental**
 
-*   **Metal 4:** experimental, off by default, needs macOS 26. About as fast as Metal 3 with shaders off since 1.3.1.
+*   **Metal 4:** experimental, off by default, needs macOS 26. About as fast as Metal 3.
 *   **High Refresh Boost:** off by default, for 200 Hz+ displays with VSync off. Shows frames as soon as they are ready instead of waiting for the next refresh. May tear.
 
 ## How it's built 🔧
