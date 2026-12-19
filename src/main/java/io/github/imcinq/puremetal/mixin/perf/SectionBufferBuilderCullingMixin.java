@@ -4,6 +4,7 @@ import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.blaze3d.vertex.MeshData;
 import com.mojang.blaze3d.vertex.SectionBufferBuilder;
 import io.github.imcinq.puremetal.perf.TerrainFaceCulling;
+import io.github.imcinq.puremetal.perf.TerrainRangeBounds;
 import java.util.Arrays;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
@@ -30,6 +31,7 @@ public abstract class SectionBufferBuilderCullingMixin {
 
     @Unique private byte @Nullable [] puremetal$faceBuckets;
     @Unique private int puremetal$faceCount;
+    @Unique private @Nullable TerrainRangeBounds puremetal$bounds;
     @Unique private int @Nullable [] puremetal$bucketCounts;
     @Unique private float puremetal$maxDownY = -Float.MAX_VALUE;
     @Unique private float puremetal$maxNorthZ = -Float.MAX_VALUE;
@@ -62,6 +64,10 @@ public abstract class SectionBufferBuilderCullingMixin {
         }
         byte bucket = TerrainFaceCulling.classifyQuad(quad);
         buckets[idx] = bucket;
+        if (TerrainRangeBounds.ENABLED) {
+            if (this.puremetal$bounds == null) this.puremetal$bounds = new TerrainRangeBounds();
+            this.puremetal$bounds.add(bucket, this.puremetal$bucketCounts[bucket], x, y, z, quad);
+        }
         this.puremetal$bucketCounts[bucket]++;
         switch (bucket) {
             case TerrainFaceCulling.BUCKET_DOWN -> {
@@ -126,7 +132,7 @@ public abstract class SectionBufferBuilderCullingMixin {
             this.puremetal$builtBuckets = new TerrainFaceCulling.Buckets(
                 this.puremetal$bucketCounts,
                 this.puremetal$maxDownY, this.puremetal$maxNorthZ, this.puremetal$maxWestX,
-                this.puremetal$minEastX, this.puremetal$minSouthZ, this.puremetal$minUpY
+                this.puremetal$minEastX, this.puremetal$minSouthZ, this.puremetal$minUpY, this.puremetal$bounds
             );
         }
     }
@@ -138,6 +144,7 @@ public abstract class SectionBufferBuilderCullingMixin {
             holder.puremetal$setFaceBuckets(this.puremetal$builtBuckets);
         }
         this.puremetal$builtBuckets = null;
+        this.puremetal$bounds = null;
         this.puremetal$faceBuckets = null;
         this.puremetal$bucketCounts = null;
     }

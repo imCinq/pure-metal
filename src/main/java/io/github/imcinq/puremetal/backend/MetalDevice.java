@@ -1,6 +1,7 @@
 package io.github.imcinq.puremetal.backend;
 
 import io.github.imcinq.puremetal.Redact;
+import io.github.imcinq.puremetal.perf.TerrainRangeBounds;
 import com.mojang.logging.LogUtils;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
@@ -46,6 +47,7 @@ final class MetalDevice implements GpuDeviceBackend {
      * selectively, see {@link FastTerrainMath} (-Dpuremetal.fastTerrainMath=on|off, default on).
      */
     private static final boolean SAFE_MATH = !"false".equals(System.getProperty("puremetal.safeMath"));
+    private static final boolean PROFILE_SHADER_NAMES = Boolean.getBoolean("puremetal.profileShaderNames");
     private static final Logger LOGGER = LogUtils.getLogger();
     private final long handle;
     private final boolean debugLabels;
@@ -143,6 +145,14 @@ final class MetalDevice implements GpuDeviceBackend {
     MetalDevice(final long handle, final GpuDebugOptions debugOptions) {
         this.handle = handle;
         io.github.imcinq.puremetal.bench.Bench.registerAB("directPresent", on -> this.directPresent = on);
+        if (TerrainRangeBounds.TEST) {
+            Bench.registerAB("terrainTrim", TerrainRangeBounds::setBenchmarkActive);
+        }
+        if ("terrainGaps".equals(System.getProperty("puremetal.benchAB"))) {
+            int candidate = Integer.getInteger("puremetal.benchTerrainGapQuads", 48);
+            io.github.imcinq.puremetal.bench.Bench.registerAB("terrainGaps",
+                on -> io.github.imcinq.puremetal.perf.TerrainFaceCulling.Buckets.setBenchmarkGapLimit(on, candidate));
+        }
         io.github.imcinq.puremetal.bench.Bench.registerAB("rgssEarlyOut", on -> this.rgssEarlyOut = on);
         io.github.imcinq.puremetal.bench.Bench.registerAB(FastTerrainMath.SWITCH, on -> this.fastTerrainMath = on);
         io.github.imcinq.puremetal.bench.Bench.registerAB(MathGroups.PREFIX + "All", on -> {
@@ -355,8 +365,19 @@ final class MetalDevice implements GpuDeviceBackend {
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 is unavailable", e);
         }
-        return this.functions.acquire(new ShaderKey(hash, msl.entryPoint(), SAFE_MATH && !relaxed, constantId, constantValue),
-            () -> this.compileFunctionUncached(msl, label, constantId, constantValue, SAFE_MATH && !relaxed));
+        ShaderKey key = new ShaderKey(hash, msl.entryPoint(), SAFE_MATH && !relaxed, constantId, constantValue);
+        MetalShaderTranslator.Result shader = PROFILE_SHADER_NAMES ? namedShader(msl, key, label) : msl;
+        return this.functions.acquire(key,
+            () -> this.compileFunctionUncached(shader, label, constantId, constantValue, key.safeMath()));
+    }
+
+    // Instruments can discard pipeline labels. Name the translated entry by cache key, logging all
+    // aliases before acquisition so a shared function is never attributed only to its first pipeline.
+    private static MetalShaderTranslator.Result namedShader(MetalShaderTranslator.Result msl, ShaderKey key, String label) {
+        String name = "pm_" + key.sourceHash().substring(0, 16) + (key.safeMath() ? "_safe" : "_relaxed")
+            + (key.constantId() < 0 ? "" : "_c" + key.constantId() + "_" + key.constantValue()) + "_" + key.entryPoint();
+        LOGGER.info("PM-SHADER {} {}", name, label);
+        return new MetalShaderTranslator.Result("#define " + key.entryPoint() + " " + name + "\n" + msl.source(), name);
     }
 
     void releaseFunction(final long function) {

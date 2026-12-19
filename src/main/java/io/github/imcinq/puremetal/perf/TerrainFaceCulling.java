@@ -1,6 +1,8 @@
 package io.github.imcinq.puremetal.perf;
 
 import java.util.List;
+import net.minecraft.client.renderer.culling.Frustum;
+import net.minecraft.core.BlockPos;
 import net.minecraft.client.renderer.DynamicGpuData;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
@@ -157,6 +159,15 @@ public final class TerrainFaceCulling {
 
     /** Per-section, per-layer directional bucket counts and tight plane bounds (section-local coordinates). */
     public static final class Buckets {
+        // Only benchmark sessions need a mutable limit. Normal draws use the original constant.
+        private static final boolean TEST_GAPS = "terrainGaps".equals(System.getProperty("puremetal.benchAB"));
+        private static volatile int testLimit = GAP_BRIDGE_QUADS;
+
+        public static void setBenchmarkGapLimit(boolean enabled, int candidate) {
+            testLimit = enabled ? candidate : GAP_BRIDGE_QUADS;
+        }
+
+        private final @Nullable TerrainRangeBounds bounds;
         private final int c0, c1, c2, c3, c4, c5, c6;
         private final int nonEmptyMask;
         private final float maxDownY;
@@ -169,8 +180,9 @@ public final class TerrainFaceCulling {
         public Buckets(
             final int[] counts,
             final float maxDownY, final float maxNorthZ, final float maxWestX,
-            final float minEastX, final float minSouthZ, final float minUpY
+            final float minEastX, final float minSouthZ, final float minUpY, @Nullable TerrainRangeBounds bounds
         ) {
+            this.bounds = bounds;
             this.c0 = counts[0];
             this.c1 = counts[1];
             this.c2 = counts[2];
@@ -220,13 +232,15 @@ public final class TerrainFaceCulling {
         /** Emits minimal merged indirect draw ranges for every visible bucket, bridging tiny interior culled gaps. */
         public void emitDraws(
             final List<DynamicGpuData.IndexedDraw> draws,
-            final float relX, final float relY, final float relZ, final int baseInstance
+            final float relX, final float relY, final float relZ, final int baseInstance, @Nullable Frustum view, BlockPos origin
         ) {
             int vis = this.visibleMask(relX, relY, relZ);
             if (vis == 0) {
                 return;
             }
+            int gapLimit = TEST_GAPS ? testLimit : GAP_BRIDGE_QUADS;
             int quadOffset = 0;
+            int first = 0, last = 0;
             int runStart = 0;
             int runCount = 0;
             int gapCount = 0;
@@ -237,28 +251,44 @@ public final class TerrainFaceCulling {
                 }
                 if ((vis & (1 << b)) != 0) {
                     if (runCount == 0) {
+                        first = b;
                         runStart = quadOffset;
                         runCount = c;
                         gapCount = 0;
                     } else if (gapCount == 0) {
                         runCount += c;
-                    } else if (gapCount <= GAP_BRIDGE_QUADS) {
+                    } else if (gapCount <= gapLimit) {
                         runCount += gapCount + c;
                         gapCount = 0;
                     } else {
-                        draws.add(new DynamicGpuData.IndexedDraw(runCount * 6, 1, 0, runStart * 4, baseInstance));
+                        emitRange(draws, runStart, runCount, baseInstance, first, last, relX, relY, relZ, view, origin);
+                        first = b;
                         runStart = quadOffset;
                         runCount = c;
                         gapCount = 0;
                     }
+                    last = b;
                 } else if (runCount > 0) {
                     gapCount += c;
                 }
                 quadOffset += c;
             }
             if (runCount > 0) {
-                draws.add(new DynamicGpuData.IndexedDraw(runCount * 6, 1, 0, runStart * 4, baseInstance));
+                emitRange(draws, runStart, runCount, baseInstance, first, last, relX, relY, relZ, view, origin);
             }
+        }
+
+        private void emitRange(List<DynamicGpuData.IndexedDraw> draws, int start, int count, int instance,
+                               int first, int last, float x, float y, float z, @Nullable Frustum view, BlockPos origin) {
+            if (TerrainRangeBounds.ENABLED && view != null && bounds != null) {
+                int left = bounds.trim(first, count(first), true, x, y, z, view, origin);
+                int right = bounds.trim(last, count(last), false, x, y, z, view, origin);
+                // Both scans may cover the entire same bucket.
+                if (left + right >= count) return;
+                start += left;
+                count -= left + right;
+            }
+            draws.add(new DynamicGpuData.IndexedDraw(count * 6, 1, 0, start * 4, instance));
         }
     }
 }
