@@ -35,7 +35,7 @@ static bool pm_model_geometry(PMDevice *d, PMModels *s) {
     id<MTLBuffer> buffer = [DEV_MTL(d) newBufferWithLength:PM_MODEL_VERTICES * PM_MODEL_STRIDE * PM_MODEL_SLOTS
                                                    options:MTLResourceStorageModeShared];
     if (!buffer) return false;
-    buffer.label = @"Resident chest models";
+    buffer.label = @"Resident container models";
     s->geometry = buffer;
     s->slots = 0;
     return true;

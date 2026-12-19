@@ -29,7 +29,7 @@ import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
 
 /**
- * Optional Metal 3 path for closed chests. Prepare keeps the first model in each draw in the
+ * Optional Metal 3 path for closed chests and shulker boxes. Prepare keeps the first model in each draw in the
  * ordinary buffer, so Minecraft still owns the draw, indices and bindings. Subsequent copies
  * record their insertion points relative to that buffer. At execution we split the original
  * draw around the inserts. Sorted quads, damage decals and animated lids stay on the regular path.
@@ -39,6 +39,8 @@ public final class StaticModels {
     private StaticModels() {}
 
     static final boolean ENABLED = Boolean.getBoolean("puremetal.residentModels");
+    // The inner model class is package-private. Only match the exact vanilla implementation.
+    private static final String SHULKER_MODEL = "net.minecraft.client.renderer.blockentity.ShulkerBoxRenderer$ShulkerBoxModel";
     private static final Logger LOG = LogUtils.getLogger();
 
     public interface Count {
@@ -191,7 +193,8 @@ public final class StaticModels {
     public static boolean accept(ModelFeatureRenderer.Submit<?> submit, VertexConsumer builder) {
         if (handle == 0)
             return false;
-        if (submit.model().getClass() != ChestModel.class) return false;
+        Class<?> type = submit.model().getClass();
+        if (type != ChestModel.class && !type.getName().equals(SHULKER_MODEL)) return false;
         Matrix4f pose = submit.pose().pose();
         if ((pose.properties() & Matrix4f.PROPERTY_AFFINE) == 0 || !pose.isFinite() || !submit.pose().normal().isFinite())
             return false;
