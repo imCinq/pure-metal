@@ -15776,15 +15776,15 @@ fragment WaPrepOut pm_wa_prep_fs(ClV in [[stage_in]], texture2d<half, access::re
     return o;
 }
 // Hi-Z max pyramid (reverse Z: the nearest depth of the footprint). Level 0 is the snapshot depth itself; level n (size max(1, size >> n)) takes the max of the
-// 2 x 2 texels of level n - 1 under it, the last row and column also the third one an odd size leaves. Levels alternate between two textures (odd levels in one, even
-// in the other, mip n - 1 of a texture of half the size), so a pass never reads the texture it renders to. lv.xy: this level's size.
+// 2 x 2 texels of level n - 1 under it, the last row and column also the third one an odd size leaves. lv.xy is the destination size. lv.z selects the source mip relative
+// to the bound texture, zero for a single-level view.
 fragment float pm_wa_hiz_fs(ClV in [[stage_in]], texture2d<float, access::read> src [[texture(0)]], constant uint4 &lv [[buffer(0)]]) {
     uint2 px = uint2(in.pos.xy);
-    uint2 lim = uint2(src.get_width(), src.get_height()) - 1u;
+    uint2 lim = uint2(src.get_width(lv.z), src.get_height(lv.z)) - 1u;
     uint2 b = min(px * 2u, lim);
     uint2 e = min(select(b + 1u, lim, px + 1u >= lv.xy), lim);
     float m = 0.0;
-    for (uint y = b.y; y <= e.y; y++) for (uint x = b.x; x <= e.x; x++) m = max(m, src.read(uint2(x, y)).x);
+    for (uint y = b.y; y <= e.y; y++) for (uint x = b.x; x <= e.x; x++) m = max(m, src.read(uint2(x, y), lv.z).x);
     return m;
 }
 bool wa_fin(float x) { return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u; }
@@ -17107,7 +17107,13 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
         bool gather = ssr && d->shWaterHizGather && d->shWater.misc[3] > 0.0f;
         id<MTLRenderPipelineState> hizPipe = gather ? ensure_water_pipeline(d, 25) : nil;
         if (ssr && !hizPipe) hizPipe = ensure_water_pipeline(d, 4);
-        if (!hemiPipe || (ssr && !hizPipe)) return 0;
+        // Metal 4 can sample level zero through a view, but on some devices a nonzero
+        // view bound by resource ID can return the wrong depth. Name the source mip explicitly
+        // for later reductions. Gather has no explicit LOD, so keep it for the first
+        // (largest) reduction. Metal 3 keeps its single-mip views throughout.
+        bool explicitMip = d->m4 && ssr && d->shWaterHizLevels > 2;
+        id<MTLRenderPipelineState> nextPipe = explicitMip ? ensure_water_pipeline(d, 4) : hizPipe;
+        if (!hemiPipe || (ssr && (!hizPipe || !nextPipe))) return 0;
         end_blit(d);
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
@@ -17177,10 +17183,11 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
             int n = 1;
             for (; n < d->shWaterHizLevels; n++) {
                 id<MTLTexture> dst = PM_OBJ(id<MTLTexture>, d->shWaterHizView[n]);
-                id<MTLTexture> src = PM_OBJ(id<MTLTexture>, d->shWaterHizView[n - 1]);
-                id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, dst, nil, false, "Pure Metal water ssr", hizPipe);
+                uint32_t mip = explicitMip ? (uint32_t)(n - 1) : 0;
+                id<MTLTexture> src = PM_OBJ(id<MTLTexture>, mip ? d->shWaterSnapD : d->shWaterHizView[n - 1]);
+                id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, dst, nil, false, "Pure Metal water ssr", n == 1 ? hizPipe : nextPipe);
                 if (!e) break;
-                uint32_t lv[4] = { (uint32_t)dst.width, (uint32_t)dst.height, 0, 0 };
+                uint32_t lv[4] = { (uint32_t)dst.width, (uint32_t)dst.height, mip, 0 };
                 bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
                 bind_bytes(d, e, PM_STAGE_FRAGMENT, lv, sizeof(lv), 0);
                 uint64_t off = 0;
