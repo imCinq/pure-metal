@@ -15,6 +15,14 @@ public final class TestBoundsProjection {
         var box=new MeshBounds(-.2f,-.3f,.2f,.4f,.5f,.7f);
         var q=BoundsProjection.project(box,identity,identity,0,0,0,800,600);
         require(q!=null && q.x0()<320 && q.x1()>560 && q.y0()<210 && q.y1()>450 && q.nearest()<.2f);
+        // The camera's fractional component no longer lives in the region push constants.
+        float shift = BoundsProjection.sodiumTranslation(29999984, 29999952, -32, .25f);
+        require(shift == -.25f);
+        require(BoundsProjection.sodiumTranslation(-29999984, -29999952, 32, -.5f) == .5f);
+        require(!Float.isFinite(BoundsProjection.sodiumTranslation(0, 0, 1, Float.NaN)));
+        require(!Float.isFinite(BoundsProjection.sodiumTranslation(0, 0, Float.POSITIVE_INFINITY, 0)));
+        var shifted = BoundsProjection.project(box,identity,identity,shift,0,0,800,600);
+        require(shifted != null && Math.abs(shifted.x0() - q.x0() + 100) <= 1);
         var reversed=BoundsProjection.project(box,identity,identity,0,0,0,800,600,0,true);
         require(reversed!=null && reversed.nearest()<.3f);
         require(BoundsProjection.project(box,identity,identity,0,0,-.5f,800,600)==null);

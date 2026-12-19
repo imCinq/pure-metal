@@ -1,9 +1,15 @@
 // No-cull diagnostic. Normalize reversed depth before the conventional farthest-depth reduction.
 #include <metal_stdlib>
 using namespace metal;
+// A malformed sample can only make a draw more visible. Test the bits before any
+// fast-math arithmetic (including the reversed-Z conversion).
+inline float pmDepthValue(float z, uint reverse) {
+    if ((as_type<uint>(z) & 0x7f800000u) == 0x7f800000u || z < 0.0f || z > 1.0f) return 1.0f;
+    return reverse ? 1.0f - z : z;
+}
 kernel void readDepth(depth2d<float, access::read> depth [[texture(0)]], device float *p [[buffer(0)]], constant uint &reverse [[buffer(1)]], uint2 xy [[thread_position_in_grid]]) {
     if (xy.x < depth.get_width() && xy.y < depth.get_height()) {
-        float z=depth.read(xy);p[xy.y*depth.get_width()+xy.x] = reverse ? 1-z : z;
+        p[xy.y*depth.get_width()+xy.x] = pmDepthValue(depth.read(xy), reverse);
     }
 }
 struct Level { uint source, destination, width, height, sourceWidth, sourceHeight; };

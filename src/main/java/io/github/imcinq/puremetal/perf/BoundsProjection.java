@@ -6,6 +6,13 @@ import org.jspecify.annotations.Nullable;
 public final class BoundsProjection {
     public record Query(int x0,int y0,int x1,int y1,float nearest) {}
     private BoundsProjection() {}
+
+    /** Match block_layer_opaque.vsh. Subtract the per-frame camera fraction once, after the integer origins cancel. */
+    public static float sodiumTranslation(int section, int region, float offset, float camera) {
+        if (!Float.isFinite(offset) || !Float.isFinite(camera) || Math.abs(camera) > 1.0f) return Float.NaN;
+        return ((float)((long)section - region) + offset) - camera;
+    }
+
     public static @Nullable Query project(MeshBounds box, float[] model, float[] projection,
         float tx,float ty,float tz,int width,int height) {
         return project(box,model,projection,tx,ty,tz,width,height,0);

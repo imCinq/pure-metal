@@ -507,7 +507,10 @@ final class MetalRenderPass implements RenderPassBackend {
     @Override
     public void pushConstants(final ByteBuffer value) {
         if (this.pipeline != null) {
-            if (io.github.imcinq.puremetal.perf.TerrainProbeScope.ENABLED && value.remaining()>=12) {
+            if (io.github.imcinq.puremetal.perf.TerrainProbeScope.ENABLED) {
+                this.probeRegionKnown = false;
+            }
+            if (io.github.imcinq.puremetal.perf.TerrainProbeScope.ENABLED && value.remaining() == 20) {
                 var copy=value.duplicate().order(java.nio.ByteOrder.nativeOrder());int start=copy.position();
                 this.probeRegionX=copy.getFloat(start);this.probeRegionY=copy.getFloat(start+4);this.probeRegionZ=copy.getFloat(start+8);
                 this.probeRegionKnown=true;
@@ -755,7 +758,9 @@ final class MetalRenderPass implements RenderPassBackend {
         long projection,model,globals=0;
         if(scope.sodium) {
             if(!this.probeRegionKnown) return;
-            projection=this.probeUniform("u_Globals",128);if(projection==0) return;model=projection+64;
+            // std140: two matrices, fog colour, then a vec3 fractional camera origin.
+            projection=this.probeUniform("u_Globals",156);if(projection==0) return;model=projection+64;
+            globals=projection+144;
         } else {
             projection=this.probeUniform("Projection",64);model=this.probeUniform("TerrainUniform",64);globals=this.probeUniform("Globals",32);
             if(projection==0 || model==0 || globals==0) return;
@@ -767,9 +772,12 @@ final class MetalRenderPass implements RenderPassBackend {
             for(var range:ranges) {
                 float x,y,z,magnitude;
                 if(scope.sodium) {
-                    x=(float)(range.x()-scope.regionX)+this.probeRegionX;
-                    y=(float)(range.y()-scope.regionY)+this.probeRegionY;
-                    z=(float)(range.z()-scope.regionZ)+this.probeRegionZ;
+                    x=io.github.imcinq.puremetal.perf.BoundsProjection.sodiumTranslation(
+                        range.x(), scope.regionX, this.probeRegionX, MemoryUtil.memGetFloat(globals+0));
+                    y=io.github.imcinq.puremetal.perf.BoundsProjection.sodiumTranslation(
+                        range.y(), scope.regionY, this.probeRegionY, MemoryUtil.memGetFloat(globals+4));
+                    z=io.github.imcinq.puremetal.perf.BoundsProjection.sodiumTranslation(
+                        range.z(), scope.regionZ, this.probeRegionZ, MemoryUtil.memGetFloat(globals+8));
                     magnitude=Math.max(Math.abs(this.probeRegionX)+Math.abs((float)(range.x()-scope.regionX)),
                         Math.max(Math.abs(this.probeRegionY)+Math.abs((float)(range.y()-scope.regionY)),Math.abs(this.probeRegionZ)+Math.abs((float)(range.z()-scope.regionZ))));
                 } else {
@@ -784,7 +792,7 @@ final class MetalRenderPass implements RenderPassBackend {
                 float extent=Math.max(Math.max(Math.abs(b.minX()),Math.abs(b.maxX())),
                     Math.max(Math.max(Math.abs(b.minY()),Math.abs(b.maxY())),Math.max(Math.abs(b.minZ()),Math.abs(b.maxZ()))));
                 // The shader and CPU associate additions differently; preserve an error bound on operands before cancellation.
-                float roundoff=8*Math.ulp(magnitude+extent);
+                float roundoff=8*Math.ulp(magnitude+extent+1.0f);
                 var q=io.github.imcinq.puremetal.perf.BoundsProjection.project(b,view,clip,x,y,z,this.width,this.height,roundoff,this.pipeline.terrainProbeReverse);
                 if(q==null) continue;
                 queries.putInt(q.x0()).putInt(q.y0()).putInt(q.x1()).putInt(q.y1()).putFloat(q.nearest()).putInt(0);

@@ -1,13 +1,49 @@
 // Production native API, offscreen only. Run on Metal 3, then on Metal 4 when the OS has it.
-// clang -fobjc-arc -O2 -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit tools/test_terrain_probe.m -o /tmp/pm-terrain-probe
+// clang -fobjc-arc -O2 -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface tools/test_terrain_probe.m -o /tmp/pm-terrain-probe
 #include "../src/main/native/puremetal.m"
 #include <assert.h>
 #include <stdio.h>
+// Exercise the production normalization helper with raw IEEE values. Metal
+// depth attachments can clamp invalid samples before the shader sees them.
+static void check_depth_normalization(id<MTLDevice> device, NSString *source) {
+    NSString *code = [source stringByAppendingString:
+        @"\nkernel void probeValue(device uint *bits [[buffer(0)]], uint i [[thread_position_in_grid]]) {"
+         "float z=as_type<float>(bits[i]);"
+         "bits[i+16]=as_type<uint>(pmDepthValue(z,0));bits[i+32]=as_type<uint>(pmDepthValue(z,1));}\n"];
+    NSError *error = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:code options:nil error:&error];
+    if (!lib) NSLog(@"%@", error);
+    assert(lib);
+    id<MTLComputePipelineState> p = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"probeValue"] error:&error];
+    assert(p);
+    uint32_t input[] = {0,0x3e800000,0x3f000000,0x3f800000,0xff800000,0x7f800000,0x7fc00000,0xffc00000,
+                        0x7fa00001,0x3f800001,0xbf800000,0x40000000};
+    id<MTLBuffer> io = [device newBufferWithLength:48 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    memcpy(io.contents, input, sizeof(input));
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:p];
+    [e setBuffer:io offset:0 atIndex:0];
+    [e dispatchThreads:MTLSizeMake(12,1,1) threadsPerThreadgroup:MTLSizeMake(12,1,1)];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted);
+    float *out = io.contents;
+    for (int i = 0; i < 12; i++) {
+        assert(out[i+16] == (i < 4 ? out[i] : 1.f));
+        assert(out[i+32] == (i < 4 ? 1.f - out[i] : 1.f));
+    }
+    puts("PASS invalid and reverse-Z values stay conservative");
+}
+
 static int run(int metal4) { @autoreleasepool {
     PMDevice *d=pm_device_create(0,metal4);assert(d);
     char reason[128];assert(pm_metal4_encoding(d,reason,sizeof reason)==metal4);
     NSError *error=nil;
     NSString *probe=[NSString stringWithContentsOfFile:@"src/main/resources/assets/puremetal/shaders/terrain_probe.metal" encoding:NSUTF8StringEncoding error:&error];assert(probe);
+    check_depth_normalization(DEV_MTL(d), probe);
     assert(pm_probe_enable(d,probe.UTF8String));assert(pm_probe_enable(d,probe.UTF8String));
     int counters=pm_profile_enable(d);
     NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"

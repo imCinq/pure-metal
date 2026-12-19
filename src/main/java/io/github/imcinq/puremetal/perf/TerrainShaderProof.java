@@ -262,7 +262,12 @@ public final class TerrainShaderProof implements AutoCloseable {
             && (topology==PrimitiveTopology.TRIANGLES || topology==PrimitiveTopology.QUADS);
     }
     public static TerrainShaderProof enter(RenderPipeline pipeline,ShaderSource source,CreateInfo info) {
-        int proof=validate(pipeline,source);
+        // Vanilla uses vertex pulling now. The probe understands only the compact
+        // Sodium mesh layout. Use this compilation's validated program, never a
+        // name match or the obsolete 26.3 vertex hashes.
+        Accepted accepted = FastTerrainMath.wanted() ? relaxedTerrain(pipeline,source,info) : null;
+        int proof = TerrainProbeScope.ENABLED && accepted != null && accepted.info() == info
+            && accepted.relaxed() && accepted.family().sodium && !accepted.family().requested() ? 2 : 0;
         if(Boolean.getBoolean("puremetal.terrainOcclusionProbe")) {
             var vertex=pipeline.getShaders().get(ShaderType.VERTEX);
             if(vertex!=null && (vertex.getNamespace().equals("sodium") || vertex.getPath().contains("terrain"))) {
@@ -270,7 +275,7 @@ public final class TerrainShaderProof implements AutoCloseable {
                     pipeline.getLocation(),pipeline.getShaders(),proof,pipeline.getShaderDefines());
             }
         }
-        return new TerrainShaderProof(proof,FastTerrainMath.wanted() ? relaxedTerrain(pipeline,source,info) : null);
+        return new TerrainShaderProof(proof,accepted);
     }
     private static boolean isFloat(Object value,float expected) {
         try {return Float.parseFloat(String.valueOf(value))==expected;} catch(NumberFormatException bad) {return false;}
@@ -278,43 +283,6 @@ public final class TerrainShaderProof implements AutoCloseable {
     private static boolean hash(String value,String expected) throws Exception {
         return value!=null && HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8))).equals(expected);
     }
-    /**
-     * The terrain occlusion probe proof (dev diagnostics only, TerrainProbeScope). Its hashes are the 26.3 shaders and its CPU side reads the 26.3 vertex
-     * attribute layout, so on 26.4 (vertex pulling from TerrainVertexBuffer) it never proves anything and the probe stays off. Relaxed terrain math does not
-     * use it (see relaxedTerrain).
-     */
-    private static int validate(RenderPipeline pipeline,ShaderSource borrowed) {
-        if(!PROBE_LAYOUT_SUPPORTED) return 0;
-        try {
-            ShaderSource source=LodTextureRepeat.originalSource(borrowed);
-            Identifier vertex=pipeline.getShaders().get(ShaderType.VERTEX);
-            boolean sodium=Identifier.fromNamespaceAndPath("sodium","blocks/block_layer_opaque").equals(vertex);
-            if(!sodium && !Identifier.fromNamespaceAndPath("minecraft","core/terrain").equals(vertex)) return 0;
-            if(!pipeline.getShaderDefines().values().isEmpty() || !KNOWN_FLAGS.containsAll(pipeline.getShaderDefines().flags())) return 0;
-            if(sodium && !pipeline.getShaderDefines().flags().contains("USE_VERTEX_COMPRESSION")) return 0;
-            if(!hash(source.getShader(vertex,ShaderType.VERTEX),sodium?
-                "eb663f22c1be14a3a1e391601e466a77b420f8e087f2edf2b06c0c9e64342ce8":
-                "001120e03dd7b9d690d3c98a1563334497c465f79ce14dc557d3d4caa02299a0")) return 0;
-            if(!vertex.equals(pipeline.getShaders().get(ShaderType.FRAGMENT))
-                || !hash(source.getShader(vertex,ShaderType.FRAGMENT),sodium?
-                    "380c49c7463bed6382cb993e39a55e4a07e4c00462f8980fc020b66e29bd27a1":
-                    "e440d13f0c3c3aa0ae584a7e006410e4318922c5bc3c94a7a1be28b89b221bf9")) return 0;
-            for(var entry:(sodium?SODIUM_094:VANILLA).entrySet()) {
-                var include=source.getInclude(Identifier.parse(entry.getKey()));
-                if(include==null || include.includeResultPtr()==0) return 0;
-                var result=ShadercIncludeResult.create(include.includeResultPtr());
-                long length=result.content_length();
-                long address=org.lwjgl.system.MemoryUtil.memGetAddress(result.address()+ShadercIncludeResult.CONTENT);
-                if(address==0 || length<=0 || length>1048576) return 0;
-                var content=org.lwjgl.system.MemoryUtil.memByteBuffer(address,(int)length);
-                // shaderc includes have an explicit byte length; they need not be NUL terminated.
-                if(content==null || !hash(StandardCharsets.UTF_8.decode(content).toString(),entry.getValue())) return 0;
-            }
-            return sodium?2:1;
-        } catch(Exception unsupported) {return 0;}
-    }
-    private static final boolean PROBE_LAYOUT_SUPPORTED=false;
-    private static final java.util.Set<String> KNOWN_FLAGS=java.util.Set.of("MULTIDRAW_TERRAIN","USE_FOG","USE_VERTEX_COMPRESSION","VULKAN");
     /**
      * Flags the stock terrain pipelines set: the four above, Sodium's USE_SPHERICAL_FOG (an #ifdef inside the hash-proven sodium:fog.glsl), the stock OIT ones
      * (RenderPipelines OIT snippets) and the 26.4 fragment paths IMPROVED_FOG, CLOUDS_IN_FOG (sky and cloud background blend of the fog, plain mixes) and
