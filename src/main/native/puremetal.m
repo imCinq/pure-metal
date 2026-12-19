@@ -760,6 +760,8 @@ typedef struct PMDevice {
     float waveParams[12];
     int dhParamsOk;
     float dhParams[32];
+    void *shWaterDepthSource, *shWaterDepthRoot; // Identity only, during the prep-to-resolve window.
+    int shWaterBound;
     int shWaterValid, shWaterPrepared, shWaterDirty, shWaterClouds, shWaterCloudSh, shWaterReadLogged, shWaterSkyDone, shWaterHizBuilt;
     PMWaterParams shWater;
     PMSkyParams shWaterSky;
@@ -1028,6 +1030,7 @@ static const char kPipelineBindMaskKey = 0;
 static const char kPipelineDescKey = 0;
 static const char kPipelineDepthVariantKey = 0;
 static const char kCleanClearKey = 0;
+static const char kCanLowerDepthKey = 0;
 
 typedef struct {
     float color[4];
@@ -5219,12 +5222,28 @@ static MTLStencilOperation stencil_op(int code) {
     return (code >= 0 && code < 8) ? ops[code] : MTLStencilOperationKeep;
 }
 
+// Only monotone reverse-Z writes preserve the water snapshot as a lower bound.
+static void *retain_depth_state(PMDevice *d, MTLDepthStencilDescriptor *desc) {
+    id<MTLDepthStencilState> state = [DEV_MTL(d) newDepthStencilStateWithDescriptor:desc];
+    MTLCompareFunction f = desc.depthCompareFunction;
+    if (state && desc.depthWriteEnabled && f != MTLCompareFunctionGreaterEqual && f != MTLCompareFunctionGreater
+            && f != MTLCompareFunctionEqual && f != MTLCompareFunctionNever) {
+        objc_setAssociatedObject(state, &kCanLowerDepthKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return pm_retain(state);
+}
+
+static inline void invalidate_water_depth(PMDevice *d, void *texture) {
+    if (d->shWaterPrepared && d->shWaterDepthSource && texture && tex_key_ptr(texture) == d->shWaterDepthRoot)
+        d->shWaterDepthSource = NULL;
+}
+
 PM_EXPORT void *pm_depth_state_create(PMDevice *d, int enabled, int compare, int write) {
     @autoreleasepool {
         MTLDepthStencilDescriptor *desc = [MTLDepthStencilDescriptor new];
         desc.depthCompareFunction = enabled ? compare_fn(compare) : MTLCompareFunctionAlways;
         desc.depthWriteEnabled = enabled && write;
-        return pm_retain([DEV_MTL(d) newDepthStencilStateWithDescriptor:desc]);
+        return retain_depth_state(d, desc);
     }
 }
 
@@ -5252,7 +5271,7 @@ PM_EXPORT void *pm_depth_stencil_state_create(PMDevice *d, int enabled, int comp
         back.readMask = (uint32_t)(readMask & 0xFF);
         back.writeMask = (uint32_t)(writeMask & 0xFF);
         desc.backFaceStencil = back;
-        return pm_retain([DEV_MTL(d) newDepthStencilStateWithDescriptor:desc]);
+        return retain_depth_state(d, desc);
     }
 }
 
@@ -5439,6 +5458,7 @@ PM_EXPORT void pm_copy_buffer_to_texture(PMDevice *d, void *src, uint64_t offset
                                          int mip, int slice, int x, int y, int width, int height) {
     PM_ENC_SCOPE(PM_ENC_COPY);
     @autoreleasepool {
+        invalidate_water_depth(d, dst);
         if (width <= 0 || height <= 0) return;
         id<MTLTexture> t = PM_OBJ(id<MTLTexture>, dst);
         MTLBlitOption opt = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
@@ -5477,6 +5497,7 @@ PM_EXPORT void pm_copy_texture_to_texture(PMDevice *d, void *src, void *dst, int
                                           int width, int height) {
     PM_ENC_SCOPE(PM_ENC_COPY);
     @autoreleasepool {
+        invalidate_water_depth(d, dst);
         if (width <= 0 || height <= 0) return;
         id<MTLBlitCommandEncoder> blit = blit_encoder_for(d, 3, src, dst, false);
         if (!blit) return;
@@ -5494,6 +5515,7 @@ PM_EXPORT void pm_copy_texture_to_texture(PMDevice *d, void *src, void *dst, int
 PM_EXPORT void pm_clear_texture(PMDevice *d, void *texture, float r, float g, float b, float a, double depth) {
     PM_ENC_SCOPE(PM_ENC_PASS);
     @autoreleasepool {
+        invalidate_water_depth(d, texture);
         end_blit(d);
         id<MTLTexture> t = PM_OBJ(id<MTLTexture>, texture);
         float color[4] = { r, g, b, a };
@@ -5771,6 +5793,7 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
                             int sx, int sy, int sw, int sh, const char *label) {
     PM_ENC_SCOPE(PM_ENC_PASS);
     @autoreleasepool {
+        if (depthLoad != 0) invalidate_water_depth(d, depth);
         d->frameRendered = true;
         end_blit(d);
         bool partial = sx != 0 || sy != 0 || sw != width || sh != height;
@@ -6122,6 +6145,9 @@ PM_EXPORT void pm_pass_set_pipeline(PMDevice *d, void *pipeline, void *depthStat
             PM_IF_M4(d) d->bindings.bindMaskKnown = m4_reflected_stages(d) && pm_pipeline_bind_mask(pipeline, &d->bindings.bindMask);
         }
         if (depthState && d->bindings.depth != depthState) {
+            if (d->shWaterPrepared && d->shWaterDepthSource && d->passDepth
+                    && objc_getAssociatedObject(PM_OBJ(id, depthState), &kCanLowerDepthKey))
+                invalidate_water_depth(d, d->passDepth);
             [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, depthState)];
             d->bindings.depth = depthState;
         }
@@ -16006,7 +16032,7 @@ float2 wa_under_plane_sl(constant WaterP &w, texture2d<float> tile, float2 pos, 
 }
 struct WaShade { float4 color; float depth; bool keep; };
 // Shades one pixel: keep = false leaves it as it was (no water, or something in front of the water).
-WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst, device uint *mark, uint idx, uint key,
+WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst, device uint *mark, uint idx, uint key, bool rejectHidden,
                  texture2d<float> snapC, texture2d<float, access::read> snapD, texture2d<float> hemi, texture2d<float> tile,
                  texture2d<float> cloudSh, uint hizLevels, constant CloudP &c, texture2d<float> hc,
                  texture2d<float, access::read> hdep, float3 skyAmbIn, float2 cloudTIn, float3 camCIn, uint chOkIn, uint4 skyL, uint4 skyR, float skyCell, float invBandW) {
@@ -16170,6 +16196,17 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         o.keep = true;
         return o;
     }
+    // Reuse the thickness lookup before computing waves or marching reflections.
+    // The mark can precede late Z. The same opaque reverse-Z attachment only gets
+    // nearer between P1 and P1.5. Equal depth must still pass GreaterEqual.
+    float zS0 = snapD.read(px).x;
+    if (rejectHidden && zW < zS0) {
+        // Marks were consumed above. Preserve both the fixed-function depth test
+        // and the SSR hold timer for fully covered water.
+        o.depth = zW;
+        o.keep = true;
+        return o;
+    }
     // Defer unpacking tint/sky/blk and hemi sampling until AFTER wa_ssr to minimize live registers across the 48-step loop.
     uint face = (info >> 27) & 7u;
     bool flow = (info & (1u << 30)) != 0u;
@@ -16235,7 +16272,6 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     }
     float3 R = reflect(V, N);
     if (flat && R.y < 0.01) { R.y = 0.01; R = normalize(R); }
-    float zS0 = snapD.read(px).x;
     float th0 = 64.0;
     if (zS0 > 0.0 && zS0 <= 1.0) {
         th0 = length(wa_unproject(w, ndc, zS0) - P);
@@ -16510,7 +16546,7 @@ fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], devi
     // SSR only when this frame's Hi-Z was built (the gate's indirect block drew 3 vertices); otherwise the sky reflection alone, never an older pyramid (the
     // first frame as water comes back into view after the gate closed).
     uint levels = wa_ssr_c && gate[0] == 0u ? 0u : lv.x;
-    WaShade s = wa_shade(w, k, in.pos.xy, dst, mark, idx, key, snapC, snapD, hemi, tile, cloudSh, levels, c, hc, hdep,
+    WaShade s = wa_shade(w, k, in.pos.xy, dst, mark, idx, key, lv.y != 0u, snapC, snapD, hemi, tile, cloudSh, levels, c, hc, hdep,
                          in.skyAmb, in.cloudT, in.camC, in.chOk, in.skyL, in.skyR, in.skyCell, in.invBandW);
     // Water shaded: restart the gate's countdown at the next frame's hemisphere pass (one lane per SIMD group writes).
     if (s.keep && simd_is_first()) gate[8] = 1u;
@@ -16938,6 +16974,9 @@ PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthVie
         d->shWater.sunCol[3] = csh ? 1.0f : 0.0f;
         d->shWaterCloudSh = csh;
         d->shWaterClouds = 0; // set by pm_shaders_clouds, which runs after this in the same gap
+        d->shWaterBound = 0;
+        d->shWaterDepthSource = slim ? NULL : depthView;
+        d->shWaterDepthRoot = tex_key(depth);
         d->shWaterPrepared = 1;
         d->shAtSnapFresh = !slim; // phase 9: the opaque depth of this frame for the shaft mask (the slim under water prep takes none)
         return 1;
@@ -16950,6 +16989,7 @@ PM_EXPORT int pm_pass_bind_water(PMDevice *d) {
     PM_ENC_SCOPE(PM_ENC_BIND);
     @autoreleasepool {
         if (!d || !d->render || !d->shWaterPrepared || !d->shWaterMark) return 0;
+        d->shWaterBound = 1;
         id<MTLRenderCommandEncoder> e = REN(d);
         id<MTLBuffer> mark = PM_OBJ(id<MTLBuffer>, d->shWaterMark);
         struct { float still[4], flow[4], over[4]; uint32_t size[4]; } info;
@@ -17165,7 +17205,7 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
 // and depth): one fullscreen triangle shades every water pixel through programmable blending, its depth the water's (depth test greater or equal, reverse Z:
 // glass, boats, entities, particles or terrain nearer than the water keep their pixel), and clears the mark words it reads. The pass's first color attachment
 // must be the world color the prep snapshot (RGBA8Unorm or RGBA16Float, single sample) and its depth Depth32Float(_Stencil8). The encoder's state is left
-// unknown to the binding cache (the caller replays its own). Always closes the prep. 1 when drawn.
+// unknown to the binding cache (the caller replays its own). Always closes the prep. 1 on success, including a validated empty resolve.
 // flags: 1 the MetalFX reactive mask was cleared before this pass (classic path, known only now): the water writes its reactive weight (params misc.y, else 0).
 // 4 the OIT path (phase 9 under water: faces other than the underside are shaded with vanilla's look there, the OIT stages discarded them).
 // 2 check only (no pass needed, nothing drawn, the prep stays open): builds the shading pipelines for both color and both depth formats of this frame's
@@ -17204,6 +17244,7 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         d->shWaterPrepared = 0;
         d->shWaterSkyDone = 0;
         if (!prepared) return 0;
+        bool empty = !d->shWaterBound && !d->shWaterDirty;
         d->shWaterDirty = 1; // until the shading below is encoded
         if (!sky || !d->render || !d->passColors[0] || !d->passDepth) return 0;
         for (int i = 1; i < PM_MAX_COLOR; i++) if (d->passColors[i]) return 0;
@@ -17226,6 +17267,12 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         id<MTLRenderPipelineState> shade = ensure_water_pipeline(d, under ? 21 + (v >> 2) : shadeBase + v);
         if (!shade && !under && shadeBase != 5) shade = ensure_water_pipeline(d, 5 + v);
         if (!shade || !water_depth_state(d)) return 0;
+        // Prep cleared abandoned marks. No variant bound since then means no
+        // writer. Report success after validation to keep the next OIT frame armed.
+        if (empty) {
+            d->shWaterDirty = 0;
+            return 1;
+        }
         PMWaterParams wp = d->shWater;
         if (!(flags & 1)) wp.misc[1] = 0.0f;
         if (under) wp.blk[3] = (flags & 4) ? 2.0f : 1.0f; // 4: the OIT path (the water was discarded from the OIT stages)
@@ -17255,7 +17302,8 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
             m4Bound = true;
         }
         if (!m4Bound) [e setFragmentBuffer:mark offset:0 atIndex:3];
-        uint32_t lv[4] = { (uint32_t)(ssr ? d->shWaterHizLevels : 1), 0, 0, 0 };
+        bool rejectHidden = !under && d->shWaterDepthSource == d->passDepth && d->shWaterDepthRoot == tex_key(depth);
+        uint32_t lv[4] = { (uint32_t)(ssr ? d->shWaterHizLevels : 1), rejectHidden, 0, 0 };
         id<MTLBuffer> gate = PM_OBJ(id<MTLBuffer>, d->shWaterGate);
         bool m4Gate = false;
         PM_IF_M4(d) {
@@ -17280,7 +17328,8 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         int sw = d->passScissor[2] < 0 ? 0 : (d->passScissor[2] > d->passWidth - sx ? d->passWidth - sx : d->passScissor[2]);
         int sh = d->passScissor[3] < 0 ? 0 : (d->passScissor[3] > d->passHeight - sy ? d->passHeight - sy : d->passScissor[3]);
         [e setScissorRect:(MTLScissorRect){ (NSUInteger)sx, (NSUInteger)sy, (NSUInteger)sw, (NSUInteger)sh }];
-        d->shWaterDirty = 0;
+        // A partial resolve may leave marks outside its scissor for the next prep.
+        d->shWaterDirty = ax || ay || aw != d->passWidth || ah != d->passHeight;
         return 1;
     }
 }
