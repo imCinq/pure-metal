@@ -1,10 +1,10 @@
-// Ultra reflection Hi-Z: standalone offscreen correctness and GPU A/B. Apply the matching water patch first.
+// Ultra reflection Hi-Z: standalone offscreen correctness and GPU A/B. Wait for the asynchronously built gather pipeline before timing either path.
 // From the repo root, on Apple silicon with Xcode command line tools:
 // xcrun clang -O2 -Wall -Werror -fobjc-arc -mmacosx-version-min=14.0 -framework Foundation -framework Metal -framework MetalFX -framework QuartzCore -framework AppKit -framework IOSurface tools/test_water_hiz.m -o /tmp/pm-hiz
 // MTL_DEBUG_LAYER=1 /tmp/pm-hiz
 // MTL_DEBUG_LAYER=0 /tmp/pm-hiz --bench
 // No game, Java fixtures, network or cache files needed. Only the six gated reduction passes are timed.
-// Synthetic depth, not a game benchmark. The opt-in app variable is PUREMETAL_WATER_HIZ_GATHER=1.
+// Synthetic depth, not a game benchmark. Disable gather with PUREMETAL_WATER_HIZ_GATHER=0.
 #include "../src/main/native/puremetal.m"
 #include <stdio.h>
 #include <stdlib.h>
@@ -141,6 +141,10 @@ int main(int argc, char **argv) {
             continue;
         }
         REQUIRE(d, "Metal 3 unavailable");
+        // The first request starts an asynchronous compile and may return nil.
+        // Do not silently time two identical fallback pipelines.
+        for (int i = 0; i < 2000 && !ensure_water_pipeline(d, 25) && !d->shWaterPipeFailed[25]; i++) usleep(5000);
+        REQUIRE(d->shWaterPipe[25], "Metal %d: gather pipeline failed or timed out", m4 ? 4 : 3);
         uint64_t seq = 0;
         for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
             for (int opt = 0; opt < 2; opt++) for (int border = 1; border >= 0; border--) @autoreleasepool {
