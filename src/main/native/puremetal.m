@@ -3440,15 +3440,17 @@ static void encode_probe(PMDevice *d, void *depthPtr) {
     if (!count) return;
     d->probeCount = 0;
     id<MTLTexture> depth = PM_OBJ(id<MTLTexture>, depthPtr);
-    typedef struct { uint32_t width,height,count,levels,offsets[16],widths[16]; } Config;
+    typedef struct { uint32_t width,height,count,levels,reverse,offsets[16],widths[16]; } Config;
     typedef struct { uint32_t source,destination,width,height,sourceWidth,sourceHeight; } Level;
-    Config c = {.width=(uint32_t)depth.width,.height=(uint32_t)depth.height,.count=count,.levels=1};
-    uint32_t width=c.width,height=c.height,total=width*height;c.widths[0]=width;
+    // Fuse the depth read and first two reductions. Keep full-resolution coordinates for queries.
+    Config c = {.width=(uint32_t)depth.width,.height=(uint32_t)depth.height,.count=count,.levels=3,.reverse=d->probeReverse};
+    const uint32_t baseWidth=(c.width+3)/4, baseHeight=(c.height+3)/4;
+    uint32_t width=baseWidth,height=baseHeight,total=width*height;c.widths[2]=width;
     while (width>1 || height>1) {
         width=(width+1)/2;height=(height+1)/2;
         c.offsets[c.levels]=total;c.widths[c.levels++]=width;total+=width*height;
     }
-    PMProbeSlot *slot = probe_slot(d, c.width, c.height, total);
+    PMProbeSlot *slot = probe_slot(d, baseWidth, baseHeight, total);
     if (!slot) { atomic_fetch_add(&d->probeStats[2],count);return; }
     slot->count = count;
     id<MTLBuffer> pyramid=PM_OBJ(id<MTLBuffer>,slot->pyramid),queries=PM_OBJ(id<MTLBuffer>,slot->queries),results=PM_OBJ(id<MTLBuffer>,slot->results);
@@ -3467,9 +3469,9 @@ static void encode_probe(PMDevice *d, void *depthPtr) {
             m4_table_texture(d, 0, depth);
             m4_set_buffer(d, 0, pyramid, 0);
             m4_set_bytes(d, 1, &d->probeReverse, sizeof(d->probeReverse));
-            [e dispatchThreads:MTLSizeMake(c.width,c.height,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
-            width=c.width;height=c.height;
-            for (uint32_t level=1;level<c.levels;level++) {
+            [e dispatchThreads:MTLSizeMake(baseWidth,baseHeight,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+            width=baseWidth;height=baseHeight;
+            for (uint32_t level=3;level<c.levels;level++) {
                 Level l={c.offsets[level-1],c.offsets[level],(width+1)/2,(height+1)/2,width,height};
                 PROBE_BARRIER();
                 [e setComputePipelineState:PM_OBJ(id<MTLComputePipelineState>,d->probeReduce)];
@@ -3481,6 +3483,7 @@ static void encode_probe(PMDevice *d, void *depthPtr) {
             PROBE_BARRIER();
             #undef PROBE_BARRIER
             [e setComputePipelineState:PM_OBJ(id<MTLComputePipelineState>,d->probeQuery)];
+            m4_table_texture(d, 0, depth);
             m4_set_buffer(d, 0, pyramid, 0);
             m4_set_buffer(d, 1, queries, 0);
             m4_set_buffer(d, 2, results, 0);
@@ -3499,9 +3502,9 @@ static void encode_probe(PMDevice *d, void *depthPtr) {
         [e setComputePipelineState:PM_OBJ(id<MTLComputePipelineState>,d->probeRead)];
         [e setTexture:depth atIndex:0];[e setBuffer:pyramid offset:0 atIndex:0];
         [e setBytes:&d->probeReverse length:sizeof(d->probeReverse) atIndex:1];
-        [e dispatchThreads:MTLSizeMake(c.width,c.height,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];[e endEncoding];
-        width=c.width;height=c.height;
-        for (uint32_t level=1;level<c.levels;level++) {
+        [e dispatchThreads:MTLSizeMake(baseWidth,baseHeight,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];[e endEncoding];
+        width=baseWidth;height=baseHeight;
+        for (uint32_t level=3;level<c.levels;level++) {
             Level l={c.offsets[level-1],c.offsets[level],(width+1)/2,(height+1)/2,width,height};
             e=probe_encoder(cb,nil,0,0);[e setComputePipelineState:PM_OBJ(id<MTLComputePipelineState>,d->probeReduce)];
             [e setBuffer:pyramid offset:0 atIndex:0];[e setBytes:&l length:sizeof(l) atIndex:1];
@@ -3509,6 +3512,7 @@ static void encode_probe(PMDevice *d, void *depthPtr) {
             width=l.width;height=l.height;
         }
         e=probe_encoder(cb,samples,MTLCounterDontSample,1);[e setComputePipelineState:PM_OBJ(id<MTLComputePipelineState>,d->probeQuery)];
+        [e setTexture:depth atIndex:0];
         [e setBuffer:pyramid offset:0 atIndex:0];[e setBuffer:queries offset:0 atIndex:1];[e setBuffer:results offset:0 atIndex:2];
         [e setBytes:&c length:sizeof(c) atIndex:3];
         [e dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];[e endEncoding];

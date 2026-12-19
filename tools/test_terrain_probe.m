@@ -116,11 +116,20 @@ static int run(int metal4) { @autoreleasepool {
             PMProbeQuery q[64];for(int k=0;k<64;k++) q[k]=(PMProbeQuery){0,0,w>1?4:1,h>1?4:1,.75f,0}; // a 4x4 tile inside the drawn area
             q[1]=(PMProbeQuery){0,0,(int)w,(int)h,.75f,0};q[2]=(PMProbeQuery){(int)w-1,0,(int)w,(int)h,.75f,0};
             q[3]=(PMProbeQuery){0,(int)h-1,(int)w,(int)h,.75f,0};
+            if (w==13 && h==7) {
+                // The 4x4 tile also touches the clear row. Both a single pixel and its
+                // aligned 2x2 tile should still report hidden. Straddling the edge must not.
+                q[4]=(PMProbeQuery){11,5,12,6,.75f,0};
+                q[5]=(PMProbeQuery){10,4,12,6,.75f,0};
+                q[6]=(PMProbeQuery){11,5,13,7,.75f,0};
+                q[7]=(PMProbeQuery){12,6,13,7,.75f,0};
+            }
             assert(pm_pass_probe_queries(d,q,64,0)==64);
             pm_pass_end(d);pm_submit(d,++submit);assert(pm_wait(d,submit,5000000000LL) && !pm_device_failed(d));
             while(atomic_load(&d->handlers)) sched_yield();
             uint64_t st[6];pm_take_probe_stats(d,st);
             uint64_t expected=w>1&&h>1?61:64; // 1x1 has no undrawn column or row, so every query is hidden
+            if (w==13 && h==7) expected-=2;
             // (the pyramid may cover more than a query asks for, so only the tile inside the drawn area is guaranteed hidden)
             assert(st[0]==64 && st[1]==expected && st[2]==0 && st[4]==1);
             pm_release(keepC2);pm_release(keepD2);
