@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+**Performance (experimental)**
+- New opt-in `-Dpuremetal.residentModels=true` (Metal 3 only): closed chests and shulker boxes keep their geometry on the GPU instead of being re-uploaded every frame, which roughly doubles frame rate in scenes with many closed containers.
+
 ## 1.3.1
 
 **Minecraft 26.4.1**

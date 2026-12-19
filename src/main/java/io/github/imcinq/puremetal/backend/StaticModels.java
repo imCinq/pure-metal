@@ -81,10 +81,12 @@ public final class StaticModels {
 
     private static final class Batch {
         int seen, vertices, largest;
+        boolean drawn;
         Object renderType;
         ByteBuffer records;
         void clear() {
             seen = vertices = largest = 0;
+            drawn = false;
             renderType = null;
             if (records != null)
                 records.clear();
@@ -257,6 +259,8 @@ public final class StaticModels {
     public static void end() {
         if (!batches.isEmpty()) {
             for (Batch b : batches.values()) {
+                if (b.size() > 0 && !b.drawn)
+                    warn("Pure Metal: {} resident model instances were prepared but never drawn", b.size());
                 b.clear();
                 if (free.size() < 32)
                     free.add(b);
@@ -268,6 +272,15 @@ public final class StaticModels {
         pending = null;
         next = null;
         active = null;
+    }
+
+    private static boolean warned;
+
+    private static void warn(String message, Object detail) {
+        if (warned)
+            return;
+        warned = true;
+        LOG.warn(message + " (reported once)", detail);
     }
 
     static boolean render(long device, String name, int count, int n, int first, int base, int start) {
@@ -282,11 +295,17 @@ public final class StaticModels {
         int size = b.size();
         long result = 0;
         if (size > 0) {
-            if (device != handle || pending.customIndexBuffer() != null || first != 0 || n != 1 || start != 0)
-                throw new IllegalStateException("Entity draw layout changed after preparation");
+            b.drawn = true;
+            if (device != handle || pending.customIndexBuffer() != null || first != 0 || n != 1 || start != 0) {
+                warn("Pure Metal: entity draw layout changed after preparation, {} resident instances skipped", size);
+                return false;
+            }
             result = MetalNative.modelRender(device, MemoryUtil.memAddress(b.records, 0), size, count, base);
-            if (result < 0)
-                throw new IllegalStateException("Invalid model range " + result);
+            if (result < 0) {
+                // Nothing was drawn natively. Let the ordinary draw run so the frame stays valid.
+                warn("Pure Metal: resident model draw rejected (code {}), instances skipped", result);
+                return false;
+            }
             ModelProfile.record(size, b.vertices, templates, result);
         }
         if ((size > peak && (peak == 0 || size > peak * 1.6)) || (peak == 0 && !seenReady)) {

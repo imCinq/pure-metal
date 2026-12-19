@@ -47,6 +47,10 @@ jobs:
         run: |
           clang -fobjc-arc -O2 -Wall -Werror -arch arm64 -mmacosx-version-min=14.0 -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface tools/test_unaligned_copy.m -o /tmp/puremetal-unaligned-copy
           /tmp/puremetal-unaligned-copy
+      - name: Resident model test
+        run: |
+          clang -fobjc-arc -O2 -Wall -Werror -arch arm64 -mmacosx-version-min=14.0 -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface tools/test_static_models.m -o /tmp/puremetal-static-models
+          /tmp/puremetal-static-models
       - uses: actions/upload-artifact@v4
         with:
           name: pure-metal
