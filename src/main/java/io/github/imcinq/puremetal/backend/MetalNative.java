@@ -42,6 +42,7 @@ public final class MetalNative {
     private static MethodHandle H_profileEnable, H_takeProfileStat;
     private static MethodHandle H_shaderBenchCapture, H_takeShaderBench;
     private static MethodHandle H_passTimingEnable, H_passTimingReset, H_takePassTiming, H_takePassTimingDropped;
+    private static MethodHandle H_modelsInit, H_modelReset, H_modelReady, H_modelStore, H_modelRender;
     private static MethodHandle H_probeEnable, H_takeProbeStats, H_passProbeQueries, H_takePassTrace, H_setOption, H_metal4Enable, H_metal4Encoding;
     private static MethodHandle H_submit, H_completed, H_waitSubmit, H_waitIdle;
     private static MethodHandle H_sampleGpuTimestampNs, H_queryPoolCreate, H_queryPoolDestroy, H_queryWrite, H_queryRead, H_queryReadRange;
@@ -145,6 +146,11 @@ public final class MetalNative {
         H_takePassTiming = fn("pm_take_pass_timing", false, I, L, L, I);
         H_passTimingReset = fn("pm_pass_timing_reset", false, null, L);
         H_takePassTimingDropped = fn("pm_take_pass_timing_dropped", true, L, L, I);
+        H_modelsInit = fn("pm_models_init", false, I, L, L, I);
+        H_modelReset = fn("pm_model_reset", false, I, L);
+        H_modelReady = fn("pm_model_ready", false, I, L);
+        H_modelStore = fn("pm_model_store", false, I, L, L, I);
+        H_modelRender = fn("pm_model_render", false, L, L, L, I, I, I);
         H_probeEnable = fn("pm_probe_enable", false, I, L, L);
         H_takeProbeStats = fn("pm_take_probe_stats", false, null, L, L);
         H_takePassTrace = fn("pm_take_pass_trace", false, I, L, L, I);
@@ -1373,6 +1379,38 @@ public final class MetalNative {
     static long takePassTimingDropped(final long device, final int which) {
         try { return (long) H_takePassTimingDropped.invokeExact(device, which); }
         catch (Throwable t) { throw rethrow(t); }
+    }
+    static boolean modelsInit(long device, long code, int cpu) {
+        try {
+            return (int) H_modelsInit.invokeExact(device, code, cpu) != 0;
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+    static boolean modelReset(long device) {
+        try { return (int) H_modelReset.invokeExact(device) != 0; }
+        catch (Throwable t) { throw rethrow(t); }
+    }
+    static boolean modelReady(long device) {
+        try {
+            return (int) H_modelReady.invokeExact(device) != 0;
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+    static int modelStore(long device, long vertices, int count) {
+        try {
+            return (int) H_modelStore.invokeExact(device, vertices, count);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+    static long modelRender(long device, long records, int n, int original, int base) {
+        try {
+            return (long) H_modelRender.invokeExact(device, records, n, original, base);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
     }
     static int probeEnable(long device,long source) {
         try {return (int)H_probeEnable.invokeExact(device,source);} catch(Throwable t) {throw rethrow(t);}

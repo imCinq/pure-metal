@@ -34,6 +34,7 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(final String targetClassName, final String mixinClassName) {
+        if (mixinClassName.contains(".instances.")) return Boolean.getBoolean("puremetal.residentModels");
         if (mixinClassName.endsWith(".KeyboardShadersIsolateMixin")) {
             return System.getProperty("puremetal.shadersDebug") != null; // debug only (ShadersIsolate)
         }

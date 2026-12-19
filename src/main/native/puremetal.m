@@ -979,6 +979,7 @@ typedef struct PMDevice {
     unsigned shaderBenchCount, shaderBenchPending;
     bool shaderBenchRecording, shaderBenchOverflow, shaderBenchMissing;
     _Atomic uint64_t passTimingDropped, passTimingPartial; // passes with no / only one valid stage pair
+    void *models;
     void *probeRead, *probeReduce, *probeQuery;
     PMProbeSlot probeSlots[PM_PROBE_SLOTS]; // pooled per in-flight submission, reused only after its commit has finished
     PMProbeSlot *probeCur;                  // the slot encoded for the submit being recorded, handed to its completion in pm_submit
@@ -4917,6 +4918,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->passSamplesCb);
         pm_release(d->byteCopyPipeline);
         pm_release(d->byteMovePipeline);
+        pm_release(d->models);
         pm_release(d->probeRead);
         pm_release(d->probeReduce);
         pm_release(d->probeQuery);
@@ -5039,6 +5041,8 @@ PM_EXPORT void *pm_sampler_create(PMDevice *d, int addressU, int addressV, int m
 // ---------------------------------------------------------------------------------------------------------------
 // Shaders and pipelines.
 
+#include "static_models.inc"
+
 PM_EXPORT void *pm_library_create(PMDevice *d, const char *source, char *err, int errCap, int safeMath) {
     @autoreleasepool {
         MTLCompileOptions *opts = [MTLCompileOptions new];
@@ -5060,6 +5064,7 @@ PM_EXPORT void *pm_library_create(PMDevice *d, const char *source, char *err, in
         NSError *error = nil;
         id<MTLLibrary> lib = pm_new_library(d, [NSString stringWithUTF8String:source], opts, &error);
         if (!lib) { pm_copy_string(error ? error.localizedDescription : @"unknown error", err, errCap); return NULL; }
+        pm_model_source(d, lib, source, opts);
         return pm_retain(lib);
     }
 }
@@ -5176,6 +5181,8 @@ PM_EXPORT void *pm_pipeline_create(PMDevice *d, void *vertexFn, void *fragmentFn
         NSError *error = nil;
         id<MTLRenderPipelineState> state = pm_new_render_pipeline(d, p, &error);
         if (!state) { pm_copy_string(error ? error.localizedDescription : @"unknown error", err, errCap); return NULL; }
+        if (d->models && vbCount == 1 && attrCount == 6 && desc[5] == 0 && desc[6] == 36)
+            pm_model_variant(d, state, p);
         if (desc[1] < 0) {
             objc_setAssociatedObject(state, &kPipelineDescKey, p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
@@ -6558,6 +6565,8 @@ static inline void draw_indexed(PMDevice *d, id<MTLRenderCommandEncoder> e, MTLP
 }
 
 static inline uint64_t index_size(PMDevice *d) { return d->indexType == MTLIndexTypeUInt32 ? 4 : 2; }
+
+#include "static_draw.inc"
 
 PM_EXPORT void pm_pass_draw_indexed(PMDevice *d, int prim, int indexCount, int instanceCount, int firstIndex, int vertexOffset,
                                     int firstInstance) {

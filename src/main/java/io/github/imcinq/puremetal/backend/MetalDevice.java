@@ -210,6 +210,7 @@ final class MetalDevice implements GpuDeviceBackend {
         if (io.github.imcinq.puremetal.bench.SubmissionProfile.ENABLED) {
             LOGGER.info("Pure Metal: GPU stage diagnostics {}", MetalNative.profileEnable(handle) != 0 ? "enabled" : "unsupported");
         }
+        if (StaticModels.ENABLED && !this.metal4Encoding) StaticModels.init(handle);
         if (io.github.imcinq.puremetal.perf.TerrainProbeScope.ENABLED) {
             try (var source=MetalDevice.class.getResourceAsStream("/assets/puremetal/shaders/terrain_probe.metal");
                  MemoryStack stack=MemoryStack.stackPush()) {
@@ -801,6 +802,7 @@ final class MetalDevice implements GpuDeviceBackend {
             }
         }
         if (interrupted) Thread.currentThread().interrupt();
+        if (StaticModels.ENABLED) StaticModels.release(this.handle);
         current = null;
         try {
             // The voxel volume owns native textures and a worker thread; free them with the device (no join: the worker is a daemon and is interrupted).

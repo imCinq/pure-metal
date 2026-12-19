@@ -5,6 +5,11 @@
   "compatibilityLevel": "JAVA_25",
   "client": [
     "MinecraftStartupMixin",
+    "instances.ModelBatchMixin",
+    "instances.StageMixin",
+    "instances.DrawMixin",
+    "instances.BuilderMixin",
+    "instances.PreparedMixin",
     "MinecraftBenchMixin",
     "memory.sodium.ArenaAggregatorMixin",
     "ui.sodium.AbstractParentWidgetInvoker",

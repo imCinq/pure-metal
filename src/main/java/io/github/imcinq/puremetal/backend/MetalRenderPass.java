@@ -686,6 +686,8 @@ final class MetalRenderPass implements RenderPassBackend {
             this.drawIndexedFan(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
             return;
         }
+        if (StaticModels.ENABLED && StaticModels.render(this.device, this.pipeline.name(),
+                indexCount, instanceCount, firstIndex, vertexOffset, firstInstance)) return;
         MetalNative.passDrawIndexed(this.device, this.primitive(), indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
     }
 
