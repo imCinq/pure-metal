@@ -25,6 +25,9 @@ public final class Bench {
     private static final long WARMUP_NS = (long)(Double.parseDouble(System.getProperty("puremetal.benchWarmup", "10")) * 1e9);
     /** Optional commands run once on joining, separated by ';' (e.g. "gamemode creative;tp @s 0 140 0 0 0"); the world needs cheats on. */
     private static final String COMMAND = System.getProperty("puremetal.benchCommand");
+    private static final String[] COMMANDS = COMMAND == null ? new String[0] : COMMAND.split(";");
+    private static int commandIndex;
+    private static long commandNext;
     private static boolean commandSent;
     private static boolean lapReset;
     private static boolean maxFpsForced;
@@ -450,9 +453,18 @@ public final class Bench {
                 if (UserBench.enabled()) {
                     UserBench.runSetup(minecraft, COMMAND);
                 } else {
-                    for (String command : COMMAND.split(";")) {
-                        minecraft.player.connection.sendCommand(command.trim());
-                    }
+                    commandNext = now;
+                }
+            }
+        }
+        if (COMMAND != null && commandSent && !UserBench.enabled() && minecraft.player != null && commandIndex < COMMANDS.length) {
+            // "wait 5" in the list pauses the rest by five seconds, so a scene can be built once its chunks have loaded.
+            while (commandIndex < COMMANDS.length && now >= commandNext) {
+                String command = COMMANDS[commandIndex++].trim();
+                if (command.startsWith("wait ")) {
+                    commandNext = now + (long)(Double.parseDouble(command.substring(5).trim()) * 1e9);
+                } else {
+                    minecraft.player.connection.sendCommand(command);
                 }
             }
         }

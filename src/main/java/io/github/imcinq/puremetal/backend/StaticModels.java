@@ -39,6 +39,8 @@ public final class StaticModels {
     private StaticModels() {}
 
     static final boolean ENABLED = Boolean.getBoolean("puremetal.residentModels");
+    /** Runtime switch for in-process A/B runs (-Dpuremetal.benchAB=residentModels). Only read while preparing a draw. */
+    private static volatile boolean live = true;
     // The inner model class is package-private. Only match the exact vanilla implementation.
     private static final String SHULKER_MODEL = "net.minecraft.client.renderer.blockentity.ShulkerBoxRenderer$ShulkerBoxModel";
     private static final Logger LOG = LogUtils.getLogger();
@@ -140,6 +142,7 @@ public final class StaticModels {
             if (MetalNative.modelsInit(
                         device, MemoryUtil.memAddress(src), Boolean.getBoolean("puremetal.residentModelsCpu") ? 1 : 0)) {
                 handle = device;
+                io.github.imcinq.puremetal.bench.Bench.registerAB("residentModels", on -> live = on);
                 LOG.info("Pure Metal: resident model arena initialized");
             }
         } catch (java.io.IOException failure) {
@@ -193,7 +196,7 @@ public final class StaticModels {
     }
 
     public static boolean accept(ModelFeatureRenderer.Submit<?> submit, VertexConsumer builder) {
-        if (handle == 0)
+        if (handle == 0 || !live)
             return false;
         Class<?> type = submit.model().getClass();
         if (type != ChestModel.class && !type.getName().equals(SHULKER_MODEL)) return false;
