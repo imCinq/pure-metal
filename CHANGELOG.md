@@ -16,7 +16,7 @@
 
 **Performance (experimental)**
 - `-Dpuremetal.residentModels=true` (Metal 3 only): keeps closed chests and shulker boxes on the GPU instead of re-uploading them every frame, roughly doubling FPS when there are lots of them (by [@F1Justin](https://github.com/F1Justin)).
-- `-Dpuremetal.terrainTrim=true`: skips hidden groups of vanilla terrain faces outside the camera view (without Sodium or Shaders).
+- `-Dpuremetal.terrainTrim=true`: skips hidden groups of vanilla terrain faces facing away from or outside the camera view (without Sodium or Shaders).
 
 **Fixes**
 - Fixed missing water reflections on Metal 4 ([#26](https://github.com/imCinq/pure-metal/pull/26) by [@F1Justin](https://github.com/F1Justin)).
