@@ -168,7 +168,7 @@ public final class ShaderPasses {
         }
         openWaterWindow(waterStaged, false);
         noteSkyResult(skyStaged, done);
-        noteCloudResult(cloudsStaged, done && MetalShaders.cloudsDrawn());
+        if (!MetalShaders.lateCloudsPending()) noteCloudResult(cloudsStaged, done && MetalShaders.cloudsDrawn());
         if (done && !loggedSegment) {
             loggedSegment = true;
             long size = MetalShaders.passSize(((FrontendRenderPassAccessor)pass).puremetal$backend());
@@ -213,7 +213,7 @@ public final class ShaderPasses {
         long size = MetalShaders.standaloneLight(color, depth, flags, voxelDebug, sun);
         openWaterWindow(waterStaged, true);
         noteSkyResult(skyStaged, size != 0);
-        noteCloudResult(cloudsStaged, size != 0 && MetalShaders.cloudsDrawn());
+        if (!MetalShaders.lateCloudsPending()) noteCloudResult(cloudsStaged, size != 0 && MetalShaders.cloudsDrawn());
         if (size != 0 && !loggedSegmentOit) {
             loggedSegmentOit = true;
             LOGGER.info("Pure Metal: shaders segment active ({}x{}) (OIT)", size >>> 32, size & 0xFFFFFFFFL);
@@ -312,6 +312,10 @@ public final class ShaderPasses {
      * into the colors); everything else leaves {@link #sunWanted} false so the image stays what vanilla draws.
      */
     public static void captureFrame(final GameRenderState state) {
+        if (MetalShaders.lateCloudsPending()) {
+            MetalShaders.cancelLateClouds();
+            CLOUDS.invalidate();
+        }
         sunFrameReady = false;
         skyTilt = false;
         boolean cloudsBefore = cloudsWanted;
@@ -430,7 +434,7 @@ public final class ShaderPasses {
         boolean dhOverworld = enabled() && overworldSky && atmospheric && sky.skybox == DimensionType.Skybox.OVERWORLD && !blindOrDark();
         boolean sunComputed = false;
         if (dhOverworld) {
-            SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), rain, thunder);
+            SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), rain, thunder, shadows);
             sunComputed = true;
         }
         stageDhParams(camera, dhOverworld, rain, thunder);
@@ -623,7 +627,8 @@ public final class ShaderPasses {
             block = java.nio.ByteBuffer.allocateDirect(CloudModel.PARAM_BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN);
             cloudBlock = block;
         }
-        boolean ok = m.fill(block) && MetalShaders.cloudParams(block, CloudModel.PARAM_BYTES, sky, SkyModel.PARAM_BYTES);
+        boolean ok = m.fill(block) && MetalShaders.cloudParams(block, CloudModel.PARAM_BYTES, sky, SkyModel.PARAM_BYTES,
+            m.camY >= m.cloudHeight && m.debugMode == 0);
         if (ok) {
             m.commit();
             cloudsAllocated = true;
@@ -820,6 +825,11 @@ public final class ShaderPasses {
      * nothing unless captureFrame asked for it and the HDR world target is in place. One static check with Shaders Off.
      */
     public static void atmosphere(final com.mojang.blaze3d.pipeline.RenderTarget main) {
+        // After classic or OIT transparency, before the hand clears world depth.
+        // Run even with glow off and on non-HDR targets.
+        if (MetalShaders.lateCloudsPending()) {
+            noteCloudResult(true, MetalShaders.finishLateClouds(main.getColorTextureView(), main.getDepthTextureView()));
+        }
         if (!atmosWanted) {
             return;
         }

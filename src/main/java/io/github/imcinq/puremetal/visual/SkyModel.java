@@ -59,7 +59,7 @@ public final class SkyModel {
     private static final double[] ANCHORS = {-14.0, -7.0, 1.0, 12.0, 30.0};
     private static final double[][] ZENITH_TINT = {{1.0, 1.0, 1.0}, {0.60, 0.80, 1.30}, {0.78, 0.82, 1.12}, {0.68, 0.78, 0.92}, {0.68, 0.80, 0.94}};
     private static final double[] RAIN_TINT = {0.70, 0.72, 0.75};
-    private static final double[][] ZENITH_FLOOR = {{0.020, 0.032, 0.075}, {0.03, 0.05, 0.14}, {0.02, 0.02, 0.05}, {0, 0, 0}, {0, 0, 0}};
+    private static final double[][] ZENITH_FLOOR = {{0.020, 0.032, 0.070}, {0.03, 0.05, 0.14}, {0.02, 0.02, 0.05}, {0, 0, 0}, {0, 0, 0}};
     /** Sunset band layers: gold near the horizon and the sun (sunset and sunrise), peach-pink wider, dusty rose in rain, the pink belt opposite the sun. */
     private static final double[] GOLD_SUNSET = {1.00, 0.66, 0.28};
     private static final double[] GOLD_SUNRISE = {1.00, 0.74, 0.40};

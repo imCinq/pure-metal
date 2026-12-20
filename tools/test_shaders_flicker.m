@@ -91,7 +91,7 @@ static int far_leaf(const Frame *f, int i) {
     return id == g_farId;
 }
 
-typedef struct { double pix, pixBig, blk, blkBig; long n, nb; } Inst;
+typedef struct { double pix, pixBig, blk, blkBig; long n, nb, tuftPairs, tuftJumps; } Inst;
 
 // CPU reference visibility of a far leaf pixel with each leaf plane at the mask's mean coverage (the limit the leaf coverage fades to at distance): march from inside
 // the pixel's own leaf voxel toward the sun, every further leaf voxel costs two planes, a solid voxel is full shadow.
@@ -151,6 +151,15 @@ static Inst measure_rgb(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, flo
                 double va = view ? prev.rgba[i * 4] : lum(prev.rgba + i * 4), vb = view ? o.rgba[i * 4] : lum(o.rgba + i * 4);
                 double dv = fabs(vb - va);
                 r.pix += dv; r.pixBig += dv > 0.05; r.n++;
+                // A pan can reveal a different, legitimately darker tuft. Isolate
+                // shadow changes where both frames hit the same upright plant.
+                if (view && g_farId == 126 && a->material[i] == 26 && b->material[i] == 26) {
+                    const double *p = a->hit + 3*i, *q = b->hit + 3*i;
+                    if (floor(p[0]) == floor(q[0]) && floor(p[1]) == floor(q[1]) && floor(p[2]) == floor(q[2])) {
+                        r.tuftPairs++;
+                        r.tuftJumps += dv > 0.05;
+                    }
+                }
             }
             for (int by = 0; by + 8 <= FH; by += 8) for (int bx = 0; bx + 8 <= FW; bx += 8) {
                 double sa = 0, sb = 0; int n = 0;
@@ -280,6 +289,10 @@ static void test_plants(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, int
     CHECK(lit.blk <= maxLit, "%s: far plants flicker (8x8 block change %.4f)", pn, lit.blk);
     CHECK(lit.blkBig <= maxBig, "%s: far plant blocks change by more than 0.02 (%.1f %%)", pn, lit.blkBig);
     CHECK(vis.blk <= maxVis, "%s: far plant visibility flickers (8x8 block change %.4f)", pn, vis.blk);
+    if (!g_unknownTag && !getenv("PM_FLK_ID") && !getenv("PM_FLK_R0") && !getenv("PM_PLANT_PITCH") && !getenv("PM_FLICKER_SUN")) {
+        CHECK(vis.tuftPairs > 20000 && vis.tuftJumps * 5000 <= vis.tuftPairs,
+              "%s: shadow visibility jumps on the same tuft (%ld of %ld)", pn, vis.tuftJumps, vis.tuftPairs);
+    }
 }
 
 // MetalFX Temporal: the camera is still and the projection moves by the Halton (2, 3) sequence in +-0.5 pixel, 8 frames. A pixel that sees the same block in all 8 frames

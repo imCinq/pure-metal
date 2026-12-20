@@ -41,6 +41,7 @@ public final class WaveSprites {
     private static boolean held;
     private static final float[] BLOCK = new float[WaveWind.FLOATS];
     private static ByteBuffer blockBuffer;
+    private static double lastContact, followX, followZ;
 
     private WaveSprites() {
     }
@@ -64,7 +65,7 @@ public final class WaveSprites {
     public static void update(final double seconds, final double camX, final double camZ, final float rain, final float thunder) {
         float strength = Shaders.waveStrengthScale();
         if (strength == 0.0F) {
-            ready = false;
+            clear();
             return;
         }
         if (!listening) {
@@ -83,6 +84,28 @@ public final class WaveSprites {
             return;
         }
         WaveWind.fill(BLOCK, seconds, camX, camZ, rain, thunder, true, strength);
+        // Only use camera-relative contact when the camera is inside the player.
+        var client = Minecraft.getInstance();
+        var player = client.player;
+        if (player != null && client.getCameraEntity() == player && client.options.getCameraType().isFirstPerson()
+                && !player.isSpectator() && !player.isSleeping() && !player.isPassenger()) {
+            BLOCK[9] = player.getEyeHeight();
+            BLOCK[11] = player.getBbHeight();
+            // Track a point just behind the player. Its offset decays after
+            // stopping, independent of frame rate. Reset on cuts and teleports.
+            double dt = seconds - lastContact;
+            double dx = camX - followX, dz = camZ - followZ;
+            double distance = Math.hypot(dx, dz);
+            double keep = dt > 0 && dt < 0.25 && distance < 2.0
+                ? Math.min(Math.exp(-dt / 0.16), 0.85 / Math.max(distance, 0.01)) : 0.0;
+            followX = camX - dx * keep;
+            followZ = camZ - dz * keep;
+            lastContact = seconds;
+            BLOCK[6] = (float) (camX - followX);
+            BLOCK[7] = (float) (camZ - followZ);
+        } else {
+            lastContact = 0;
+        }
         if (blockBuffer == null) {
             blockBuffer = ByteBuffer.allocateDirect(WaveWind.FLOATS * 4).order(ByteOrder.nativeOrder());
         }
@@ -94,6 +117,7 @@ public final class WaveSprites {
     /** Drops the flag (the level is gone, Shaders turned off): no wave variant binds until the next update. */
     public static void clear() {
         ready = false;
+        lastContact = 0;
     }
 
     private static boolean build() {

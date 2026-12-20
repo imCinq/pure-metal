@@ -43,7 +43,7 @@ public final class MetalShaders {
                 }
             }
             boolean water = light && !voxelDebug && waterPrep(device, color, depth);
-            cloudsDrawn = MetalNative.shadersClouds(device, color, depth) == 1;
+            cloudsDrawn = !lateClouds && MetalNative.shadersClouds(device, color, depth) == 1;
             waterSky(device, water);
             return light;
         });
@@ -86,7 +86,7 @@ public final class MetalShaders {
             }
         }
         boolean water = !voxelDebug && waterPrep(device.handle(), c.handle(), d.handle());
-        cloudsDrawn = MetalNative.shadersClouds(device.handle(), c.handle(), d.handle()) == 1;
+        cloudsDrawn = !lateClouds && MetalNative.shadersClouds(device.handle(), c.handle(), d.handle()) == 1;
         waterSky(device.handle(), water);
         return ((long)d.getWidth(0) << 32) | (d.getHeight(0) & 0xFFFFFFFFL);
     }
@@ -102,8 +102,34 @@ public final class MetalShaders {
         return backend instanceof MetalRenderPass pass && pass.inPass(device -> MetalNative.shadersSkyInpass(device, flags) == 1);
     }
 
-    /** Phase 7: the clouds were composited by the last P1 step (render thread). */
+    // Inside or above the layer, translucent terrain must already be in the
+    // target when cloud transmittance is applied. The shadow map stays in P1.
+    private static boolean lateClouds;
     private static boolean cloudsDrawn;
+
+    public static boolean lateCloudsPending() {
+        return lateClouds;
+    }
+
+    public static void cancelLateClouds() {
+        if (!lateClouds) return;
+        lateClouds = false;
+        MetalDevice device = MetalDevice.current;
+        if (device != null) MetalNative.shadersCloudParams(device.handle(), 0L, 0, 0L, 0);
+    }
+
+    public static boolean finishLateClouds(final GpuTextureView color, final GpuTextureView depth) {
+        MetalDevice device = MetalDevice.current;
+        if (!lateClouds || device == null || !(color instanceof MetalTextureView c)
+                || !(depth instanceof MetalTextureView d) || c.isClosed() || d.isClosed()) {
+            cancelLateClouds();
+            return false;
+        }
+        lateClouds = false;
+        c.metalTexture().beforeWrite(false);
+        cloudsDrawn = MetalNative.shadersClouds(device.handle(), c.handle(), d.handle()) == 1;
+        return cloudsDrawn;
+    }
 
     /** Phase 7: true when the last P1 step composited the volumetric clouds. */
     public static boolean cloudsDrawn() {
@@ -133,10 +159,12 @@ public final class MetalShaders {
     }
 
     /** Phase 7: stages the cloud block and the sky block (both copied) for this frame's P1 step. False: refused (nothing staged). */
-    public static boolean cloudParams(final java.nio.ByteBuffer block, final int bytes, final java.nio.ByteBuffer sky, final int skyBytes) {
+    public static boolean cloudParams(final java.nio.ByteBuffer block, final int bytes, final java.nio.ByteBuffer sky, final int skyBytes, final boolean late) {
         MetalDevice device = MetalDevice.current;
-        return device != null && block.isDirect() && sky.isDirect()
+        boolean staged = device != null && block.isDirect() && sky.isDirect()
             && MetalNative.shadersCloudParams(device.handle(), MemoryUtil.memAddress(block), bytes, MemoryUtil.memAddress(sky), skyBytes) == 1;
+        lateClouds = staged && late;
+        return staged;
     }
 
     /** Phase 7: frees the cloud targets and the cloud shadow map (clouds turned off). */

@@ -1327,8 +1327,14 @@ static void test_block_light(PMDevice *d, uint64_t *seq, Scene *scene) {
             CHECK(fabs(near.rgba[4*i] - warm.rgba[4*i]) < 0.002, "lava tint cut out at level 14");
         }
         CHECK(wall > 1000, "missing lava-lit wall");
-        // Source cells lack the solid receiver marker and keep vanilla RGB.
+        // Untagged receivers must keep the same tint at level 14.
         for (int i = 0; i < n*n*n; i++) cells[i] = 0x002573ffu;
+        CHECK(pm_copy_buffer_to_texture3d_batch(d, src, &desc, 1, c.blockGrid) == 1, "receiver upload");
+        Out partial = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        CHECK(!memcmp(partial.rgba, near.rgba, f.W*f.H*4*sizeof(float)), "receiver lost tint at level 14");
+        free_out(&partial);
+        // Only tagged emitters keep vanilla RGB.
+        for (int i = 0; i < n*n*n; i++) cells[i] = 0x802573ffu;
         CHECK(pm_copy_buffer_to_texture3d_batch(d, src, &desc, 1, c.blockGrid) == 1, "lava source upload");
         memset(f.blk, 15, f.W*f.H);
         Out lava = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
