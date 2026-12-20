@@ -166,6 +166,9 @@ public final class ShaderPasses {
             done = pass instanceof FrontendRenderPassAccessor accessor
                 && MetalShaders.segmentLight(accessor.puremetal$backend(), flags, voxelDebug, sun);
         }
+        if (!done && MetalShaders.lateCloudsPending()) {
+            MetalShaders.cancelLateClouds();
+        }
         openWaterWindow(waterStaged, false);
         noteSkyResult(skyStaged, done);
         if (!MetalShaders.lateCloudsPending()) noteCloudResult(cloudsStaged, done && MetalShaders.cloudsDrawn());
@@ -211,6 +214,9 @@ public final class ShaderPasses {
         boolean needLight = packed || needsLightData();
         int flags = lightFlags() | skyFlags(skyStaged) | (!needLight && skyStaged ? 8 : 0);
         long size = MetalShaders.standaloneLight(color, depth, flags, voxelDebug, sun);
+        if (size == 0 && MetalShaders.lateCloudsPending()) {
+            MetalShaders.cancelLateClouds();
+        }
         openWaterWindow(waterStaged, true);
         noteSkyResult(skyStaged, size != 0);
         if (!MetalShaders.lateCloudsPending()) noteCloudResult(cloudsStaged, size != 0 && MetalShaders.cloudsDrawn());
@@ -275,6 +281,10 @@ public final class ShaderPasses {
 
     /** After the level (GameRenderer): a window still open here means the P1 hook never ran after the opaque draws. */
     public static void endLevel() {
+        if (MetalShaders.lateCloudsPending()) {
+            MetalShaders.cancelLateClouds();
+            CLOUDS.invalidate();
+        }
         if (waterOpen) {
             // P1.5 never ran (no translucent stage this frame): the native prep stays open and the next prep clears the marks. Water this frame's OIT stages
             // discarded went unshaded: not armed again until a frame shades.
@@ -340,6 +350,7 @@ public final class ShaderPasses {
         SkyRenderState sky = state.levelRenderState.skyRenderState;
         LightmapRenderState lm = state.lightmapRenderState;
         if (level == null || camera == null || sky == null || camera.fogData == null) {
+            WaveSprites.clear();
             return;
         }
         DimensionType dimension = level.dimensionType();
@@ -356,7 +367,7 @@ public final class ShaderPasses {
         gradeRain = rain;
         gradeThunder = thunder;
         // Waving Leaves (Low and up, when chosen): the wind block of this frame, on the real time clock; Off clears the flag and does nothing else.
-        WaveSprites.update(animatedSeconds(), camera.pos.x, camera.pos.z, rain, thunder);
+        WaveSprites.update(animatedSeconds(), camera.pos.x, camera.pos.y, camera.pos.z, rain, thunder, partial);
         double tilt = skyTilt ? SunModel.TILT_DEGREES : 0.0;
         SunModel.direction(sky.sunAngle, tilt, SKY.sunDir);
         gradeSunElevation = SunModel.elevationOf(SKY.sunDir);
@@ -825,6 +836,13 @@ public final class ShaderPasses {
      * nothing unless captureFrame asked for it and the HDR world target is in place. One static check with Shaders Off.
      */
     public static void atmosphere(final com.mojang.blaze3d.pipeline.RenderTarget main) {
+        if (!enabled()) {
+            if (MetalShaders.lateCloudsPending()) {
+                MetalShaders.cancelLateClouds();
+                CLOUDS.invalidate();
+            }
+            return;
+        }
         // After classic or OIT transparency, before the hand clears world depth.
         // Run even with glow off and on non-HDR targets.
         if (MetalShaders.lateCloudsPending()) {
@@ -1003,7 +1021,7 @@ public final class ShaderPasses {
         }
         if (waterOpen && ShadersIsolate.ENABLED) {
             diagWaterFrames++;
-            diagNoClouds += MetalShaders.cloudsDrawn() ? 0 : 1;
+            diagNoClouds += (MetalShaders.cloudsDrawn() || MetalShaders.lateCloudsPending()) ? 0 : 1;
             diagCloudBase = cloudHeight;
         }
         if (waterOpen && !loggedWater) {
@@ -1309,6 +1327,8 @@ public final class ShaderPasses {
 
     /** Frees the light texture on the native side (the HDR world target went away: Shaders off, no level). */
     public static void releaseLight() {
+        MetalShaders.cancelLateClouds();
+        WaveSprites.clear();
         releaseAtmos(); // independent of the light texture: the atmosphere can run without P1 (its targets are not tied to it)
         if (dhReady) {
             dhReady = false;

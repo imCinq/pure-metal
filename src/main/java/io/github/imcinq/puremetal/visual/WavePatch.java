@@ -25,7 +25,7 @@ public final class WavePatch {
     public static final int GRID_INDEX = 30;
     /** Buffer index of the per frame block (bytes; Metal buffer arguments end at 30, the vertex layouts use 16 to 23) ({@link #PARAMS_BYTES} bytes, PmWave). */
     public static final int PARAMS_INDEX = 27;
-    /** Size of the per frame block: three float4. */
+    /** Size of the per frame block: four float4. */
     public static final int PARAMS_BYTES = 64;
     /** Grid class bytes. */
     public static final int CLASS_LEAF = 0x80, CLASS_PLANT = 0x40;
@@ -61,14 +61,15 @@ public final class WavePatch {
             const float2 wind = float2(0.9063, 0.4226);
             float2 dir = wind * (leaf ? s : s + 0.25) + float2(-wind.y, wind.x) * (0.14 * a3);
             float2 d = dir * ((leaf ? 0.045 : 0.09) * amp);
-            // Bend through the swept contact area and relax towards wind.
+            // Bend through the swept contact area around the player and relax towards wind.
             float press = 0.0;
-            if (!leaf && w.cam.y > 0.0 && dot(pos.xz, pos.xz) < 3.61) {
+            float2 rel = pos.xz - w.motion.zw;
+            if (!leaf && w.cam.w > 0.0 && dot(rel, rel) < 3.61) {
                 float y = pos.y + w.cam.y;
                 float body = smoothstep(0.0, 0.35, y) * (1.0 - smoothstep(w.cam.w, w.cam.w + 0.5, y));
                 float2 trail = w.motion.xy;
-                float along = saturate(-dot(pos.xz, trail) / max(dot(trail, trail), 0.001));
-                float2 nearPoint = pos.xz + trail * along;
+                float along = saturate(-dot(rel, trail) / max(dot(trail, trail), 0.001));
+                float2 nearPoint = rel + trail * along;
                 float brush = body * (1.0 - smoothstep(0.36, 1.0, dot(nearPoint, nearPoint)));
                 float flex = weight * min(1.0, w.cfg.x);
                 // Crossed grass quads have their tips at the outer corners.

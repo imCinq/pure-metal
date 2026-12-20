@@ -1293,20 +1293,108 @@ static void test_block_light(PMDevice *d, uint64_t *seq, Scene *scene) {
         CHECK(fabs(contrast[0] / contrast[1] - 0.5) < 0.01, "low slider response changed");
         CHECK(contrast[2] > contrast[1] * 1.34 && contrast[3] > contrast[2], "missing upper slider colour control");
         CHECK(fabs(luma[3] / luma[1] - 100.0/60.0) < 0.02, "extra colour changed light intensity");
-        // Toggle only the material marker on a saturated vein. The outer
-        // light field is identical, so the difference isolates the highlight.
+        // Only the colored vein on an ore face glows; neutral rock stays untouched.
         float *rgb = calloc(f.W*f.H*3, sizeof(float));
         for (int i = 0; i < f.W*f.H; i++) rgb[3*i] = 0.12f;
+        int savedStrength = c.blockStrength;
+        c.blockStrength = 0;
         Out plain = run_sun(d, seq, scene, &f, &c, rgb, &r, NULL);
+        c.blockStrength = savedStrength;
         for (int i = 0; i < n*n*n; i++) cells[i] = 0xff0000ffu;
         CHECK(pm_copy_buffer_to_texture3d_batch(d, src, &desc, 1, c.blockGrid) == 1, "ore upload");
         Out ore = run_sun(d, seq, scene, &f, &c, rgb, &r, NULL);
         double accent = 0;
         for (int i = 0; i < f.W*f.H; i++) accent = fmax(accent, ore.rgba[4*i] - plain.rgba[4*i]);
         CHECK(fabs(accent - 0.672 * (n == 24 ? 0.68 : 1.0)) < 0.002, "ore highlight %.5f", accent);
+        // Neutral rock on an ore face must not be tinted by the ore's own glow.
+        c.blockStrength = 0;
+        Out rockOff = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        c.blockStrength = savedStrength;
+        Out rockOre = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        double rockDiff = 0;
+        for (int i = 0; i < f.W*f.H; i++) {
+            for (int k = 0; k < 3; k++) rockDiff = fmax(rockDiff, fabs(rockOre.rgba[4*i+k] - rockOff.rgba[4*i+k]));
+        }
+        CHECK(rockDiff < 0.001, "ore base rock was tinted %.5f", rockDiff);
+        // Warm/pastel ore veins (iron, copper, gold) must still glow under neutral,
+        // moonlight, and torchlight; moonlight-tinted stone on lapis/diamond must stay dark.
+        if (n == 32) {
+            const struct { const char *name; uint32_t mat; float vein[3]; } warmOres[3] = {
+                { "iron",   0xffaccfffu, { 0.85f, 0.68f, 0.58f } },
+                { "copper", 0xff6093ffu, { 0.88f, 0.48f, 0.33f } },
+                { "gold",   0xff30c5ffu, { 0.98f, 0.82f, 0.28f } },
+            };
+            const struct { const char *name; uint8_t sky, blk; float light[3]; int moon; } conds[3] = {
+                { "neutral",   0,  0, { 0.50f, 0.50f, 0.50f }, 0 },
+                { "torch",     0, 12, { 1.00f, 0.80f, 0.58f }, 0 },
+                { "moonlight", 15, 0, { 0.22f, 0.28f, 0.44f }, 1 },
+            };
+            SunCfg savedCfg = c;
+            for (int oi = 0; oi < 3; oi++) {
+                for (int i = 0; i < n*n*n; i++) cells[i] = warmOres[oi].mat;
+                CHECK(pm_copy_buffer_to_texture3d_batch(d, src, &desc, 1, c.blockGrid) == 1, "warm ore upload");
+                for (int ci = 0; ci < 3; ci++) {
+                    memset(f.sky, conds[ci].sky, f.W*f.H);
+                    memset(f.blk, conds[ci].blk, f.W*f.H);
+                    c = savedCfg;
+                    c.dayness = 0.0f;
+                    if (conds[ci].moon) {
+                        c.color[0] = 0.066f; c.color[1] = 0.082f; c.color[2] = 0.12f;
+                        c.floorV = 0.75f;
+                    } else {
+                        c.color[0] = c.color[1] = c.color[2] = 0.0f;
+                        c.floorV = 0.0f;
+                    }
+                    for (int i = 0; i < f.W*f.H; i++) {
+                        rgb[3*i]   = warmOres[oi].vein[0] * conds[ci].light[0];
+                        rgb[3*i+1] = warmOres[oi].vein[1] * conds[ci].light[1];
+                        rgb[3*i+2] = warmOres[oi].vein[2] * conds[ci].light[2];
+                    }
+                    c.blockStrength = 0;
+                    Out wOff = run_sun(d, seq, scene, &f, &c, rgb, &r, NULL);
+                    c.blockStrength = savedStrength;
+                    Out wOn = run_sun(d, seq, scene, &f, &c, rgb, &r, NULL);
+                    double lift = 0;
+                    for (int i = 0; i < f.W*f.H; i++) lift = fmax(lift, wOn.rgba[4*i] - wOff.rgba[4*i]);
+                    CHECK(lift > 0.02, "%s ore vein dead under %s (lift %.5f)", warmOres[oi].name, conds[ci].name, lift);
+                    free_out(&wOff); free_out(&wOn);
+                }
+            }
+            // Moonlight-tinted neutral stone on lapis and diamond ore must stay un-tinted.
+            const struct { const char *name; uint32_t mat; } coolOres[2] = {
+                { "lapis",   0xffff8a47u },
+                { "diamond", 0xffffdf37u },
+            };
+            memset(f.sky, 15, f.W*f.H);
+            memset(f.blk, 0, f.W*f.H);
+            c = savedCfg;
+            c.dayness = 0.0f;
+            c.color[0] = 0.066f; c.color[1] = 0.082f; c.color[2] = 0.12f;
+            c.floorV = 0.75f;
+            for (int i = 0; i < f.W*f.H; i++) { rgb[3*i] = 0.11f; rgb[3*i+1] = 0.14f; rgb[3*i+2] = 0.22f; }
+            for (int oi = 0; oi < 2; oi++) {
+                for (int i = 0; i < n*n*n; i++) cells[i] = coolOres[oi].mat;
+                CHECK(pm_copy_buffer_to_texture3d_batch(d, src, &desc, 1, c.blockGrid) == 1, "cool ore upload");
+                c.blockStrength = 0;
+                Out mOff = run_sun(d, seq, scene, &f, &c, rgb, &r, NULL);
+                c.blockStrength = savedStrength;
+                Out mOn = run_sun(d, seq, scene, &f, &c, rgb, &r, NULL);
+                double mDiff = 0;
+                for (int i = 0; i < f.W*f.H; i++) {
+                    for (int k = 0; k < 3; k++) mDiff = fmax(mDiff, fabs(mOn.rgba[4*i+k] - mOff.rgba[4*i+k]));
+                }
+                CHECK(mDiff < 0.002, "moonlight stone on %s ore was tinted %.5f", coolOres[oi].name, mDiff);
+                free_out(&mOff); free_out(&mOn);
+            }
+            c = savedCfg;
+            memset(f.sky, 0, f.W*f.H);
+            memset(f.blk, 8, f.W*f.H);
+        }
         free(rgb);
         free_out(&plain);
         free_out(&ore);
+        free_out(&rockOff);
+        free_out(&rockOre);
         c.div = 4;
         Out medium = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
         CHECK(!memcmp(base.rgba, medium.rgba, f.W*f.H*4*sizeof(float)), "Medium accepted colored light");
@@ -1327,6 +1415,20 @@ static void test_block_light(PMDevice *d, uint64_t *seq, Scene *scene) {
             CHECK(fabs(near.rgba[4*i] - warm.rgba[4*i]) < 0.002, "lava tint cut out at level 14");
         }
         CHECK(wall > 1000, "missing lava-lit wall");
+        // With AO enabled, the 13 -> 14 boundary must stay continuous in creases too.
+        g_aoMode = 2;
+        memset(f.blk, 13, f.W*f.H);
+        Out warmAo = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        memset(f.blk, 14, f.W*f.H);
+        Out nearAo = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
+        g_aoMode = 0;
+        double aoJump = 0;
+        for (int i = 0; i < f.W*f.H; i++) {
+            if (warmAo.rgba[4*i] - warmAo.rgba[4*i+2] < 0.1) continue;
+            aoJump = fmax(aoJump, fabs(nearAo.rgba[4*i] - warmAo.rgba[4*i]));
+        }
+        CHECK(aoJump < 0.005, "lava AO crease jump at level 13 -> 14 (%.5f)", aoJump);
+        free_out(&warmAo); free_out(&nearAo);
         // Untagged receivers must keep the same tint at level 14.
         for (int i = 0; i < n*n*n; i++) cells[i] = 0x002573ffu;
         CHECK(pm_copy_buffer_to_texture3d_batch(d, src, &desc, 1, c.blockGrid) == 1, "receiver upload");

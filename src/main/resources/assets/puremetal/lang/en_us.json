@@ -22,7 +22,7 @@
   "puremetal.options.shaders.coloredLight": "Colored Block Lighting",
   "puremetal.options.shaders.coloredLight.tooltip": "Controls how strongly torches, lanterns and exposed ores tint nearby surfaces. Set to 0% to turn it off.",
   "puremetal.options.shaders.windStrength": "Wind Strength",
-  "puremetal.options.shaders.windStrength.tooltip": "Controls how strongly leaves, vines and plants sway in the wind. Set to 0% to disable movement.",
+  "puremetal.options.shaders.windStrength.tooltip": "Controls how strongly leaves, vines and plants sway in the wind and how plants bend as you walk through them. Set to 0% to disable wind and plant bending.",
   "puremetal.options.shaders.blocked.wave": "Needs Shaders on (Low or higher).",
   "puremetal.options.shaders.blocked.preset": "Set Shaders to Medium or High to change this.",
   "puremetal.options.shaders.blocked.debug": "Turned off by a debug setting.",

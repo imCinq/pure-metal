@@ -758,6 +758,7 @@ typedef struct PMDevice {
     void *waveGrid;
     int waveW, waveH, waveParamsOk;
     float waveParams[12];
+    float wavePlayer[2];
     int dhParamsOk;
     float dhParams[32];
     void *shWaterDepthSource, *shWaterDepthRoot; // Identity only, during the prep-to-resolve window.
@@ -3824,6 +3825,8 @@ static void end_parked_actions(PMDevice *d, MTLStoreAction depthStore, uint32_t 
         pm_release(d->parked);
         d->parked = NULL;
         encode_probe(d, d->parkedDepth);
+        d->parkedDepth = NULL;
+        memset(d->parkedColors, 0, sizeof(d->parkedColors));
     }
 }
 
@@ -6153,6 +6156,7 @@ PM_EXPORT void pm_pass_set_pipeline(PMDevice *d, void *pipeline, void *depthStat
         }
         if (depthState && d->bindings.depth != depthState) {
             if (d->shWaterPrepared && d->shWaterDepthSource && d->passDepth
+                    && tex_key_ptr(d->passDepth) == d->shWaterDepthRoot
                     && objc_getAssociatedObject(PM_OBJ(id, depthState), &kCanLowerDepthKey))
                 invalidate_water_depth(d, d->passDepth);
             [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, depthState)];
@@ -8903,6 +8907,8 @@ PM_EXPORT void pm_shaders_light_release(PMDevice *d) {
     pm_release(d->shCloudShadowMap);
     pm_release(d->shCloudShadowOd);
     d->shCloudShadowMap = d->shCloudShadowOd = NULL;
+    d->shCloudValid = d->shCloudShadowReady = 0;
+    d->shCloudFailW = d->shCloudFailH = 0;
     d->shSunFailW = d->shSunFailH = 0;
     water_release_targets(d);
     atmos_release_targets(d);
@@ -9678,7 +9684,7 @@ struct SunP {
     uint4 lut[64];
     uint4 masks[64];
 };
-struct SunWind { float4 phase; float4 cfg; float4 cam; };
+struct SunWind { float4 phase; float4 cfg; float4 cam; float4 player; };
 struct SunV { float4 pos [[position]]; };
 struct SunRelightV { float4 pos [[position]]; float4 invBase; };
 // Specialization (speed round): set only for the game's own settings (ensure_sun_pipeline), never for debug views or test flags; unset, every value is read from
@@ -11825,7 +11831,7 @@ float sun_sky_estimate(constant VoxP &p, constant SunP &s, texture2d<uint, acces
 // Sample half a block outside the receiving face. Interpolate within the
 // exposed layer only, never across the wall behind it.
 float3 sun_colored_light(texture2d<float> grid, constant int4 &origin, float3 q, float3 n,
-                         float3 base, float fog, float ao, float sky, float day, float dist) {
+                         float3 base, float fog, float ao, float sky, float blk, float day, float moonBlue, float dist) {
     float size = float(grid.get_width());
     float3 cell = q + n * 0.5;
     float3 edge = min(cell, size - cell);
@@ -11841,18 +11847,37 @@ float3 sun_colored_light(texture2d<float> grid, constant int4 &origin, float3 q,
     float gain = strength * (ultra ? 1.0 : 0.68);
     // Fade relative to the camera before the cached box moves.
     gain *= 1.0 - smoothstep(ultra ? 7.0 : 5.0, ultra ? 11.0 : 8.5, dist);
-    gain *= smoothstep(1.0, 2.0, margin) * (1.0 - fog) * (1.0 - 0.82 * day * smoothstep(6.0, 15.0, sky));
+    float aoLight = mix(ao, 1.0, smoothstep(9.0, 13.0, blk));
+    gain *= smoothstep(1.0, 2.0, margin) * (1.0 - fog) * aoLight * (1.0 - 0.82 * day * smoothstep(6.0, 15.0, sky));
     constexpr sampler lin(coord::pixel, address::clamp_to_edge, filter::linear);
     float z = cell.z - 0.5;
     float2 uv = cell.xy + float2(0, floor(z) * size);
     float3 tint = mix(grid.sample(lin, uv).rgb, grid.sample(lin, uv + float2(0, size)).rgb, fract(z));
     float peak = max(tint.r, max(tint.g, tint.b));
-    // Packed light skips AO at level 14. Fade its effect on strong local
-    // light with the continuous grid instead of cutting it off there.
-    gain *= mix(ao, 1.0, smoothstep(0.25, 0.65, peak));
     float3 chroma = tint - dot(tint, float3(0.25, 0.55, 0.20));
     // Preserve albedo detail. A small lift lets cool lights show through the warm vanilla lightmap.
     constexpr float brightnessLift = 1.12;
+    if (material.a > 0.75) {
+        // Only accent colored flecks of an exposed ore face. Neutral stone stays dark.
+        // White-balance using the actual scene illumination: warm block light from ld.y,
+        // cool moonlight/night sky from (1 - day) and sky/s.lightColor.
+        float blkW = smoothstep(2.0, 11.0, blk) * (1.0 - 0.75 * day * smoothstep(6.0, 15.0, sky));
+        float warm = blkW * smoothstep(0.0, 0.18, (base.r - base.b) / max(max(base.r, base.b), 0.025));
+        float coolW = (1.0 - day) * smoothstep(4.0, 12.0, sky) * (1.0 - smoothstep(1.0, 8.0, blk))
+                    * (0.75 + 0.25 * smoothstep(0.0, 0.05, moonBlue));
+        float cool = coolW * smoothstep(0.0, 0.15, (base.b - base.r) / max(max(base.r, base.b), 0.025));
+        float3 mineral = base * mix(float3(1.0), float3(0.80, 1.0, 1.32), warm) * mix(float3(1.0), float3(1.35, 1.08, 0.72), cool);
+        float lo = min(mineral.r, min(mineral.g, mineral.b));
+        float hi = max(mineral.r, max(mineral.g, mineral.b));
+        float sat = (hi - lo) / max(hi, 0.025);
+        // Require the pixel's hue to match the ore's own vein color so neutral stone
+        // stays dark under both cool moonlight and warm torches.
+        float3 oreChroma = material.rgb - dot(material.rgb, float3(1.0 / 3.0));
+        float3 pixChroma = mineral - dot(mineral, float3(1.0 / 3.0));
+        float match = saturate(dot(pixChroma, oreChroma) / (max(length(oreChroma), 1e-4) * max(length(pixChroma), 0.015)));
+        float fleck = smoothstep(0.22, 0.50, sat * smoothstep(0.35, 0.75, match));
+        return max(base + gain * material.rgb * (brightnessLift * 0.60 * fleck), 0.0);
+    }
     float3 delta = base * chroma * 0.82 + tint * (brightnessLift * (0.112 + 0.075 * peak));
     // Above the default 60%, separate the hue from the brightness lift.
     // Rebalance the existing light rather than adding a second glow. Limit
@@ -11863,16 +11888,6 @@ float3 sun_colored_light(texture2d<float> grid, constant int4 &origin, float3 q,
     float3 room = select(lit * 0.85, 1.0 - lit, hue > 0.0);
     float3 limit = max(room, 0.0) / max(abs(hue), 1.0e-5);
     lit += hue * min(extra, min(limit.r, min(limit.g, limit.b)));
-    if (material.a > 0.75) {
-        // Only accent colored flecks of an exposed ore face. Neutral stone stays dark.
-        // Warm vanilla block light gives neutral stone appreciable saturation.
-        // Balance it before thresholding, and keep the base rock untouched.
-        float3 mineral = base * mix(float3(0.78, 1.0, 1.30), float3(1.0), day * smoothstep(5.0, 14.0, sky));
-        float lo = min(mineral.r, min(mineral.g, mineral.b));
-        float hi = max(mineral.r, max(mineral.g, mineral.b));
-        float fleck = smoothstep(0.36, 0.72, (hi - lo) / max(hi, 0.025));
-        lit += gain * material.rgb * (brightnessLift * 0.60 * fleck);
-    }
     return max(lit, 0.0);
 }
 
@@ -12157,7 +12172,9 @@ float3 sun_blade_home(constant VoxP &p, texture3d<uint, access::read> vol, const
     float h = fract(vb.y);
     float amp = wind.cfg.x * (1.0 - smoothstep(40.0, 72.0, dist));
     float2 edge = abs(vb.xz - round(vb.xz));
-    bool contact = wind.cam.y > 0.0 && dist < 4.0;
+    float2 q = vb.xz + float2(p.winMin.xz - p.camBlock.xz) - p.camFrac.xz + wind.cam.xz;
+    float2 delta = (q - wind.cam.xz) - wind.player.xy;
+    bool contact = wind.cam.w > 0.0 && dot(delta, delta) < 3.61;
     if (wind.cfg.y < 0.5 || amp <= 0.0 || min(edge.x, edge.y) > (contact ? 0.25 : 0.13) * amp || h < 0.01 || h > 0.99) return vb;
     uint id = sun_probe(p, vol, vb);
     if (id != 0u && id != 26u) return vb;
@@ -12166,20 +12183,18 @@ float3 sun_blade_home(constant VoxP &p, texture3d<uint, access::read> vol, const
     if (min(edge.x, edge.y) < 0.002) {
         if (max(edge.x, edge.y) < 0.002) return vb;
         float3 across = vb;
-        float2 delta = select(float2(0.01), float2(-0.01), fract(vb.xz) < 0.5);
-        across.xz += select(float2(0.0), delta, edge < 0.002);
+        float2 step = select(float2(0.01), float2(-0.01), fract(vb.xz) < 0.5);
+        across.xz += select(float2(0.0), step, edge < 0.002);
         if (sun_probe(p, vol, across) == 1u) return vb;
     }
     // WavePatch bends the vertices. Along the quad the tip offset is
     // interpolated linearly, even though the vertex weight is quadratic.
-    float2 q = vb.xz + float2(p.winMin.xz - p.camBlock.xz) - p.camFrac.xz + wind.cam.xz;
     float4 a = sin((q.x * float4(5,11,-3,2) + q.y * float4(3,-6,17,1)) * (6.2831853 / 256.0) + wind.phase);
     float2 dir = float2(0.9063,0.4226) * (dot(a.xyz, float3(0.55,0.30,0.15)) + 0.25) + float2(-0.4226,0.9063) * (0.14 * a.z);
     float3 rest = vb;
     rest.xz -= dir * (0.09 * amp * h * (0.62 + 0.38 * a.w));
     if (contact && id == 0u) {
         // Estimate the displaced blade's home only when it crossed into air.
-        float2 delta = q - wind.cam.xz;
         float2 trail = wind.cfg.zw;
         float2 closest = delta + trail * saturate(-dot(delta, trail) / max(dot(trail, trail), 0.001));
         float2 push = closest + 0.85 * trail;
@@ -12860,7 +12875,7 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
     }
     if (sun_local_c && localLight && face < 6u && !leafPix) {
         float3 local = float3(p.camBlock.xyz - blockOrigin.xyz) + p.camFrac.xyz + c0.p;
-        outc = sun_colored_light(blockGrid, blockOrigin, local, N, outc, fogF, aoV, float(ld.x), day, sphD);
+        outc = sun_colored_light(blockGrid, blockOrigin, local, N, outc, fogF, aoV, float(ld.x), float(ld.y), day, s.lightColor.w > 0.0 ? s.lightColor.b : 0.0, sphD);
     }
     if (!(sun_below(outc.x, 0x461c4000u) && sun_below(outc.y, 0x461c4000u) && sun_below(outc.z, 0x461c4000u))) return dst;
     return float4(outc, dst.a);
@@ -12975,7 +12990,10 @@ fragment SunHalf pm_sh_sun_relight_q_fs(SunRelightV in [[stage_in]], texture2d<f
         float y = fract(vb.y), e = 0.02 + 0.0008 * c0.w;
         if (y > e && y < 1.0 - e && min(off.x, off.z) > e) {
             // A plant well inside its own cell: the texel of the same tuft, the nearest one if it fits, else those around the pixel (as in the complete version).
-            bool swung = sun_wind_c && s.pen.w > 14.0 && wind.cfg.x > 0.0 && sphD2 < 5184.0 && min(off.x, off.z) <= (wind.cam.y > 0.0 && sphD2 < 16.0 ? 0.25 : 0.13) * wind.cfg.x; // (see sun_blade_home)
+            float2 q = vb.xz + float2(p.winMin.xz - p.camBlock.xz) - p.camFrac.xz + wind.cam.xz;
+            float2 delta = (q - wind.cam.xz) - wind.player.xy;
+            bool swung = sun_wind_c && s.pen.w > 14.0 && wind.cfg.x > 0.0 && sphD2 < 5184.0
+                && min(off.x, off.z) <= (wind.cam.w > 0.0 && dot(delta, delta) < 3.61 ? 0.25 : 0.13) * wind.cfg.x; // (see sun_blade_home)
             uint id = swung ? 0u : sun_probe(p, vol, vb);
             if (id == 26u || (id == 255u && c0.w >= 48.0 && sun_far_tuft(p, s, vol, hmap, vb, c0.w))) {
                 float pid = sun_pid(vb);
@@ -13980,7 +13998,6 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
         if (!cb) return 0;
         // FLAG_WAVING belongs to this frame. Staged parameters can outlive
         // the toggle or a failed atlas reload, so never rely on them alone.
-        static const float still[12] = {0};
         bool waving = ((int)sp->cfg[0] & 16) && d->waveParamsOk && d->waveGrid;
         // 0. The highest column of every 8x8 tile of the heightmap (64x64): sun_height skips the tiles its ray passes above
         if (sp->hMin[1] != 0) {
@@ -14009,8 +14026,8 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
             bind_bytes(d, e, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 1);
             // FLAG_WAVING belongs to this frame. Staged parameters can outlive
             // the toggle or a failed atlas reload, so never rely on them alone.
-            float windBlk[12] = { 0 };
-            if (waving) memcpy(windBlk, d->waveParams, sizeof(windBlk));
+            float windBlk[16] = { 0 };
+            if (waving) memcpy(windBlk, d->waveParams, sizeof(d->waveParams));
             windBlk[11] = (float)volMaxLeafY;
             bind_bytes(d, e, PM_STAGE_FRAGMENT, windBlk, sizeof(windBlk), 2);
             if (glassBuf) bind_buffer(d, e, PM_STAGE_FRAGMENT, glassBuf, glassOff, 3, false);
@@ -14169,7 +14186,13 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
             if (!e) return 1;
             bind_texture(d, e, PM_STAGE_FRAGMENT, grid ?: tp, 10);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, origin, sizeof(origin), 4);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, waving ? d->waveParams : still, sizeof(still), 5);
+            float relightWind[16] = { 0 };
+            if (waving) {
+                memcpy(relightWind, d->waveParams, sizeof(d->waveParams));
+                relightWind[12] = d->wavePlayer[0];
+                relightWind[13] = d->wavePlayer[1];
+            }
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, relightWind, sizeof(relightWind), 5);
             bind_texture(d, e, PM_STAGE_FRAGMENT, rainMap ?: tp, 4);
             bind_texture(d, e, PM_STAGE_FRAGMENT, aoOn ? aoZ : depth, 7);
             bind_texture(d, e, PM_STAGE_FRAGMENT, aoOn ? aoResult : light, 8);
@@ -17126,16 +17149,24 @@ PM_EXPORT int pm_wave_grid(PMDevice *d, const uint8_t *grid, int w, int h) {
     }
 }
 
-// Waving Leaves, per frame: the 12 floats of PmWave (phase[4], cfg[4], cam[4]); the atlas size in cfg is the grid's. Refused (0) for a non finite value.
+// Waving Leaves, per frame: the 12 CPU floats of SunWind (phase[4], cfg[4], cam[4]); pm_pass_bind_wave expands them to the 16 floats of PmWave (motion.xy = contact trail, cfg.zw = atlas size). Refused (0) for a non finite value.
 PM_EXPORT int pm_wave_params(PMDevice *d, const float *params) {
     if (!d) return 0;
     d->waveParamsOk = 0;
-    if (!params) return 0;
+    if (!params) { d->wavePlayer[0] = d->wavePlayer[1] = 0.0f; return 0; }
     const uint32_t *w = (const uint32_t *)params;
     for (int i = 0; i < 12; i++) if ((w[i] & 0x7f800000u) == 0x7f800000u) return 0;
     memcpy(d->waveParams, params, sizeof(d->waveParams));
     d->waveParamsOk = 1;
     return 1;
+}
+
+// Player XZ offset relative to camera for first- and third-person plant contact (PmWave.motion.zw).
+PM_EXPORT void pm_wave_player(PMDevice *d, float offX, float offZ) {
+    if (!d) return;
+    if (!isfinite(offX) || !isfinite(offZ)) { d->wavePlayer[0] = d->wavePlayer[1] = 0.0f; return; }
+    d->wavePlayer[0] = offX;
+    d->wavePlayer[1] = offZ;
 }
 
 // The vertex bindings of a wave variant draw: the grid at vertex buffer 30 and the frame block at 27, in the open render pass. 0 when there is no grid or no
@@ -17152,6 +17183,8 @@ PM_EXPORT int pm_pass_bind_wave(PMDevice *d) {
         memcpy(block, d->waveParams, sizeof(d->waveParams));
         block[12] = block[6];
         block[13] = block[7];
+        block[14] = d->wavePlayer[0];
+        block[15] = d->wavePlayer[1];
         block[6] = (float)d->waveW;
         block[7] = (float)d->waveH;
         PM_IF_M4(d) {
@@ -17206,6 +17239,7 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
         bool ssr = d->shWater.misc[3] != 0.0f && d->shWaterHizLevels >= 2;
         // Deferred clouds still belong in the reflection sky. The water surface
         // itself receives them once, with all other terrain before the hand.
+        if (d->shCloudValid && (!d->shCloudShape || !d->shCloudWeather)) cloud_noise_upload(d);
         bool hemiClouds = (d->shWaterClouds || d->shCloudValid) && d->shCloudShape && d->shCloudWeather;
         id<MTLRenderPipelineState> hemiPipe = ensure_water_pipeline(d, hemiClouds ? 1 : 0);
         // Positive SSR distance selects Ultra. High, underwater and the existing indirect gate are unchanged.

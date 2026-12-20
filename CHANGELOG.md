@@ -1,9 +1,33 @@
 # Changelog
 
-## Unreleased
+## 1.3.2
+
+![Pure Metal 1.3.2 Shaders: 1.3.1 (left) and 1.3.2 (right)](docs/gallery/9-shaders-1.3.2.webp)
+
+*Left: 1.3.1 · Right: 1.3.2.*
+
+**Shaders**
+- Improved cloud silhouettes, edges and internal shading so clouds look less smooth and rounded, with refined detail and softer wisps.
+- Stronger daylight contrast between sunlit slopes and shaded ground, slightly warmer dirt and foliage, softer moonlit snow, a darker night sky fade and clearer mid-distance Overworld haze.
+- Grass and plants now bend away as you walk through them in both first and third person, with matching shadows.
+
+**Performance**
+- Water hidden behind solid blocks now skips wave and reflection shading ([#25](https://github.com/imCinq/pure-metal/pull/25) by [@F1Justin](https://github.com/F1Justin)).
 
 **Performance (experimental)**
-- New opt-in `-Dpuremetal.residentModels=true` (Metal 3 only): closed chests and shulker boxes keep their geometry on the GPU instead of being re-uploaded every frame, which roughly doubles frame rate in scenes with many closed containers.
+- New opt-in `-Dpuremetal.residentModels=true` (Metal 3 only): closed chests and shulker boxes keep their geometry on the GPU instead of being re-uploaded every frame, which roughly doubles frame rate in scenes with many closed containers (by [@F1Justin](https://github.com/F1Justin)).
+- New opt-in `-Dpuremetal.terrainTrim=true`: trims hidden groups of vanilla terrain faces against the camera view (without Sodium or Shaders).
+
+**Fixes**
+- Fixed missing water reflections on Metal 4 ([#26](https://github.com/imCinq/pure-metal/pull/26) by [@F1Justin](https://github.com/F1Justin)).
+- Ice, glass and other translucent blocks no longer show through dense clouds when you are inside or above the cloud layer.
+- Fixed glowing ores lighting up their whole stone face at night instead of only their colored veins (including iron, copper and gold veins), while keeping neutral stone dark under cool moonlight and warm torches.
+- Fixed colored block lighting losing its tint on bright walls next to light sources, while keeping emitters themselves untinted and smoothing the AO fade around bright light sources.
+- Distant grass and flowers flicker less in shadow while moving.
+- Guarded depthless pass merges when no render pass is parked.
+
+**Translations**
+- Added Japanese (`ja_jp`) translation ([#24](https://github.com/imCinq/pure-metal/pull/24) by [@kazuto06302](https://github.com/kazuto06302)).
 
 ## 1.3.1
 
