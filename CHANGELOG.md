@@ -15,7 +15,7 @@
 - Water hidden behind solid blocks skips wave and reflection shading ([#25](https://github.com/imCinq/pure-metal/pull/25) by [@F1Justin](https://github.com/F1Justin)).
 
 **Performance (experimental)**
-- `-Dpuremetal.residentModels=true` (Metal 3 only): keeps closed chests and shulker boxes on the GPU instead of re-uploading them every frame, roughly doubling FPS in scenes full of closed containers (by [@F1Justin](https://github.com/F1Justin)).
+- `-Dpuremetal.residentModels=true` (Metal 3 only): keeps closed chests and shulker boxes on the GPU instead of re-uploading them every frame, roughly doubling FPS when there are lots of them (by [@F1Justin](https://github.com/F1Justin)).
 - `-Dpuremetal.terrainTrim=true`: skips hidden groups of vanilla terrain faces outside the camera view (without Sodium or Shaders).
 
 **Fixes**
