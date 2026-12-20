@@ -1,6 +1,7 @@
 static id<MTLRenderPipelineState> pm_model_current(PMDevice *d) {
-    if (!d->models || d->m4 || !d->render || !d->indexBuffer || !d->bindings.pipeline || !d->bindings.vertexBuffers[16] ||
-        (d->bindings.vertexBufferSet & (1u << 17)))
+    if (!d->models || d->m4 || !d->render || !d->indexBuffer || !d->bindings.pipeline ||
+        !(d->bindings.vertexBufferSet & (1u << 16)) || !d->bindings.vertexBuffers[16] ||
+        (d->bindings.vertexBufferSet & (1u << 17)) || (d->inlineValid & (1u << 17)))
         return nil;
     return objc_getAssociatedObject(PM_OBJ(id<MTLRenderPipelineState>, d->bindings.pipeline), &kModelPipeline);
 }
@@ -72,7 +73,9 @@ static id<MTLBuffer> pm_expand_models(PMDevice *d, PMModels *s, const PMModelRec
 PM_EXPORT int64_t pm_model_render(PMDevice *d, const PMModelRecord *records, int n, int original, int base) {
     @autoreleasepool {
         PMModels *s = PM_OBJ(PMModels *, d->models);
-        if (!s || d->m4 || !d->cb || !d->render || !d->indexBuffer || !d->bindings.pipeline || !d->bindings.vertexBuffers[16] ||
+        if (!s || d->m4 || !d->cb || !d->render || !d->indexBuffer || !d->bindings.pipeline ||
+            !(d->bindings.vertexBufferSet & (1u << 16)) || !d->bindings.vertexBuffers[16] ||
+            (d->inlineValid & (1u << 17)) ||
             !records || n < 1 || n > 16384 || original < 0 || original % 6 || base < 0)
             return -1;
         NSUInteger total = 0;

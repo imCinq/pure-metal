@@ -1,9 +1,33 @@
 # Changelog
 
-## Unreleased
+## 1.3.2
+
+![Pure Metal 1.3.2 Shaders: 1.3.1 (left) and 1.3.2 (right)](docs/gallery/9-shaders-1.3.2.webp)
+
+*Left: 1.3.1 · Right: 1.3.2.*
+
+**Shaders**
+- Clouds look less smooth and rounded, with sharper edges and better shading inside them.
+- More contrast between sunlit slopes and shade during the day, slightly warmer dirt and leaves, softer snow at night, a darker night sky and clearer mid-distance haze in the Overworld.
+- Grass and plants now bend out of the way when you walk through them, in first and third person, with matching shadows.
+
+**Performance**
+- Water hidden behind solid blocks skips wave and reflection shading ([#25](https://github.com/imCinq/pure-metal/pull/25) by [@F1Justin](https://github.com/F1Justin)).
 
 **Performance (experimental)**
-- New opt-in `-Dpuremetal.residentModels=true` (Metal 3 only): closed chests and shulker boxes keep their geometry on the GPU instead of being re-uploaded every frame, which roughly doubles frame rate in scenes with many closed containers.
+- `-Dpuremetal.residentModels=true` (Metal 3 only): keeps closed chests and shulker boxes on the GPU instead of re-uploading them every frame, roughly doubling FPS when there are lots of them (by [@F1Justin](https://github.com/F1Justin)).
+- `-Dpuremetal.terrainTrim=true`: skips hidden groups of vanilla terrain faces facing away from or outside the camera view (without Sodium or Shaders).
+
+**Fixes**
+- Fixed missing water reflections on Metal 4 ([#26](https://github.com/imCinq/pure-metal/pull/26) by [@F1Justin](https://github.com/F1Justin)).
+- Ice, glass and other translucent blocks no longer show through dense clouds when you're inside or above them.
+- Ores only light up their veins at night now instead of the whole stone block (including iron, copper and gold).
+- Colored block lighting stays on bright walls next to light sources without tinting the light source itself, and shadows around bright blocks like glowstone blend more smoothly.
+- Distant grass and flowers flicker less in shadow while moving.
+- Fixed a potential crash when merging render passes.
+
+**Translations**
+- Added Japanese (`ja_jp`) translation ([#24](https://github.com/imCinq/pure-metal/pull/24) by [@kazuto06302](https://github.com/kazuto06302)).
 
 ## 1.3.1
 

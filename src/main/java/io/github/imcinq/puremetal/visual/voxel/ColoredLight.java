@@ -91,16 +91,12 @@ final class ColoredLight {
                             int rgb = COLORS.getOrDefault(state.getBlock(), 0);
                             int light = state.getLightEmission();
                             boolean ore = (rgb & ORE) != 0;
-                            if (!ore && light == 0) {
-                                // The lightmap packs levels 14 and 15 together. Distinguish
-                                // lit walls from actual emitters without another texture.
-                                if (solid[i]) rgba[4*i+3] = 64;
-                                continue;
-                            }
+                            if (!ore && light == 0) continue;
                             if (rgb == 0) rgb = 0xffa648;
                             int power = ore ? (ultra ? 115 : 80) : Math.min(255, light * 18);
                             for (int k = 0; k < 3; k++) rgba[4*i+k] = (byte)(((rgb >> (16-8*k)) & 255) * power / 255);
-                            rgba[4*i+3] = ore ? (byte)255 : 0;
+                            // Tag emitters explicitly. Nearby receivers can also have full block light.
+                            rgba[4*i+3] = ore ? (byte)255 : (byte)128;
                             enqueue(i);
                         }
                     }

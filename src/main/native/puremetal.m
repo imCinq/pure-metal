@@ -758,6 +758,7 @@ typedef struct PMDevice {
     void *waveGrid;
     int waveW, waveH, waveParamsOk;
     float waveParams[12];
+    float wavePlayer[2];
     int dhParamsOk;
     float dhParams[32];
     void *shWaterDepthSource, *shWaterDepthRoot; // Identity only, during the prep-to-resolve window.
@@ -3824,6 +3825,8 @@ static void end_parked_actions(PMDevice *d, MTLStoreAction depthStore, uint32_t 
         pm_release(d->parked);
         d->parked = NULL;
         encode_probe(d, d->parkedDepth);
+        d->parkedDepth = NULL;
+        memset(d->parkedColors, 0, sizeof(d->parkedColors));
     }
 }
 
@@ -5924,11 +5927,11 @@ PM_EXPORT int pm_pass_begin(PMDevice *d, int colorCount, void **colors, const in
         // targets: depth test/write are forced off and depthless pipelines get a cached D32 variant, keeping C0 in
         // tile memory and letting pm_surface_blit discard the depth store at frame end.
         bool sameDepth = (depth == d->parkedDepth);
-        bool mergeDepthless = !sameDepth && d->mergeDepthless && !depth && d->parkedDepth && !d->probeCount
+        bool mergeDepthless = d->parked && !sameDepth && d->mergeDepthless && !depth && d->parkedDepth && !d->probeCount
                 && PM_OBJ(id<MTLTexture>, d->parkedDepth).pixelFormat == MTLPixelFormatDepth32Float;
         // A pending clear of the parked depth buffer itself does not affect a depthless pass (which never reads or
         // writes depth); keeping it pending lets GUI merge into Main and lets pm_surface_blit discard Main's D32 store.
-        bool parkedDepthClearOnly = (d->clearCount == 1 && d->parkedDepth
+        bool parkedDepthClearOnly = (d->parked && d->clearCount == 1 && d->parkedDepth
                 && d->clears[0].texture == root_texture(d->parkedDepth));
         if (d->parked && !d->passTiming && !clears
                 && (d->clearCount == 0 || (mergeDepthless && parkedDepthClearOnly))
@@ -6153,6 +6156,7 @@ PM_EXPORT void pm_pass_set_pipeline(PMDevice *d, void *pipeline, void *depthStat
         }
         if (depthState && d->bindings.depth != depthState) {
             if (d->shWaterPrepared && d->shWaterDepthSource && d->passDepth
+                    && tex_key_ptr(d->passDepth) == d->shWaterDepthRoot
                     && objc_getAssociatedObject(PM_OBJ(id, depthState), &kCanLowerDepthKey))
                 invalidate_water_depth(d, d->passDepth);
             [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, depthState)];
@@ -8399,6 +8403,8 @@ static void dispatch_temporal(id<MTLComputeCommandEncoder> e, id<MTLComputePipel
     /* x / (1 + x^4)^(1/4) with x = k / s is k / (s^4 + k^4)^(1/4): no divide. */ \
     "  float s2 = s * s, k2 = k.zenith.w * k.zenith.w;\n" \
     "  float fogW = s > 0.0 ? min(k.zenith.w * rsqrt(sqrt(s2 * s2 + k2 * k2)), 1.0) : 1.0;\n" \
+    /* Ease out of the bright night fog earlier, preserving both endpoints. */ \
+    "  fogW *= 1.0 - 0.42 * smoothstep(0.06, 0.22, -k.sun.y) * fogW * (1.0 - fogW);\n" \
     "  float3 c = mix(k.zenith.rgb * prof, k.fog.rgb, fogW);\n" \
     /* The corona, the moon halo and the gold layer start at the horizon (0 just below it): there the sky is exactly the fog color, like the fogged far */ \
     /* terrain it meets (no seam); they rise over about 6 degrees, like a glow set behind the horizon. */ \
@@ -8901,6 +8907,8 @@ PM_EXPORT void pm_shaders_light_release(PMDevice *d) {
     pm_release(d->shCloudShadowMap);
     pm_release(d->shCloudShadowOd);
     d->shCloudShadowMap = d->shCloudShadowOd = NULL;
+    d->shCloudValid = d->shCloudShadowReady = 0;
+    d->shCloudFailW = d->shCloudFailH = 0;
     d->shSunFailW = d->shSunFailH = 0;
     water_release_targets(d);
     atmos_release_targets(d);
@@ -9676,7 +9684,7 @@ struct SunP {
     uint4 lut[64];
     uint4 masks[64];
 };
-struct SunWind { float4 phase; float4 cfg; float4 cam; };
+struct SunWind { float4 phase; float4 cfg; float4 cam; float4 player; };
 struct SunV { float4 pos [[position]]; };
 struct SunRelightV { float4 pos [[position]]; float4 invBase; };
 // Specialization (speed round): set only for the game's own settings (ensure_sun_pipeline), never for debug views or test flags; unset, every value is read from
@@ -10101,6 +10109,10 @@ uint sun_plant_face_relight(constant VoxP &p, texture3d<uint, access::read> vol,
     float3 frA = abs(vb - float3(round(vb.x), ry, round(vb.z)));
     float eps = 0.02 + 0.0008 * w;
     float3 fr = vb - floor(vb);
+    // At distance the widening seam drops blade roots into the neighbouring
+    // shadow lookup. Keep only the plane tolerance on the lower half of a tuft.
+    // The voxel check below still requires an upright plant, not flat cover.
+    if (w >= 24.0 && fr.y < 0.5) eps = 0.002;
     float tol = 0.004 + min(0.008, 0.0001 * w);
     bool mayCover = sun_cover_c && (abs(fr.y - 0.015625) < tol || (frA.y < tol && frA.y < min(frA.x, frA.z)));
     bool mayPlant = false;
@@ -11819,23 +11831,24 @@ float sun_sky_estimate(constant VoxP &p, constant SunP &s, texture2d<uint, acces
 // Sample half a block outside the receiving face. Interpolate within the
 // exposed layer only, never across the wall behind it.
 float3 sun_colored_light(texture2d<float> grid, constant int4 &origin, float3 q, float3 n,
-                         float3 base, float fog, float ao, float sky, float day, float dist, bool fullLight) {
+                         float3 base, float fog, float ao, float sky, float blk, float day, float moonBlue, float dist) {
     float size = float(grid.get_width());
     float3 cell = q + n * 0.5;
     float3 edge = min(cell, size - cell);
     float margin = min(edge.x, min(edge.y, edge.z));
     if (margin < 1.0) return base;
     // Packed 14 and 15 both decode to 15. Read the actual receiving cell:
-    // alpha 64 marks ordinary solid walls, 255 marks ore, 0 includes lava.
+    // alpha 128 marks emitters, 255 marks ore. Air and walls receive light.
     int3 own = int3(floor(q - n * 0.05));
     float4 material = grid.read(uint2(own.x, own.y + own.z * int(size)));
-    if (fullLight && material.a < 0.125) return base;
+    if (material.a > 0.375 && material.a < 0.75) return base;
     bool ultra = size > 24.0;
     float strength = float(origin.w) * 0.01;
     float gain = strength * (ultra ? 1.0 : 0.68);
     // Fade relative to the camera before the cached box moves.
     gain *= 1.0 - smoothstep(ultra ? 7.0 : 5.0, ultra ? 11.0 : 8.5, dist);
-    gain *= smoothstep(1.0, 2.0, margin) * (1.0 - fog) * ao * (1.0 - 0.82 * day * smoothstep(6.0, 15.0, sky));
+    float aoLight = mix(ao, 1.0, smoothstep(9.0, 13.0, blk));
+    gain *= smoothstep(1.0, 2.0, margin) * (1.0 - fog) * aoLight * (1.0 - 0.82 * day * smoothstep(6.0, 15.0, sky));
     constexpr sampler lin(coord::pixel, address::clamp_to_edge, filter::linear);
     float z = cell.z - 0.5;
     float2 uv = cell.xy + float2(0, floor(z) * size);
@@ -11844,6 +11857,27 @@ float3 sun_colored_light(texture2d<float> grid, constant int4 &origin, float3 q,
     float3 chroma = tint - dot(tint, float3(0.25, 0.55, 0.20));
     // Preserve albedo detail. A small lift lets cool lights show through the warm vanilla lightmap.
     constexpr float brightnessLift = 1.12;
+    if (material.a > 0.75) {
+        // Only accent colored flecks of an exposed ore face. Neutral stone stays dark.
+        // White-balance using the actual scene illumination: warm block light from ld.y,
+        // cool moonlight/night sky from (1 - day) and sky/s.lightColor.
+        float blkW = smoothstep(2.0, 11.0, blk) * (1.0 - 0.75 * day * smoothstep(6.0, 15.0, sky));
+        float warm = blkW * smoothstep(0.0, 0.18, (base.r - base.b) / max(max(base.r, base.b), 0.025));
+        float coolW = (1.0 - day) * smoothstep(4.0, 12.0, sky) * (1.0 - smoothstep(1.0, 8.0, blk))
+                    * (0.75 + 0.25 * smoothstep(0.0, 0.05, moonBlue));
+        float cool = coolW * smoothstep(0.0, 0.15, (base.b - base.r) / max(max(base.r, base.b), 0.025));
+        float3 mineral = base * mix(float3(1.0), float3(0.80, 1.0, 1.32), warm) * mix(float3(1.0), float3(1.35, 1.08, 0.72), cool);
+        float lo = min(mineral.r, min(mineral.g, mineral.b));
+        float hi = max(mineral.r, max(mineral.g, mineral.b));
+        float sat = (hi - lo) / max(hi, 0.025);
+        // Require the pixel's hue to match the ore's own vein color so neutral stone
+        // stays dark under both cool moonlight and warm torches.
+        float3 oreChroma = material.rgb - dot(material.rgb, float3(1.0 / 3.0));
+        float3 pixChroma = mineral - dot(mineral, float3(1.0 / 3.0));
+        float match = saturate(dot(pixChroma, oreChroma) / (max(length(oreChroma), 1e-4) * max(length(pixChroma), 0.015)));
+        float fleck = smoothstep(0.22, 0.50, sat * smoothstep(0.35, 0.75, match));
+        return max(base + gain * material.rgb * (brightnessLift * 0.60 * fleck), 0.0);
+    }
     float3 delta = base * chroma * 0.82 + tint * (brightnessLift * (0.112 + 0.075 * peak));
     // Above the default 60%, separate the hue from the brightness lift.
     // Rebalance the existing light rather than adding a second glow. Limit
@@ -11854,16 +11888,6 @@ float3 sun_colored_light(texture2d<float> grid, constant int4 &origin, float3 q,
     float3 room = select(lit * 0.85, 1.0 - lit, hue > 0.0);
     float3 limit = max(room, 0.0) / max(abs(hue), 1.0e-5);
     lit += hue * min(extra, min(limit.r, min(limit.g, limit.b)));
-    if (material.a > 0.5) {
-        // Only accent colored flecks of an exposed ore face. Neutral stone stays dark.
-        // Warm vanilla block light gives neutral stone appreciable saturation.
-        // Balance it before thresholding, and keep the base rock untouched.
-        float3 mineral = base * mix(float3(0.78, 1.0, 1.30), float3(1.0), day * smoothstep(5.0, 14.0, sky));
-        float lo = min(mineral.r, min(mineral.g, mineral.b));
-        float hi = max(mineral.r, max(mineral.g, mineral.b));
-        float fleck = smoothstep(0.36, 0.72, (hi - lo) / max(hi, 0.025));
-        lit += gain * material.rgb * (brightnessLift * 0.60 * fleck);
-    }
     return max(lit, 0.0);
 }
 
@@ -12148,7 +12172,10 @@ float3 sun_blade_home(constant VoxP &p, texture3d<uint, access::read> vol, const
     float h = fract(vb.y);
     float amp = wind.cfg.x * (1.0 - smoothstep(40.0, 72.0, dist));
     float2 edge = abs(vb.xz - round(vb.xz));
-    if (wind.cfg.y < 0.5 || amp <= 0.0 || min(edge.x, edge.y) > 0.13 * amp || h < 0.01 || h > 0.99) return vb;
+    float2 q = vb.xz + float2(p.winMin.xz - p.camBlock.xz) - p.camFrac.xz + wind.cam.xz;
+    float2 delta = (q - wind.cam.xz) - wind.player.xy;
+    bool contact = wind.cam.w > 0.0 && dot(delta, delta) < 3.61;
+    if (wind.cfg.y < 0.5 || amp <= 0.0 || min(edge.x, edge.y) > (contact ? 0.25 : 0.13) * amp || h < 0.01 || h > 0.99) return vb;
     uint id = sun_probe(p, vol, vb);
     if (id != 0u && id != 26u) return vb;
     // A solid wall can reconstruct just inside an empty or grass cell.
@@ -12156,17 +12183,25 @@ float3 sun_blade_home(constant VoxP &p, texture3d<uint, access::read> vol, const
     if (min(edge.x, edge.y) < 0.002) {
         if (max(edge.x, edge.y) < 0.002) return vb;
         float3 across = vb;
-        float2 delta = select(float2(0.01), float2(-0.01), fract(vb.xz) < 0.5);
-        across.xz += select(float2(0.0), delta, edge < 0.002);
+        float2 step = select(float2(0.01), float2(-0.01), fract(vb.xz) < 0.5);
+        across.xz += select(float2(0.0), step, edge < 0.002);
         if (sun_probe(p, vol, across) == 1u) return vb;
     }
     // WavePatch bends the vertices. Along the quad the tip offset is
     // interpolated linearly, even though the vertex weight is quadratic.
-    float2 q = vb.xz + float2(p.winMin.xz - p.camBlock.xz) - p.camFrac.xz + wind.cam.xz;
     float4 a = sin((q.x * float4(5,11,-3,2) + q.y * float4(3,-6,17,1)) * (6.2831853 / 256.0) + wind.phase);
     float2 dir = float2(0.9063,0.4226) * (dot(a.xyz, float3(0.55,0.30,0.15)) + 0.25) + float2(-0.4226,0.9063) * (0.14 * a.z);
     float3 rest = vb;
     rest.xz -= dir * (0.09 * amp * h * (0.62 + 0.38 * a.w));
+    if (contact && id == 0u) {
+        // Estimate the displaced blade's home only when it crossed into air.
+        float2 trail = wind.cfg.zw;
+        float2 closest = delta + trail * saturate(-dot(delta, trail) / max(dot(trail, trail), 0.001));
+        float2 push = closest + 0.85 * trail;
+        float3 home = vb;
+        home.xz -= push * rsqrt(max(dot(push, push), 0.09)) * (0.25 * min(amp, 1.0) * saturate(h * 1.35));
+        if (dot(closest, closest) < 1.0 && sun_probe(p, vol, home) == 26u) return home;
+    }
     return sun_probe(p, vol, rest) == 26u ? rest : vb;
 }
 
@@ -12689,6 +12724,12 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
         bwt = mix(bwt, (aw.x + aw.z) * 0.6 + aw.y * (down ? 0.0 : 1.0), tFar);
         fshF = mix(fshF, aw.x * 0.6 + aw.z * 0.8 + aw.y * (down ? 1.0 : 0.5), tFar);
         eW = dot(aw, saturate((-sign(v) * L + 0.5) / 1.5));
+        // A canopy also catches sun on its crown, even when only its side
+        // projects onto the screen. Use sky exposure and the shared block
+        // visibility, never the unstable face behind a distant cutout.
+        float crown = smoothstep(9.0, 15.0, float(ld.x)) * day;
+        float topLight = saturate((L.y + 0.5) / 1.5);
+        eW += (0.32 * crown) * max(topLight - eW, 0.0);
     }
     float eG = 0.0;
     if (gFar > 0.0) {
@@ -12704,6 +12745,7 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
     }
     float3 ambC = s.amb.xyz * hemi * (leafPix ? 1.25 : 1.0);
     float3 bounce = float3(1.0, 0.9, 0.7) * (s.amb.w * bwt);
+    float daylightShare = 0.0;
     float3 R = float3(1.0);
     if (aoCave) {
         // AO on vanilla's own non-block light (minimum ambient and the little sky light); the block light share wB (torches) stays untouched.
@@ -12723,22 +12765,49 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
         uint lv = sun_lut(s, min(ld.x, 15u), min(ld.y, 15u));
         float wB = float(lv & 255u) * (1.0 / 255.0);
         float lold = max(float((lv >> 8) & 255u) * 0.01, 0.12);
-        float3 amb = mix(float3(1.0), (ambC + bounce) * pow(max(lold, 0.2), -s.fogColor.w), day);
+        // Keep open ground bright, but reduce diffuse fill in cast shadows.
+        // Leave a little more sky light on leaves and grass for canopy detail.
+        float fill = 1.0 - (foliage ? 0.075 : 0.125) * (1.0 - vis);
+        // A shaded wall facing the sun picks up a little more warm ground light.
+        // Fade with the existing distant-face blend to avoid flickering on small steps.
+        if (!foliage && face < 6u) {
+            float facing = max(dot(N.xz, L.xz), 0.0) * (1.0 - vis) * (1.0 - gFar);
+            bounce *= 1.0 + float3(0.34, 0.26, 0.15) * facing;
+        }
+        float3 amb = mix(float3(1.0), (ambC + bounce) * fill * pow(max(lold, 0.2), -s.fogColor.w), day);
+        // Give vertical faces a softer directional sky component even when
+        // the sun is occluded. Preserve overhead snow, caves and moonlight.
+        float side = (1.0 - abs(N.y)) * (1.0 - gFar) * (1.0 - tFar);
+        float facingSun = dot(N.xz, L.xz);
+        amb *= 1.0 + day * side * (0.19 * facingSun + 0.12 * max(facingSun, 0.0) - 0.025);
+        // Open ledges receive warm reflected light even on a back-facing
+        // slope. Keep sheltered walls cool and keep the shadow ray intact.
+        float openSky = smoothstep(10.0, 15.0, float(ld.x));
+        float ledge = day * side * (1.0 - vis) * (face < 6u && !leafPix ? 1.0 : 0.0);
+        amb *= 1.0 + ledge * (float3(0.25, 0.19, 0.11) * openSky - 0.06);
         float3 sunR = sun_term(s, N, v, vis, foliage, leafPix, tFar, eW);
         if (gFar > 0.0) sunR = mix(sunR, s.lightColor.xyz * (eG * mix(s.lightColor.w, 1.0, vis)), gFar);
         sunR /= lold;
         if (sun_glass_c && any(transmission < 1.0)) sunR *= transmission;
         if (sun_cloud_c) sunR *= sun_cloud_shadow(csp, cloudSh, c0.p);
+        // Warm exposed slopes and foliage before the highlight knee.
+        float accent = max(side, foliage ? 0.8 : 0.0);
+        sunR *= 1.0 + day * mix(float3(0.06, 0.046, 0.03), float3(0.36, 0.29, 0.19), accent);
+        // Let illuminated outer leaves stand out from the shaded interior.
+        if (leafPix) sunR *= 1.0 + day * openSky * vis * float3(0.16, 0.19, 0.10);
         float fsh = mix(1.0, fshF, day);
         float3 xs = amb + sunR;
         // Soft knee above 1, as a per channel scale kf of ambient plus sun; AO below never changes kf, so the sun's contribution does not depend on AO.
-        float3 xk = select(xs, 1.0 + (xs - 1.0) / (1.0 + (xs - 1.0)), xs > 1.0);
+        float knee = 1.0 - 0.22 * day * accent * vis * openSky;
+        float3 excess = max(xs - 1.0, 0.0);
+        float3 xk = select(xs, 1.0 + excess / (1.0 + knee * excess), xs > 1.0);
         float3 kf = select(float3(1.0), xk / xs, xs > 1.0);
         float3 rFull = xk / fsh;
         // AO scales the ambient share only (sky fill and bounce by day, vanilla's own light at night or in caves), after the knee: the sun term and the block light
         // share wB stay untouched, so torch light is protected continuously (the darkening is proportional to 1 - wB).
         float aoD = 1.0 - max(1.0 - a.k.z * (foliage ? a.e.y : 1.0) * (1.0 - aoV), a.k.w);
         float skyGate = smoothstep(4.0, 9.0, float(ld.x));
+        daylightShare = day * skyGate * (1.0 - wB);
         float3 rSky = mix(rFull - aoD * amb * kf / fsh, float3(1.0), wB);
         float3 rCave = float3(1.0 - aoD * (1.0 - wB)); // caves and the twilight band below sky light 9: vanilla's own non-block light
         R = mix(rCave, rSky, skyGate);
@@ -12760,6 +12829,30 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
     if (mode == 3u) return float4(R * 0.5, dst.a);
     float3 surf = max(dst.rgb - s.fogColor.xyz * fogF, float3(0.0));
     float3 outc = max(dst.rgb + surf * (R - 1.0), float3(0.0));
+    // Moon only. Approximate exposed snow by bright, cool top faces.
+    // Reduce blue excess at constant luma, leaving fog and block lights alone.
+    if (s.lightColor.w > 0.0 && has && face == 2u && !foliage) {
+        float3 lit = surf * R;
+        float excess = max(0.0, lit.b - max(lit.r, lit.g));
+        float snow = smoothstep(0.10, 0.24, min(lit.r, lit.g)) * smoothstep(7.0, 14.0, float(ld.x));
+        float moon = smoothstep(0.0, 0.06, s.lightColor.b) * (1.0 - smoothstep(0.0, 8.0, float(ld.y)));
+        outc += float3(0.064, 0.082, -1.0) * (0.32 * excess * snow * moon);
+    }
+    if (has && daylightShare > 0.0 && face != 7u) {
+        // The relight buffer has no block IDs. Use the leaf/plant classification
+        // and soft hue masks on the surface before sunlight or fog can tint it.
+        float3 rgb = surf / max(0.08, max(surf.r, max(surf.g, surf.b)));
+        float green = smoothstep(0.025, 0.14, rgb.g - max(rgb.r, rgb.b));
+        float brown = smoothstep(0.04, 0.16, rgb.r - rgb.g) * smoothstep(0.02, 0.10, rgb.g - rgb.b)
+                    * (1.0 - smoothstep(0.58, 0.80, rgb.r - rgb.b));
+        float boost = foliage ? 0.065 : (0.065 * green + 0.05 * brown);
+        float3 diffuse = surf * R;
+        float luma = dot(diffuse, float3(0.2126, 0.7152, 0.0722));
+        float3 grade = (diffuse - luma) * boost;
+        // Warm earth tones without raising luminance or tinting the fog.
+        if (!foliage) grade += float3(0.010, -0.002, -0.010) * (brown * luma);
+        outc += max(-diffuse, grade * daylightShare);
+    }
     // Check the actual receiving face so the low-resolution film cannot spill onto
     // walls, plants, a neighbouring dry column or the floor underneath a roof.
     if (sun_rain_c && s.jit.z > 0.0 && face == 2u && !foliage && has && ld.x >= 10u && ld.y < 15u && sphD < 52.0) {
@@ -12782,7 +12875,7 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
     }
     if (sun_local_c && localLight && face < 6u && !leafPix) {
         float3 local = float3(p.camBlock.xyz - blockOrigin.xyz) + p.camFrac.xyz + c0.p;
-        outc = sun_colored_light(blockGrid, blockOrigin, local, N, outc, fogF, aoV, float(ld.x), day, sphD, ld.y == 15u);
+        outc = sun_colored_light(blockGrid, blockOrigin, local, N, outc, fogF, aoV, float(ld.x), float(ld.y), day, s.lightColor.w > 0.0 ? s.lightColor.b : 0.0, sphD);
     }
     if (!(sun_below(outc.x, 0x461c4000u) && sun_below(outc.y, 0x461c4000u) && sun_below(outc.z, 0x461c4000u))) return dst;
     return float4(outc, dst.a);
@@ -12897,7 +12990,10 @@ fragment SunHalf pm_sh_sun_relight_q_fs(SunRelightV in [[stage_in]], texture2d<f
         float y = fract(vb.y), e = 0.02 + 0.0008 * c0.w;
         if (y > e && y < 1.0 - e && min(off.x, off.z) > e) {
             // A plant well inside its own cell: the texel of the same tuft, the nearest one if it fits, else those around the pixel (as in the complete version).
-            bool swung = sun_wind_c && s.pen.w > 14.0 && wind.cfg.x > 0.0 && sphD2 < 5184.0 && min(off.x, off.z) <= 0.13 * wind.cfg.x; // (see sun_blade_home)
+            float2 q = vb.xz + float2(p.winMin.xz - p.camBlock.xz) - p.camFrac.xz + wind.cam.xz;
+            float2 delta = (q - wind.cam.xz) - wind.player.xy;
+            bool swung = sun_wind_c && s.pen.w > 14.0 && wind.cfg.x > 0.0 && sphD2 < 5184.0
+                && min(off.x, off.z) <= (wind.cam.w > 0.0 && dot(delta, delta) < 3.61 ? 0.25 : 0.13) * wind.cfg.x; // (see sun_blade_home)
             uint id = swung ? 0u : sun_probe(p, vol, vb);
             if (id == 26u || (id == 255u && c0.w >= 48.0 && sun_far_tuft(p, s, vol, hmap, vb, c0.w))) {
                 float pid = sun_pid(vb);
@@ -13902,7 +13998,6 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
         if (!cb) return 0;
         // FLAG_WAVING belongs to this frame. Staged parameters can outlive
         // the toggle or a failed atlas reload, so never rely on them alone.
-        static const float still[12] = {0};
         bool waving = ((int)sp->cfg[0] & 16) && d->waveParamsOk && d->waveGrid;
         // 0. The highest column of every 8x8 tile of the heightmap (64x64): sun_height skips the tiles its ray passes above
         if (sp->hMin[1] != 0) {
@@ -13931,8 +14026,8 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
             bind_bytes(d, e, PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 1);
             // FLAG_WAVING belongs to this frame. Staged parameters can outlive
             // the toggle or a failed atlas reload, so never rely on them alone.
-            float windBlk[12] = { 0 };
-            if (waving) memcpy(windBlk, d->waveParams, sizeof(windBlk));
+            float windBlk[16] = { 0 };
+            if (waving) memcpy(windBlk, d->waveParams, sizeof(d->waveParams));
             windBlk[11] = (float)volMaxLeafY;
             bind_bytes(d, e, PM_STAGE_FRAGMENT, windBlk, sizeof(windBlk), 2);
             if (glassBuf) bind_buffer(d, e, PM_STAGE_FRAGMENT, glassBuf, glassOff, 3, false);
@@ -14091,7 +14186,13 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
             if (!e) return 1;
             bind_texture(d, e, PM_STAGE_FRAGMENT, grid ?: tp, 10);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, origin, sizeof(origin), 4);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, waving ? d->waveParams : still, sizeof(still), 5);
+            float relightWind[16] = { 0 };
+            if (waving) {
+                memcpy(relightWind, d->waveParams, sizeof(d->waveParams));
+                relightWind[12] = d->wavePlayer[0];
+                relightWind[13] = d->wavePlayer[1];
+            }
+            bind_bytes(d, e, PM_STAGE_FRAGMENT, relightWind, sizeof(relightWind), 5);
             bind_texture(d, e, PM_STAGE_FRAGMENT, rainMap ?: tp, 4);
             bind_texture(d, e, PM_STAGE_FRAGMENT, aoOn ? aoZ : depth, 7);
             bind_texture(d, e, PM_STAGE_FRAGMENT, aoOn ? aoResult : light, 8);
@@ -14293,10 +14394,11 @@ static int cloud_noise_build(PMCloudNoise *job) {
         float px = (x + 0.5f) / S, py = (y + 0.5f) / S, pz = (z + 0.5f) / S;
         float p = 0.5f * cn_perlin3(px, py, pz, 4, 11u) + 0.25f * cn_perlin3(px, py, pz, 8, 12u) + 0.125f * cn_perlin3(px, py, pz, 16, 13u);
         p = p * 0.75f + 0.5f;
-        float w = 0.625f * (1.0f - cn_worley3(px, py, pz, 4, 21u)) + 0.25f * (1.0f - cn_worley3(px, py, pz, 8, 22u))
-            + 0.125f * (1.0f - cn_worley3(px, py, pz, 16, 23u));
+        // Keep the large lobes coherent. The detail volume supplies the fine edges.
+        float w = 0.68f * (1.0f - cn_worley3(px, py, pz, 4, 21u)) + 0.24f * (1.0f - cn_worley3(px, py, pz, 8, 22u))
+            + 0.08f * (1.0f - cn_worley3(px, py, pz, 16, 23u));
         float pw = (p - (w - 1.0f)) / (2.0f - w); // remap(p, w - 1, 1, 0, 1)
-        f[(size_t)z * S * S + (size_t)y * S + x] = 0.55f * pw + 0.45f * w;
+        f[(size_t)z * S * S + (size_t)y * S + x] = 0.44f * pw + 0.56f * w;
     }
     // Every horizontal slice is equalized on its own (bilinear): the clouds at one height see one thin range of z, and a 3D histogram leaves the slices
     // uneven (thin coverage came out at half the weather value). Neighbouring slices are strongly correlated, so their trilinear blend stays close to uniform.
@@ -14306,8 +14408,11 @@ static int cloud_noise_build(PMCloudNoise *job) {
     // Detail: inverted Worley fbm (erodes the edges).
     for (int z = 0; z < D; z++) for (int y = 0; y < D; y++) for (int x = 0; x < D; x++) {
         float px = (x + 0.5f) / D, py = (y + 0.5f) / D, pz = (z + 0.5f) / D;
-        float w = 0.625f * (1.0f - cn_worley3(px, py, pz, 4, 31u)) + 0.25f * (1.0f - cn_worley3(px, py, pz, 8, 32u))
+        // Emphasize medium-sized pockets in the existing detail volume.
+        // Leave the large shapes, weather, and finest octave unchanged.
+        float w = 0.55f * (1.0f - cn_worley3(px, py, pz, 4, 31u)) + 0.325f * (1.0f - cn_worley3(px, py, pz, 8, 32u))
             + 0.125f * (1.0f - cn_worley3(px, py, pz, 16, 33u));
+        w = 0.5f + (w - 0.5f) * 1.18f;
         float c = w < 0.0f ? 0.0f : (w > 1.0f ? 1.0f : w);
         job->detail[(size_t)z * D * D + (size_t)y * D + x] = (uint8_t)(c * 255.0f + 0.5f);
     }
@@ -14557,7 +14662,7 @@ float cl_density(constant CloudP &c, texture3d<float> shape, texture3d<float> de
     // Tops: coarse detail (twice the detail period) erodes the support itself above 30 % of the slab, cauliflower relief seen from above.
     if (detW > 0.0 && hn > 0.3) {
         float dt = detail.sample(cl_rep, float3(n * c.scales.z, h * c.scales.z) * 0.5).x;
-        e -= 0.06 * detW * dt * smoothstep(0.3, 0.9, hn);
+        e -= 0.068 * detW * dt * smoothstep(0.3, 0.9, hn);
         if (e <= 0.0) return 0.0;
     }
     float base = saturate(e * ramp);
@@ -14801,12 +14906,16 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
                     if (prof > 0.0) {
                         float e = shape.sample(cl_rep, float3(nx * c.scales.x, h * c.scales.y)).x - (1.0 - prof);
                         if (e > 0.0) {
+                            const float edgeRamp = 18.0;
                             float detW = c.cov.w * (1.0 - smoothstep(1500.0, 4000.0, t));
-                            if (detW > 0.0 && hn > 0.3) {
-                                float erode = 0.06 * detW * smoothstep(0.3, 0.9, hn);
-                                if (e - erode <= ((!fine && t < 2500.0 && fineSteps < 48u) ? 0.0 : (1.0 / 12.0))) {
-                                    float dt = float(detail.sample(cl_rep, float3(nx * c.scales.z, h * c.scales.z) * 0.5).x);
-                                    e -= erode * dt;
+                            if (detW > 0.0) {
+                                float erode = detW * (0.036 + 0.078 * smoothstep(0.22, 0.85, hn));
+                                if (e - erode <= ((!fine && t < 2500.0 && fineSteps < 48u) ? 0.0 : (1.0 / edgeRamp))) {
+                                    // Turn the edge pattern relative to the interior. Each
+                                    // axis still tiles exactly when the cloud origin wraps.
+                                    float2 rim = nx * 0.8125 + float2(-nx.y, nx.x) * 0.3125;
+                                    float dt = float(detail.sample(cl_rep, float3(rim, h) * c.scales.z).x);
+                                    e -= erode * smoothstep(0.28, 0.76, dt);
                                 }
                             }
                             if (e > 0.0) {
@@ -14819,10 +14928,14 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
                                     fineSteps++;
                                     continue;
                                 }
-                                float base = saturate(e * 12.0);
+                                float base = saturate(e * edgeRamp);
+                                float detailLight = 1.0;
                                 if (detW > 0.0) {
                                     float dn = float(detail.sample(cl_rep, float3(nx * c.scales.z, h * c.scales.z)).x);
-                                    base *= 1.0 - detW * (1.0 - base * 0.65) * dn;
+                                    // Emphasize pockets inside dense lobes, keeping wisps soft.
+                                    float pocket = mix(dn, smoothstep(0.18, 0.82, dn), 0.45 * base);
+                                    detailLight += (0.5 - pocket) * (0.62 * detW * base);
+                                    base *= 1.0 - detW * (1.0 - base * 0.55) * pocket;
                                 }
                                 float dens = base * (0.75 + 0.25 * hn);
                                 if (dens > 0.0) {
@@ -14832,10 +14945,10 @@ fragment ClTraceOut pm_cl_trace_fs(ClV in [[stage_in]], texture2d<float, access:
                                     float a = T * (1.0 - Ts);
                                     if (a > 1e-4) {
                                         float tau = cl_light_tau_pre(c, fr, shape, p, nx, cv, t > 1500.0);
-                                        float tl = tau * (-1.44269504f);
+                                        float tl = tau * (-1.44269504f * 1.04f);
                                         float sun = ph0 * exp2(tl) + ms * (0.68 * ph1 * exp2(0.48 * tl) + 0.4624 * ph2 * exp2(0.2304 * tl));
                                         float powder = powderW > 0.0 ? mix(1.0, 1.0 - exp2(sig * (-40.0 * 1.44269504f)), powderW) : 1.0;
-                                        float3 S = lightColNorm * (sun * powder) + mix(ambBot, ambTop, hn);
+                                        float3 S = lightColNorm * (sun * powder * detailLight) + mix(ambBot, ambTop, hn);
                                         Lrad += S * a;
                                     }
                                     dsum += t * a;
@@ -17036,16 +17149,24 @@ PM_EXPORT int pm_wave_grid(PMDevice *d, const uint8_t *grid, int w, int h) {
     }
 }
 
-// Waving Leaves, per frame: the 12 floats of PmWave (phase[4], cfg[4], cam[4]); the atlas size in cfg is the grid's. Refused (0) for a non finite value.
+// Waving Leaves, per frame: the 12 CPU floats of SunWind (phase[4], cfg[4], cam[4]); pm_pass_bind_wave expands them to the 16 floats of PmWave (motion.xy = contact trail, cfg.zw = atlas size). Refused (0) for a non finite value.
 PM_EXPORT int pm_wave_params(PMDevice *d, const float *params) {
     if (!d) return 0;
     d->waveParamsOk = 0;
-    if (!params) return 0;
+    if (!params) { d->wavePlayer[0] = d->wavePlayer[1] = 0.0f; return 0; }
     const uint32_t *w = (const uint32_t *)params;
     for (int i = 0; i < 12; i++) if ((w[i] & 0x7f800000u) == 0x7f800000u) return 0;
     memcpy(d->waveParams, params, sizeof(d->waveParams));
     d->waveParamsOk = 1;
     return 1;
+}
+
+// Player XZ offset relative to camera for first- and third-person plant contact (PmWave.motion.zw).
+PM_EXPORT void pm_wave_player(PMDevice *d, float offX, float offZ) {
+    if (!d) return;
+    if (!isfinite(offX) || !isfinite(offZ)) { d->wavePlayer[0] = d->wavePlayer[1] = 0.0f; return; }
+    d->wavePlayer[0] = offX;
+    d->wavePlayer[1] = offZ;
 }
 
 // The vertex bindings of a wave variant draw: the grid at vertex buffer 30 and the frame block at 27, in the open render pass. 0 when there is no grid or no
@@ -17056,8 +17177,14 @@ PM_EXPORT int pm_pass_bind_wave(PMDevice *d) {
         if (!d || !d->render || !d->waveGrid || !d->waveParamsOk) return 0;
         id<MTLRenderCommandEncoder> e = REN(d);
         id<MTLBuffer> grid = PM_OBJ(id<MTLBuffer>, d->waveGrid);
-        float block[12];
-        memcpy(block, d->waveParams, sizeof(block));
+        // The CPU and shadow blocks stay at 12 floats. Preserve the contact
+        // trail before filling the vertex variant's atlas dimensions.
+        float block[16] = {0};
+        memcpy(block, d->waveParams, sizeof(d->waveParams));
+        block[12] = block[6];
+        block[13] = block[7];
+        block[14] = d->wavePlayer[0];
+        block[15] = d->wavePlayer[1];
         block[6] = (float)d->waveW;
         block[7] = (float)d->waveH;
         PM_IF_M4(d) {
@@ -17110,7 +17237,10 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
         d->shWaterSkyDone = 0;
         if (!d->shWaterPrepared) return 0;
         bool ssr = d->shWater.misc[3] != 0.0f && d->shWaterHizLevels >= 2;
-        bool hemiClouds = d->shWaterClouds && d->shCloudShape && d->shCloudWeather;
+        // Deferred clouds still belong in the reflection sky. The water surface
+        // itself receives them once, with all other terrain before the hand.
+        if (d->shCloudValid && (!d->shCloudShape || !d->shCloudWeather)) cloud_noise_upload(d);
+        bool hemiClouds = (d->shWaterClouds || d->shCloudValid) && d->shCloudShape && d->shCloudWeather;
         id<MTLRenderPipelineState> hemiPipe = ensure_water_pipeline(d, hemiClouds ? 1 : 0);
         // Positive SSR distance selects Ultra. High, underwater and the existing indirect gate are unchanged.
         bool gather = ssr && d->shWaterHizGather && d->shWater.misc[3] > 0.0f;
@@ -17712,6 +17842,14 @@ float at_od_pre(float rhoEff, float ih, float py, float dist) {
     float f = abs(x) < 1e-3 ? 1.0 - 0.5 * x : (1.0 - exp(-x)) / x;
     return rhoEff * f * dist;
 }
+// Ease Overworld haze a little more in the middle distance only.
+float at_near_haze(float dist) {
+    float mid = smoothstep(32.0, 80.0, dist) * (1.0 - smoothstep(96.0, 160.0, dist));
+    float haze = 0.99 + 0.01 * smoothstep(64.0, 160.0, dist) - 0.02 * mid;
+    // Keep contrast across a valley without clearing the distant skyline.
+    float valley = smoothstep(24.0, 48.0, dist) * (1.0 - smoothstep(112.0, 160.0, dist));
+    return haze * (1.0 - 0.08 * valley);
+}
 float at_vfog_pre(float3 P, float dist, constant AtP &p, float2 fogInv) {
     float cyl = max(length(P.xz), abs(P.y));
     float e = saturate((dist - p.fog.x) * fogInv.x);
@@ -17751,7 +17889,7 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
                 if (vis > 0.0) {
                     float od = ex.fogInv.z > 0.0 ? at_od_pre(ex.fogInv.z, p.haze.y, P.y, dist) : 0.0;
                     if (ex.fogInv.w > 0.0) od += at_od_pre(ex.fogInv.w, p.haze.w, P.y, dist);
-                    half a = half(min((1.0 - exp2(-od * 1.44269504f)) * (1.0 - vf) * vis, 0.97));
+                    half a = half(min((1.0 - exp2(-od * 1.44269504f)) * (1.0 - vf) * vis * at_near_haze(dist), 0.97));
                     half3 H = half3(p.hazeCol.rgb + p.glow.rgb * at_lobe(cosS, p.glow.w));
                     c = mix(c, H, a);
                 }
@@ -17796,7 +17934,7 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
             if (mode == 0u) {
                 float vis = p.cam.w;
                 if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) vis = smoothstep(3.0, 13.0, float(ld.x)); }
-                a *= (1.0 - vf) * vis;
+                a *= (1.0 - vf) * vis * at_near_haze(dist);
                 H += p.glow.rgb * at_lobe(dot(dir, p.sun.xyz), p.glow.w);
             } else if (mode == 1u) {
                 a *= 1.0 - vf * vf;

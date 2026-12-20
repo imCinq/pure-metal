@@ -41,6 +41,8 @@ public final class WaveSprites {
     private static boolean held;
     private static final float[] BLOCK = new float[WaveWind.FLOATS];
     private static ByteBuffer blockBuffer;
+    private static boolean hasContact;
+    private static double lastContact, followX, followZ;
 
     private WaveSprites() {
     }
@@ -62,9 +64,17 @@ public final class WaveSprites {
      * Off: clears the flag and does nothing else.
      */
     public static void update(final double seconds, final double camX, final double camZ, final float rain, final float thunder) {
+        update(seconds, camX, 0.0, camZ, rain, thunder, 1.0F, false);
+    }
+
+    public static void update(final double seconds, final double camX, final double camY, final double camZ, final float rain, final float thunder, final float partial) {
+        update(seconds, camX, camY, camZ, rain, thunder, partial, true);
+    }
+
+    private static void update(final double seconds, final double camX, final double camY, final double camZ, final float rain, final float thunder, final float partial, final boolean hasCamY) {
         float strength = Shaders.waveStrengthScale();
         if (strength == 0.0F) {
-            ready = false;
+            clear();
             return;
         }
         if (!listening) {
@@ -79,21 +89,56 @@ public final class WaveSprites {
             held = build();
         }
         if (!held) {
-            ready = false;
+            clear();
             return;
         }
         WaveWind.fill(BLOCK, seconds, camX, camZ, rain, thunder, true, strength);
+        // Track player-relative contact in both first person and third person.
+        var client = Minecraft.getInstance();
+        var player = client.player;
+        float offX = 0.0F, offZ = 0.0F;
+        if (player != null && client.getCameraEntity() == player
+                && !player.isSpectator() && !player.isSleeping() && !player.isPassenger()) {
+            var p = player.getPosition(partial);
+            double px = hasCamY ? p.x : camX;
+            double pz = hasCamY ? p.z : camZ;
+            BLOCK[9] = hasCamY ? (float)(camY - p.y) : player.getEyeHeight();
+            BLOCK[11] = player.getBbHeight();
+            offX = (float)(px - camX);
+            offZ = (float)(pz - camZ);
+            // Track a point just behind the player. Its offset decays after
+            // stopping, independent of frame rate. Reset on cuts and teleports.
+            double dt = hasContact ? seconds - lastContact : 0.0;
+            double dx = px - followX, dz = pz - followZ;
+            double distance = Math.hypot(dx, dz);
+            double keep = hasContact && dt > 0 && dt < 0.25 && distance < 2.0
+                ? Math.min(Math.exp(-dt / 0.16), 0.85 / Math.max(distance, 0.01)) : 0.0;
+            followX = px - dx * keep;
+            followZ = pz - dz * keep;
+            lastContact = seconds;
+            hasContact = true;
+            BLOCK[6] = (float) (px - followX);
+            BLOCK[7] = (float) (pz - followZ);
+        } else {
+            hasContact = false;
+        }
         if (blockBuffer == null) {
             blockBuffer = ByteBuffer.allocateDirect(WaveWind.FLOATS * 4).order(ByteOrder.nativeOrder());
         }
         blockBuffer.clear();
         blockBuffer.asFloatBuffer().put(BLOCK);
+        MetalShaders.wavePlayer(offX, offZ);
         ready = MetalShaders.waveParams(blockBuffer);
+        if (!ready) {
+            hasContact = false;
+        }
     }
 
     /** Drops the flag (the level is gone, Shaders turned off): no wave variant binds until the next update. */
     public static void clear() {
         ready = false;
+        hasContact = false;
+        MetalShaders.waveParams(null);
     }
 
     private static boolean build() {

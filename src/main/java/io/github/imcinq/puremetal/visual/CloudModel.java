@@ -17,10 +17,10 @@ public final class CloudModel {
     public static final int PARAM_BYTES = 192 + 15 * 16;
     public static final double PLANET_RADIUS = 40000.0;
     public static final double THICKNESS = 256.0;
-    /** Every noise texture tiles within this many blocks (shape 512, detail 128, weather 8192). */
+    /** Every noise texture tiles within this many blocks (shape 512, detail 64, weather 8192). */
     public static final double PERIOD = 8192.0;
     public static final double SHAPE_BLOCKS = 512.0;
-    public static final double SHAPE_BLOCKS_VERTICAL = 256.0;
+    public static final double SHAPE_BLOCKS_VERTICAL = 304.0;
     public static final double DETAIL_BLOCKS = 64.0;
     public static final double WEATHER_BLOCKS = 8192.0;
     /** Longest march step in blocks (longer steps band at the horizon). */
@@ -35,7 +35,7 @@ public final class CloudModel {
     /** Extinction per block at density 1, clear and in rain. */
     public static final double SIGMA_CLEAR = 0.048;
     public static final double SIGMA_RAIN = 0.12;
-    public static final double DETAIL_STRENGTH = 0.72;
+    public static final double DETAIL_STRENGTH = 0.77;
     public static final double WIND_SPEED = 4.0;
     public static final double WIND_SPEED_RAIN = 7.0;
     private static final double WIND_X = 0.94;

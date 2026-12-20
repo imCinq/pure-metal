@@ -31,8 +31,8 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 - **Indirect lighting** (High and Ultra with Shader Shadows on): nearby walls and floors softly reflect their color onto each other in daylight. The tint reaches farther on Ultra. Only surfaces visible on screen contribute.
 - **Stained glass** (Ultra with Shader Shadows on): sunlight takes on the color of the glass it passes through.
 - **Colored Block Lighting** (High and Ultra with Shader Shadows on, 60% by default): torches, lanterns, exposed ores and other light sources tint the blocks around them. Above 60%, the slider emphasizes color contrast. Set it to 0% to turn it off.
-- **Glowing ores** (High and Ultra): ore veins glow brighter.
-- **Wind Strength** adjusts how much leaves, vines and plants sway on Low through Ultra. With Shader Shadows on, the dappled light under trees moves with the leaves. Set it to 0% for Off, 100% for default movement or up to 200% for stronger wind.
+- **Glowing ores** (High and Ultra): only the colored veins glow (neutral stone stays dark at night).
+- **Wind Strength** adjusts how much leaves, vines and plants sway on Low through Ultra, and how plants bend as you walk through them (first and third person). With Shader Shadows on, the dappled light under trees moves with the leaves. Set it to 0% for Off (disables both wind sway and plant bending), 100% for default movement or up to 200% for stronger wind.
 - **Lighting, clouds and water:** Soft lighting, natural colors and volumetric clouds that cast shadows. Water has ripples, reflections and lighting that responds to the surface, from calm pools to flowing streams and waterfalls.
 - Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
 
@@ -154,6 +154,8 @@ Add these to your launcher's JVM arguments and restart.
 | `-Dpuremetal.maxChunkBuildThreads=N` | Sets a fixed chunk-build worker limit instead of automatic pacing |
 | `-Dpuremetal.disableEarlyTerrainUpload=true` | Turns end-of-frame terrain uploads off (without Sodium) |
 | `-Dpuremetal.disableThreadQos=true` | Turns sound thread priority boost off |
+| `-Dpuremetal.residentModels=true` | Experimental (Metal 3 only): keeps closed chest and shulker box geometry on the GPU |
+| `-Dpuremetal.terrainTrim=true` | Experimental (without Sodium or Shaders): trims hidden groups of vanilla terrain faces |
 
 With Distant Horizons support off, the game runs without Metal while DH stays installed. To keep Metal without DH, remove the DH mod instead.
 

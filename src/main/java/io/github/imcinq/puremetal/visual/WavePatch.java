@@ -25,8 +25,8 @@ public final class WavePatch {
     public static final int GRID_INDEX = 30;
     /** Buffer index of the per frame block (bytes; Metal buffer arguments end at 30, the vertex layouts use 16 to 23) ({@link #PARAMS_BYTES} bytes, PmWave). */
     public static final int PARAMS_INDEX = 27;
-    /** Size of the per frame block: three float4. */
-    public static final int PARAMS_BYTES = 48;
+    /** Size of the per frame block: four float4. */
+    public static final int PARAMS_BYTES = 64;
     /** Grid class bytes. */
     public static final int CLASS_LEAF = 0x80, CLASS_PLANT = 0x40;
     static final String MARKER = "pm_wave_offset";
@@ -35,9 +35,9 @@ public final class WavePatch {
 
     /** The MSL helper (also compiled by the offline native test, which reads it through {@link #helperSource()}). */
     private static final String HELPER = """
-        struct PmWave { float4 phase; float4 cfg; float4 cam; };
+        struct PmWave { float4 phase; float4 cfg; float4 cam; float4 motion; };
         // phase: the phases (radians) of the three travelling waves and the gust, from the real time clock. cfg: x strength (1 at rest, up to 1.8 in a storm),
-        // y plants on (0 or 1), z and w atlas size in texels. cam: camera world position mod 256 (xyz).
+        // y plants on (0 or 1), z and w atlas size in texels. cam.xz: camera mod 256, yw: eye and body heights (0 disables contact).
         // The offset in blocks of a vertex at camera relative position pos whose atlas coordinate is uv: zero unless its sprite is a leaf or a plant.
         static inline float3 pm_wave_offset(constant PmWave& w, device const uchar* grid, float2 uv, float3 pos) {
             float2 size = float2(w.cfg.z, w.cfg.w);
@@ -61,7 +61,24 @@ public final class WavePatch {
             const float2 wind = float2(0.9063, 0.4226);
             float2 dir = wind * (leaf ? s : s + 0.25) + float2(-wind.y, wind.x) * (0.14 * a3);
             float2 d = dir * ((leaf ? 0.045 : 0.09) * amp);
-            float dy = leaf ? 0.012 * amp * a2 : -0.6 * dot(d, d);
+            // Bend through the swept contact area around the player and relax towards wind.
+            float press = 0.0;
+            float2 rel = pos.xz - w.motion.zw;
+            if (!leaf && w.cam.w > 0.0 && dot(rel, rel) < 3.61) {
+                float y = pos.y + w.cam.y;
+                float body = smoothstep(0.0, 0.35, y) * (1.0 - smoothstep(w.cam.w, w.cam.w + 0.5, y));
+                float2 trail = w.motion.xy;
+                float along = saturate(-dot(rel, trail) / max(dot(trail, trail), 0.001));
+                float2 nearPoint = rel + trail * along;
+                float brush = body * (1.0 - smoothstep(0.36, 1.0, dot(nearPoint, nearPoint)));
+                float flex = weight * min(1.0, w.cfg.x);
+                // Crossed grass quads have their tips at the outer corners.
+                // Lower them too, so the tuft folds even when viewed head-on.
+                float2 push = nearPoint + 0.85 * trail;
+                d = mix(d, push * rsqrt(max(dot(push, push), 0.09)) * (0.25 * flex), brush);
+                press = 0.24 * flex * brush;
+            }
+            float dy = leaf ? 0.012 * amp * a2 : -0.6 * dot(d, d) - press;
             return float3(d.x, dy, d.y);
         }
         """;

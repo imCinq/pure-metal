@@ -32,6 +32,7 @@ public final class SunModel {
     /** Sun color, sky ambient color and level facing up, at the golden hour (low) and at noon (high); balanced BSL-like warmth without oversaturation. */
     private static final double[] SUN_LOW = {1.00, 0.66, 0.38};
     private static final double[] SUN_HIGH = {1.00, 0.93, 0.80};
+    private static final double[] DIRECT_HIGH = {1.00, 0.895, 0.72};
     private static final double[] AMB_LOW = {0.88, 0.90, 1.12};
     private static final double[] AMB_HIGH = {0.86, 0.96, 1.12};
     private static final double AMB_LEVEL_LOW = 0.42;
@@ -119,9 +120,13 @@ public final class SunModel {
 
     /** Sun color by elevation: orange near the horizon, near white high up. */
     static void sunColor(final double elevationDegrees, final double[] out) {
+        sunColor(elevationDegrees, out, SUN_HIGH);
+    }
+
+    private static void sunColor(final double elevationDegrees, final double[] out, final double[] high) {
         double t = lookBlend(elevationDegrees);
         for (int i = 0; i < 3; i++) {
-            out[i] = SUN_LOW[i] + (SUN_HIGH[i] - SUN_LOW[i]) * t;
+            out[i] = SUN_LOW[i] + (high[i] - SUN_LOW[i]) * t;
         }
     }
 
@@ -152,6 +157,11 @@ public final class SunModel {
 
     /** Computes the light for the given angles (radians), moon phase index, rain and thunder levels. */
     public void compute(final double sunAngle, final double moonAngle, final int moonPhase, final double rain, final double thunder) {
+        compute(sunAngle, moonAngle, moonPhase, rain, thunder, true);
+    }
+
+    /** Keep the original sky tint for distant terrain when the shadow pass is off. */
+    void compute(final double sunAngle, final double moonAngle, final int moonPhase, final double rain, final double thunder, final boolean shadows) {
         double[] sd = new double[3];
         double[] md = new double[3];
         direction(sunAngle, TILT_DEGREES, sd);
@@ -191,13 +201,19 @@ public final class SunModel {
             this.bounce = 0.0;
         } else {
             double[] c = new double[3];
-            sunColor(se, c);
+            sunColor(se, c, shadows ? DIRECT_HIGH : SUN_HIGH);
             for (int i = 0; i < 3; i++) {
                 this.color[i] = c[i] * sunStrength;
             }
             this.shadowFloor = 0.0;
             this.dayness = fade(se) * weather;
             ambient(se, this.ambient);
+            if (shadows) {
+                // Cool the sky fill slightly in daylight, keeping the warm horizon tint.
+                double tint = 0.01 * lookBlend(se);
+                this.ambient[0] *= 1.0 - tint;
+                this.ambient[2] *= 1.0 + tint;
+            }
             this.bounce = BOUNCE * this.dayness;
             double k = exposure(se);
             for (int i = 0; i < 3; i++) {

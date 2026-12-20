@@ -42,8 +42,11 @@ public final class MetalShaders {
                     MetalVoxels.sunPass(device, color, depth);
                 }
             }
+            if (voxelDebug || !light) {
+                cancelLateClouds();
+            }
             boolean water = light && !voxelDebug && waterPrep(device, color, depth);
-            cloudsDrawn = MetalNative.shadersClouds(device, color, depth) == 1;
+            cloudsDrawn = !lateClouds && MetalNative.shadersClouds(device, color, depth) == 1;
             waterSky(device, water);
             return light;
         });
@@ -66,18 +69,23 @@ public final class MetalShaders {
     /** As above with the sun pass run after the light pass (parameter blocks filled for this frame). */
     public static long standaloneLight(final GpuTextureView color, final GpuTextureView depth, final int flags, final boolean voxelDebug, final boolean sun) {
         if (!(color instanceof MetalTextureView c) || !(depth instanceof MetalTextureView d) || c.isClosed() || d.isClosed()) {
+            cloudsDrawn = false;
             return 0L;
         }
         MetalDevice device = MetalDevice.current;
         if (device == null) {
+            cloudsDrawn = false;
             return 0L;
         }
         // The color is loaded and written: a presented target must be on its current native texture first (same as a pass that loads it).
         c.metalTexture().beforeWrite(false);
         if (MetalNative.shadersLightPass(device.handle(), c.handle(), d.handle(), flags) == 0) {
+            cloudsDrawn = false;
+            cancelLateClouds();
             return 0L;
         }
         if (voxelDebug) {
+            cancelLateClouds();
             MetalVoxels.debugPass(device.handle(), c.handle(), d.handle());
         } else {
             MetalNative.shadersCloudShadow(device.handle());
@@ -86,7 +94,7 @@ public final class MetalShaders {
             }
         }
         boolean water = !voxelDebug && waterPrep(device.handle(), c.handle(), d.handle());
-        cloudsDrawn = MetalNative.shadersClouds(device.handle(), c.handle(), d.handle()) == 1;
+        cloudsDrawn = !lateClouds && MetalNative.shadersClouds(device.handle(), c.handle(), d.handle()) == 1;
         waterSky(device.handle(), water);
         return ((long)d.getWidth(0) << 32) | (d.getHeight(0) & 0xFFFFFFFFL);
     }
@@ -102,8 +110,36 @@ public final class MetalShaders {
         return backend instanceof MetalRenderPass pass && pass.inPass(device -> MetalNative.shadersSkyInpass(device, flags) == 1);
     }
 
-    /** Phase 7: the clouds were composited by the last P1 step (render thread). */
+    // Inside or above the layer, translucent terrain must already be in the
+    // target when cloud transmittance is applied. The shadow map stays in P1.
+    private static boolean lateClouds;
     private static boolean cloudsDrawn;
+
+    public static boolean lateCloudsPending() {
+        return lateClouds;
+    }
+
+    public static void cancelLateClouds() {
+        cloudsDrawn = false;
+        if (!lateClouds) return;
+        lateClouds = false;
+        MetalDevice device = MetalDevice.current;
+        if (device != null) MetalNative.shadersCloudParams(device.handle(), 0L, 0, 0L, 0);
+    }
+
+    public static boolean finishLateClouds(final GpuTextureView color, final GpuTextureView depth) {
+        MetalDevice device = MetalDevice.current;
+        if (!lateClouds || device == null || !(color instanceof MetalTextureView c)
+                || !(depth instanceof MetalTextureView d) || c.isClosed() || d.isClosed()) {
+            cancelLateClouds();
+            cloudsDrawn = false;
+            return false;
+        }
+        lateClouds = false;
+        c.metalTexture().beforeWrite(false);
+        cloudsDrawn = MetalNative.shadersClouds(device.handle(), c.handle(), d.handle()) == 1;
+        return cloudsDrawn;
+    }
 
     /** Phase 7: true when the last P1 step composited the volumetric clouds. */
     public static boolean cloudsDrawn() {
@@ -133,14 +169,18 @@ public final class MetalShaders {
     }
 
     /** Phase 7: stages the cloud block and the sky block (both copied) for this frame's P1 step. False: refused (nothing staged). */
-    public static boolean cloudParams(final java.nio.ByteBuffer block, final int bytes, final java.nio.ByteBuffer sky, final int skyBytes) {
+    public static boolean cloudParams(final java.nio.ByteBuffer block, final int bytes, final java.nio.ByteBuffer sky, final int skyBytes, final boolean late) {
         MetalDevice device = MetalDevice.current;
-        return device != null && block.isDirect() && sky.isDirect()
+        boolean staged = device != null && block.isDirect() && sky.isDirect()
             && MetalNative.shadersCloudParams(device.handle(), MemoryUtil.memAddress(block), bytes, MemoryUtil.memAddress(sky), skyBytes) == 1;
+        lateClouds = staged && late;
+        return staged;
     }
 
     /** Phase 7: frees the cloud targets and the cloud shadow map (clouds turned off). */
     public static void releaseClouds() {
+        lateClouds = false;
+        cloudsDrawn = false;
         MetalDevice device = MetalDevice.current;
         if (device != null) {
             MetalNative.shadersCloudsRelease(device.handle());
@@ -158,10 +198,21 @@ public final class MetalShaders {
         return MetalNative.waveGrid(device.handle(), grid != null && grid.isDirect() ? MemoryUtil.memAddress(grid) : 0L, width, height) == 1;
     }
 
-    /** Stages this frame's wind block (twelve floats in a direct buffer). True: accepted. */
+    /** Stages this frame's wind block (twelve floats in a direct buffer); null clears it. True: accepted. */
     public static boolean waveParams(final java.nio.ByteBuffer block) {
         MetalDevice device = MetalDevice.current;
-        return device != null && block.isDirect() && block.remaining() >= 48 && MetalNative.waveParams(device.handle(), MemoryUtil.memAddress(block)) == 1;
+        if (device == null) {
+            return false;
+        }
+        return MetalNative.waveParams(device.handle(), block != null && block.isDirect() && block.remaining() >= 48 ? MemoryUtil.memAddress(block) : 0L) == 1;
+    }
+
+    /** Player XZ offset relative to camera for plant contact (supports both first and third person). */
+    public static void wavePlayer(final float offX, final float offZ) {
+        MetalDevice device = MetalDevice.current;
+        if (device != null) {
+            MetalNative.wavePlayer(device.handle(), offX, offZ);
+        }
     }
 
     /** Stages this frame's Distant Horizons LOD shader block (28 floats in a direct buffer); null clears it. */

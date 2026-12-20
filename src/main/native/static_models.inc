@@ -72,8 +72,10 @@ PM_EXPORT int pm_model_store(PMDevice *d, const void *bytes, int count) {
     }
 }
 static void pm_model_source(PMDevice *d, id<MTLLibrary> lib, const char *src, MTLCompileOptions *opts) {
-    if (!d->models || !strstr(src, "float3 Normal [[attribute(5)]]") || !strstr(src, "main0_in in [[stage_in]]")) return;
-    objc_setAssociatedObject(lib, &kModelSource, @{@"src" : [NSString stringWithUTF8String:src], @"options" : opts},
+    if (!d->models || !src || !opts || !strstr(src, "float3 Normal [[attribute(5)]]") || !strstr(src, "main0_in in [[stage_in]]")) return;
+    NSString *text = [NSString stringWithUTF8String:src];
+    if (!text) return;
+    objc_setAssociatedObject(lib, &kModelSource, @{@"src" : text, @"options" : opts},
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 static void pm_model_variant(PMDevice *d, id<MTLRenderPipelineState> state, MTLRenderPipelineDescriptor *descriptor) {

@@ -36,9 +36,13 @@ def compile_test(side, base=None):
     native = target / "src/main/native"
     native.mkdir(parents=True, exist_ok=True)
     (target / "tools").mkdir(exist_ok=True)
-    for name in ["puremetal.m", "present_credits.h"]:
+    for name in ["puremetal.m", "present_credits.h", "static_models.inc", "static_draw.inc"]:
         path = "src/main/native/" + name
         if base:
+            if name.endswith(".inc"):
+                check = subprocess.run(["git", "cat-file", "-e", f"{base}:{path}"], cwd=ROOT, capture_output=True)
+                if check.returncode != 0:
+                    continue
             (native / name).write_bytes(subprocess.check_output(["git", "show", f"{base}:{path}"], cwd=ROOT))
         else:
             shutil.copyfile(ROOT / path, native / name)

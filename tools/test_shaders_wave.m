@@ -106,8 +106,9 @@ static void run_kernel(Kernel *k, PMDevice *d, const float *block, const Sample 
     id<MTLBuffer> bout = [dev newBufferWithLength:(NSUInteger)n * 16 options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = [k->q commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    float b[12];
-    memcpy(b, block, sizeof(b));
+    float b[16] = {0};
+    memcpy(b, block, 12 * sizeof(float));
+    b[12] = block[6]; b[13] = block[7];
     b[6] = AW; b[7] = AH;
     [e setComputePipelineState:k->pso];
     [e setBuffer:k->grid offset:0 atIndex:0];
@@ -203,6 +204,33 @@ static void test_displacement(PMDevice *d, NSString *helper) {
     OK(plantMax > 0.02f, "the plant never sways (%g)", plantMax);
     printf("  %s displacement: stone and every non-sprite vertex exactly 0; leaf sway up to %.4f (y %.4f), plant tip up to %.4f blocks at rest strength, plant base %.1f\n",
            d->m4 ? "Metal 4" : "Metal 3", leafMax, leafYMax, plantMax, plantBase);
+
+    // First-person contact parts nearby tips without disturbing roots, leaves or distant plants.
+    wave_block(block, 321.0, 40.0, 17.0, 0.0f, 0.0f, true);
+    in[0] = make_sample(U(PLANT.x0), V(PLANT.y0), 0.5f, -0.62f, 0);
+    in[1] = make_sample(U(PLANT.x0), V(PLANT.y0), -0.5f, -0.62f, 0);
+    in[2] = make_sample(U(PLANT.x0), V(PLANT.y1), 0.5f, -1.62f, 0);
+    in[3] = make_sample(U(LEAF.x0), V(LEAF.y0), 0.5f, -0.62f, 0);
+    in[4] = make_sample(U(PLANT.x0), V(PLANT.y0), 1.05f, -0.62f, 0);
+    in[5] = make_sample(U(PLANT.x0), V(PLANT.y0), 0.5f, 1.0f, 0);
+    float baseline[24];
+    run_kernel(&k, d, block, in, baseline, 6);
+    block[9] = 1.62f;
+    block[11] = 1.8f;
+    run_kernel(&k, d, block, in, out, 6);
+    OK(out[0] > 0.24f && out[4] < -0.24f && out[0] <= 0.251f, "tips failed to part within the shadow bound");
+    OK(out[1] < -0.26f && out[1] > -0.29f, "tip did not fold down on contact");
+    for (int i = 8; i < 24; i++)
+        OK(out[i] == baseline[i], "contact changed component %d from %g to %g", i, baseline[i], out[i]);
+    block[6] = 0.5f;
+    run_kernel(&k, d, block, in, out, 6);
+    OK(out[16] == baseline[16] && out[17] == baseline[17], "tip moved early on approach");
+    block[6] = -0.5f;
+    run_kernel(&k, d, block, in, out, 6);
+    OK(out[17] < -0.23f, "trailing tip released immediately");
+    block[6] = -0.02f;
+    run_kernel(&k, d, block, in, out, 6);
+    OK(out[17] == baseline[17], "tip did not recover to wind");
 
     // The tall plant: the lower half is anchored at its base and stays below the upper half's tip; the join (lower top, upper base) matches.
     wave_block(block, 321.0, 40.0, 17.0, 0.0f, 0.0f, true);
@@ -626,7 +654,7 @@ static void bench_vertex(PMDevice *d, NSString *dir) {
     float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1.0f, -1.0f, 0, 0, -0.1f, 0 };
     float model[20] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 0, 0 };
     float globals[16] = { 0 };
-    float block[12];
+    float block[16] = {0};
     wave_block(block, 123.4, 10.0, 20.0, 0.0f, 0.0f, true);
     block[6] = G; block[7] = G;
     double ms[2][9];
