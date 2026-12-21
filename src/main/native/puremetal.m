@@ -5292,13 +5292,54 @@ static NSString *const BYTE_COPY_SHADER =
     @"#include <metal_stdlib>\n"
      "using namespace metal;\n"
      "struct ByteCopyParams { ulong srcOffset; ulong dstOffset; ulong size; uint stride; uint reverse; };\n"
+     "template<typename T>\n"
+     "inline void pm_copy_aligned(const device uchar *src, ulong sOff, device uchar *dst, ulong dOff,\n"
+     "                            ulong sz, uint gid, ulong st) {\n"
+     "  ulong lead = (sizeof(T) - (sOff & (sizeof(T) - 1))) & (sizeof(T) - 1);\n"
+     "  if (gid < lead) dst[dOff + gid] = src[sOff + gid];\n"
+     "  ulong count = (sz - lead) / sizeof(T);\n"
+     "  const device T *s = reinterpret_cast<const device T *>(src + sOff + lead);\n"
+     "  device T *d = reinterpret_cast<device T *>(dst + dOff + lead);\n"
+     "  for (ulong i = gid; i < count; i += st) d[i] = s[i];\n"
+     "  ulong tail = lead + count * sizeof(T);\n"
+     "  if (gid < sz - tail) dst[dOff + tail + gid] = src[sOff + tail + gid];\n"
+     "}\n"
+     "inline void pm_copy_bytes_vec(const device uchar *src, ulong sOff, device uchar *dst, ulong dOff,\n"
+     "                              ulong sz, uint gid, ulong st) {\n"
+     "  if (sz >= 64ul) {\n"
+     "    ulong diff = (sOff ^ dOff) & 15ul;\n"
+     "    if (diff == 0ul) return pm_copy_aligned<uint4>(src, sOff, dst, dOff, sz, gid, st);\n"
+     "    if ((diff & 7ul) == 0ul) return pm_copy_aligned<ulong>(src, sOff, dst, dOff, sz, gid, st);\n"
+     "    if ((diff & 3ul) == 0ul) return pm_copy_aligned<uint>(src, sOff, dst, dOff, sz, gid, st);\n"
+     "    // Unaligned relative offset: aligned uint32 loads shifted into aligned uint32 stores.\n"
+     "    ulong lead = (4ul - (dOff & 3ul)) & 3ul;\n"
+     "    // Keep the first aligned load inside the source, even for adjacent same-buffer moves.\n"
+     "    if (((sOff + lead) & ~3ul) < sOff) lead += 4ul;\n"
+     "    if ((ulong)gid < lead) dst[dOff + gid] = src[sOff + gid];\n"
+     "    ulong srcStart = sOff + lead;\n"
+     "    ulong srcAligned = srcStart & ~3ul;\n"
+     "    ulong srcShift = (srcStart & 3ul) << 3;\n"
+     "    ulong invShift = 32ul - srcShift;\n"
+     "    // Cap nVec so both da[i] and sa[i + 1] remain strictly inside [off, off + sz - 1].\n"
+     "    ulong nVec = min((sz - lead) >> 2, (sOff + sz - srcAligned - 4ul) >> 2);\n"
+     "    const device uint *sa = reinterpret_cast<const device uint *>(src + srcAligned);\n"
+     "    device uint *da = reinterpret_cast<device uint *>(dst + dOff + lead);\n"
+     "    for (ulong i = (ulong)gid; i < nVec; i += st) {\n"
+     "      da[i] = (sa[i] >> srcShift) | (sa[i + 1ul] << invShift);\n"
+     "    }\n"
+     "    ulong tailStart = lead + (nVec << 2);\n"
+     "    if ((ulong)gid < (sz - tailStart)) dst[dOff + tailStart + gid] = src[sOff + tailStart + gid];\n"
+     "    return;\n"
+     "  }\n"
+     "  for (ulong i = (ulong)gid; i < sz; i += st) {\n"
+     "    dst[dOff + i] = src[sOff + i];\n"
+     "  }\n"
+     "}\n"
      "kernel void pm_copy_bytes(const device uchar *src [[buffer(0)]],\n"
      "                          device uchar *dst [[buffer(1)]],\n"
      "                          constant ByteCopyParams &p [[buffer(2)]],\n"
      "                          uint gid [[thread_position_in_grid]]) {\n"
-     "  for (ulong i = (ulong)gid; i < p.size; i += (ulong)p.stride) {\n"
-     "    dst[p.dstOffset + i] = src[p.srcOffset + i];\n"
-     "  }\n"
+     "  pm_copy_bytes_vec(src, p.srcOffset, dst, p.dstOffset, p.size, gid, (ulong)p.stride);\n"
      "}\n"
      "// Same-buffer copy uses one read/write device buffer argument to obey MSL 5.2 non-aliasing rules.\n"
      "kernel void pm_move_bytes(device uchar *buf [[buffer(0)]],\n"
@@ -5308,6 +5349,11 @@ static NSString *const BYTE_COPY_SHADER =
      "    if (gid == 0u) {\n"
      "      for (ulong i = p.size; i > 0ul; i--) buf[p.dstOffset + i - 1ul] = buf[p.srcOffset + i - 1ul];\n"
      "    }\n"
+     "    return;\n"
+     "  }\n"
+     "  bool disjoint = (p.srcOffset + p.size <= p.dstOffset) || (p.dstOffset + p.size <= p.srcOffset);\n"
+     "  if (disjoint) {\n"
+     "    pm_copy_bytes_vec(buf, p.srcOffset, buf, p.dstOffset, p.size, gid, (ulong)p.stride);\n"
      "    return;\n"
      "  }\n"
      "  for (ulong i = (ulong)gid; i < p.size; i += (ulong)p.stride) {\n"
@@ -17729,28 +17775,57 @@ fragment float4 pm_at_bloom_up_fs(AtSV in [[stage_in]], texture2d<float> low [[t
 }
 
 // ---- shafts ----
-// Mask (quarter resolution): exact 8x8 separable tent over sky pixels (depth == 0) using 16 hardware gathers (4x fewer texture instructions than 64 reads),
+inline uint at_sky4_bits(float4 d4) {
+    return (d4.w > 0.0 ? 0u : 1u) | (d4.z > 0.0 ? 0u : 2u) | (d4.x > 0.0 ? 0u : 4u) | (d4.y > 0.0 ? 0u : 8u);
+}
+inline uint at_sky4_w(uint b, uint i, uint j) {
+    const uint pw0[4] = { 1u, 5u, 7u, 3u };
+    const uint pw1[4] = { 3u, 7u, 5u, 1u };
+    uint wx0 = pw0[i], wx1 = pw1[i], wy0 = pw0[j], wy1 = pw1[j];
+    uint s0 = ((b & 1u) ? wx0 : 0u) + ((b & 2u) ? wx1 : 0u);
+    uint s1 = ((b & 4u) ? wx0 : 0u) + ((b & 8u) ? wx1 : 0u);
+    return wy0 * s0 + wy1 * s1;
+}
+// Mask (quarter resolution): exact 8x8 separable tent over sky pixels (depth == 0) using 9 quad-shared hardware gathers per pixel (16 -> 9, bit-exact),
 // times the phase 7 cloud transmittance.
 fragment half4 pm_at_mask_fs(AtV in [[stage_in]], texture2d<float> depth [[texture(0)]], texture2d<half> hc [[texture(1)]],
                              constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]]) {
-    float2 base = floor(in.pos.xy) * 4.0;
+    uint2 px = uint2(floor(in.pos.xy));
+    uint2 q = px & 1u;
+    float2 qBase = float2((px & ~1u) * 4u);
     float2 invSz = p.size.zw;
-    // Separable weights {1, 3, 5, 7, 7, 5, 3, 1} grouped into 4 pairs of 2x2 gathers.
-    // Metal gather at (bx + 1, by + 1) * invSz returns: w=(bx,by), z=(bx+1,by), x=(bx,by+1), y=(bx+1,by+1).
-    const half2 pw[4] = { half2(1.0h, 3.0h), half2(5.0h, 7.0h), half2(7.0h, 5.0h), half2(3.0h, 1.0h) };
-    half n = 0.0h;
-    for (int j = 0; j < 4; j++) {
-        half wy0 = pw[j].x, wy1 = pw[j].y;
-        float gy = (base.y + float(j * 2 - 1)) * invSz.y;
-        for (int i = 0; i < 4; i++) {
-            half wx0 = pw[i].x, wx1 = pw[i].y;
-            float gx = (base.x + float(i * 2 - 1)) * invSz.x;
-            float4 d4 = depth.gather(at_pt, float2(gx, gy));
-            half4 sky4 = select(half4(1.0h), half4(0.0h), d4 > 0.0);
-            n += dot(sky4, half4(wx0 * wy1, wx1 * wy1, wx1 * wy0, wx0 * wy0));
+    uint u0 = q.x * 3u, v0 = q.y * 3u;
+    uint m[3][3];
+    for (uint b = 0u; b < 3u; b++) {
+        float gy = (qBase.y + float(int(v0 + b) * 2 - 1)) * invSz.y;
+        for (uint a = 0u; a < 3u; a++) {
+            float gx = (qBase.x + float(int(u0 + a) * 2 - 1)) * invSz.x;
+            m[b][a] = at_sky4_bits(depth.gather(at_pt, float2(gx, gy)));
         }
     }
-    half v = n * (1.0h / 1024.0h);
+    uint aS = q.x == 0u ? 2u : 0u;
+    uint bS = q.y == 0u ? 2u : 0u;
+    uint sendX = m[0][aS] | (m[1][aS] << 4) | (m[2][aS] << 8);
+    uint sendY = m[bS][0] | (m[bS][1] << 4) | (m[bS][2] << 8);
+    uint sendXY = m[bS][aS];
+    uint recvX = quad_shuffle_xor(sendX, 1u);
+    uint recvY = quad_shuffle_xor(sendY, 2u);
+    uint recvXY = quad_shuffle_xor(sendXY, 3u);
+    uint n = 0u;
+    for (uint b = 0u; b < 3u; b++) {
+        uint j = b + q.y;
+        for (uint a = 0u; a < 3u; a++) n += at_sky4_w(m[b][a], a + q.x, j);
+    }
+    uint iN = q.x == 0u ? 3u : 0u;
+    uint jN = q.y == 0u ? 3u : 0u;
+    n += at_sky4_w(recvX & 15u, iN, q.y)
+       + at_sky4_w((recvX >> 4) & 15u, iN, 1u + q.y)
+       + at_sky4_w((recvX >> 8) & 15u, iN, 2u + q.y);
+    n += at_sky4_w(recvY & 15u, q.x, jN)
+       + at_sky4_w((recvY >> 4) & 15u, 1u + q.x, jN)
+       + at_sky4_w((recvY >> 8) & 15u, 2u + q.x, jN);
+    n += at_sky4_w(recvXY, iN, jN);
+    half v = half(n) * (1.0h / 1024.0h);
     if (v > 0.0h && cfg.z != 0u) {
         float3 dir = at_ray(in.ray);
         float4 clip = p.cloudVP * float4(dir, 0.0);

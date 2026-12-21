@@ -16,7 +16,7 @@ static void submit_and_wait(PMDevice *d, uint64_t *seq) {
 static void test_unaligned_copies(PMDevice *d, uint64_t *seq) {
     void *src1 = pm_buffer_create(d, 64);
     void *src2 = pm_buffer_create(d, 64);
-    void *dst = pm_buffer_create(d, 64);
+    void *dst = pm_buffer_create(d, 256);
     assert(src1 && src2 && dst);
 
     // Case 1: aligned early write [1,2,3,4], then 1-byte unaligned write 9 at offset 1 in the same submit.
@@ -58,6 +58,18 @@ static void test_unaligned_copies(PMDevice *d, uint64_t *seq) {
     submit_and_wait(d, seq);
     uint8_t expFwd[8] = { 1, 3, 4, 5, 6, 7, 7, 8 };
     assert(memcmp(pd, expFwd, 8) == 0);
+
+    // Adjacent ranges must stay disjoint even when the first source word is unaligned.
+    uint8_t reference[256];
+    for (int len = 63; len <= 68; len++) {
+        for (int offset = 0; offset < 4; offset++) {
+            for (int i = 0; i < 256; i++) pd[i] = reference[i] = (uint8_t)(i * 131 + 17);
+            memmove(reference + offset, reference + offset + len, len);
+            pm_copy_buffer(d, dst, offset + len, dst, offset, len);
+            submit_and_wait(d, seq);
+            assert(memcmp(pd, reference, sizeof(reference)) == 0);
+        }
+    }
 
     pm_release(src1);
     pm_release(src2);
