@@ -6580,7 +6580,15 @@ PM_EXPORT void pm_pass_draw_indexed(PMDevice *d, int prim, int indexCount, int i
     }
 }
 
-// Multi-draws: Metal has no multi-draw call, so each non-empty record is one draw. Each returns the number of draws issued.
+// Return the number of Metal draws issued. Merging instanced records would reorder
+// A0 A1 B0 B1 into A0 B0 A1 B1, which changes order-dependent blending.
+// Only coalesce complete primitives (count % primSize == 0) on Triangle/Line/Point lists; never merge strips/fans.
+static inline int multi_draw_prim_size(MTLPrimitiveType p) {
+    if (p == MTLPrimitiveTypeTriangle) return 3;
+    if (p == MTLPrimitiveTypeLine) return 2;
+    if (p == MTLPrimitiveTypePoint) return 1;
+    return 0;
+}
 
 // Interleaved {firstIndex, indexCount, vertexOffset} records (VkMultiDrawIndexedInfoEXT layout).
 PM_EXPORT int pm_pass_multi_draw_indexed(PMDevice *d, int prim, const int *params, int drawCount, int instanceCount, int firstInstance) {
@@ -6590,7 +6598,7 @@ PM_EXPORT int pm_pass_multi_draw_indexed(PMDevice *d, int prim, const int *param
         id<MTLRenderCommandEncoder> e = REN(d);
         MTLPrimitiveType p = primitive(prim);
         uint64_t isz = index_size(d);
-        bool canCoalesce = (p == MTLPrimitiveTypeTriangle || p == MTLPrimitiveTypeLine || p == MTLPrimitiveTypePoint);
+        int primSize = instanceCount == 1 ? multi_draw_prim_size(p) : 0;
         PM_IF_M4(d) m4_resolve_bindings(d);
         id<MTLBuffer> ib = d->m4 ? nil : PM_OBJ(id<MTLBuffer>, d->indexBuffer);
         int issued = 0;
@@ -6600,11 +6608,11 @@ PM_EXPORT int pm_pass_multi_draw_indexed(PMDevice *d, int prim, const int *param
             int first = r[0], count = r[1], baseVertex = r[2];
             i++;
             if (count <= 0) continue;
-            if (canCoalesce) {
+            if (primSize > 0) {
                 while (i < drawCount) {
                     const int *n = params + i * 3;
                     if (n[1] <= 0) { i++; continue; }
-                    if (n[2] == baseVertex && n[0] == first + count && count <= INT_MAX - n[1]) {
+                    if (n[2] == baseVertex && count % primSize == 0 && n[0] == (int64_t)first + count && count <= INT_MAX - n[1]) {
                         count += n[1];
                         i++;
                     } else break;
@@ -6640,7 +6648,7 @@ PM_EXPORT int pm_pass_multi_draw_indexed_separate(PMDevice *d, int prim, const u
         id<MTLRenderCommandEncoder> e = REN(d);
         MTLPrimitiveType p = primitive(prim);
         uint64_t isz = index_size(d);
-        bool canCoalesce = (p == MTLPrimitiveTypeTriangle || p == MTLPrimitiveTypeLine || p == MTLPrimitiveTypePoint);
+        int primSize = multi_draw_prim_size(p);
         PM_IF_M4(d) m4_resolve_bindings(d);
         id<MTLBuffer> ib = d->m4 ? nil : PM_OBJ(id<MTLBuffer>, d->indexBuffer);
         int issued = 0;
@@ -6650,10 +6658,11 @@ PM_EXPORT int pm_pass_multi_draw_indexed_separate(PMDevice *d, int prim, const u
             uint64_t byteOffset = byteOffsets[i];
             i++;
             if (count <= 0) continue;
-            if (canCoalesce) {
+            if (primSize > 0) {
                 while (i < drawCount) {
                     if (counts[i] <= 0) { i++; continue; }
-                    if (baseVertices[i] == baseVertex && byteOffsets[i] == byteOffset + (uint64_t)count * isz
+                    if (baseVertices[i] == baseVertex && count % primSize == 0
+                            && byteOffsets[i] >= byteOffset && byteOffsets[i] - byteOffset == (uint64_t)count * isz
                             && count <= INT_MAX - counts[i]) {
                         count += counts[i];
                         i++;
@@ -6686,7 +6695,7 @@ PM_EXPORT int pm_pass_multi_draw(PMDevice *d, int prim, const int *params, int d
         if (instanceCount <= 0 || drawCount <= 0) return 0;
         id<MTLRenderCommandEncoder> e = REN(d);
         MTLPrimitiveType p = primitive(prim);
-        bool canCoalesce = (p == MTLPrimitiveTypeTriangle || p == MTLPrimitiveTypeLine || p == MTLPrimitiveTypePoint);
+        int primSize = instanceCount == 1 ? multi_draw_prim_size(p) : 0;
         int issued = 0;
         PM_IF_M4(d) m4_resolve_bindings(d);
         int i = 0;
@@ -6695,11 +6704,11 @@ PM_EXPORT int pm_pass_multi_draw(PMDevice *d, int prim, const int *params, int d
             int first = r[0], count = r[1];
             i++;
             if (count <= 0) continue;
-            if (canCoalesce) {
+            if (primSize > 0) {
                 while (i < drawCount) {
                     const int *n = params + i * 2;
                     if (n[1] <= 0) { i++; continue; }
-                    if (n[0] == first + count && count <= INT_MAX - n[1]) {
+                    if (count % primSize == 0 && n[0] == (int64_t)first + count && count <= INT_MAX - n[1]) {
                         count += n[1];
                         i++;
                     } else break;
@@ -15902,11 +15911,19 @@ fragment WaPrepOut pm_wa_prep_fs(ClV in [[stage_in]], texture2d<half, access::re
 // to the bound texture, zero for a single-level view.
 fragment float pm_wa_hiz_fs(ClV in [[stage_in]], texture2d<float, access::read> src [[texture(0)]], constant uint4 &lv [[buffer(0)]]) {
     uint2 px = uint2(in.pos.xy);
-    uint2 lim = uint2(src.get_width(lv.z), src.get_height(lv.z)) - 1u;
-    uint2 b = min(px * 2u, lim);
+    uint mip = lv.z;
+    uint2 sz = uint2(src.get_width(mip), src.get_height(mip));
+    uint2 b = px * 2u;
+    if (all(b + 1u < sz) && all(px + 1u < lv.xy)) {
+        float m0 = max(src.read(b, mip).x, src.read(uint2(b.x + 1u, b.y), mip).x);
+        float m1 = max(src.read(uint2(b.x, b.y + 1u), mip).x, src.read(b + 1u, mip).x);
+        return max(m0, m1);
+    }
+    uint2 lim = sz - 1u;
+    b = min(b, lim);
     uint2 e = min(select(b + 1u, lim, px + 1u >= lv.xy), lim);
     float m = 0.0;
-    for (uint y = b.y; y <= e.y; y++) for (uint x = b.x; x <= e.x; x++) m = max(m, src.read(uint2(x, y), lv.z).x);
+    for (uint y = b.y; y <= e.y; y++) for (uint x = b.x; x <= e.x; x++) m = max(m, src.read(uint2(x, y), mip).x);
     return m;
 }
 bool wa_fin(float x) { return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u; }
