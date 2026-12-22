@@ -1,6 +1,6 @@
 # Shaders: design
 
-Status: design v3, 2026-12-03. Merges design review 1 (GPT-6.2 Sol), v2 reviews (GPT-6.2 Sol, Gemini 4 Neon) and research
+Status: design v3, 2026-12-03. Merges the design reviews and research
 of the reference repo github.com/GaelQuinta/minecraft-metal-shaders (ideas, parameters and documented pitfalls only; none of
 its code is copied; every shader here is written for Pure Metal). Target release 1.0.0. Setting: Visuals > Shaders
 (Off/Low/Medium/High, default Off).
@@ -529,7 +529,7 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   heightmap without leaves like MOTION_BLOCKING_NO_LEAVES): 8109 of 8109 far leaf pixels not grey, 3 of 8109 with the columns known. Fix: in an unknown column the
   heightmap decides, a surface more than one block above it is foliage (canopies; short grass, flowers and snow stay below), lit as the block right behind its
   surface: 40 of 8109 not grey (bottom faces at the height limit). Not checked in game yet.
-- Review fixes (Sol, 2026-12-05): far texels of blocks with the same key (keys alias every 16 blocks in x and z, 8 in y) no longer match: td.y of a far texel is
+- Review fixes (2026-12-05): far texels of blocks with the same key (keys alias every 16 blocks in x and z, 8 in y) no longer match: td.y of a far texel is
   its block's distance from the camera (sun_far_dist, equal for all texels of a block), and the key match needs it within 2 blocks (such blocks are at least
   about 8 apart when their texels are neighbours). A leaf pixel at a grazing edge whose view ray leaves into a log right away tests the block behind its face
   plane (one voxel read) instead of being dropped. Ground or a trunk seen through a gap with only far leaf texels around took visibility 1 below about 44 blocks
