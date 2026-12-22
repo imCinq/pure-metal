@@ -41,15 +41,15 @@ Video Settings → **Shaders**. You don't need Iris or a shader pack, and you ca
 
 ![Pure Metal Shaders: cherry grove at sunset with light shafts](docs/gallery/0-shaders-cherry.webp)
 
-| Preset | What you get | FPS cost |
+| Preset | Effects | FPS cost |
 | --- | --- | --- |
 | **Off** | Vanilla | None |
-| **Low** | Realistic sky, color grading and soft corner shadows (AO) | Tiny |
-| **Medium** | + sun shadows, volumetric clouds with cloud shadows, shaded water | Moderate |
-| **High** | + sharper shadows, glow, haze and light shafts, water and metal block reflections, underwater sun rays and caustics, indirect and colored block lighting, auroras, rainbows, wet ground | Bigger |
-| **Ultra** | Everything at the highest quality. Stained glass also colors the sunlight | Highest |
+| **Low** | Atmospheric sky, color grading and ambient occlusion (AO) | Low |
+| **Medium** | Low, plus sun shadows, volumetric clouds with cloud shadows and shaded water | Medium |
+| **High** | Medium, plus sharper shadows, bloom, haze and light shafts, water and metal block reflections, underwater sun rays and caustics, indirect and colored block lighting, auroras, rainbows and wet ground | High |
+| **Ultra** | High, plus smoother shadows, sharper water reflections and sunlight colored by stained glass | Very high |
 
-Shaders work in every dimension and with all other Pure Metal settings, Sodium and Distant Horizons. They only don't work with Iris and other shader mods.
+Shaders work in every dimension and with all other Pure Metal settings, Sodium and Distant Horizons, but not with Iris or other shader mods.
 
 **Shader Settings**
 
@@ -94,7 +94,7 @@ Off by default. Draws the 3D world at fewer pixels and scales it up. Menus, chat
 ### Optional
 
 - **HDR Highlights:** makes the sun, lava and glowing blocks brighter on HDR displays. Menus and the HUD stay at normal brightness. Does nothing while Battery Saver is on.
-- **Battery Saver:** caps FPS at 60, or 30 while your Mac is hot. A lower Max FPS you set is kept.
+- **Battery Saver:** caps FPS at 60, dropping to 30 when your Mac runs hot. A lower Max FPS you set is kept.
 - **Faster World Generation** (singleplayer): caps FPS while nearby chunks are still loading, so they build faster.
 - **Smooth Frame Pacing** (needs VSync): shows frames at an even pace.
 
@@ -111,7 +111,7 @@ Runs on Metal on Fabric and NeoForge, on by default. Keep DH's rendering engine 
 - **With Shaders on:** distant terrain gets sun and sky light, and distant water gets animated waves, sky reflections and sun glints. With volumetric clouds on, they replace DH's blocky clouds.
 - **Versions:** DH **3.4.1** has been visually tested. Other versions run too as long as they keep the parts Pure Metal relies on, and F3 then shows an "untested version" note.
 - **If distant terrain flickers:** turn off Anti-Aliasing in Distant Horizons' settings.
-- **If DH can't use Metal:** the game runs without Metal while DH is installed, and F3 shows why. To keep Metal, remove DH.
+- **If DH can't use Metal:** the game falls back to its default renderer while DH is installed, and F3 shows why. To keep Metal, remove DH.
 
 ![Distant Horizons](docs/gallery/3-distant-horizons.webp)
 
