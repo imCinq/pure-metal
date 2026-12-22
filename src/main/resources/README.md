@@ -66,6 +66,8 @@ Runs on Metal on Fabric and NeoForge, with sunlight and animated water in the di
 
 If DH can't use Metal, the game runs without Metal while DH is installed, and F3 shows why.
 
+If distant terrain flickers, turn off Anti-Aliasing in Distant Horizons' settings.
+
 ## Requirements
 
 *   Apple Silicon Mac (M1 or newer), macOS 14 or newer
