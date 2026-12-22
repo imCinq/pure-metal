@@ -305,6 +305,13 @@ static NSString *scene_source(void) {
      "    float2 h = box_hit(dir, s.c.xyz - s.c.w, s.c.xyz + s.c.w);\n"
      "    if (h.x > 0.0 && h.x < h.y && h.x < tt) { tt = h.x; col = float3(0.85, 0.05, 0.80); }\n"
      "  }\n"
+     // s.g.w < 0: under water, a wall at z = s.f.z with an opening (|x| < s.g.y, |y| < s.g.z) into a dry tunnel three times as deep; -2: little daylight
+     "  if (s.g.w < 0.0) {\n"
+     "    float tz = s.f.z / (abs(dir.z) > 1e-4 ? dir.z : 1e-4); float3 q = dir * tz;\n"
+     "    if (tz > 0.0 && abs(q.x) < s.g.y && abs(q.y) < s.g.z) tt = min(4.0 * tz, min(s.g.y / max(abs(dir.x), 1e-5), s.g.z / max(abs(dir.y), 1e-5)));\n"
+     "    else if (tz > 0.0) tt = tz * 0.995;\n"
+     "    col = float3(0.30, 0.25, 0.20);\n"
+     "  }\n"
      "  SO o;\n"
      "  if (tt < rd) {\n"
      "    float3 q = dir * tt;\n"
@@ -361,7 +368,7 @@ static NSString *scene_source(void) {
      "  if (water) { float4 c = s.vp * float4(pw, 1.0); zw = c.z / c.w; }\n"
      "  if (tg < 1e8) { float4 c = s.vp * float4(dir * tg, 1.0); zg = c.z / c.w; }\n"
      "  float2 cell = s.d.z > 0.5 ? float2(1.5, 0.5) : float2(0.5, 0.5);\n"
-     "  if (mode != 2 && water) pm_wm_mark(mark, *info, float4(fpos, zw, 1.0), cell / 16.0, float4(s.e.rgb, 1.0), float2(0.0, 1.0), pw, ppx, ppy);\n"
+     "  if (mode != 2 && water) pm_wm_mark(mark, *info, float4(fpos, zw, 1.0), cell / 16.0, float4(s.e.rgb, 1.0), float2(0.0, s.g.w < -1.5 ? 0.4 : 1.0), pw, ppx, ppy);\n"
      "  if (mode != 2 && tg < 1e8) pm_wm_mark(mark, *info, float4(fpos, zg, 1.0), float2(3.5, 0.5) / 16.0, float4(1.0), float2(0.0, 1.0), dir * tg, gpx, gpy);\n"
      "  if (mode == 1 || (!water && tg >= 1e8)) { o.depth = -1.0; return o; }\n"
      "  if (water) {\n"
@@ -556,6 +563,9 @@ enum { MODE_VANILLA = -1, MODE_CLASSIC = 0, MODE_OIT = 1, MODE_MARKONLY = 2 };
 // One game frame. Returns pm_shaders_water's result (or -1 for the vanilla look). `glintOff`: the sun and moon glint strengths 0. `fakeShadow`: a full cloud
 // shadow map of transmittance 0 instead of the traced one.
 static void *zeroShadow;
+static float g_playerZ; // test_player
+static void *g_playerPipe;
+static int g_playerFix;
 static int frame(PMDevice *d, uint64_t *seq, Ctx *x, const Look *L, Frame *f, void *color, void *depth, int w, int h, int mode, int frames, int debug,
                  const float *waveOverride, const float *absorbOverride, bool glintOff, bool fakeShadow) {
     int ok = -1;
@@ -589,6 +599,16 @@ static int frame(PMDevice *d, uint64_t *seq, Ctx *x, const Look *L, Frame *f, vo
         if (fakeShadow) d->shCloudShadowReady = 0;
         if (clouds) CHECK(pm_shaders_clouds(d, color, depth) == 1, "clouds");
         if (mode != MODE_VANILLA) CHECK(pm_shaders_water_sky(d) == 1, "water sky");
+        if (g_playerZ > 0.0f) {
+            // a player: drawn by the translucent features, between the snapshot and the water
+            void *colors[1] = { color };
+            int ld[1] = { 0 };
+            CHECK(pm_pass_begin(d, 1, colors, ld, f->clear, depth, 0, 0.0, w, h, 0, 0, w, h, "player") == 1, "player pass");
+            pm_pass_set_pipeline(d, g_playerPipe, x->dsAlways, 0, 0, 0, 0);
+            pm_pass_draw(d, 0, 3, 1, 0, 0);
+            pm_pass_end(d);
+            if (g_playerFix) CHECK(pm_shaders_water_features(d, color, depth) == 1, "water features");
+        }
         inpassResult = -1;
         if (mode == MODE_VANILLA) draw(d, x->waterVanilla, x->dsGe, color, depth, w, h, f->clear, f, true, false, "water draw vanilla", 0);
         else if (mode == MODE_CLASSIC) draw(d, x->water, x->dsGe, color, depth, w, h, f->clear, f, true, true, "water draw marked", 1);
@@ -641,6 +661,44 @@ static void img_read(PMDevice *d, uint64_t *seq, Img *m) { readback16(d, seq, m-
 // The water mask of a frame: the pixels where the water is the nearest surface (from the analytic scene, on the CPU: the ray hits the plane in front of
 // everything the scene draws), from the depth of a classic frame (the water wrote its depth) against the depth of the same frame without water.
 static const Look BASE = { "base", NOON, 0.9f, -0.30f, 3.0f, { 0.25f, 0.46f, 0.89f }, 0, 1, 0, 1, 0, 0, 0, 0.12f, -40.0f, 18.0f };
+// A player in the water (the classic path draws the player model after the water's snapshot): seen through the water once pm_shaders_water_features ran, gone
+// without it, and nothing beside the player changes.
+static void test_player(PMDevice *d, uint64_t *seq, Ctx *x) {
+    enum { W = 480, H = 270 };
+    const size_t n = (size_t)W * H;
+    Look L = BASE;
+    L.high = 1; L.pitch = -0.9f;
+    Frame f;
+    setup(&L, W, H, 0, 0, 1234.5, &f);
+    Img a[3];
+    for (int i = 0; i < 3; i++) {
+        img_init(d, &a[i], W, H);
+        if (i == 1) {
+            g_playerZ = 0.93f * a[0].z[(H / 2) * W + W / 2]; // a little farther than the water, nearer than the seabed
+            NSError *err = nil;
+            id<MTLLibrary> lib = pm_new_library(d, [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
+                "vertex float4 scene_vs(uint i [[vertex_id]]) { float2 p = float2((i << 1) & 2, i & 2); return float4(p * 2.0 - 1.0, %.9f, 1.0); }\n"
+                "fragment float4 player_fs(float4 p [[position]]) { if (abs(p.x - 240.0) > 40.0 || abs(p.y - 135.0) > 40.0) discard_fragment(); return float4(1.0, 0.1, 0.1, 1.0); }\n",
+                g_playerZ], nil, &err);
+            CHECK(lib, "player library: %s", err.localizedDescription.UTF8String);
+            g_playerPipe = pm_retain(pipeline(d, lib, @"player_fs", true));
+        }
+        g_playerFix = i == 2;
+        CHECK(frame(d, seq, x, &L, &f, a[i].color, a[i].depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false) == 1, "player frame");
+        img_read(d, seq, &a[i]);
+        check_finite(a[i].px, n, "player");
+    }
+    g_playerZ = 0.0f;
+    size_t c = ((size_t)(H / 2) * W + W / 2) * 4;
+    double beside = 0;
+    for (int y = 0; y < H; y++) for (int k = 0; k < 100 * 4; k++) beside = fmax(beside, fabs(a[2].px[(size_t)y * W * 4 + k] - a[0].px[(size_t)y * W * 4 + k]));
+    printf("  %s player in the water, red minus green at the center: no player %.3f, before %.3f, with the fix %.3f; largest change far beside it %.4f\n",
+           d->m4 ? "Metal 4" : "Metal 3", a[0].px[c] - a[0].px[c + 1], a[1].px[c] - a[1].px[c + 1], a[2].px[c] - a[2].px[c + 1], beside);
+    CHECK(a[1].px[c] - a[1].px[c + 1] < 0.02 && a[2].px[c] - a[2].px[c + 1] > 0.15, "a player is seen through the water");
+    CHECK(beside < 0.02, "the features step changes nothing beside the player (%.4f)", beside);
+    for (int i = 0; i < 3; i++) img_free(&a[i]);
+    pm_release(g_playerPipe);
+}
 
 // ---- 2, 3: untouched pixels and OIT ------------------------------------------------------------------------------------------------------------------------
 static void test_front(PMDevice *d, uint64_t *seq, Ctx *x) {
@@ -1165,6 +1223,7 @@ static void bench(PMDevice *d, uint64_t *seq, Ctx *x) {
         Look L = BASE;
         L.high = high; L.clouds = 1; L.glass = 0; L.yaw = 0.5f; L.pitch = -0.18f; L.height = 6.0f;
         if (getenv("PM_WATER_YAW")) L.yaw = (float)atof(getenv("PM_WATER_YAW"));
+        if (getenv("PM_WATER_PITCH")) L.pitch = (float)atof(getenv("PM_WATER_PITCH"));
         Frame f;
         setup(&L, BW, BH, 0, 0, 1234.5, &f);
         frame(d, seq, x, &L, &f, m.color, m.depth, BW, BH, MODE_CLASSIC, 2, 0, NULL, NULL, false, false);
@@ -1211,6 +1270,7 @@ static void under_setup(const Look *L, int w, int h, float dx, Frame *f) {
     setup(L, w, h, dx, 0, 1234.5, f);
     // the model's under water values: the flag (blk.w) and the floor (offs[3], the look of the discarded faces that are not the underside)
     f->w.blk[3] = wbUnder.blk[3];
+    f->w.moon[3] = wbUnder.moon[3];
     memcpy(&f->w.offs[12], &wbUnder.offs[12], 16);
     for (int i = 0; i < 3; i++) f->w.fogCol[i] = UNDER_FOG[i];
 }
@@ -1247,6 +1307,90 @@ static void test_under(PMDevice *d, uint64_t *seq, Ctx *x) {
     printf("  %s under water: window (< 47 deg) %d px, %d look like the mirror; total reflection (> 49.1 deg) %d px, %d differ from the fog mirror\n",
            d->m4 ? "Metal 4" : "Metal 3", nIn, badIn, nOut, badOut);
     CHECK(nIn > 1000 && nOut > 1000 && badIn == 0 && badOut == 0, "Snell's window edge (in %d bad %d, out %d bad %d)", nIn, badIn, nOut, badOut);
+    // 1a. full fog: the surface fades to what the terrain fades to, vanilla's fog without the haze (moon.w = 0), one even body color with it.
+    // Water below the surface (haze 2: this ceiling is 5 blocks under it) gets vanilla's fog, the haze exchanges it like the terrain's.
+    for (int haze = 0; haze < 3; haze++) {
+        Frame ff = f;
+        ff.w.moon[3] = haze == 0 ? 0.0f : haze == 1 ? 3.0f : 8.0f;
+        for (int i = 0; i < 4; i++) ff.w.fog[i] = i & 1 ? 0.5f : 0.0f;
+        ff.w.fogCol[3] = 1.0f;
+        r = frame(d, seq, x, &UNDER, &ff, a.color, a.depth, W, H, MODE_CLASSIC, 1, 0, flat, NULL, false, false);
+        CHECK(r == 1, "under water full fog shading ran");
+        img_read(d, seq, &a);
+        const float *ref = NULL;
+        int nFog = 0, badFog = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (!(a.z[i] > 0.0f)) continue;
+            if (!ref) ref = haze == 1 ? a.px + i * 4 : UNDER_FOG;
+            nFog++;
+            for (int c = 0; c < 3; c++) if (fabsf(a.px[i * 4 + c] - ref[c]) > 2e-3f) { badFog++; break; }
+        }
+        printf("  %s under water full fog, haze %s: %d px, %d off, color %.3f %.3f %.3f\n", d->m4 ? "Metal 4" : "Metal 3", haze == 2 ? "on, below the surface" : haze ? "on" : "off", nFog, badFog,
+               ref ? ref[0] : 0.0f, ref ? ref[1] : 0.0f, ref ? ref[2] : 0.0f);
+        CHECK(nFog > 1000 && badFog == 0, "the surface fades to another color than the fog around it (haze %d, %d of %d px)", haze, badFog, nFog);
+    }
+    // 1a2. the same with a water side face in front (an air pocket): the side below the surface gets vanilla's fog, the surface the body color.
+    {
+        Frame ff;
+        under_setup(&UNDER, W, H, 0, &ff);
+        ff.s.f[2] = ff.dir.z > 0 ? 2.0f : -2.0f; ff.s.f[3] = 8.0f;
+        ff.w.moon[3] = 3.0f;
+        for (int i = 0; i < 4; i++) ff.w.fog[i] = i & 1 ? 0.5f : 0.0f;
+        ff.w.fogCol[3] = 1.0f;
+        r = frame(d, seq, x, &UNDER, &ff, a.color, a.depth, W, H, MODE_OIT, 1, 0, flat, NULL, false, false);
+        CHECK(r == 1, "under water side fog shading ran");
+        img_read(d, seq, &a);
+        simd_float4x4 fi = simd_inverse(ff.s.vp);
+        int nSide = 0, badSide = 0, nTop = 0, badTop = 0;
+        for (int y = 0; y < H; y++) for (int xx = 0; xx < W; xx++) {
+            size_t i = (size_t)y * W + xx;
+            if (!(a.z[i] > 0.0f)) continue;
+            simd_float4 q = simd_mul(fi, (simd_float4){ (xx + 0.5f) / W * 2.0f - 1.0f, (y + 0.5f) / H * 2.0f - 1.0f, a.z[i], 1.0f });
+            float py = q.y / q.w;
+            bool side = py < 2.7f, top = fabsf(py - 3.0f) < 0.01f && fabsf(q.z / q.w - ff.s.f[2]) > 0.1f, same = true;
+            for (int c = 0; c < 3; c++) same = same && fabsf(a.px[i * 4 + c] - UNDER_FOG[c]) <= 2e-3f;
+            if (side) { nSide++; badSide += !same; }
+            if (top) { nTop++; badTop += same; }
+        }
+        printf("  %s under water full fog, side face: %d px, %d off; surface %d px, %d off\n", d->m4 ? "Metal 4" : "Metal 3", nSide, badSide, nTop, badTop);
+        CHECK(nSide > 1000 && badSide == 0 && nTop > 1000 && badTop == 0, "another color than the fog around it (side %d of %d, surface %d of %d)", badSide, nSide, badTop, nTop);
+    }
+    // 1a3. a dry tunnel seen through its water side in full daylight (a waterfall): the tunnel up to the edges of the opening, no strips of sky or water color.
+    // With as little daylight as water has at that depth (an air pocket): the water's look all over, nothing of the tunnel; also with the haze off.
+    // Cases 3 and 4 are waterfalls again: the surface found just above the camera (it jumps in stepped water), and little daylight with the camera in flowing water.
+    for (int kind = 0; kind < 5; kind++) {
+        int pocket = kind < 3 ? kind : 0;
+        Look tl = UNDER;
+        Frame ff;
+        tl.pitch = 0.0f;
+        under_setup(&tl, W, H, 0, &ff);
+        tl.yaw += 1.45f - atan2f(ff.dir.z, ff.dir.x);
+        under_setup(&tl, W, H, 0, &ff);
+        ff.s.f[2] = 2.0f; ff.s.f[3] = 8.0f;
+        ff.s.g[1] = 0.8f; ff.s.g[2] = 0.7f; ff.s.g[3] = pocket || kind == 4 ? -2.0f : -1.0f;
+        ff.w.moon[3] = pocket == 2 ? -3.0f : kind == 3 ? 1.2f : 3.0f;
+        if (kind == 4) ff.w.blk[3] = 1.25f;
+        r = frame(d, seq, x, &tl, &ff, a.color, a.depth, W, H, MODE_OIT, 1, 0, flat, NULL, false, false);
+        CHECK(r == 1, "under water tunnel shading ran");
+        img_read(d, seq, &a);
+        simd_float4x4 fi = simd_inverse(ff.s.vp);
+        int nIn = 0, badIn = 0;
+        for (int y = 0; y < H; y++) for (int xx = 0; xx < W; xx++) {
+            size_t i = (size_t)y * W + xx;
+            simd_float4 q = simd_mul(fi, (simd_float4){ (xx + 0.5f) / W * 2.0f - 1.0f, (y + 0.5f) / H * 2.0f - 1.0f, 0.001f, 1.0f });
+            simd_float3 v = q.xyz / q.w;
+            if (v.z <= 0.0f) continue;
+            v *= 2.0f / v.z;
+            if (fabsf(v.x) > 0.79f || fabsf(v.y) > 0.69f) continue;
+            nIn++;
+            double l = luma3(a.px + i * 4), want = 0.2126 * 0.30 + 0.7152 * 0.25 + 0.0722 * 0.20;
+            // blue over red tells the water's color from the tunnel's (0.67)
+            if (pocket ? a.px[i * 4 + 2] < 3.0f * a.px[i * 4] : l < 0.6 * want || l > 1.6 * want || a.px[i * 4 + 2] > 1.4f * a.px[i * 4]) badIn++;
+        }
+        printf("  %s under water tunnel entrance, %s: %d px, %d of another color\n", d->m4 ? "Metal 4" : "Metal 3",
+               pocket == 2 ? "air pocket, haze off" : pocket ? "air pocket" : kind == 4 ? "waterfall, camera in flowing water" : kind ? "waterfall, low surface" : "waterfall", nIn, badIn);
+        CHECK(nIn > 5000 && badIn == 0, "a tunnel's entrance has another color (case %d, %d of %d px)", kind, badIn, nIn);
+    }
     // 1b. the window's edge itself, independent of the softened rim: the sign of Snell's discriminant (debug view 3, red) flips within 0.5 degrees of
     // asin(1 / 1.333); no pixel inside is outside the window and none outside is inside.
     r = frame(d, seq, x, &UNDER, &f, a.color, a.depth, W, H, MODE_CLASSIC, 1, 3, flat, NULL, false, false);
@@ -1357,6 +1501,7 @@ static void test_under(PMDevice *d, uint64_t *seq, Ctx *x) {
             Frame g2;
             setup(&L, W, H, 0, 0, 1234.5 + ph / 60.0, &g2);
             g2.w.blk[3] = wbUnder.blk[3];
+            g2.w.moon[3] = wbUnder.moon[3];
             memcpy(&g2.w.offs[12], &wbUnder.offs[12], 16);
             for (int i = 0; i < 3; i++) g2.w.fogCol[i] = UNDER_FOG[i];
             frame(d, seq, x, &L, &g2, a.color, a.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
@@ -1387,6 +1532,28 @@ static void test_under(PMDevice *d, uint64_t *seq, Ctx *x) {
             frame(d, seq, x, &UNDER, &f, a.color, a.depth, W, H, side ? MODE_CLASSIC : MODE_VANILLA, 1, 0, NULL, NULL, false, false);
             graded8(d, seq, a.color, out8, W, H, UNDER.scene, row);
             for (int y = 0; y < H; y++) memcpy(pair + ((size_t)y * W * 2 + (size_t)side * W) * 4, row + (size_t)y * W * 4, (size_t)W * 4);
+        }
+        write_png(png, pair, W * 2, H);
+        free(row); free(pair); pm_release(out8);
+    }
+    // PM_WATER_FALL_PNG: from inside a waterfall, its side in full daylight and the scenery outside; level and looking down.
+    png = getenv("PM_WATER_FALL_PNG");
+    if (png && !d->m4) {
+        void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+        uint8_t *row = malloc(n * 4), *pair = malloc(n * 8);
+        for (int down = 0; down < 2; down++) {
+            Look fl = UNDER;
+            Frame ff;
+            fl.pitch = down ? -0.45f : 0.05f;
+            under_setup(&fl, W, H, 0, &ff);
+            fl.yaw += 1.1f - atan2f(ff.dir.z, ff.dir.x);
+            under_setup(&fl, W, H, 0, &ff);
+            ff.s.f[2] = 0.7f; ff.s.f[3] = 8.0f;
+            ff.w.moon[3] = 12.0f;
+            ff.s.b[0] = 7.0f; ff.s.b[1] = 14.0f; ff.s.b[2] = 2.0f; ff.s.b[3] = 1.0f;
+            frame(d, seq, x, &fl, &ff, a.color, a.depth, W, H, MODE_OIT, 1, 0, NULL, NULL, false, false);
+            graded8(d, seq, a.color, out8, W, H, fl.scene, row);
+            for (int y = 0; y < H; y++) memcpy(pair + ((size_t)y * W * 2 + (size_t)down * W) * 4, row + (size_t)y * W * 4, (size_t)W * 4);
         }
         write_png(png, pair, W * 2, H);
         free(row); free(pair); pm_release(out8);
@@ -1433,6 +1600,7 @@ static void test_under_seq(PMDevice *d, uint64_t *seq, Ctx *x) {
             float pxw = f.w.cam[3];
             setup(&L, W, H, 0.37f * fi * 3.0f * pxw, 0, 1234.5 + fi / 30.0, &f);
             f.w.blk[3] = wbUnder.blk[3];
+            f.w.moon[3] = wbUnder.moon[3];
             memcpy(&f.w.offs[12], &wbUnder.offs[12], 16);
             for (int i = 0; i < 3; i++) f.w.fogCol[i] = UNDER_FOG[i];
             int r = frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, false, false);
@@ -1840,6 +2008,7 @@ int main(void) {
             CHECK(pm_shaders_clouds_ready(d), "cloud noise");
             if (!only || strstr(only, "mark")) test_mark_patch(d, msl);
             if (!only || strstr(only, "front")) test_front(d, &seq, &x);
+            if (!only || strstr(only, "player")) test_player(d, &seq, &x);
             if (!only || strstr(only, "stab")) test_stability(d, &seq, &x);
             if (!only || strstr(only, "contact")) test_contact(d, &seq, &x);
             if (!only || strstr(only, "step")) test_step(d, &seq, &x);

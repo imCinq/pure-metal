@@ -91,7 +91,8 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         var windStrength = io.github.imcinq.puremetal.visual.ShadersOptions.windStrengthVanilla();
         this.windStrengthOption = windStrength;
         this.colorOption = io.github.imcinq.puremetal.visual.ShadersOptions.colorVanilla();
-        this.list.addSmall(windStrength, this.colorOption);
+        this.list.addSmall(toggles.get(4), windStrength);
+        this.list.addSmall(this.colorOption);
         this.refreshShaderControls();
         this.list.addHeader(Lang.text("puremetal.options.section.misc"));
         this.list.addSmall(GenerationCapOptions.vanilla(), io.github.imcinq.puremetal.perf.BatterySaverOptions.vanilla());

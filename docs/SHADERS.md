@@ -89,6 +89,8 @@ Shaders.quality(): 1 Medium, 2 High, 3 Ultra. Each toggle stays On/Off; the pres
 | Clouds | quarter res trace, 48 steps, 4 light steps, reach 300 | half res trace, 48 steps, 4 light steps, reach 300 | half res trace, 64 steps, 6 light steps, reach 400 |
 | Water reflections | sky and clouds | + screen space, march from 2x2 cells | + screen space, full resolution march |
 
+Since 2026-12-22 the march uses a 9 level pyramid and starts three levels up: the whole Ultra water pass costs about 15 % less at a flat view and 20 to 25 % less looking down (offline); about 0.1 % of the pixels differ, inside ripples. Fewer steps where the reflection is weak saved nothing and broke wall contacts.
+
 The screen space march takes up to 48 Hi-Z steps (was 96; in game at the golden lake on Ultra this saved about 3 to 4 ms for a very small difference the owner accepted, 2026-12-06). Ray length (96 to 64 blocks) and bisection (5 to 3) measured no gain. `-Dpuremetal.shadersDebug=ssr` makes the isolate key cycle 48, 64 and the old 96 steps.
 | Light shafts | 8 taps | 8 taps | 12 taps |
 | Cost: sun passes | 2.8 | 4.6 | 5.2 |
@@ -674,6 +676,47 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   per-tap tests cost 0.09 to 0.2 ms on Medium, deferred to the optimization pass). Distant Horizons water keeps the DH look: DH draws into its own targets
   before the world pass, and its default fade blends raw DH colour back in at the MC/DH border after our water pass. Shading it needs DH-internal hooks (its
   uniform layout and fade shader), so it is not done.
+
+## Reflective Materials (P1, after the sun)
+
+High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below High). Metal and gem blocks softly mirror their surroundings.
+
+- **Blocks** (`visual/voxel/ReflectiveBlocks`): polished metal iron, gold; satin metal netherite, copper, cut and chiseled copper; gems diamond, emerald. Waxed
+  blocks count as their unwaxed form; exposed, weathered and oxidized copper do not reflect. Matched by registry name, so mod blocks are never touched.
+- **Material volume** (`MetalVoxels.TARGET_MATERIAL`): R8Uint 256 x 256 x 96, 2 bits per block, 4 blocks in y per texel, 6.3 MB, fed by `VoxelFeed` with the voxels.
+- **Passes** (`pm_shaders_reflect`): after the sun pass, before the water snapshot and the clouds. A pixel reflects when its world position lies on a block or half
+  block plane whose block has a level. Trace (half resolution): the mirror ray through the voxel volume; a hit the camera also sees takes its color from the
+  world, any other hit a neutral surface under the light level here, a miss the sky (Water's hemisphere map with last frame's clouds when it is drawn, else the
+  analytic sky). Blur (half resolution): 24 samples on the same face; width by roughness and by how far the mirrored thing is. Composite (full resolution).
+- **Strength** head on / grazing: polished 24 / 58 %, satin 13 / 36 %, gem 8 / 50 %. The first build (52 / 92 %, no blur) read as glass in game.
+- **Skipped entirely** when no section with a reflective block is within 110 blocks and in the frustum. The pipeline builds on a worker when first needed.
+- **Limits**: entities and plants show only where the camera sees them at the hit; water never shows (it is drawn later); surfaces off screen have no color of their own; entities never reflect.
+- **Cost** (M5 Air, 2940 x 1846, offline): 0.49 ms fixed plus the rays and the blur, about 1.4 ms in all with 31% of the screen reflective.
+- **Debug**: `-Dpuremetal.shadersDebug=materials` (levels), `=reflections` (the reflection alone); `-Dpuremetal.shadersReflective=false` forces it off.
+- **Test**: `tools/test_shaders_reflect.m` (Metal 3 and 4, debug layer).
+
+## Underwater light (P2a composite, mode 3)
+
+- **Shafts** (`uw_shade`): sunlight is a pattern over the point where it enters the surface, a sum of 14 moving waves. A sample is lit by the entry point found by
+  following the refracted sun up to the surface, so shafts are fixed in the world and pass the camera with parallax. The integral along the view ray has a closed
+  form: no steps, no noise. It ends at the surface and at the first solid pixel; land over the entry point blocks it (the `WaterFloor` roof map, see Shade).
+- **Caustics**: on what the light falls on, by sky light and depth, fading with distance and fog; walls get about half of what the ground gets, undersides none.
+  The pattern runs down at a slant under any sun, so it continues around block edges and does not smear into stripes.
+- **Settings**: haze and water color follow Glow and Light Shafts. Sun shafts, caustics and landing beams need Water Effects too (they belong to the waves of the shaded surface); with it off, `dim2.y` = 1 fits vanilla's purple surface to the water's color.
+- **Shade edge**: `uw_sun_soft` blends caustics and landing beams out over about 3 to 4 blocks (cubic weights over 4 x 4 columns); picture: `underwater_shade.png` of `tools/test_shaders_atmos.m`.
+- **Landing beams**: `uw_shade` evaluates the beam waves again where the light hits, for a faint bright patch (up to 24 %) on ground and walls; about 0.1 ms at 2940x1846.
+- **Shade**: `WaterFloor` maps the highest solid block of each column around the camera (seen through water); `WaterShade` turns that into a shade height per column for the sun of the moment (near to far, about 0.3 ms per frame at most; until then a column only shades what is straight below its roof) and `uw_sun` compares the view ray (6 steps, then a search for the crossing; a shadow narrower than a step can be missed) and the lit surface with it. So sun shows exactly where it gets to, also from inside a cave. `OpenWater` only finds the surface when a block is overhead (test: `tools/TestOpenWater.java`).
+- **Depth**: beams do not depend on vanilla's light level, and caustics compare a pixel's light with open water at its depth (water takes one level
+  per block), so both reach deep open water and stay out of caves.
+- **Players**: on the classic path the player model draws after the water's snapshot; `pm_shaders_water_features` adds it before the water (only in frames with a
+  translucent model). Test: `PM_WATER_ONLY=player`.
+- **Time of day**: `AtmosModel.waterTint` (same curves as `dayU` in `wa_shade`): deep blue at night, muted teal with a low sun, clearer and greener at noon; the beams turn golden with a low sun.
+- **Body**: vanilla's raw water fog is exchanged for the body color, darker looking down and after sunset (30 %; the surface shader uses the same curve).
+- **At the surface**: only faces looking down count as the surface; walls ending under it get the body color like any other (they showed a purple edge). Shafts
+  weaken in front of a bright sky.
+- **Air pockets**: water at a pocket or tunnel below the surface shows the water's own look and is not see-through; the sides of a waterfall, which get more daylight, stay clear.
+- **Through the surface**: scenery is looked up along a calmer normal (30 % of the ripple) and vanilla's water fog is taken out of it.
+- The pattern repeats after 256 blocks and 4096 s. Cost about 2.9 ms at 2940 x 1846 (M5 Air, offline). Test: `test_underwater_light` in tools/test_shaders_atmos.m.
 
 ## Atmosphere (P2a)
 

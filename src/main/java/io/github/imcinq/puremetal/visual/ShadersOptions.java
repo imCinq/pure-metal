@@ -10,7 +10,7 @@ import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 
-/** Name, tooltip and the vanilla Pure Metal screen entry for Shaders and its four toggles (Sodium's page reuses the text). */
+/** Name, tooltip and the vanilla Pure Metal screen entry for Shaders and its toggles (Sodium's page reuses the text). */
 public final class ShadersOptions {
     private ShadersOptions() {
     }

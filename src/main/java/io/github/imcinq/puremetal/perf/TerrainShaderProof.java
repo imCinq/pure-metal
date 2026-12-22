@@ -231,7 +231,10 @@ public final class TerrainShaderProof implements AutoCloseable {
             new Variant("ed7a8fc19bf72cb672eac4a1c0c8ab54a15261045e385e73758fc14ab69f6ed4","30f40044910a77cbe364db9c46dd8660ecfbc1a7cbbceddb7308fbec014bf82e",VANILLA),
             // NeoForge 26.4.0.2-beta overrides terrain.vsh: tint alpha kept and the color multiplied by the per-vertex baked color (unpackUnorm of
             // bakedPackedData2.y). Only a color multiply, no relaxed math hazard; everything else, main() included, is identical.
-            new Variant("4dff85f9c8a41a6446a9e121badccb0303ceb7fc43970ae758c462ff41a85fe1","30f40044910a77cbe364db9c46dd8660ecfbc1a7cbbceddb7308fbec014bf82e",VANILLA)}),
+            new Variant("4dff85f9c8a41a6446a9e121badccb0303ceb7fc43970ae758c462ff41a85fe1","30f40044910a77cbe364db9c46dd8660ecfbc1a7cbbceddb7308fbec014bf82e",VANILLA),
+            // Fabric API (fabric-renderer-api-v1 18.0.1 to 18.0.5, Minecraft 26.4 and 26.4.1, in use without Sodium) overrides terrain.vsh with the same change:
+            // a second texel fetch and a color multiply under C_EXTENDED_TERRAIN_VERTEX_COLORS. The position math is untouched.
+            new Variant("7970377a00b9c4f702117a2345f24c208765301dd970f7d4b4e58e9249e87940","30f40044910a77cbe364db9c46dd8660ecfbc1a7cbbceddb7308fbec014bf82e",VANILLA)}),
         new Family(Identifier.fromNamespaceAndPath("sodium","blocks/block_layer_opaque"),SODIUM_ALPHAS,new Variant[] {
             // Sodium mc26.4-0.9.4
             new Variant("0696311d904626cb44034bebf7be67b480abe03df995ca33e8f91c4c533f573f","f8de07834701d936d0d0878923a79b8d7153127190256eb5fea8c14f0d9c4c5a",SODIUM_094)}),
@@ -322,7 +325,7 @@ public final class TerrainShaderProof implements AutoCloseable {
      */
     private static final java.util.Set<String> RELAXED_FLAGS=java.util.Set.of("MULTIDRAW_TERRAIN","USE_FOG","USE_VERTEX_COMPRESSION","VULKAN","USE_SPHERICAL_FOG",
         "OIT","OIT_ACCUMULATE","OIT_ALPHA_ONLY","OIT_DEPTH_BOUNDS","OIT_TRANSMITTANCE","IMPROVED_FOG","CLOUDS_IN_FOG","CHECK_WATER_MASK",
-        // NeoForge 26.4 sets this on every terrain pipeline as a marker for resource packs; no hash-proven file mentions it, so it changes nothing
+        // NeoForge 26.4 and Fabric API set this on every terrain pipeline; only Fabric API's pinned terrain.vsh reads it (a color multiply)
         "C_EXTENDED_TERRAIN_VERTEX_COLORS");
     /** Integer defines of the stock terrain pipelines: the OIT constants and the 26.4 vertex pulling strides, each only with the value vanilla computes. */
     static boolean stockValue(String key,Object value) {
@@ -644,7 +647,7 @@ public final class TerrainShaderProof implements AutoCloseable {
             if(!(!CANONICAL_ONLY && generation.stock(family,source)) && !canonicalStock(pipeline,borrowed,source,info,family,generation)) {
                 // Sodium shaders that differ on a Sodium version we pin were changed by a pack or mod; "unknown Sodium version" only when the version itself is not pinned.
                 why[0]=generation.state.sodium && !pinnedSodiumVersion() ? Why.SODIUM_VERSION : Why.PACK;
-                return "shader sources are not the stock ones (resource pack, mod, Iris or an unknown version)";
+                return "shader sources are not the stock ones (resource pack, mod, Iris, or an unknown version of Minecraft, Sodium, Fabric API or NeoForge)";
             }
             return null;
         } catch(Exception unsupported) {return "proof failed: "+unsupported;}

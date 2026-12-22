@@ -18,7 +18,7 @@ New in 1.0.0. Video Settings → **Shaders**. Built into Pure Metal, no shader p
 | <strong>High</strong>   | + sharper shadows, glow, haze and light shafts, the land reflects in water | Bigger   |
 | <strong>Ultra</strong>  | Max quality everywhere                                                     | Highest  |
 
-*   **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
+*   **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Effects, Reflective Materials (High and Ultra) and Glow and Light Shafts follow the preset, and can be changed on their own.
 *   **Wind Strength** adjusts how much leaves, vines and plants sway on Low through Ultra. Set it to 0% for Off, 100% for default movement or up to 200% for stronger wind.
 *   Works in the Nether, the End and underwater, with and without Improved Transparency and Sodium, on Metal 3 and Metal 4.
 

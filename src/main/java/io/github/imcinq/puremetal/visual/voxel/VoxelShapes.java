@@ -77,6 +77,9 @@ public final class VoxelShapes {
     public static final int FLAT_COVER = 27;
     public static final int SMALL = 62;
     public static final int COUNT = 64;
+    /** Shape ids use 9 bits (Ultra panes set bit 8 for their south arm); {@link #packedOf} keeps the material level above them. */
+    static final int ID_MASK = 511;
+    static final int MATERIAL_SHIFT = 9;
     public static final int MAX_BOXES = 3;
     /** Box table for the debug march and the later trace: shape id * 3 + box, each min xyz then max xyz in 1/16 block (min >= max: unused). */
     private static final byte[] BOXES = new byte[COUNT * MAX_BOXES * 6];
@@ -175,6 +178,11 @@ public final class VoxelShapes {
 
     /** The shape id of {@code state}, cached by identity. */
     public int idOf(final BlockState state) {
+        return packedOf(state) & ID_MASK;
+    }
+
+    /** The shape id with the reflective material level ({@link ReflectiveBlocks}) above {@link #MATERIAL_SHIFT}, cached by identity. */
+    int packedOf(final BlockState state) {
         short cached = this.cache.getShort(state);
         if (cached != -1) {
             return cached;
@@ -189,6 +197,7 @@ public final class VoxelShapes {
                 LOGGER.warn("Pure Metal: shape of {} could not be classified for the voxel volume ({}); using {}", state, error.toString(), id);
             }
         }
+        id |= ReflectiveBlocks.level(state) << MATERIAL_SHIFT;
         this.cache.put(state, (short)id);
         return id;
     }

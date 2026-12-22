@@ -72,6 +72,12 @@ public final class WaterModel {
     public double seconds;
     /** Phase 9: the camera is under water (the slim pass: marking and the underside's Snell's window, no snapshot, no SSR). */
     public boolean under;
+    /** Under water: the surface takes the time of day, as the haze gives it to the water around (off without the haze). */
+    public boolean followDay = true;
+    /** Under water: the camera is in flowing water (a waterfall, a stream), its sides are always see-through. */
+    public boolean flowing;
+    /** Under water: the height of the surface over the camera, above 0. */
+    public double surfaceAbove = 1.0;
     public boolean high;
     /** With {@link #high}: the screen space reflections march in 2 x 2 pixel cells (High); false is the full resolution march (Ultra). */
     public boolean ssrHalf;
@@ -140,10 +146,10 @@ public final class WaterModel {
         vec4(out, o + 16, wrap(camX), camY, wrap(camZ), 2.0 / (h * Math.max(Math.abs(projectionY), 1.0e-6)));
         vec4(out, o + 32, sunDir[0], sunDir[1], sunDir[2], sunGlint);
         vec4(out, o + 48, sunColor[0], sunColor[1], sunColor[2], 0.0); // w: the cloud shadow map, set natively
-        vec4(out, o + 64, moonDir[0], moonDir[1], moonDir[2], moonGlint);
+        vec4(out, o + 64, moonDir[0], moonDir[1], moonDir[2], under ? followDay ? surfaceAbove : -surfaceAbove : moonGlint);
         vec4(out, o + 80, MOON_COLOR[0], MOON_COLOR[1], MOON_COLOR[2], clamp(rain, 0.0, 1.0));
         vec4(out, o + 96, BODY_SKY[0], BODY_SKY[1], BODY_SKY[2], BODY_SUN);
-        vec4(out, o + 112, BLOCK_LIGHT[0] * BLOCK_LIGHT_LEVEL, BLOCK_LIGHT[1] * BLOCK_LIGHT_LEVEL, BLOCK_LIGHT[2] * BLOCK_LIGHT_LEVEL, under ? 1.0 : 0.0);
+        vec4(out, o + 112, BLOCK_LIGHT[0] * BLOCK_LIGHT_LEVEL, BLOCK_LIGHT[1] * BLOCK_LIGHT_LEVEL, BLOCK_LIGHT[2] * BLOCK_LIGHT_LEVEL, under ? flowing ? 1.25 : 1.0 : 0.0);
         vec4(out, o + 128, STILL_AMPLITUDE, FLOW_AMPLITUDE, RIPPLE_AMPLITUDE, RAIN_BOOST);
         for (int i = 0; i < 3; i++) {
             vec4(out, o + 144 + i * 16, offsets[4 * i], offsets[4 * i + 1], offsets[4 * i + 2], offsets[4 * i + 3]);

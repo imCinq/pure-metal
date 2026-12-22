@@ -27,7 +27,7 @@ Video Settings → **Shaders**. Built into Pure Metal, no shader pack or Iris ne
 | **High** | + sharper shadows, glow, haze and light shafts, the land reflects in water, aurora nights, rainbows, wet ground in rain, colored block lighting | Bigger |
 | **Ultra** | Maximum quality everywhere | Highest |
 
-- **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Reflections and Glow and Light Shafts follow the preset, and can be changed on their own.
+- **Per-effect settings:** Shader Shadows, Volumetric Clouds, Water Effects, Reflective Materials (High and Ultra) and Glow and Light Shafts follow the preset, and can be changed on their own.
 - **Indirect lighting** (High and Ultra with Shader Shadows on): nearby walls and floors softly reflect their color onto each other in daylight. The tint reaches farther on Ultra. Only surfaces visible on screen contribute.
 - **Stained glass** (Ultra with Shader Shadows on): sunlight takes on the color of the glass it passes through.
 - **Colored Block Lighting** (High and Ultra with Shader Shadows on, 60% by default): torches, lanterns, exposed ores and other light sources tint the blocks around them. Above 60%, the slider emphasizes color contrast. Set it to 0% to turn it off.
