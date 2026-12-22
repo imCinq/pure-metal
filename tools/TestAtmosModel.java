@@ -128,6 +128,25 @@ public final class TestAtmosModel {
         atmos(SCENES[6], sun).fill(b);
         float sr = b.getFloat(192 + 10 * 16), sg = b.getFloat(192 + 10 * 16 + 4), sb = b.getFloat(192 + 10 * 16 + 8);
         check(sr > sg && sg > sb && sb > 0.0F, "underwater extinction red > green > blue: " + sr + " " + sg + " " + sb);
+        AtmosModel water = atmos(SCENES[6], sun);
+        int rays = 192 + 11 * 16 + 12;
+        water.fill(b);
+        check(b.getFloat(rays) == 0, "underwater rays disabled");
+        water.underwaterRays = true;
+        water.fill(b);
+        check(b.getFloat(rays) > 0.9, "sunlit water");
+        check(b.getFloat(rays - 8) == 0, "shaded water surface");
+        water.plainWater = true;
+        water.fill(b);
+        check(b.getFloat(rays - 8) == 1, "vanilla water surface");
+        water.plainWater = false;
+        water.rain = 1.0;
+        water.fill(b);
+        check(b.getFloat(rays) == 0, "no underwater rays in heavy rain");
+        water.rain = 0.0;
+        water.sunDir[1] = -1.0;
+        water.fill(b);
+        check(b.getFloat(rays) == 0, "no underwater rays at night");
         // Haze levels: Strongest is the default (owner pick 2026-12-12); Stronger and Strongest are denser, thinner with height, bluer in clear daylight only; other modes untouched.
         check(AtmosModel.HAZE_LEVEL_DEFAULT == AtmosModel.HAZE_STRONGEST, "Strongest is the default haze level");
         ByteBuffer lb = ByteBuffer.allocate(AtmosModel.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);

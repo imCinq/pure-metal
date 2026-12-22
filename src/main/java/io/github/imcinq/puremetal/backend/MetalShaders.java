@@ -41,6 +41,9 @@ public final class MetalShaders {
                 if (sun && light) {
                     MetalVoxels.sunPass(device, color, depth);
                 }
+                if (light) {
+                    MetalVoxels.reflectPass(device, color, depth);
+                }
             }
             if (voxelDebug || !light) {
                 cancelLateClouds();
@@ -92,6 +95,7 @@ public final class MetalShaders {
             if (sun) {
                 MetalVoxels.sunPass(device.handle(), c.handle(), d.handle());
             }
+            MetalVoxels.reflectPass(device.handle(), c.handle(), d.handle());
         }
         boolean water = !voxelDebug && waterPrep(device.handle(), c.handle(), d.handle());
         cloudsDrawn = !lateClouds && MetalNative.shadersClouds(device.handle(), c.handle(), d.handle()) == 1;
@@ -246,6 +250,13 @@ public final class MetalShaders {
         }
         waterStaged = false;
         return MetalNative.shadersWaterPrep(device, color, depth) == 1;
+    }
+
+    /** Classic path, between the translucent features and the translucent terrain: players in the water become part of what is seen through it. */
+    public static void waterFeatures(final RenderPassBackend backend) {
+        if (backend instanceof MetalRenderPass pass) {
+            pass.segment((device, color, depth) -> MetalNative.shadersWaterFeatures(device, color, depth) == 1);
+        }
     }
 
     private static void waterSky(final long device, final boolean prepared) {

@@ -27,9 +27,9 @@ public final class Shaders {
     private static final String PROPERTY = "puremetal.shaders";
     private static final boolean FORCED = System.getProperty(PROPERTY) != null;
 
-    /** The four toggles under the preset. Each is on or off; Off and Low ignore them. */
+    /** The toggles under the preset. Each is on or off; Off and Low ignore them, and REFLECTIVE needs High or Ultra. */
     public enum Toggle {
-        SHADOWS("shadersShadows"), CLOUDS("shadersClouds"), WATER("shadersWater"), GLOW("shadersGlow");
+        SHADOWS("shadersShadows"), CLOUDS("shadersClouds"), WATER("shadersWater"), GLOW("shadersGlow"), REFLECTIVE("shadersReflective");
 
         final String key;
 
@@ -43,9 +43,9 @@ public final class Shaders {
     public static final int DEFAULT_WAVE_STRENGTH = 100;
     public static final int WAVE_STRENGTH_STEP = 1;
 
-    /** Why a toggle is greyed out: the preset is Off or Low, a -Dpuremetal.shaders* flag forces it off, or water needs the Metal renderer. */
+    /** Why a toggle is greyed out: the preset is Off or Low (HIGH: below High), a -Dpuremetal.shaders* flag forces it off, or water needs the Metal renderer. */
     public enum Blocked {
-        NONE, PRESET, DEBUG, METAL
+        NONE, PRESET, HIGH, DEBUG, METAL
     }
 
     private static volatile Preset preset = readPreset();
@@ -109,9 +109,9 @@ public final class Shaders {
     private Shaders() {
     }
 
-    /** What a preset sets one toggle to: Off and Low all off; Medium all on except Glow; High and Ultra all on. */
+    /** What a preset sets one toggle to: Off and Low all off; Medium all on except Glow and Reflective Materials; High and Ultra all on. */
     public static boolean presetDefault(final Preset value, final Toggle toggle) {
-        return atLeastMedium(value) && !(value == Preset.MEDIUM && toggle == Toggle.GLOW);
+        return atLeastMedium(value) && !(value == Preset.MEDIUM && (toggle == Toggle.GLOW || toggle == Toggle.REFLECTIVE));
     }
 
     /** Medium, High and Ultra: the presets where the effects run. Off and Low: none of them. */
@@ -187,7 +187,7 @@ public final class Shaders {
         p.setProperty(WAVE_STRENGTH_KEY, Integer.toString(percent));
     }
 
-    /** Writes the preset and the four toggles into {@code p}, the way the settings file keeps them. */
+    /** Writes the preset and the toggles into {@code p}, the way the settings file keeps them. */
     static void store(final Properties p, final Preset value, final int bits) {
         // Settle the legacy wind toggle against the old preset before it changes, or a saved Off preset's toggle would zero wind on the next load.
         if (p.getProperty(LEGACY_WAVE_KEY) != null) storeWaveStrength(p, waveStrengthFrom(p));
@@ -285,7 +285,7 @@ public final class Shaders {
         return preset;
     }
 
-    /** Choosing a different preset also sets the four toggles to that preset's defaults. Choosing the same preset changes nothing. */
+    /** Choosing a different preset also sets the toggles to that preset's defaults. Choosing the same preset changes nothing. */
     public static void setPreset(final Preset value) {
         if (value == null || FORCED || ScaleConfig.benchLocked()) {
             return;
@@ -410,16 +410,20 @@ public final class Shaders {
         if (value == Preset.OFF || value == Preset.LOW) {
             return Blocked.PRESET;
         }
+        if (toggle == Toggle.REFLECTIVE && value == Preset.MEDIUM) {
+            return Blocked.HIGH;
+        }
         boolean forcedOff = switch (toggle) {
             case SHADOWS -> SHADOWS_FORCED_OFF && AO_FORCED_OFF;
             case CLOUDS -> CLOUDS_FORCED_OFF;
             case WATER -> WATER_FORCED_OFF;
+            case REFLECTIVE -> REFLECTIVE_FORCED_OFF;
             case GLOW -> BLOOM_FORCED_OFF && HAZE_FORCED_OFF && SHAFTS_FORCED_OFF;
         };
         if (forcedOff) {
             return Blocked.DEBUG;
         }
-        if (toggle == Toggle.WATER && !metalActive.getAsBoolean()) {
+        if ((toggle == Toggle.WATER || toggle == Toggle.REFLECTIVE) && !metalActive.getAsBoolean()) {
             return Blocked.METAL;
         }
         return Blocked.NONE;
@@ -527,6 +531,14 @@ public final class Shaders {
     /** Phase 8 screen space reflections on the water: High only. */
     public static boolean waterSsr() {
         return water() && (preset == Preset.HIGH || preset == Preset.ULTRA);
+    }
+
+    private static final boolean REFLECTIVE_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersReflective"));
+
+    /** Reflective Materials (metal and gem blocks mirror their surroundings): High and Ultra, unless -Dpuremetal.shadersReflective=false. */
+    public static boolean reflections() {
+        Preset p = preset;
+        return !REFLECTIVE_FORCED_OFF && (p == Preset.HIGH || p == Preset.ULTRA) && isOn(Toggle.REFLECTIVE);
     }
 
     /** Phase 9 light shafts (P2a, overworld sun): Medium and High, unless -Dpuremetal.shadersShafts=false or the F3+K "shafts off" mode. */

@@ -74,8 +74,11 @@ public final class AtmosModel {
     /** Underwater: extinction per block = UNDERWATER_SIGMA x -ln(fog color) + UNDERWATER_BASE (reds die first). */
     public static final double UNDERWATER_SIGMA = 0.0038;
     public static final double UNDERWATER_BASE = 0.0014;
-    /** Underwater: the in-scatter is the fog color x (1 + this): soft BSL teal-aqua haze instead of neon cobalt blue. */
+    /** Underwater: the in-scatter is the fog color x (1 + this): biome-tinted blue haze. */
     public static final double UNDERWATER_SCATTER = 0.35;
+    private static final double[] WATER_NIGHT = {0.24, 0.27, 0.33};
+    private static final double[] WATER_LOW_SUN = {2.40, 0.94, 0.72};
+    private static final double[] WATER_NOON = {1.0, 1.12, 1.03};
     /** Shafts: strength at a low sun and at noon, the reach toward the sun (fraction of the way) and the decay along it. */
     public static final double SHAFT_LOW = 1.25;
     public static final double SHAFT_NOON = 0.45;
@@ -103,11 +106,18 @@ public final class AtmosModel {
     /** |projection[5]| of the level projection (pixel angle). */
     public double projectionY = 1.0;
     public double camY;
+    /** Camera x and z and the height of the water surface above the camera: under water only. */
+    public double camX;
+    public double camZ;
+    public double surfaceAbove = 6.0;
     /** Sky light at the camera, 0..1 (smoothed by the caller): the haze weight of pixels without light data. */
     public double cameraSky = 1.0;
     public final double[] sunDir = {0.0, 1.0, 0.0};
     public double rain;
     public double thunder;
+    public boolean underwaterRays;
+    /** Water Effects are off: the pass has to fit vanilla's own water surface to the color of the water. */
+    public boolean plainWater;
     public double seconds;
     /** Vanilla fog of this frame: environmental start, end, render distance start, end; color rgb and alpha. */
     public final double[] fog = new double[4];
@@ -119,6 +129,19 @@ public final class AtmosModel {
 
     public static double smoothstep(final double a, final double b, final double x) {
         return SunModel.smoothstep(a, b, x);
+    }
+
+    /** Under water: 1 around sunrise and sunset, 0 at night and from the middle of the morning on. {@code sunY}: the sine of the sun's elevation. */
+    public static double waterLowSun(final double sunY) {
+        return smoothstep(-0.12, 0.06, sunY) * (1.0 - smoothstep(0.06, 0.45, sunY));
+    }
+
+    /** The water's color over the day per channel: deep blue at night, muted and warmer with a low sun, clearer and greener at noon. In sync with dayU in puremetal.m. */
+    public static double waterTint(final int channel, final double sunY) {
+        double night = WATER_NIGHT[channel];
+        double t = night + (1.0 - night) * smoothstep(-0.12, 0.25, sunY);
+        t *= 1.0 + (WATER_LOW_SUN[channel] - 1.0) * waterLowSun(sunY);
+        return t * (1.0 + (WATER_NOON[channel] - 1.0) * smoothstep(0.40, 0.95, sunY));
     }
 
     private static double clamp(final double v, final double lo, final double hi) {
@@ -210,17 +233,26 @@ public final class AtmosModel {
             case MODE_UNDERWATER -> {
                 density = 0.0;
                 invHeight = 0.0;
-                // Remap vanilla's neon royal-blue water fog toward a softer BSL aquamarine-teal while preserving biome tint.
+                // Keep the distant haze in sync with the underwater surface in puremetal.m.
                 double fb = clamp(fc[2], 0.04, 1.0);
-                double tr = Math.max(fc[0], fb * 0.30);
-                double tg = Math.max(fc[1], fb * 0.72);
-                hazeColor[0] = 0.25 * fc[0] + 0.75 * (tr * 0.70);
-                hazeColor[1] = 0.25 * fc[1] + 0.75 * (tg * 0.90);
-                hazeColor[2] = 0.25 * fc[2] + 0.75 * (fb * 0.86);
+                hazeColor[0] = fc[0];
+                hazeColor[1] = 0.15 * fc[1] + 0.85 * Math.max(fc[1], fb * 0.52);
+                hazeColor[2] = 0.15 * fc[2] + 0.85 * fb * 0.80;
                 for (int i = 0; i < 3; i++) {
                     dim[i] = UNDERWATER_SIGMA * -Math.log(clamp(hazeColor[i], 0.04, 1.0)) + UNDERWATER_BASE;
                 }
                 dim[3] = UNDERWATER_SCATTER;
+                // The water follows the time of day (the same curves in the surface shader); vanilla's water fog keeps its daylight color all night.
+                for (int i = 0; i < 3; i++) {
+                    hazeColor[i] *= waterTint(i, sunDir[1]);
+                    glow[i] = fc[i]; // vanilla's own fog color, which the pass exchanges for hazeColor
+                }
+                dim2[0] = surfaceAbove;
+                dim2[1] = plainWater ? 1.0 : 0.0;
+                // Underwater scattering uses the haze composite, independent of the air shaft mask.
+                if (underwaterRays) {
+                    dim2[3] = smoothstep(0.0, 0.30, sunDir[1]) * (1.0 - smoothstep(0.05, 0.85, rr));
+                }
             }
             default -> {
                 density = HAZE_DENSITY * (1.0 + HAZE_RAIN * rr + HAZE_THUNDER * th);
@@ -245,7 +277,12 @@ public final class AtmosModel {
             }
         }
         double mist = mist();
-        o = vec4(out, o, density, invHeight, mode == MODE_NETHER ? mistDensity : MIST_DENSITY * mist, mistInvHeight);
+        if (mode == MODE_UNDERWATER) {
+            // Camera x and z, wrapped to the period of the light pattern.
+            o = vec4(out, o, camX - Math.floor(camX / 256.0) * 256.0, camZ - Math.floor(camZ / 256.0) * 256.0, waterLowSun(sunDir[1]), 0.0);
+        } else {
+            o = vec4(out, o, density, invHeight, mode == MODE_NETHER ? mistDensity : MIST_DENSITY * mist, mistInvHeight);
+        }
         o = vec4(out, o, hazeColor[0], hazeColor[1], hazeColor[2], clamp(fogColor[3], 0.0, 1.0));
         o = vec4(out, o, glow[0], glow[1], glow[2], glowG);
         o = vec4(out, o, sunDir[0], sunDir[1], sunDir[2], shaftStrength());

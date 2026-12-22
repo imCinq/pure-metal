@@ -1,5 +1,6 @@
 package io.github.imcinq.puremetal.mixin.voxel;
 
+import io.github.imcinq.puremetal.visual.WaterFloor;
 import io.github.imcinq.puremetal.visual.voxel.VoxelFeed;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.state.BlockState;
@@ -19,8 +20,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 public abstract class LevelChunkVoxelMixin {
     @Inject(method = "setBlockState", at = @At("RETURN"), require = 0)
     private void puremetal$voxelBlockChanged(final BlockPos pos, final BlockState state, final int flags, final CallbackInfoReturnable<BlockState> cir) {
-        if (VoxelFeed.running() && cir.getReturnValue() != null) {
-            VoxelFeed.onBlockChanged((LevelChunk)(Object)this, pos);
+        if (cir.getReturnValue() == null) {
+            return;
+        }
+        LevelChunk chunk = (LevelChunk)(Object)this;
+        WaterFloor.changed(chunk); // the underwater light also runs without the volume
+        if (VoxelFeed.running()) {
+            VoxelFeed.onBlockChanged(chunk, pos);
         }
     }
 }

@@ -1,5 +1,6 @@
 package io.github.imcinq.puremetal.mixin.voxel;
 
+import io.github.imcinq.puremetal.visual.WaterFloor;
 import io.github.imcinq.puremetal.visual.voxel.VoxelFeed;
 import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.world.level.ChunkPos;
@@ -19,11 +20,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 public abstract class ClientChunkCacheVoxelMixin {
     @Inject(method = "replaceWithPacketData", at = @At("RETURN"), require = 0)
     private void puremetal$voxelChunkLoaded(final int x, final int z, final net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData data, final CallbackInfoReturnable<LevelChunk> cir) {
+        LevelChunk chunk = cir.getReturnValue();
+        if (chunk == null) {
+            return;
+        }
+        WaterFloor.changed(chunk);
         if (VoxelFeed.running()) {
-            LevelChunk chunk = cir.getReturnValue();
-            if (chunk != null) {
-                VoxelFeed.onChunkLoaded(chunk);
-            }
+            VoxelFeed.onChunkLoaded(chunk);
         }
     }
 

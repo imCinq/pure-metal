@@ -91,6 +91,7 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.SHADOWS, "shaders_shadows"))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.CLOUDS, "shaders_clouds"))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.WATER, "shaders_water"))
+                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.REFLECTIVE, "shaders_reflective"))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.GLOW, "shaders_glow"))
                     .addOption(windStrengthOption(builder))
                     .addOption(coloredLightOption(builder)))

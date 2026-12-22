@@ -10,6 +10,8 @@ import io.github.imcinq.puremetal.visual.ShaderPasses;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
+import net.minecraft.client.renderer.SubmitNodeCollection;
+import net.minecraft.client.renderer.SubmitNodeStorage;
 import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -65,6 +67,30 @@ public abstract class LevelRendererReactiveMixin {
         // clear above, so the water's own reactive weight survives). Off: one static boolean read.
         if (ShaderPasses.waterWindowOpen()) {
             ShaderPasses.waterPass(pass, false);
+        }
+    }
+
+    /** Shaders phase 8: players draw here, after the water's snapshot. Without this they vanish behind the water. Off or no such model: a boolean read and a short loop. */
+    @Inject(method = "executeClassicTransparency", at = @At(value = "INVOKE", shift = At.Shift.AFTER,
+        target = "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;executeTranslucent(Lcom/mojang/renderpearl/api/commands/RenderPass;)V"), require = 0)
+    private void puremetal$shadersWaterFeatures(
+        final ChunkSectionsToRender chunkSections, final ChunkSectionsToRender.ImprovedFogTextures fogTextures,
+        final FeatureRenderDispatcher.PreparedFrame frame, final RenderPass pass, final boolean improvedFog, final CallbackInfo ci
+    ) {
+        if (!ShaderPasses.waterWindowOpen()) {
+            return;
+        }
+        SubmitNodeStorage submits = ((PreparedFrameAccessor)frame).puremetal$submitNodeStorage();
+        if (submits == null) {
+            return;
+        }
+        java.util.Map<?, ? extends java.util.List<?>> groups = ((PreparedFrameAccessor)frame).puremetal$groupsByPhase();
+        for (SubmitNodeCollection c : submits.getSubmitsPerOrder().values()) {
+            java.util.List<?> drawn = groups.get(c.translucentModels);
+            if (drawn != null && !drawn.isEmpty()) {
+                ShaderPasses.waterFeatures(pass);
+                return;
+            }
         }
     }
 
