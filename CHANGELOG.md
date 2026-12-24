@@ -13,6 +13,7 @@
 - Fixed the ground around fires, sea pickles and other lights burning out to white with Glow and Light Shafts on (#36).
 - Fixed mobs, players and particles glowing when they stand in front of a light source (#36).
 - Fixed thin dark lines along block edges on dirt paths and farmland with shadows on (#38).
+- Fixed far Distant Horizons terrain sparkling while you move with Shaders on.
 
 **Performance**
 - Shadows, clouds and the water's copy of the world are drawn in one step on Medium, High and Ultra when no reflective block is in view.
