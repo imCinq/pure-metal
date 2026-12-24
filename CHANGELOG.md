@@ -13,6 +13,8 @@
 - Fixed the ground around fires, sea pickles and other lights burning out to white with Glow and Light Shafts on (#36).
 - Fixed mobs, players and particles glowing when they stand in front of a light source (#36).
 - Fixed thin dark lines along block edges on dirt paths and farmland with shadows on (#38).
+- Shadow edges crawl and shimmer much less with MetalFX Temporal.
+- Distant textures are a little sharper with MetalFX Temporal (needs macOS 26 or newer).
 - Fixed far Distant Horizons terrain sparkling while you move with Shaders on.
 
 **Performance**
