@@ -10248,6 +10248,12 @@ float3 sun_blade_cell(constant VoxP &p, texture3d<uint, access::read> vol, float
     bool seam = fr.y < eps || fr.y > 1.0 - eps;
     float over = fr.y < 0.5 ? -eps - 0.01 : eps + 0.01;
     if (seam && !sun_tall_c) return vb;
+    // Ground at the seam height (a solid block right under it) is not a tuft: depth rounding puts whole screen rows of it on either side of the plane, and the
+    // rows above it were moved into the tall plant there and lit as blades (streaks through the shadows on a sea floor).
+    if (seam) {
+        uint under = sun_probe(p, vol, float3(vb.x, round(vb.y) - 0.05, vb.z));
+        if (under != 0u && under != 26u && under != 27u) return vb;
+    }
     float2 e = min(fr.xz, 1.0 - fr.xz); // to the nearest side of the cell, per axis
     float2 st = select(float2(1.0), float2(-1.0), fr.xz < 0.5);
     if (min(e.x, e.y) > 0.36) return vb; // farther than any blade reaches out, and not near the edge of its own cell

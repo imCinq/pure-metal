@@ -17,6 +17,7 @@
 - If far terrain may flicker because Distant Horizons' Anti-Aliasing is on, a chat message now says where to turn it off.
 
 **Fixes**
+- Fixed flickering streaks and jagged patches of light in shadows next to tall seagrass and other two block plants.
 - Fixed looking up from underwater with Water Effects on: plants no longer cut the view above into strips, and fish, flowing water and holes in ice no longer show bright outlines, streaks or wrong colors ([#37](https://github.com/imCinq/pure-metal/issues/37)).
 - Fixed flickering dark lines, jumping light and patches of shade that followed you underwater.
 - Fixed bright blocks near lights burning out to white, and mobs, players and particles glowing in front of lights, with Glow and Light Shafts on ([#36](https://github.com/imCinq/pure-metal/issues/36)).
