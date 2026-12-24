@@ -38,7 +38,9 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         if (mixinClassName.endsWith(".KeyboardShadersIsolateMixin")) {
             return System.getProperty("puremetal.shadersDebug") != null; // debug only (ShadersIsolate)
         }
-        if (mixinClassName.endsWith(".compat.DistantHorizonsApiMixin") || mixinClassName.endsWith(".compat.DistantHorizonsCloudMixin")) {
+        if (mixinClassName.endsWith(".compat.DistantHorizonsApiMixin") || mixinClassName.endsWith(".compat.DistantHorizonsCloudMixin")
+            || mixinClassName.endsWith(".compat.DistantHorizonsChatMixin")
+            || mixinClassName.endsWith(".compat.DistantHorizonsDepthMixin")) {
             return io.github.imcinq.puremetal.backend.DistantHorizonsExperiment.enabled();
         }
         if (mixinClassName.endsWith(".perf.sodium.FluidDefaultContextMixin")) {
@@ -140,6 +142,9 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         if (mixinClassName.contains(".lod.sodium.")) {
             // The state interfaces, mesher and manager hooks only work together; one shared shape check skips all of them.
             return SODIUM && isSodiumLodSupported();
+        }
+        if (mixinClassName.contains(".visual.sodium.")) {
+            return SODIUM;
         }
         if (mixinClassName.contains(".lod.")) {
             return !SODIUM;

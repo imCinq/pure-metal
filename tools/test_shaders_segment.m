@@ -154,7 +154,7 @@ static void run_suite(PMDevice *d, uint64_t *seq) {
     uint8_t texels[16] = { 255, 255, 255, 255, 160, 200, 255, 255, 255, 180, 120, 255, 200, 255, 140, 255 };
     [checker replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:texels bytesPerRow:8];
     void *checkerH = pm_retain(checker);
-    void *sampler = pm_sampler_create(d, 1, 1, 0, 0, 0, 1, 32.0f);
+    void *sampler = pm_sampler_create(d, 1, 1, 0, 0, 0, 1, 32.0f, 0.0f);
 
     State st = {
         .pipeline = (__bridge void *)rps, .depthState = dss, .viewport = { 2, 2, W - 4, H - 4 }, .scissor = { 0, 0, W, 40 },

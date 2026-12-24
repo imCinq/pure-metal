@@ -6,6 +6,8 @@
   "client": [
     "compat.DistantHorizonsApiMixin",
     "compat.DistantHorizonsCloudMixin",
+    "compat.DistantHorizonsChatMixin",
+    "compat.DistantHorizonsDepthMixin",
     "PreferredGraphicsApiMixin",
     "OptionsSaveMixin",
     "OptionInstanceAccessor",

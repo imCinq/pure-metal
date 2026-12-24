@@ -9,6 +9,11 @@ import org.lwjgl.system.MemoryUtil;
 
 /** Entry points of the Shaders feature into the Metal backend; everything else here stays package private. */
 public final class MetalShaders {
+    /**
+     * The water snapshot and the clouds are drawn inside the relight pass, which saves two trips of the whole world color through memory. Not in frames with
+     * Reflective Materials in view: those are drawn between the relight and the snapshot, so the water and the clouds would miss them.
+     */
+    private static final boolean FUSE_RELIGHT = !Boolean.getBoolean("puremetal.disableRelightFusion");
     /** Floats of frame data handed to the native side with the resolve (see {@code PMShFrame} in puremetal.m). */
     public static final int FRAME_FLOATS = 40;
 
@@ -39,6 +44,7 @@ public final class MetalShaders {
                 // Phase 7: the cloud shadow map before the sun pass (its relight reads it), the clouds after it. Both do nothing unless a cloud block was staged.
                 MetalNative.shadersCloudShadow(device);
                 if (sun && light) {
+                    if (FUSE_RELIGHT && !MetalVoxels.reflectWaiting()) MetalNative.shadersP1Plan(device, (waterStaged ? 1 : 0) | (lateClouds ? 0 : 2));
                     MetalVoxels.sunPass(device, color, depth);
                 }
                 if (light) {
@@ -93,6 +99,7 @@ public final class MetalShaders {
         } else {
             MetalNative.shadersCloudShadow(device.handle());
             if (sun) {
+                if (FUSE_RELIGHT && !MetalVoxels.reflectWaiting()) MetalNative.shadersP1Plan(device.handle(), (waterStaged ? 1 : 0) | (lateClouds ? 0 : 2));
                 MetalVoxels.sunPass(device.handle(), c.handle(), d.handle());
             }
             MetalVoxels.reflectPass(device.handle(), c.handle(), d.handle());
@@ -161,6 +168,9 @@ public final class MetalShaders {
     static void prewarm(final long device) {
         int quality = Shaders.quality();
         if (quality > 0) {
+            if (Shaders.clouds()) {
+                MetalNative.shadersCloudsReady(device); // the cloud noise is slow to build: start it now, not at the first world frame
+            }
             MetalNative.shadersPrewarm(device, quality, (Shaders.shadows() ? 1 : 0) | (Shaders.gtao() ? 2 : 0) | (Shaders.clouds() ? 4 : 0)
                 | (Shaders.water() ? 8 : 0) | (Shaders.haze() || Shaders.shafts() || Shaders.bloom() ? 16 : 0));
         }
@@ -170,6 +180,20 @@ public final class MetalShaders {
     public static boolean cloudsReady() {
         MetalDevice device = MetalDevice.current;
         return device != null && MetalNative.shadersCloudsReady(device.handle()) == 1;
+    }
+
+    /** True while the cloud noise is still being built (not once it is ready, and not when it failed). */
+    public static boolean cloudsLoading() {
+        MetalDevice device = MetalDevice.current;
+        return device != null && MetalNative.shadersCloudsReady(device.handle()) == 0;
+    }
+
+    /** Distant Horizons' depth and inverse view-projection (16 floats, column-major) for this frame's clouds. */
+    public static void cloudDistantHorizons(final GpuTextureView depth, final java.nio.ByteBuffer inverse) {
+        MetalDevice device = MetalDevice.current;
+        if (device != null && depth instanceof MetalTextureView view && inverse.isDirect()) {
+            MetalNative.shadersCloudDh(device.handle(), view.handle(), MemoryUtil.memAddress(inverse));
+        }
     }
 
     /** Phase 7: stages the cloud block and the sky block (both copied) for this frame's P1 step. False: refused (nothing staged). */

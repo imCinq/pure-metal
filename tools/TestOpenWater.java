@@ -38,6 +38,27 @@ public final class TestOpenWater {
         check("wall behind, ledge above", open((x, y, z) -> x > 1 || x > -5 && y == 52, 0, 50, 0), 1, 1);
         check("flooded cave under the lake", open((x, y, z) -> y > 52 && y < 56 || y < 48, 0, 50, 0), 0, 0);
         check("cave, lake behind rock", open((x, y, z) -> x > -4 && y > 52 || x >= -4 && x <= -3, 0, 50, 0), 0, 0);
+        // Ice in the surface (sky light 14 in it) with holes of air in it, the camera under one of them: the surface is still that of the lake.
+        for (int cx = -8; cx <= 8; cx++) {
+            OpenWater w = new OpenWater();
+            w.search(new OpenWater.Cells() {
+                private boolean sheet(final int x, final int z) {
+                    return Math.abs(x) <= 3 && Math.abs(z) <= 3;
+                }
+
+                @Override public boolean water(final int x, final int y, final int z) {
+                    return y < 62 || y == 62 && !sheet(x, z);
+                }
+
+                @Override public int sky(final int x, final int y, final int z) {
+                    return y >= 63 || y == 62 && sheet(x, z) && (x + z & 1) == 0 ? 15 : 14;
+                }
+            }, cx, 57, 0);
+            if (w.open != 1.0 || w.top != 63) {
+                throw new AssertionError("under a hole in the ice at " + cx + ": surface at " + w.top);
+            }
+        }
+        System.out.println("holes in the ice                   ok");
         double last = 1.0;
         for (int d = 10; d <= 28; d += 3) {
             int edge = -d;

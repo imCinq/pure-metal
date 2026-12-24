@@ -560,10 +560,11 @@ static void test_haze(PMDevice *d, uint64_t *seq, Pipes *P) {
 }
 
 // ---- 3: bloom ------------------------------------------------------------------------------------------------------------------------------------------
+static float uploadAlpha = 1.0f; // 254/255: the light pass's mark on an emissive pixel
 static void upload16(PMDevice *d, uint64_t *seq, void *tex, int w, int h, const float *rgb) {
     void *up = pm_buffer_create(d, (size_t)w * h * 8);
     uint16_t *p = pm_buffer_contents(up);
-    for (int i = 0; i < w * h; i++) { for (int j = 0; j < 3; j++) p[i * 4 + j] = f2h(rgb[i * 3 + j]); p[i * 4 + 3] = f2h(1.0f); }
+    for (int i = 0; i < w * h; i++) { for (int j = 0; j < 3; j++) p[i * 4 + j] = f2h(rgb[i * 3 + j]); p[i * 4 + 3] = f2h(uploadAlpha); }
     pm_copy_buffer_to_texture(d, up, 0, w * 8, h, tex, 0, 0, 0, 0, w, h);
     submit_and_wait(d, seq);
     pm_release(up);
@@ -641,7 +642,9 @@ static void test_bloom(PMDevice *d, uint64_t *seq, Pipes *P) {
         void *oldL = d->shLight; NSUInteger oldW = d->shLightW, oldH = d->shLightH;
         for (int k = 0; k < 2; k++) {
             for (size_t i = 0; i < n * 3; i++) in[i] = lvl[k];
+            uploadAlpha = k == 1 ? 254.0f / 255.0f : 1.0f;
             upload16(d, seq, T.color, BW, BH, in);
+            uploadAlpha = 1.0f;
             if (k == 1) { d->shLight = lt; d->shLightW = BW; d->shLightH = BH; d->shLightFresh = 1; }
             CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "bloom ran");
             readback16(d, seq, T.color, BW, BH, out);
@@ -654,6 +657,50 @@ static void test_bloom(PMDevice *d, uint64_t *seq, Pipes *P) {
             CHECK(fabs(g - want[k]) < 0.01, "boosted bloom gain %.4f, intended %.4f", g, want[k]);
             CHECK(g < (k ? 1.90 : 1.40), "boosted bloom gain %.4f is over its absolute bound", g); // absolute, whatever the params say
         }
+        // d2. the same flat image at block light 14, every pixel at one world position (a constant inverse matrix): the ground next to a fire (on a block's
+        // boundary) gets no boost, a torch (inside its block) does.
+        for (int k = 0; k < 2; k++) {
+            for (size_t i = 0; i < n; i++) lw[i * 2 + 1] = 14;
+            memcpy(pm_buffer_contents(lb), lw, n * 2);
+            pm_copy_buffer_to_texture(d, lb, 0, BW * 2, BH, lt, 0, 0, 0, 0, BW, BH);
+            void *cl[1] = { T.color }; int ld[1] = { 0 };
+            assert(pm_pass_begin(d, 1, cl, ld, zero, T.depth, 1, 0.5, BW, BH, 0, 0, BW, BH, "clear") == 1);
+            pm_pass_end(d);
+            for (size_t i = 0; i < n * 3; i++) in[i] = 0.9f;
+            uploadAlpha = 254.0f / 255.0f;
+            upload16(d, seq, T.color, BW, BH, in);
+            uploadAlpha = 1.0f;
+            PMAtmosParams fire = at;
+            memset(fire.invViewProj, 0, 64);
+            fire.invViewProj[12] = 7.25f; fire.invViewProj[13] = k ? -1.0f : -1.5f; fire.invViewProj[14] = 3.25f; fire.invViewProj[15] = 1.0f;
+            fire.origin[0] = 0.25f; fire.origin[1] = k ? 0.4f : 0.5f; fire.origin[2] = 0.25f;
+            d->shLight = lt; d->shLightW = BW; d->shLightH = BH; d->shLightFresh = 1;
+            CHECK(pm_shaders_atmos(d, T.color, T.depth, &fire, (int)sizeof(fire)) != 0, "bloom ran");
+            readback16(d, seq, T.color, BW, BH, out);
+            d->shLight = oldL; d->shLightW = oldW; d->shLightH = oldH; d->shLightFresh = 0;
+            double g = out[(n / 2 + BW / 2) * 3] / 0.9;
+            printf("  %s bloom at block light 14: %s gain %.4f\n", d->m4 ? "Metal 4" : "Metal 3", k ? "torch" : "lit ground", g);
+            CHECK(k ? g > 1.3 : fabs(g - 1.0) < 0.01, "bloom gain of %s at block light 14: %.4f", k ? "a torch" : "lit ground", g);
+        }
+        for (size_t i = 0; i < n; i++) lw[i * 2 + 1] = 15;
+        memcpy(pm_buffer_contents(lb), lw, n * 2);
+        pm_copy_buffer_to_texture(d, lb, 0, BW * 2, BH, lt, 0, 0, 0, 0, BW, BH);
+        assert(pm_pass_begin(d, 1, colors, load, zero, T.depth, 1, 0.0, BW, BH, 0, 0, BW, BH, "clear") == 1);
+        pm_pass_end(d);
+        // Drawn over after the light pass (alpha back to 1): the stale emissive light data must not boost.
+        {
+            for (size_t i = 0; i < n * 3; i++) in[i] = 0.8f;
+            upload16(d, seq, T.color, BW, BH, in);
+            d->shLight = lt; d->shLightW = BW; d->shLightH = BH; d->shLightFresh = 1;
+            CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "bloom ran");
+            readback16(d, seq, T.color, BW, BH, out);
+            d->shLight = oldL; d->shLightW = oldW; d->shLightH = oldH; d->shLightFresh = 0;
+            double m = 0;
+            for (size_t i = 0; i < n * 3; i++) m += out[i];
+            double g = m / (double)(n * 3) / 0.8;
+            printf("  %s bloom drawn-over emitter: gain %.4f\n", d->m4 ? "Metal 4" : "Metal 3", g);
+            CHECK(fabs(g - 1.0) < 0.01, "a surface drawn over an emitter is boosted (gain %.4f)", g);
+        }
         // e. a lone emissive pixel (0.8 on black, light data 15 everywhere) must not get a larger halo than its plain twin: the halo energy gain over the same
         // pixel with no light data stays under LONE_EMISSIVE_MAX (the boost is weighted by the footprint's emissive share), and the flat gain stays under FLAT_MAX.
         {
@@ -661,7 +708,9 @@ static void test_bloom(PMDevice *d, uint64_t *seq, Pipes *P) {
             for (int k = 0; k < 2; k++) {
                 for (size_t i = 0; i < n * 3; i++) in[i] = 0.0f;
                 for (int j = 0; j < 3; j++) in[((size_t)192 * BW + 256) * 3 + j] = 0.8f;
+                uploadAlpha = k == 1 ? 254.0f / 255.0f : 1.0f;
                 upload16(d, seq, T.color, BW, BH, in);
+                uploadAlpha = 1.0f;
                 if (k == 1) { d->shLight = lt; d->shLightW = BW; d->shLightH = BH; d->shLightFresh = 1; }
                 CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "bloom ran");
                 readback16(d, seq, T.color, BW, BH, out);
@@ -932,6 +981,8 @@ static void uw_params(PMAtmosParams *at, float camX, float camZ, float sun) {
     at->haze[0] = camX; at->haze[1] = camZ; at->haze[2] = at->haze[3] = 0.0f;
     at->dim2[0] = 62.0f - at->cam[0] + (getenv("PM_ATMOS_UW_DEEPER") ? (float)atof(getenv("PM_ATMOS_UW_DEEPER")) : 0.0f);
     at->dim2[3] = sun;
+    at->origin[1] = 8.0f / 9.0f - at->dim2[0];
+    at->origin[1] -= floorf(at->origin[1]); // the surface lies a ninth of a block under a whole height, like the game's
     at->cam[3] = 1.0f;
     at->mode[1] = 1.0f;
     // PM_ATMOS_UW_SUNY: the water at another time of day (the sine of the sun's elevation), as AtmosModel.waterTint.
@@ -947,6 +998,124 @@ static void uw_params(PMAtmosParams *at, float camX, float camZ, float sun) {
         at->sun[0] = k * 0.93f; at->sun[1] = y; at->sun[2] = k * 0.37f;
         at->dim2[3] = simd_smoothstep(0.0f, 0.30f, y) * (sun > 0.01f ? 1.0f : 0.0f);
     }
+}
+// The surface from below with "fish" in front of it: every pixel of the surface next to a fish keeps the color it has without the fish (its slope was taken across
+// the edge, and vanilla's fog exchanged twice: a bright outline). The same plane at a whole height is the underside of ice: its raw fog color is exchanged.
+static void test_underwater_edges(PMDevice *d, uint64_t *seq, Pipes *P) {
+    const int W = 480, H = 270;
+    const size_t n = (size_t)W * H;
+    const simd_float3 fwd = { 0.8f, 0.6f, -0.3f };
+    Targets T = make_targets(d, W, H);
+    float *in = malloc(n * 12), *out[3];
+    for (int k = 0; k < 3; k++) out[k] = malloc(n * 12);
+    void *db = pm_buffer_create(d, n * 4);
+    PMAtmosParams at; Scn s; PMSkyParams k0;
+    g_uwForward = &fwd;
+    simd_float4x4 vp = setup(UNDERWATER, W, H, 0, 0, &s, &at, &k0), inv = simd_inverse(vp);
+    uw_params(&at, 3.0f, 5.0f, 0.0f);
+    at.cam[0] = 58.0f;
+    at.origin[1] = 0.0f;
+    #define FISH(x, y) ((x) % 37 < 9 && (y) % 23 < 5)
+    for (int k = 0; k < 3; k++) {
+        float up = k == 2 ? 4.0f : 4.0f - 1.0f / 9.0f; // the height of the ceiling over the camera
+        at.dim2[0] = 4.0f - 1.0f / 9.0f;
+        float *z = pm_buffer_contents(db);
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            size_t i = (size_t)y * W + x;
+            simd_float2 ndc = { (x + 0.5f) / W * 2.0f - 1.0f, (y + 0.5f) / H * 2.0f - 1.0f };
+            simd_float4 pa = simd_mul(inv, (simd_float4){ ndc.x, ndc.y, 1, 1 }), pb = simd_mul(inv, (simd_float4){ ndc.x, ndc.y, 0.5f, 1 });
+            simd_float3 dir = simd_normalize(pb.xyz / pb.w - pa.xyz / pa.w);
+            bool hit = dir.y > 0.08f, fish = k == 1 && FISH(x, y);
+            simd_float4 c = simd_mul(vp, simd_make_float4(dir * (fish ? 2.0f : hit ? up / dir.y : 1.0f), 1.0f));
+            z[i] = fish || hit ? c.z / c.w : 0.0f;
+            for (int j = 0; j < 3; j++) in[i * 3 + j] = k == 2 ? g_uwFog[j] : fish ? 0.4f : at.hazeCol[j];
+        }
+        pm_copy_buffer_to_texture(d, db, 0, W * 4, H, T.depth, 0, 0, 0, 0, W, H);
+        upload16(d, seq, T.color, W, H, in);
+        if (k == 2) { at.fog[0] = 0.0f; at.fog[1] = 0.01f; at.hazeCol[3] = 1.0f; at.dim[0] = at.dim[1] = at.dim[2] = 0.0f; }
+        d->shLightFresh = 0;
+        CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "underwater edges ran");
+        readback16(d, seq, T.color, W, H, out[k]);
+    }
+    int bad = 0, edge = 0, purple = 0, ice = 0;
+    const float *z = pm_buffer_contents(db);
+    for (int y = 1; y < H - 1; y++) for (int x = 1; x < W - 1; x++) {
+        size_t i = (size_t)y * W + x;
+        if (!(z[i] > 0.0f)) continue;
+        if (!FISH(x, y)) {
+            edge += FISH(x + 1, y) || FISH(x - 1, y) || FISH(x, y + 1) || FISH(x, y - 1);
+            float dd = 0.0f;
+            for (int j = 0; j < 3; j++) dd = fmaxf(dd, fabsf(out[0][i * 3 + j] - out[1][i * 3 + j]));
+            bad += dd > 4e-3f;
+        }
+        ice++;
+        purple += out[2][i * 3 + 1] < 0.4f * out[2][i * 3 + 2]; // vanilla's green is a fifth of its blue, the water's over half
+    }
+    #undef FISH
+    printf("  %s under water: %d surface px beside a fish, %d changed by it; underside of ice %d px, %d in vanilla's fog color\n", d->m4 ? "Metal 4" : "Metal 3", edge, bad, ice, purple);
+    CHECK(edge > 500 && bad == 0, "outlines around things in front of the surface (%d of %d px)", bad, edge);
+    CHECK(ice > 5000 && purple * 100 < ice, "the underside of ice keeps vanilla's fog color (%d of %d px)", purple, ice);
+    g_uwForward = NULL;
+    pm_release(db);
+    free(in);
+    for (int k = 0; k < 3; k++) free(out[k]);
+    free_targets(d, &T);
+}
+// Walls and far ground that end at the surface, with vanilla's fog on everything solid and none on the surface (its shader exchanged it already): no pixel along the
+// water line keeps the raw fog color, also with the surface found a block too low; none of the surface gets the exchange a second time.
+static void test_underwater_line(PMDevice *d, uint64_t *seq) {
+    const int W = 960, H = 540;
+    const size_t n = (size_t)W * H;
+    const simd_float3 fwd = { 1.0f, 0.02f, -0.3f };
+    const float up = 4.0f - 1.0f / 9.0f;
+    Targets T = make_targets(d, W, H);
+    float *in = malloc(n * 12), *out = malloc(n * 12);
+    uint8_t *kind = malloc(n);
+    void *db = pm_buffer_create(d, n * 4), *sb = pm_buffer_create(d, n * 4);
+    PMAtmosParams at; Scn s; PMSkyParams k0;
+    g_uwForward = &fwd;
+    simd_float4x4 vp = setup(UNDERWATER, W, H, 0, 0, &s, &at, &k0), inv = simd_inverse(vp);
+    uw_params(&at, 3.0f, 5.0f, 0.0f);
+    at.cam[0] = 58.0f; at.origin[1] = 0.0f;
+    at.fog[0] = 0.0f; at.fog[1] = 0.01f; at.hazeCol[3] = 1.0f; at.dim[0] = at.dim[1] = at.dim[2] = 0.0f;
+    CHECK(ensure_water_targets(d, W, H, false), "water targets");
+    float *z = pm_buffer_contents(db), *zo = pm_buffer_contents(sb);
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        size_t i = (size_t)y * W + x;
+        simd_float2 ndc = { (x + 0.5f) / W * 2.0f - 1.0f, (y + 0.5f) / H * 2.0f - 1.0f };
+        simd_float4 pa = simd_mul(inv, (simd_float4){ ndc.x, ndc.y, 1, 1 }), pb = simd_mul(inv, (simd_float4){ ndc.x, ndc.y, 0.5f, 1 });
+        simd_float3 dir = simd_normalize(pb.xyz / pb.w - pa.xyz / pa.w);
+        // Steps of wall, 12 to 90 blocks away, up to the surface.
+        float wall = (12.0f + 6.0f * floorf((float)x / W * 14.0f)) / dir.x;
+        bool water = dir.y > 0.0f && up / dir.y < wall;
+        simd_float4 cw = simd_mul(vp, simd_make_float4(dir * wall, 1.0f)), cs = simd_mul(vp, simd_make_float4(dir * (water ? up / dir.y : wall), 1.0f));
+        zo[i] = cw.z / cw.w;
+        z[i] = water ? cs.z / cs.w : zo[i];
+        kind[i] = water;
+        for (int j = 0; j < 3; j++) in[i * 3 + j] = water ? at.hazeCol[j] : g_uwFog[j];
+    }
+    int raw[2] = { 0 }, twice = 0, line = 0;
+    for (int k = 0; k < 2; k++) {
+        at.dim2[0] = up - (float)k;
+        pm_copy_buffer_to_texture(d, db, 0, W * 4, H, T.depth, 0, 0, 0, 0, W, H);
+        pm_copy_buffer_to_texture(d, sb, 0, W * 4, H, d->shWaterSnapD, 0, 0, 0, 0, W, H);
+        upload16(d, seq, T.color, W, H, in);
+        d->shLightFresh = 0; d->shAtSnapFresh = 1;
+        CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "water line ran");
+        readback16(d, seq, T.color, W, H, out);
+        for (size_t i = 0; i < n; i++) {
+            if (!kind[i]) raw[k] += out[i * 3 + 1] < 0.4f * out[i * 3 + 2];
+            else if (k == 0) twice += fabsf(out[i * 3 + 1] - at.hazeCol[1]) > 0.02f;
+            if (k == 0 && i >= (size_t)W && kind[i] != kind[i - W]) line++;
+        }
+    }
+    printf("  %s water line: %d px of edge, %d of the walls in vanilla's fog color (%d with the surface a block low), %d of the surface exchanged twice\n",
+           d->m4 ? "Metal 4" : "Metal 3", line, raw[0], raw[1], twice);
+    if (!getenv("PM_ATMOS_LINE_REPORT")) CHECK(line > 500 && raw[0] == 0 && raw[1] == 0 && twice * 50 < line, "dashes along the water line");
+    g_uwForward = NULL;
+    pm_release(db); pm_release(sb);
+    free(in); free(out); free(kind);
+    free_targets(d, &T);
 }
 static void take_totals(PMDevice *d, char *buf, double *bloom, double *shafts, double *haze);
 static void test_underwater_light(PMDevice *d, uint64_t *seq, Pipes *P, const char *dir) {
@@ -1267,6 +1436,8 @@ int main(void) {
             P.scene = pipeline(d, lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
             P.hist = pipeline(d, lib, @"cloudhist_fs", MTLPixelFormatRGBA16Float, false);
             P.ds = pm_depth_state_create(d, 1, 0, 1);
+            test_underwater_edges(d, &seq, &P);
+            test_underwater_line(d, &seq);
             test_underwater_light(d, &seq, &P, m4 ? NULL : dir);
             if (getenv("PM_ATMOS_UW_ONLY")) { pm_release(P.ds); pm_wait_idle(d); pm_device_destroy(d); printf("PASS underwater light\n"); continue; }
             test_shaft_lines(d, &seq, &P);

@@ -122,6 +122,19 @@ public final class DistantHorizonsExperiment {
         }
     }
 
+    /** DH's saved Anti-Aliasing setting: on unless its config says false (on is DH's own default for a new config). */
+    public static boolean antiAliasingOn() {
+        try {
+            Path config = ModPlatform.get().configDir().resolve("DistantHorizons.toml");
+            if (Files.notExists(config)) return true;
+            return Files.readAllLines(config, StandardCharsets.UTF_8).stream()
+                .map(String::strip)
+                .noneMatch(line -> line.matches("enableAntiAliasing\\s*=\\s*false\\b.*"));
+        } catch (IOException | UncheckedIOException error) {
+            return true;
+        }
+    }
+
     /** DH 3.3.4 defaults AUTO to Blaze3D on 26.3. Reject unrecognized or conflicting values. */
     static EngineCheck checkEngine(Path config) {
         try {

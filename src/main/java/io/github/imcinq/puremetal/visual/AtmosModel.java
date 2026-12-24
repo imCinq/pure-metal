@@ -14,7 +14,7 @@ import java.nio.ByteBuffer;
  * mixed in energy conserving (1 - s) x color + s x bloom, with emissive blocks and HDR highlights boosted in its source.
  */
 public final class AtmosModel {
-    public static final int PARAM_BYTES = 3 * 64 + 13 * 16;
+    public static final int PARAM_BYTES = 3 * 64 + 14 * 16;
 
     public static final int MODE_OVERWORLD = 0;
     public static final int MODE_NETHER = 1;
@@ -106,7 +106,7 @@ public final class AtmosModel {
     /** |projection[5]| of the level projection (pixel angle). */
     public double projectionY = 1.0;
     public double camY;
-    /** Camera x and z and the height of the water surface above the camera: under water only. */
+    /** Camera x and z, and (under water only) the height of the water surface above the camera. */
     public double camX;
     public double camZ;
     public double surfaceAbove = 6.0;
@@ -292,6 +292,7 @@ public final class AtmosModel {
         o = vec4(out, o, dim[0], dim[1], dim[2], dim[3]);
         o = vec4(out, o, dim2[0], dim2[1], shaftTaps, dim2[3]);
         o = vec4(out, o, 0.0, 0.0, SHAFT_REACH, 0.0); // sun screen position and fade: native
+        o = vec4(out, o, camX - Math.floor(camX), camY - Math.floor(camY), camZ - Math.floor(camZ), 0.0);
         for (int i = 192; i < PARAM_BYTES; i += 4) {
             ok &= Float.isFinite(out.getFloat(i));
         }

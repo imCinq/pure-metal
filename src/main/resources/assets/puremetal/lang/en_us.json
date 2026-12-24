@@ -102,5 +102,6 @@
   "puremetal.terrainMath.reason.pack": "resource pack or mod",
   "puremetal.terrainMath.reason.sodium": "unknown Sodium version",
   "puremetal.terrainMath.reason.other": "unrecognized shaders",
-  "puremetal.terrainMath.reason.none": "unrecognized shaders"
+  "puremetal.terrainMath.reason.none": "unrecognized shaders",
+  "puremetal.dh.antiAliasingHint": "Pure Metal is rendering Distant Horizons. If far terrain flickers, turn off Enable Anti-Aliasing in Distant Horizons: Advanced options > Graphics."
 }

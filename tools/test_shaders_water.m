@@ -1523,6 +1523,46 @@ static void test_under(PMDevice *d, uint64_t *seq, Ctx *x) {
         CHECK(peak > 1.0 && wblk < PHASE_BLOCK_MAX, "the sun's image flickers over the wave phases (peak %.2f, block change %.3f)", peak, wblk);
         free(prev);
     }
+    // 3b. a tree trunk above the water seen from below, with a post under water in front of a part of it: the post must not show up a second time in the
+    // surface, and the trunk behind it must not be cut out. PM_WATER_PLANT_PNG: without | with the post.
+    {
+        Look pl = UNDER;
+        Frame fp;
+        pl.pitch = 0.75f;
+        under_setup(&pl, W, H, 0, &fp);
+        simd_float3 az = simd_normalize((simd_float3){ fp.dir.x, 0, fp.dir.z });
+        float *none = malloc(n * 16);
+        void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+        uint8_t *row = malloc(n * 4), *pair = malloc(n * 8);
+        // the magenta box over the surface, the grey post (b: x, z, half width, top) ending 0.3 under it
+        fp.s.c[0] = az.x * 5.0f; fp.s.c[1] = 8.0f; fp.s.c[2] = az.z * 5.0f; fp.s.c[3] = 1.5f;
+        long shown[2] = { 0 }, ghost = 0, lost = 0;
+        for (int k = 0; k < 2; k++) {
+            if (k) { fp.s.b[0] = az.x * 2.2f; fp.s.b[1] = az.z * 2.2f; fp.s.b[2] = 0.10f; fp.s.b[3] = 2.7f; }
+            CHECK(frame(d, seq, x, &pl, &fp, a.color, a.depth, W, H, MODE_CLASSIC, 1, 0, flat, NULL, false, false) == 1, "under water scenery ran");
+            img_read(d, seq, &a);
+            graded8(d, seq, a.color, out8, W, H, pl.scene, row);
+            for (int y = 0; y < H; y++) memcpy(pair + ((size_t)y * W * 2 + (size_t)k * W) * 4, row + (size_t)y * W * 4, (size_t)W * 4);
+            simd_float4x4 iv = simd_inverse(fp.s.vp);
+            for (int y = 0; y < H; y++) for (int xx = 0; xx < W; xx++) {
+                size_t i = (size_t)y * W + xx;
+                simd_float4 q = simd_mul(iv, (simd_float4){ (xx + 0.5f) / W * 2.0f - 1.0f, (y + 0.5f) / H * 2.0f - 1.0f, a.z[i], 1.0f });
+                if (!(a.z[i] > 0.0f) || fabsf(q.y / q.w - 3.0f) > 0.01f) continue; // surface pixels only
+                const float *c = a.px + i * 4;
+                bool box = c[0] > 1.6f * c[1];
+                shown[k] += box;
+                if (k) lost += !box && none[i * 4] > 1.6f * none[i * 4 + 1];
+                if (k) ghost += !box && !(none[i * 4] > 1.6f * none[i * 4 + 1]) && fmaxf(fabsf(c[0] - none[i * 4]), fabsf(c[2] - none[i * 4 + 2])) > 0.03f;
+            }
+            if (!k) memcpy(none, a.px, n * 16);
+        }
+        printf("  %s under water, a post in front of scenery: %ld px of it seen without, %ld with the post, %ld px of the post mirrored into the surface, %ld px of the scenery cut out\n",
+               d->m4 ? "Metal 4" : "Metal 3", shown[0], shown[1], ghost, lost);
+        if (getenv("PM_WATER_PLANT_PNG") && !d->m4) write_png(getenv("PM_WATER_PLANT_PNG"), pair, W * 2, H);
+        CHECK(shown[0] > 2000 && ghost < 40, "things under water show up in the surface (%ld px)", ghost);
+        CHECK(lost < 40, "things under water cut holes into the scenery above it (%ld px)", lost);
+        free(none); free(row); free(pair); pm_release(out8);
+    }
     // 4. look image (Metal 3): vanilla | slim pass, looking up
     const char *png = getenv("PM_WATER_UNDER_PNG");
     if (png && !d->m4) {

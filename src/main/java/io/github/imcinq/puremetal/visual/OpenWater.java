@@ -23,27 +23,39 @@ public final class OpenWater {
 
     /** 0 (closed in) to 1 (open sky over the water here or close by). */
     public double open;
-    /** The first block over the water in the best column. Only meaningful when {@link #open} is above 0. */
+    /**
+     * The first block over the water, at the height most columns under the open sky around here agree on: a hole in the ice or a block taken out of the surface has
+     * its own, lower one, and swimming under it moved the whole surface. Without such a column that of the best one. Only meaningful when {@link #open} is above 0. */
     public int top;
     /** The first block over the water straight above the camera. */
     public int above;
+    /** Per height over the camera's block: columns with full sky light right over their water. */
+    private final int[] votes = new int[HEIGHT + 1];
 
     public void search(final Cells cells, final int x, final int y, final int z) {
         this.open = 0.0;
         this.top = y;
+        java.util.Arrays.fill(this.votes, 0);
         this.above = column(cells, x, y, z, 1.0);
         for (int[] d : DIRS) {
             double step = Math.sqrt(d[0] * d[0] + d[1] * d[1]) * 0.5;
             for (int i = 1; i * step <= REACH; i++) {
                 double weight = Math.min(1.0, (REACH - i * step) / (REACH - FULL));
-                if (weight <= this.open) {
-                    break; // nothing further out can be better
+                if (weight <= this.open && i * step > FULL) {
+                    break; // nothing further out can be better; closer by every column has a vote
                 }
                 int cx = x + Math.floorDiv(d[0] * i, 2), cz = z + Math.floorDiv(d[1] * i, 2);
                 if (!cells.water(cx, y, cz)) {
                     break;
                 }
                 column(cells, cx, y, cz, weight);
+            }
+        }
+        int most = 0;
+        for (int i = 0; i <= HEIGHT; i++) {
+            if (this.votes[i] > 0 && this.votes[i] >= most) {
+                most = this.votes[i];
+                this.top = y + i;
             }
         }
     }
@@ -53,7 +65,11 @@ public final class OpenWater {
         while (t < y + HEIGHT && cells.water(x, t, z)) {
             t++;
         }
-        double value = weight * cells.sky(x, t, z) / 15.0;
+        int sky = cells.sky(x, t, z);
+        if (sky >= 15 && weight >= 1.0) {
+            this.votes[t - y]++;
+        }
+        double value = weight * sky / 15.0;
         if (value > this.open) {
             this.open = value;
             this.top = t;

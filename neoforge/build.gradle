@@ -81,6 +81,8 @@ neoForge {
 def nativeOut = rootProject.layout.buildDirectory.file('native/libpuremetal.dylib')
 
 processResources {
+	// Store pages and the README link to this picture on GitHub; the game never reads it.
+	exclude 'assets/puremetal/gallery/**'
 	dependsOn rootProject.tasks.named('buildNative')
 	from(nativeOut) { into 'natives' }
 	def ver = project.version.toString()

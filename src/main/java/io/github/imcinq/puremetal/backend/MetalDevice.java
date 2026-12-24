@@ -454,14 +454,14 @@ final class MetalDevice implements GpuDeviceBackend {
         return new MetalSampler(this, addressModeU, addressModeV, minFilter, magFilter, maxAnisotropy, maxLod);
     }
 
-    private record SamplerKey(int addressU, int addressV, int minFilter, int magFilter, int mipFilter, int anisotropy, float maxLod) {}
+    private record SamplerKey(int addressU, int addressV, int minFilter, int magFilter, int mipFilter, int anisotropy, float maxLod, float lodBias) {}
 
     long acquireSamplerState(final int addressU, final int addressV, final int minFilter, final int magFilter,
-                             final int mipFilter, final int anisotropy, final float maxLod) {
+                             final int mipFilter, final int anisotropy, final float maxLod, final float lodBias) {
         int clampedAnisotropy = Math.clamp(anisotropy, 1, 16);
-        SamplerKey key = new SamplerKey(addressU, addressV, minFilter, magFilter, mipFilter, clampedAnisotropy, maxLod);
+        SamplerKey key = new SamplerKey(addressU, addressV, minFilter, magFilter, mipFilter, clampedAnisotropy, maxLod, lodBias);
         return this.samplers.acquire(key, () -> MetalNative.samplerCreate(
-            this.handle, addressU, addressV, minFilter, magFilter, mipFilter, clampedAnisotropy, maxLod));
+            this.handle, addressU, addressV, minFilter, magFilter, mipFilter, clampedAnisotropy, maxLod, lodBias));
     }
 
     void releaseSamplerState(final long sampler) {

@@ -94,6 +94,13 @@ public final class DhShaderPatch {
                 float3 xk = pm_dh_knee(amb + direct);
                 float fsh = max(mix(1.0, vShade, day), 0.25);
                 float3 R = clamp(xk / fsh, 0.05, 4.0);
+                // Far faces are about a pixel wide: the sun's extra contrast between them sparkles as the camera moves. Fade to one
+                // ratio for every face (the top face's), which keeps the sun's color and leaves only DH's own, milder face shading.
+                float3 topAmb = p.ambCol.rgb * (isFoliage ? 1.18 : 1.0);
+                float topNdl = max(p.sunDir.y, 0.0);
+                float topVis = mix(p.sunCol.w, 1.0, smoothstep(-0.05, 0.15, p.sunDir.y));
+                float3 Rtop = clamp(pm_dh_knee(topAmb + p.sunCol.rgb * (topNdl * topVis)), 0.05, 4.0);
+                R = mix(R, Rtop, smoothstep(96.0, 384.0, dist));
                 col = mix(col, col * R, day);
             }
             // Aerial perspective: LODs fade toward the horizon color and lose some saturation with distance, so they

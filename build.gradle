@@ -38,6 +38,8 @@ tasks.register('buildNative', Exec) {
 }
 
 processResources {
+	// Store pages and the README link to this picture on GitHub; the game never reads it.
+	exclude 'assets/puremetal/gallery/**'
 	dependsOn 'buildNative'
 	from(nativeOut) { into 'natives' }
 	def version = project.version

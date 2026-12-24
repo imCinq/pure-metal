@@ -34,6 +34,13 @@ public final class TemporalUpscaler {
     private static final float DEFAULT_REACTIVE_STRENGTH = 0.85F;
     private static final float REACTIVE_STRENGTH = parseReactiveStrength();
 
+    /** Sharper mips while the world is drawn below the output size; -Dpuremetal.temporalMipBias=false turns it off. */
+    private static final boolean MIP_BIAS = !"false".equalsIgnoreCase(System.getProperty("puremetal.temporalMipBias", "true").trim());
+    /** Added to log2(input / output); negative is sharper and shimmers more. */
+    private static final float MIP_BIAS_OFFSET = parseMipBiasOffset();
+    private static float lodBias;
+    private static float loggedLodBias;
+
     private static final Matrix4f currentVp = new Matrix4f();
     private static final Matrix4f previousVp = new Matrix4f();
     private static final Matrix4f levelScratch = new Matrix4f();
@@ -102,6 +109,20 @@ public final class TemporalUpscaler {
         } catch (NumberFormatException e) {
             return DEFAULT_REACTIVE_STRENGTH;
         }
+    }
+
+    private static float parseMipBiasOffset() {
+        try {
+            float parsed = Float.parseFloat(System.getProperty("puremetal.temporalMipBiasOffset", "0").trim());
+            return Float.isFinite(parsed) ? Math.clamp(parsed, -2.0F, 2.0F) : 0.0F;
+        } catch (NumberFormatException e) {
+            return 0.0F;
+        }
+    }
+
+    /** The mip bias for textures sampled now: non-zero only between {@link #beginFrame} and the end of the temporal world. */
+    public static float textureLodBias() {
+        return active ? lodBias : 0.0F;
     }
 
     /** True when the reactive mask for translucent objects should be built and bound to MetalFX Temporal. */
@@ -271,6 +292,13 @@ public final class TemporalUpscaler {
         }
         inputWidth = width;
         inputHeight = height;
+        // In eighths, so Auto Render Scale steps reuse a handful of sampler states.
+        float bias = (float)(Math.log(width / (double)(dstWidth * outScale)) / Math.log(2.0)) + MIP_BIAS_OFFSET;
+        lodBias = MIP_BIAS ? Math.round(Math.clamp(bias, -3.0F, 0.0F) * 8.0F) / 8.0F : 0.0F;
+        if (lodBias != loggedLodBias && DIAG) {
+            loggedLodBias = lodBias;
+            LOGGER.info("Pure Metal: MetalFX Temporal texture mip bias {}", lodBias);
+        }
         int phases = Math.clamp((int)Math.ceil(8.0 / Math.pow(ScaleConfig.scale() / 100.0, 2.0)), 8, MAX_PHASES);
         frame = (frame + 1) % phases;
         jitterX = halton(frame + 1, 2) - 0.5F;

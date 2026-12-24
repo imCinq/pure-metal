@@ -160,7 +160,7 @@ Vanilla and Sodium terrain shaders sample the lightmap in the vertex stage and b
 AO and fog into the color. Relighting needs the two light values per pixel:
 - Patch the GLSL of minecraft:core/terrain, minecraft:core/block and sodium:blocks/block_layer_opaque through the existing
   ShaderSource hook (as LodTextureRepeat does) to pass the light coordinate as a flat varying and, in the opaque fragment
-  stage after the cutout discard, write alpha = packed value: bit 7 = 0, 4 bits sky (0..15), 3 bits block (0..7, 7 = 14..15).
+  stage after the cutout discard, write alpha = packed value: bit 7 = 0, 4 bits sky (0..15), 3 bits block (0..7, 7 = emissive).
   Alpha >= 128/255 (sky, entities, anything unpatched) means "no light data": relight treats it neutrally and estimates sky
   exposure from the voxel column above.
 - Fast Terrain's proof accepts this exact own patch (as it does the LOD patch) so relaxed math stays on.
@@ -172,7 +172,10 @@ Phase 2 as built:
   interpolated, so the pixel's light must be the interpolated one. Light = sky, block as floats 0..15 from UV2 / 16 (Sodium: tex light coord * 16).
 - Packing is gated by a specialization constant (id 78, default false), so the stock pipeline state is unchanged. The packing variant is built
   lazily on a worker when Shaders is on and chosen per draw only for passes that render into the world color (window from executeSolid HEAD to P1).
-- block3 = block >= 14 ? 7 : (block * 6 + 6) / 13, so 7 means exactly 14..15 (emissive); decoded block = 15 for 7, else (block3 * 13 + 3) / 6 (error 1).
+- block3 = 7 (emissive) from light 14.5 in solid programs and 13.5 in cutout ones (torches emit 14), else min(6, (block * 6 + 6) / 13); else decoded
+  block = (block3 * 13 + 3) / 6. With 7 the sky bits hold round(sky * 7 / 15) (sky error 1 there) and, lowest, 1 for block light over 14.75: decoded block = 15 or 14.
+  Ground next to a source averages its corners to 14 at most and must not get the bloom boost of a source (it burned out white around fires).
+  P1 restores emissive pixels to alpha 254/255 and bloom boosts only those, so later draws over them (mobs, particles) do not glow.
 - Every fragment after the cutout discard is packed whatever its alpha (see limitation 2 below).
 - P1 is a render pass with framebuffer fetch (the world color has no shader write usage): color 0 world (alpha write only), color 1 private RG8Uint
   light texture (R sky, G block, 255/255 = no data). Packed = depth > 0 and alpha < 0.5 (vanilla clears the world color alpha to 0, so sky has alpha 0).
@@ -705,18 +708,23 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
 - **Settings**: haze and water color follow Glow and Light Shafts. Sun shafts, caustics and landing beams need Water Effects too (they belong to the waves of the shaded surface); with it off, `dim2.y` = 1 fits vanilla's purple surface to the water's color.
 - **Shade edge**: `uw_sun_soft` blends caustics and landing beams out over about 3 to 4 blocks (cubic weights over 4 x 4 columns); picture: `underwater_shade.png` of `tools/test_shaders_atmos.m`.
 - **Landing beams**: `uw_shade` evaluates the beam waves again where the light hits, for a faint bright patch (up to 24 %) on ground and walls; about 0.1 ms at 2940x1846.
-- **Shade**: `WaterFloor` maps the highest solid block of each column around the camera (seen through water); `WaterShade` turns that into a shade height per column for the sun of the moment (near to far, about 0.3 ms per frame at most; until then a column only shades what is straight below its roof) and `uw_sun` compares the view ray (6 steps, then a search for the crossing; a shadow narrower than a step can be missed) and the lit surface with it. So sun shows exactly where it gets to, also from inside a cave. `OpenWater` only finds the surface when a block is overhead (test: `tools/TestOpenWater.java`).
+- **Shade**: `WaterFloor` maps the highest solid block of each column around the camera (seen through water); `WaterShade` turns that into a shade height per column for the sun of the moment (near to far, about 0.3 ms per frame at most; until then a column only shades what is straight below its roof) and `uw_sun` compares the view ray (16 shares of equal light, then one halving and a linear cut at the crossing; with 6 the shade of a few blocks fell between two of them and left patches that moved with the camera) and the lit surface with it. So sun shows exactly where it gets to, also from inside a cave. `OpenWater` finds the surface: the height most columns with full sky light within 12 blocks agree on, so a hole in the ice does not move it (test: `tools/TestOpenWater.java`).
 - **Depth**: beams do not depend on vanilla's light level, and caustics compare a pixel's light with open water at its depth (water takes one level
   per block), so both reach deep open water and stay out of caves.
 - **Players**: on the classic path the player model draws after the water's snapshot; `pm_shaders_water_features` adds it before the water (only in frames with a
   translucent model). Test: `PM_WATER_ONLY=player`.
 - **Time of day**: `AtmosModel.waterTint` (same curves as `dayU` in `wa_shade`): deep blue at night, muted teal with a low sun, clearer and greener at noon; the beams turn golden with a low sun.
 - **Body**: vanilla's raw water fog is exchanged for the body color, darker looking down and after sunset (30 %; the surface shader uses the same curve).
-- **At the surface**: only faces looking down count as the surface; walls ending under it get the body color like any other (they showed a purple edge). Shafts
+- **At the surface**: a pixel whose depth is still the one from before the translucent draws is never the surface (dark dashes along the water line; test: `test_underwater_line`). Of the rest only faces looking down count as the surface; walls ending under it get the body color like any other (they showed a purple edge). Shafts
   weaken in front of a bright sky.
 - **Air pockets**: water at a pocket or tunnel below the surface shows the water's own look and is not see-through; the sides of a waterfall, which get more daylight, stay clear.
-- **Through the surface**: scenery is looked up along a calmer normal (30 % of the ripple) and vanilla's water fog is taken out of it.
-- The pattern repeats after 256 blocks and 4096 s. Cost about 2.9 ms at 2940 x 1846 (M5 Air, offline). Test: `test_underwater_light` in tools/test_shaders_atmos.m.
+- **Through the surface**: scenery is looked up along a calmer normal (30 % of the ripple) and vanilla's water fog is taken out of it. What stands under water
+  (plants, the shore) never counts as scenery; where it hides the scenery, the nearest ring of pixels that sees past it is used. Test: `PM_WATER_ONLY=under`.
+- **Edges**: next to something nearer (a fish) the composite takes the slope from the neighbors on the same surface, or the surface's fog was exchanged twice.
+- **Ice**: a flat underside at a whole world height is a block, not the surface. The water's underside right under ice is left out of the chunk meshes while Water
+  Effects are on (`IceCeiling`; chunks are built again when that changes).
+- **Sides from above**: a water side has no sun glint and mirrors the sky only where the reflected ray goes up; it drew bright streaks along flowing water.
+- The pattern repeats after 256 blocks and 4096 s. Cost about 3.5 ms at 2940 x 1846 (M5 Air, offline; 2.9 ms with 6 shares). Test: `test_underwater_light` in tools/test_shaders_atmos.m.
 
 ## Atmosphere (P2a)
 
@@ -731,7 +739,7 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
 ### Phase 9 as built (haze, shafts, bloom, Nether, End, underwater)
 
 - One native entry, pm_shaders_atmos, at P2a (GameRendererMixin.puremetal$prepareTemporal, before the hand and the upscaler) on the RGBA16F world, Medium and
-  High only (both run the same passes). Model: visual/AtmosModel.java (PMAtmosParams, 400 bytes); Java side: ShaderPasses.captureAtmosphere and atmosphere.
+  High only (both run the same passes). Model: visual/AtmosModel.java (PMAtmosParams, 416 bytes); Java side: ShaderPasses.captureAtmosphere and atmosphere.
   Order: bloom chain, shaft mask and blur, then one full screen composite (haze, shafts, bloom mix, dimension looks). Deviation from the design above: bloom
   runs at P2a with the rest, not P2b, so the hand is drawn over the halo and gets no bloom of its own; MetalFX, render scale and HDR Highlights see the result
   like any world pixel.
@@ -751,7 +759,7 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
   Horizons: if DH terrain leaves the MC depth at 0 (not verified; phase 6 needs depth > 0 there), it counts as sky in the mask and gets no haze. DH coverage
   is not available without DH internals (like the DH water of phase 8), so this is a limit, not handled.
 - Bloom: 6 levels; half resolution prefilter = 13 taps with the Karis weight per 2x2 group (no fireflies) plus a capped boost of emissive blocks (block light
-  14..15, x7) and HDR values above 1 (x2); 13-tap downsamples, tent upsamples mixed at 0.62; composite mix(color, bloom, 0.06). Only the unboosted filter
+  15, and 14 where the pixel is not on a block boundary: a torch, not the ground beside a fire; `at_emits`; x7) and HDR values above 1 (x2); 13-tap downsamples, tent upsamples mixed at 0.62; composite mix(color, bloom, 0.06). Only the unboosted filter
   conserves energy (test: mean within 0.3 %, a lone HDR pixel's halo energy within 0.3 % over 32 positions with its centroid within 0.2 px, NaN and
   infinity do not spread); the boosts add light on purpose (test: a flat HDR 3 image gains x1.12, a flat emissive image x1.42).
 - Nether: denser uniform haze (1/90) toward the biome fog color tinted warm (1.25, 1, 0.8), lava glow rising toward y 31, tapered by vanilla fog. End: a

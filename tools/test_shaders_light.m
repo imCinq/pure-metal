@@ -3,8 +3,8 @@
 // private RG8Uint light texture and restores the alpha. On the real native entry points (the file includes puremetal.m), for an RGBA8Unorm world
 // target and an RGBA16Float one:
 //   1. all 16 x 16 (sky, block) pairs, packed by the exact text of src/main/resources/assets/puremetal/shaders/light_pack.glsl (compiled here as
-//      Metal source, so the shipped helper itself is under test, not a copy), survive: sky exactly, block within 1 and the emissive flag (decoded
-//      block 15) exactly when block light is 14 or 15; interpolated (fractional) light rounds as the helper says;
+//      Metal source, so the shipped helper itself is under test, not a copy), survive: sky exactly (within 1 at block light 14 and 15), block within 1,
+//      and 14 and 15 exactly; interpolated (fractional) light rounds as the helper says;
 //   2. the RGB channels of every pixel are bit for bit what they were, and the alpha of a packed pixel is exactly 1.0 afterwards;
 //   3. pixels that hold no packed data keep all four channels bit for bit: alpha 1.0 (unpatched terrain, entities), alpha >= 128/255 (including
 //      exactly 128/255) and sky pixels (no geometry, alpha 0 and alpha 64/255: rejected by the depth mask); partial fragment alpha (0.25, 0.8,
@@ -87,13 +87,15 @@ typedef struct { int packed; int sky, block; } Expect;
 static int pack_code(float lightBlock, float lightSky) {
     unsigned block = (unsigned)fminf(fmaxf(lightBlock + 0.5f, 0.0f), 15.0f);
     unsigned sky = (unsigned)fminf(fmaxf(lightSky + 0.5f, 0.0f), 15.0f);
-    unsigned b3 = block >= 14 ? 7 : (block * 6 + 6) / 13;
+    unsigned b3 = lightBlock >= 14.5f ? 7 : (block * 6 + 6) / 13; // solid programs
+    if (lightBlock < 14.5f && b3 > 6) b3 = 6;
+    if (b3 == 7) sky = ((sky * 7 + 7) / 15) * 2 + (lightBlock > 14.75f ? 1 : 0); // three bits of sky light, one that tells 15 from 14
     return (int)((sky << 3) | b3);
 }
 
 static Expect decode_code(int code) {
     int b3 = code & 7;
-    Expect e = { 1, code >> 3, b3 == 7 ? 15 : (b3 * 13 + 3) / 6 };
+    Expect e = { 1, b3 == 7 ? ((code >> 4) * 15 + 3) / 7 : code >> 3, b3 == 7 ? 14 + ((code >> 3) & 1) : (b3 * 13 + 3) / 6 };
     return e;
 }
 
@@ -187,16 +189,16 @@ static void run_one(PMDevice *d, uint64_t *seq, MTLPixelFormat format, int debug
             }
             if (e.packed) {
                 packedCount++;
-                // RGB untouched (unless the debug view recolors it), alpha exactly 1.0.
+                // RGB untouched (unless the debug view recolors it), alpha 1.0, or 254/255 for an emissive pixel.
                 if (!debug) assert(memcmp(before + i, after + i, 6 * (sixteen ? 1 : 0) + (sixteen ? 0 : 3)) == 0);
-                if (sixteen) assert(*(const uint16_t *)(after + i + 6) == 0x3C00);
-                else assert(after[i + 3] == 255);
+                if (sixteen) assert(fabsf(half_to_float(*(const uint16_t *)(after + i + 6)) - (e.block >= 14 ? 254.0f / 255.0f : 1.0f)) < 0.5f / 255.0f);
+                else assert(after[i + 3] == (e.block >= 14 ? 254 : 255));
                 assert(light[(y * W + x) * 2] == e.sky && light[(y * W + x) * 2 + 1] == e.block);
                 if (y < GRID && x < GRID) {
                     int sky = y / 4, block = x / 4;
-                    assert(e.sky == sky);
-                    assert(abs(e.block - block) <= 1 || block >= 14);
-                    assert((e.block == 15) == (block >= 14)); // the emissive flag: exactly block light 14 and 15
+                    assert(block == 15 ? abs(e.sky - sky) <= 1 && (sky % 15 != 0 || e.sky == sky) : e.sky == sky);
+                    assert(abs(e.block - block) <= 1);
+                    assert((e.block == 15) == (block == 15)); // the emissive flag: a solid program flags light 15 only
                     if (e.block == 15) seenEmissive = 1;
                     seenBlock[e.block] = 1;
                 }
