@@ -869,7 +869,8 @@ public final class ShaderPasses {
 
     /** True when Pure Metal's volumetric clouds are active or loading and Distant Horizons' own blocky clouds should be suppressed. */
     public static boolean dhHideClouds() {
-        return cloudsWanted || cloudsLoading;
+        // captureFrame stops running when Shaders is Off, so the flags alone would stay true: gate them on the current setting too.
+        return (cloudsWanted || cloudsLoading) && Shaders.clouds();
     }
 
     /** Distant Horizons is compositing its terrain: our clouds need its depth, or they draw over its hills. {@code viewProjection}: column-major, camera-relative. */

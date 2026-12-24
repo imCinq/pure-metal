@@ -14,6 +14,7 @@
 - Far terrain sparkles less while you move with shaders on.
 - Fixed Pure Metal's clouds drawing over far mountains and hills.
 - Distant Horizons' own clouds no longer show while Pure Metal's clouds are still loading.
+- Fixed Distant Horizons' own clouds staying hidden after you turn Shaders off.
 - If far terrain may flicker because Distant Horizons' Anti-Aliasing is on, a chat message now says where to turn it off.
 
 **Fixes**
