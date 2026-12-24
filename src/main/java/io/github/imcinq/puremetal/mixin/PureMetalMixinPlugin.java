@@ -38,7 +38,8 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         if (mixinClassName.endsWith(".KeyboardShadersIsolateMixin")) {
             return System.getProperty("puremetal.shadersDebug") != null; // debug only (ShadersIsolate)
         }
-        if (mixinClassName.endsWith(".compat.DistantHorizonsApiMixin") || mixinClassName.endsWith(".compat.DistantHorizonsCloudMixin")) {
+        if (mixinClassName.endsWith(".compat.DistantHorizonsApiMixin") || mixinClassName.endsWith(".compat.DistantHorizonsCloudMixin")
+            || mixinClassName.endsWith(".compat.DistantHorizonsChatMixin")) {
             return io.github.imcinq.puremetal.backend.DistantHorizonsExperiment.enabled();
         }
         if (mixinClassName.endsWith(".perf.sodium.FluidDefaultContextMixin")) {

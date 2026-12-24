@@ -17,6 +17,9 @@
 **Performance**
 - Shadows, clouds and the water's copy of the world are drawn in one step on Medium, High and Ultra when no reflective block is in view.
 
+**Distant Horizons**
+- When DH's Anti-Aliasing is on, a chat message now says where to turn it off if far terrain flickers.
+
 **Download**
 - The mod file is now about 1.3 MB instead of 3.1 MB.
 
