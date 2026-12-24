@@ -194,7 +194,7 @@ final class MetalDevice implements GpuDeviceBackend {
         this.deviceInfo = new DeviceInfo(
             name,
             "Apple",
-            "Metal (Pure Metal)",
+            "Pure Metal",
             true,
             "Metal",
             1.0F,

@@ -153,6 +153,7 @@ public final class ShaderPasses {
             long passSize = pass instanceof FrontendRenderPassAccessor sized ? MetalShaders.passSize(sized.puremetal$backend()) : 0L;
             sun = passSize != 0L && prepareSun((int)(passSize >>> 32), (int)(passSize & 0xFFFFFFFFL));
         }
+        prepareReflections((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL), skyStaged, voxelDebug);
         boolean cloudsStaged = skyStaged && !voxelDebug && prepareClouds((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL));
         boolean waterSky = skyStaged || worldSize != 0L && prepareUnderwaterSky((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL));
         boolean waterStaged = waterSky && !voxelDebug && prepareWater((int)(worldSize >>> 32), (int)(worldSize & 0xFFFFFFFFL), false);
@@ -208,6 +209,7 @@ public final class ShaderPasses {
         boolean skyStaged = prepareSky(depth.getWidth(0), depth.getHeight(0));
         boolean voxelDebug = voxelDebugWanted() && prepareVoxelDebug(depth.getWidth(0), depth.getHeight(0));
         boolean sun = !voxelDebug && sunWanted() && prepareSun(depth.getWidth(0), depth.getHeight(0));
+        prepareReflections(depth.getWidth(0), depth.getHeight(0), skyStaged, voxelDebug);
         boolean cloudsStaged = skyStaged && !voxelDebug && prepareClouds(depth.getWidth(0), depth.getHeight(0));
         boolean waterSky = skyStaged || prepareUnderwaterSky(depth.getWidth(0), depth.getHeight(0));
         boolean waterStaged = waterSky && !voxelDebug && prepareWater(depth.getWidth(0), depth.getHeight(0), true);
@@ -252,7 +254,7 @@ public final class ShaderPasses {
 
     /** True when any pass this frame consumes the decoded RG8Uint light texture (False on Low and when Shadows + Glow are both off). */
     private static boolean needsLightData() {
-        return DEBUG_LIGHT || SEGMENT_TEST || sunWanted() || atmosWanted || voxelDebugWanted();
+        return DEBUG_LIGHT || SEGMENT_TEST || sunWanted() || atmosWanted || reflectWanted || voxelDebugWanted();
     }
 
     /** True while the window is open and {@code colorTexture} is the world color texture: pass setups of terrain pipelines may use their pack variant. */
@@ -331,6 +333,7 @@ public final class ShaderPasses {
         boolean cloudsBefore = cloudsWanted;
         cloudsWanted = false;
         waterWanted = false;
+        reflectWanted = false;
         waterUnder = false;
         skyWanted = false;
         skySuppressed = false;
@@ -403,6 +406,9 @@ public final class ShaderPasses {
                 CLOUDS.invalidate(); // paused (vanilla option, dimension, fog type): the next cloud frame starts a new history
             }
         }
+        if (camera.fogType != FogType.WATER) {
+            surfaceSearched = false; // look again on the next dive
+        }
         // Phase 9: under water the sky stays vanilla, but the water's slim pass (the marking and the underside's Snell's window) needs the sky model for its
         // hemisphere map: computed here, never staged for the light pass (the sky is not drawn).
         if (!skyWanted && Shaders.water() && io.github.imcinq.puremetal.backend.MetalUpscaler.active() && overworldSky && camera.fogType == FogType.WATER
@@ -413,6 +419,12 @@ public final class ShaderPasses {
             SKY.aurora = 0.0;
             SKY.rainbow = 0.0;
             waterUnder = true;
+            net.minecraft.client.multiplayer.ClientLevel waterLevel = net.minecraft.client.Minecraft.getInstance().level;
+            if (waterLevel != null) {
+                net.minecraft.world.level.material.FluidState fluid = waterLevel.getFluidState(net.minecraft.core.BlockPos.containing(camera.pos.x, camera.pos.y, camera.pos.z));
+                WATER.flowing = !fluid.isEmpty() && !fluid.isSource();
+                findSurface(waterLevel, camera);
+            }
         }
         // Phase 8: the water needs this frame's sky block (the analytic sky runs: overworld, not in a fluid, no blindness) and the temporal camera rule.
         if ((skyWanted || waterUnder) && Shaders.water() && io.github.imcinq.puremetal.backend.MetalUpscaler.active()) {
@@ -449,6 +461,7 @@ public final class ShaderPasses {
             sunComputed = true;
         }
         stageDhParams(camera, dhOverworld, rain, thunder);
+        captureReflections(camera, atmospheric, sunComputed && SUN_LIGHT.active, rain);
         if (!shadows || !atmospheric || !(overworldSky || aoOnly) || !lmOk) {
             return;
         }
@@ -693,6 +706,67 @@ public final class ShaderPasses {
     /** The level the smoothed camera sky light belongs to; null after a pause of the capture (re-seeded, not smoothed, on the next frame). */
     private static @Nullable ClientLevel cameraSkyLevel;
 
+    private static boolean underwaterStaged;
+    private static double waterSurfaceY = Double.NaN;
+    private static boolean roofPending = true;
+    private static boolean roofStaged;
+    private static final OpenWater OPEN_WATER = new OpenWater();
+    private static long openWaterAt;
+    private static long openWaterSlot;
+    private static boolean surfaceSearched;
+
+    /** Finds the water surface over the camera ({@link #waterSurfaceY}). The haze and the shaded water both need it, and either can be off. */
+    private static void findSurface(final ClientLevel level, final CameraRenderState camera) {
+        double y = camera.pos.y;
+        int bx = (int)Math.floor(camera.pos.x), by = (int)Math.floor(y), bz = (int)Math.floor(camera.pos.z);
+        // Only when the camera enters another block, and twice a second for blocks placed or broken around it.
+        long at = net.minecraft.core.BlockPos.asLong(bx, by, bz), slot = level.getGameTime() / 10L;
+        if (!surfaceSearched || at != openWaterAt || slot != openWaterSlot) {
+            surfaceSearched = true;
+            openWaterAt = at;
+            openWaterSlot = slot;
+            net.minecraft.core.BlockPos.MutableBlockPos pos = new net.minecraft.core.BlockPos.MutableBlockPos();
+            OPEN_WATER.search(new OpenWater.Cells() {
+                @Override
+                public boolean water(final int cx, final int cy, final int cz) {
+                    return level.getFluidState(pos.set(cx, cy, cz)).is(net.minecraft.tags.FluidTags.WATER);
+                }
+
+                @Override
+                public int sky(final int cx, final int cy, final int cz) {
+                    return level.getBrightness(net.minecraft.world.level.LightLayer.SKY, pos.set(cx, cy, cz));
+                }
+            }, bx, by, bz);
+        }
+        // Open sky over the water here or close by: that is the surface. Closed in, keep the last one found, or the sea level.
+        if (OPEN_WATER.open > 0.0 && OPEN_WATER.top > by) {
+            waterSurfaceY = OPEN_WATER.top - 1.0 / 9.0;
+        } else if (OPEN_WATER.above > by && level.getBlockState(new net.minecraft.core.BlockPos(bx, OPEN_WATER.above, bz)).isAir()) {
+            waterSurfaceY = OPEN_WATER.above - 1.0 / 9.0; // a pool in a cave
+        } else if (!(waterSurfaceY > y && waterSurfaceY < y + 96.0)) {
+            waterSurfaceY = level.getSeaLevel() > y ? level.getSeaLevel() - 1.0 / 9.0 : by + 2.0;
+        }
+    }
+
+    /** Stages the roof map the sun shafts are blocked by. */
+    private static void captureUnderwater(final ClientLevel level, final CameraRenderState camera, final AtmosModel m) {
+        double x = camera.pos.x, y = camera.pos.y, z = camera.pos.z;
+        int bx = (int)Math.floor(x), bz = (int)Math.floor(z);
+        findSurface(level, camera);
+        m.camX = x;
+        m.camZ = z;
+        m.surfaceAbove = Math.max(0.05, waterSurfaceY - y);
+        underwaterStaged &= m.underwaterRays == roofStaged; // rays switched on: fill the map at once, like on the first frame
+        roofStaged = m.underwaterRays;
+        if (!m.underwaterRays) {
+            underwaterStaged = true;
+            return;
+        }
+        roofPending |= WaterFloor.update(level, bx, bz, m.sunDir, waterSurfaceY, !underwaterStaged);
+        roofPending = !MetalVoxels.stageUnderwater(WaterFloor.DATA, roofPending, bx, bz, (float)(x - bx), (float)(z - bz), (float)waterSurfaceY);
+        underwaterStaged = true;
+    }
+
     /**
      * Decides this frame's atmosphere: the dimension look (overworld, Nether, End, underwater), which effects run and their inputs. Lava, powder snow, blindness and
      * darkness keep vanilla's look (bloom alone stays in lava and powder snow). Medium and High only; Off and Low never get here with anything to do.
@@ -765,6 +839,15 @@ public final class ShaderPasses {
         cameraSky = cameraSkyLevel == level ? cameraSky + (skyNow - cameraSky) * 0.08 : skyNow;
         cameraSkyLevel = level;
         m.cameraSky = cameraSky;
+        // Sun shafts and caustics belong to the waves of the shaded surface: without it (Water Effects off) there are none.
+        m.plainWater = !Shaders.water();
+        m.underwaterRays = shafts && overworldSky && !m.plainWater;
+        if (m.mode == AtmosModel.MODE_UNDERWATER) {
+            captureUnderwater(level, camera, m);
+        } else if (underwaterStaged) {
+            underwaterStaged = false;
+            MetalVoxels.stageUnderwater(null, false, 0, 0, 0.0F, 0.0F, 0.0F);
+        }
         m.compute();
         atmosWanted = flags != 0;
     }
@@ -964,6 +1047,9 @@ public final class ShaderPasses {
         m.high = Shaders.waterSsr() && !waterUnder;
         m.ssrHalf = Shaders.quality() < 3;
         m.under = waterUnder;
+        m.followDay = Shaders.haze();
+        double above = waterSurfaceY - m.camY;
+        m.surfaceAbove = above > 0.05 ? above : 0.05; // also before the first search (NaN)
         int view = ShadersIsolate.waterView();
         m.debugView = view != 0 ? view : DEBUG_WATER ? 1 : 0;
         m.compute();
@@ -1037,6 +1123,13 @@ public final class ShaderPasses {
     /** One static boolean read: false whenever the water is off (the window only opens after a successful P1 prep). */
     public static boolean waterWindowOpen() {
         return waterOpen;
+    }
+
+    /** Classic path: the translucent features drew (players are the one translucent entity model); the water's snapshot was taken before them. */
+    public static void waterFeatures(final RenderPass pass) {
+        if (waterOpen && !waterOit && pass instanceof FrontendRenderPassAccessor accessor) {
+            MetalShaders.waterFeatures(accessor.puremetal$backend());
+        }
     }
 
     public static boolean waterUnderwater() {
@@ -1280,6 +1373,65 @@ public final class ShaderPasses {
         out[1] = cameraY;
         out[2] = cameraZ;
         return true;
+    }
+
+    // ---- Reflective Materials (P1, after the sun pass) ----------------------------------------------------------------------------------------------
+
+    private static final ReflectionModel REFLECTION = new ReflectionModel();
+    private static final double[] REFLECT_CAMERA = new double[3];
+    private static java.nio.@Nullable ByteBuffer reflectBlock;
+    /** This frame may draw reflections (captureFrame): the option is on, a reflective block is loaded nearby, the camera is not in a fluid or blinded. */
+    private static boolean reflectWanted;
+
+    private static void captureReflections(final CameraRenderState camera, final boolean atmospheric, final boolean light, final float rain) {
+        if (!Shaders.reflections()) {
+            if (reflectBlock != null) {
+                reflectBlock = null;
+                MetalVoxels.releaseReflect();
+            }
+            return;
+        }
+        reflectWanted = atmospheric && !blindOrDark() && VoxelFeed.hasReflective();
+        if (!reflectWanted) {
+            return;
+        }
+        ReflectionModel m = REFLECTION;
+        for (int i = 0; i < 3; i++) {
+            m.lightDir[i] = light ? (float)SUN_LIGHT.dir[i] : i == 1 ? 1.0F : 0.0F;
+            m.lightColor[i] = light ? (float)SUN_LIGHT.color[i] : 0.0F;
+        }
+        m.glint = light ? ReflectionModel.GLINT * (1.0F - Math.clamp(rain, 0.0F, 1.0F)) : 0.0F;
+        m.fog[0] = camera.fogData.environmentalStart;
+        m.fog[1] = camera.fogData.environmentalEnd;
+        m.fog[2] = camera.fogData.renderDistanceStart;
+        m.fog[3] = camera.fogData.renderDistanceEnd;
+        if (camera.fogData.color != null) {
+            m.fogColor[0] = camera.fogData.color.x();
+            m.fogColor[1] = camera.fogData.color.y();
+            m.fogColor[2] = camera.fogData.color.z();
+            m.fogColor[3] = camera.fogData.color.w();
+        }
+    }
+
+    /** Stages the reflection pass for this frame's P1 step when a reflective block is in view; otherwise clears it. */
+    private static void prepareReflections(final int width, final int height, final boolean skyStaged, final boolean voxelDebug) {
+        MetalVoxels.stageReflect(null, null, 0);
+        if (!reflectWanted || voxelDebug || width <= 0 || height <= 0 || !haveBaseProjection || !VoxelFeed.debugReady()
+            || !VoxelFeed.debugWindow(VoxelDebugData.WINDOW) || !cameraPosition(REFLECT_CAMERA) || !effectiveViewProjection(REFLECTION.viewProjection)
+            || !VoxelFeed.reflectiveVisible(REFLECTION.viewProjection, REFLECT_CAMERA[0], REFLECT_CAMERA[1], REFLECT_CAMERA[2])) {
+            return;
+        }
+        // The voxel block is the one the sun pass uses; it is filled again because the sun pass does not run in every frame that reflects.
+        java.nio.ByteBuffer vox = MetalVoxels.debugParams();
+        if (vox == null || !VoxelDebug.fill(vox, REFLECTION.viewProjection, REFLECT_CAMERA[0], REFLECT_CAMERA[1], REFLECT_CAMERA[2], width, height, 0,
+            VoxelDebugData.WINDOW, VoxelDebugData.BOX_TABLE)) {
+            return;
+        }
+        if (reflectBlock == null) {
+            reflectBlock = java.nio.ByteBuffer.allocateDirect(ReflectionModel.PARAM_BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        }
+        REFLECTION.fill(reflectBlock, width, height, BASE_PROJECTION[5], skyStaged && skyBlock != null);
+        MetalVoxels.stageReflect(reflectBlock, skyStaged ? skyBlock : null, SkyModel.PARAM_BYTES);
     }
 
     /** Fills the voxel debug block for a pass of the given size; true when the debug march should run after the light pass. */

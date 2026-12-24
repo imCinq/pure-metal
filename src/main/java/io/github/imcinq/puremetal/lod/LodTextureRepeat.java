@@ -147,7 +147,7 @@ public final class LodTextureRepeat {
 
     private static final class Source implements ShaderSource {
         final ShaderSource original;
-        final boolean vanilla, vanillaEarlyOut, blockStock;
+        final boolean vanilla, vanillaLight, vanillaEarlyOut, blockStock;
         private Boolean sodiumStock, sodiumLightInclude;
         private int[] sodiumLodLocs;
         /** Per shader id: chosen varying location for light packing, or -1 when light packing cannot apply (decided once for both stages). */
@@ -156,9 +156,16 @@ public final class LodTextureRepeat {
             this.original = original;
             String vanillaVertex = original.getShader(VANILLA, ShaderType.VERTEX);
             // Second hash: NeoForge 26.4's terrain.vsh (baked vertex color multiply in decodeVertex; main(), where the patches anchor, is identical).
-            vanilla = (stock(vanillaVertex, "ed7a8fc19bf72cb672eac4a1c0c8ab54a15261045e385e73758fc14ab69f6ed4")
-                    || stock(vanillaVertex, "4dff85f9c8a41a6446a9e121badccb0303ceb7fc43970ae758c462ff41a85fe1"))
-                && stock(original.getShader(VANILLA, ShaderType.FRAGMENT), "30f40044910a77cbe364db9c46dd8660ecfbc1a7cbbceddb7308fbec014bf82e");
+            // Third hash: Fabric API's (fabric-renderer-api-v1, in use without Sodium), the same change. Keep in step with TerrainShaderProof.
+            boolean stockFragment = stock(original.getShader(VANILLA, ShaderType.FRAGMENT), "30f40044910a77cbe364db9c46dd8660ecfbc1a7cbbceddb7308fbec014bf82e");
+            vanilla = stockFragment
+                && (stock(vanillaVertex, "ed7a8fc19bf72cb672eac4a1c0c8ab54a15261045e385e73758fc14ab69f6ed4")
+                    || stock(vanillaVertex, "4dff85f9c8a41a6446a9e121badccb0303ceb7fc43970ae758c462ff41a85fe1")
+                    || stock(vanillaVertex, "7970377a00b9c4f702117a2345f24c208765301dd970f7d4b4e58e9249e87940"));
+            // The light packing checks the shape of the vertex text itself (as for Sodium), so an unknown loader version keeps it: without light data the
+            // relight takes the terrain for entities, and the shadows of distant block sides flicker with every movement of the camera.
+            vanillaLight = stockFragment;
+            if (!vanilla) LOGGER.info("Pure Metal: unknown terrain shader (mod, loader version or resource pack): LOD texture repeat and RGSS early-out stay off");
             vanillaEarlyOut = EARLY_OUT && vanilla && stockSamplingInclude(original);
             // minecraft:core/block (moving blocks and other block models drawn in the opaque stage): only the light packing patch applies to it.
             blockStock = stock(original.getShader(BLOCK, ShaderType.VERTEX), "3c2508a469916fa10c37d1e368b7de8e7505e289bb87c2134aaaf5fed992a9ea")
@@ -270,7 +277,7 @@ public final class LodTextureRepeat {
             }
             // After the LOD patch: its anchors are not touched by this one and the other way round.
             // For Sodium, light packing uses its own shape/include checks and free varying location, so it stays active even if the LOD/RGSS patch is skipped.
-            if (LIGHT_PACK && ((isVanilla && vanilla) || isSodium || (isBlock && blockStock))) {
+            if (LIGHT_PACK && ((isVanilla && vanillaLight) || isSodium || (isBlock && blockStock))) {
                 int lightLoc = lightLocation(id, isSodium);
                 if (lightLoc >= 0) patched = LightPackShaderPatch.patch(patched, isSodium, type == ShaderType.VERTEX, lightLoc);
             }

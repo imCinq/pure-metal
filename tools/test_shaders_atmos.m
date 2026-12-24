@@ -153,6 +153,8 @@ static NSString *scene_source(void) {
      "  if (o < d) { d = o; mat = om; }\n"
      "  if (kind == 1) { float lv = p.y - 31.0; if (lv < d) { d = lv; mat = 4; } }\n"
      "  if (kind == 0 && s.kind.y > 0.5) { float2 q = p.xz - float2(14.0, -26.0); if (length(q) < 7.0) { float lv = p.y - 65.8; if (lv < d) { d = lv; mat = 4; } } }\n"
+     "  if (kind == 3 && s.misc.z > 0.5) { float w1 = max(max(10.0 - p.x, p.z - 2.0), p.y - 57.0), w2 = max(max(7.0 - p.x, abs(p.z - 1.0) - 2.0), p.y - 51.0);\n"
+     "    float w = min(w1, w2); if (w < d) { d = w; mat = 1; } }\n"
      "  if (kind == 3) { float sf = 62.0 - p.y; if (sf < d) { d = sf; mat = 8; } }\n"
      "  return d;\n"
      "}\n"
@@ -294,6 +296,9 @@ typedef struct {
     void *ds;
 } Pipes;
 
+static const simd_float3 *g_uwForward; // test_underwater_light: the view direction
+static const float g_uwFog[3] = { 0.04f, 0.13f, 0.62f }; // vanilla's water fog color in it
+static int g_uwWall; // test_underwater_light: blocks with lit and unlit side faces
 static int g_lookUp; // test_underwater: the underwater camera looks up at the surface
 static simd_float3 scene_forward(int scene, const PMAtmosParams *at) {
     simd_float3 sun = { at->sun[0], at->sun[1], at->sun[2] };
@@ -303,7 +308,7 @@ static simd_float3 scene_forward(int scene, const PMAtmosParams *at) {
         case NIGHT: return simd_normalize((simd_float3){ 0.45f, -0.42f, -1.0f });
         case NETHER: return simd_normalize((simd_float3){ -1.0f, -0.16f, 0.22f });
         case END: return simd_normalize((simd_float3){ 0.2f, 0.06f, -1.0f });
-        case UNDERWATER: return simd_normalize(g_lookUp ? (simd_float3){ 1.0f, 0.75f, -0.3f } : (simd_float3){ 1.0f, -0.06f, -0.3f });
+        case UNDERWATER: if (g_uwForward) return simd_normalize(*g_uwForward); return simd_normalize(g_lookUp ? (simd_float3){ 1.0f, 0.75f, -0.3f } : (simd_float3){ 1.0f, -0.06f, -0.3f });
         default: return simd_normalize((simd_float3){ 1.0f, -0.04f, -0.35f });
     }
 }
@@ -333,6 +338,8 @@ static simd_float4x4 setup(int scene, int w, int h, float jx, float jy, Scn *s, 
     s->kind[3] = scene == NOON || scene == GOLDEN || scene == RAIN ? 1.0f : 0.0f;
     memcpy(s->fog, at->fog, 16);
     memcpy(s->fogCol, at->hazeCol, 16);
+    if (g_uwForward) for (int i = 0; i < 3; i++) s->fogCol[i] = g_uwFog[i];
+    s->misc[2] = g_uwWall ? 1.0f : 0.0f;
     if (scene == NETHER) for (int i = 0; i < 3; i++) s->fogCol[i] = g_netherFog[i]; // vanilla's fog, not the warm haze
     if (scene == RAIN) s->misc[0] = -0.12f;
     if (g_plain) { s->kind[2] = s->kind[3] = 0.0f; s->misc[1] = 1.0f; }
@@ -908,6 +915,174 @@ static void test_underwater(PMDevice *d, uint64_t *seq, Pipes *P, const char *di
     free_targets(d, &T);
 }
 
+// ---- 4c: underwater light --------------------------------------------------------------------------------------------------------------------------
+// Sun shafts, caustics and the body color with the live inputs (camera position, surface height, vanilla fog color, height map). Checks: the shafts light the
+// water; land over the water (height map) stops them; no sun, no light; they are fixed in the world (moving the camera by one pattern period changes nothing,
+// by two blocks it does); a half pixel camera move does not shimmer. Writes underwater_light.png (5 views, day; the last one at night).
+static void uw_params(PMAtmosParams *at, float camX, float camZ, float sun) {
+    const float *raw = g_uwFog;
+    float fb = raw[2], day = sun > 0.0f ? 1.0f : 0.30f;
+    float hz[3] = { raw[0], 0.15f * raw[1] + 0.85f * fmaxf(raw[1], fb * 0.52f), 0.15f * fb + 0.85f * fb * 0.80f };
+    for (int i = 0; i < 3; i++) {
+        at->dim[i] = 0.0038f * -logf(hz[i]) + 0.0014f;
+        at->hazeCol[i] = hz[i] * day;
+        at->glow[i] = raw[i];
+    }
+    at->dim[3] = 0.35f;
+    at->haze[0] = camX; at->haze[1] = camZ; at->haze[2] = at->haze[3] = 0.0f;
+    at->dim2[0] = 62.0f - at->cam[0] + (getenv("PM_ATMOS_UW_DEEPER") ? (float)atof(getenv("PM_ATMOS_UW_DEEPER")) : 0.0f);
+    at->dim2[3] = sun;
+    at->cam[3] = 1.0f;
+    at->mode[1] = 1.0f;
+    // PM_ATMOS_UW_SUNY: the water at another time of day (the sine of the sun's elevation), as AtmosModel.waterTint.
+    const char *env = getenv("PM_ATMOS_UW_SUNY");
+    if (env) {
+        const float night[3] = { 0.24f, 0.27f, 0.33f }, low[3] = { 2.40f, 0.94f, 0.72f }, noon[3] = { 1.0f, 1.12f, 1.03f };
+        float y = (float)atof(env), k = sqrtf(fmaxf(1.0f - y * y, 0.0f));
+        float l = simd_smoothstep(-0.12f, 0.06f, y) * (1.0f - simd_smoothstep(0.06f, 0.45f, y));
+        for (int i = 0; i < 3; i++)
+            at->hazeCol[i] = hz[i] * simd_mix(night[i], 1.0f, simd_smoothstep(-0.12f, 0.25f, y)) * simd_mix(1.0f, low[i], l)
+                * simd_mix(1.0f, noon[i], simd_smoothstep(0.40f, 0.95f, y));
+        at->haze[2] = l;
+        at->sun[0] = k * 0.93f; at->sun[1] = y; at->sun[2] = k * 0.37f;
+        at->dim2[3] = simd_smoothstep(0.0f, 0.30f, y) * (sun > 0.01f ? 1.0f : 0.0f);
+    }
+}
+static void take_totals(PMDevice *d, char *buf, double *bloom, double *shafts, double *haze);
+static void test_underwater_light(PMDevice *d, uint64_t *seq, Pipes *P, const char *dir) {
+    enum { VIEWS = 6 };
+    const simd_float3 fwd[VIEWS] = { { 1.0f, -0.10f, -0.3f }, { 0.3f, 0.75f, -0.6f }, { 1.0f, 0.25f, 0.4f }, { 0.5f, -0.9f, 0.2f }, { 1.0f, -0.05f, -0.55f }, { 1.0f, 0.05f, -0.3f } };
+    const int W = VW, H = VH;
+    const size_t n = (size_t)W * H;
+    Targets T = make_targets(d, W, H);
+    float *a = malloc(n * 12), *b = malloc(n * 12);
+    uint8_t *sheet = malloc(n * 4 * VIEWS), *one = malloc(n * 4);
+    __fp16 *roof = malloc(256 * 256 * 4);
+    PMAtmosParams at;
+    double sum[5] = { 0 };
+    for (int v = 0; v < VIEWS; v++) {
+        g_uwForward = &fwd[v];
+        g_uwWall = v == VIEWS - 2;
+        render_world(d, seq, P, UNDERWATER, W, H, 0, 0, T.color, T.depth, T.hist, &at, 0.0f);
+        g_uwWall = 0;
+        uw_params(&at, 3.0f, 5.0f, v == VIEWS - 1 ? 0.0f : 1.0f);
+        if (v == VIEWS - 1) { at.sun[1] = -fabsf(at.sun[1]); }
+        CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "underwater light ran");
+        readback16(d, seq, T.color, W, H, a);
+        for (size_t i = 0; i < n * 3; i++) CHECK(isfinite(a[i]) && a[i] >= 0, "underwater light is finite");
+        resolve8(d, seq, T.color, T.out8, W, H, blocks[UNDERWATER].grade, sheet + n * 4 * v, 1.0f / 255.0f);
+    }
+    g_uwForward = &fwd[2];
+    const simd_float3 down = { 0.75f, -0.62f, 0.25f };
+    for (int k = 0; k < 8; k++) {
+        // 0 reference, 1 land over the water everywhere, 2 no sun, 3 one period away, 4 two blocks away, 5 half a pixel to the side
+        // 6: the camera in a cave (a roof 10 blocks far around it), open water in front of it; 7: the edge of a roof on the ground, picture only
+        if (k == 7) g_uwForward = &down;
+        for (int i = 0; i < 256 * 256; i++) {
+            int x = (i & 255) - 3, z = (i >> 8) - 5;
+            roof[i * 2] = roof[i * 2 + 1] = (__fp16)(k == 1 || (k == 6 && abs(x) < 10 && abs(z) < 10) || (k == 7 && x + (z & ~3) / 2 < 6) ? 80.0f : -2048.0f);
+        }
+        CHECK(pm_shaders_underwater(d, roof, 1, 3, 5, 0.0f, 0.0f, 62.0f) != 0, "roof map stored");
+        render_world(d, seq, P, UNDERWATER, W, H, k == 5 ? 1.0f / W : 0.0f, 0, T.color, T.depth, T.hist, &at, 0.0f);
+        uw_params(&at, k == 3 ? 259.0f : k == 4 ? 5.0f : 3.0f, 5.0f, k == 2 ? 1e-6f : 1.0f);
+        CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "underwater light ran");
+        readback16(d, seq, T.color, W, H, k ? b : a);
+        double df = 0, l = 0;
+        for (size_t i = 0; i < n * 3; i++) { l += (k ? b : a)[i]; if (k) df += fabs(a[i] - b[i]); }
+        if (k == 0) sum[0] = l;
+        if (k == 1) sum[1] = l;
+        if (k == 2) sum[2] = l;
+        if (k == 6 && dir) {
+            char path[1024];
+            resolve8(d, seq, T.color, T.out8, W, H, blocks[UNDERWATER].grade, one, 1.0f / 255.0f);
+            snprintf(path, sizeof(path), "%s/underwater_cave.png", dir);
+            write_png(path, one, W, H);
+        }
+        if (k == 6) {
+            sum[4] = l;
+            CHECK(l > sum[2] * 1.01 && l < sum[0], "light in front of a cave stays, none inside it (%.4f of %.4f)", l / sum[2], sum[0] / sum[2]);
+        }
+        if (k == 3) CHECK(df / sum[0] < 0.004, "the pattern repeats after 256 blocks (%.4f)", df / sum[0]);
+        if (k == 4 && at.dim2[3] > 0.0f) CHECK(df / sum[0] > 0.004, "the shafts stay in the world when the camera moves (%.4f)", df / sum[0]);
+        if (k == 5) { sum[3] = df / sum[0]; CHECK(sum[3] < 0.02, "shimmer under a half pixel move (%.4f)", sum[3]); }
+    }
+    printf("  %s underwater light: sun %+.1f %%, under land %+.1f %%, half pixel move %.4f, from a cave %+.1f %%\n", d->m4 ? "Metal 4" : "Metal 3",
+           100.0 * (sum[0] / sum[2] - 1.0), 100.0 * (sum[1] / sum[2] - 1.0), sum[3], 100.0 * (sum[4] / sum[2] - 1.0));
+    if (!getenv("PM_ATMOS_UW_SUNY")) CHECK(sum[0] > sum[2] * 1.03 && fabs(sum[1] / sum[2] - 1.0) < 0.01, "shafts light open water and stop under land");
+    if (dir) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/underwater_light.png", dir);
+        write_png(path, sheet, W, H * VIEWS);
+        // The target still holds the shade edge on the ground.
+        resolve8(d, seq, T.color, T.out8, W, H, blocks[UNDERWATER].grade, one, 1.0f / 255.0f);
+        snprintf(path, sizeof(path), "%s/underwater_shade.png", dir);
+        write_png(path, one, W, H);
+    }
+    if (pm_pass_timing_enable(d)) {
+        enum { BW = 2940, BH = 1846 };
+        Targets B = make_targets(d, BW, BH);
+        char *buf = calloc(1, 1 << 16);
+        pm_pass_timing_reset(d);
+        for (int i = 0; i < 12; i++) {
+            render_world(d, seq, P, UNDERWATER, BW, BH, 0, 0, B.color, B.depth, B.hist, &at, 0.0f);
+            uw_params(&at, 3.0f, 5.0f, 1.0f);
+            pm_shaders_atmos(d, B.color, B.depth, &at, (int)sizeof(at));
+            submit_and_wait(d, seq);
+        }
+        double bl, sh, hz;
+        take_totals(d, buf, &bl, &sh, &hz);
+        printf("  %s underwater light at %dx%d: haze pass %.3f ms\n", d->m4 ? "Metal 4" : "Metal 3", BW, BH, hz);
+        free(buf);
+        free_targets(d, &B);
+    }
+    // A narrow room: two blocks in front of its walls the water is open, right in front of them it is not. The pattern leaves the walls.
+    g_uwForward = &fwd[VIEWS - 2];
+    g_uwWall = 1;
+    double wall[3] = { 0 };
+    for (int k = 0; k < 3; k++) { // 0 open, 1 only the roof itself says closed, 2 no light at all
+        for (int i = 0; i < 256 * 256; i++) { roof[i * 2] = k == 2 ? 80.0f : -2048.0f; roof[i * 2 + 1] = k ? 80.0f : -2048.0f; }
+        CHECK(pm_shaders_underwater(d, roof, 1, 3, 5, 0.0f, 0.0f, 62.0f) != 0, "roof map stored");
+        render_world(d, seq, P, UNDERWATER, W, H, 0, 0, T.color, T.depth, T.hist, &at, 0.0f);
+        uw_params(&at, 3.0f, 5.0f, 1.0f);
+        CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "underwater light ran");
+        readback16(d, seq, T.color, W, H, k ? b : a);
+        if (k) for (size_t i = 0; i < n * 3; i++) wall[k] += fabs(a[i] - b[i]);
+    }
+    g_uwWall = 0;
+    printf("  %s walls of a narrow room: %.1f %% of the light in view gone\n", d->m4 ? "Metal 4" : "Metal 3", 100.0 * wall[1] / wall[2]);
+    CHECK(wall[1] > 0.01 * wall[2] && wall[1] < 0.9 * wall[2], "no pattern on the walls of a narrow room, the rest keeps its light");
+    g_uwForward = NULL;
+    pm_shaders_underwater(d, NULL, 0, 0, 0, 0, 0, 0);
+    // Water Effects off: no sun, and vanilla's surface takes the color of the water (green to blue ratio).
+    g_uwForward = &fwd[1];
+    double gb[2] = { 0 };
+    uint8_t *pair = malloc(n * 8);
+    for (int k = 0; k < 2; k++) {
+        render_world(d, seq, P, UNDERWATER, W, H, 0, 0, T.color, T.depth, T.hist, &at, 0.0f);
+        uw_params(&at, 3.0f, 5.0f, 1.0f);
+        at.dim2[1] = (float)k; at.dim2[3] = 0.0f;
+        CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "plain water ran");
+        readback16(d, seq, T.color, W, H, a);
+        double g = 0, bl = 0;
+        for (size_t i = 0; i < n; i++) { g += a[i * 3 + 1]; bl += a[i * 3 + 2]; }
+        gb[k] = g / bl;
+        resolve8(d, seq, T.color, T.out8, W, H, blocks[UNDERWATER].grade, pair + n * 4 * k, 1.0f / 255.0f);
+    }
+    double want = at.hazeCol[1] / at.hazeCol[2];
+    printf("  %s vanilla surface, green to blue: %.3f, fitted %.3f, the water %.3f\n", d->m4 ? "Metal 4" : "Metal 3", gb[0], gb[1], want);
+    CHECK(fabs(gb[1] - want) < 0.5 * fabs(gb[0] - want), "the vanilla surface fits the water");
+    if (dir) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/underwater_plain.png", dir);
+        write_png(path, pair, W, H * 2);
+    }
+    g_uwForward = NULL;
+    free(pair);
+    free(roof);
+    free(a); free(b); free(sheet); free(one);
+    free_targets(d, &T);
+}
+
 // ---- 5: underwater and back: no state --------------------------------------------------------------------------------------------------------------
 static void test_switch(PMDevice *d, uint64_t *seq, Pipes *P) {
     Targets T = make_targets(d, VW, VH);
@@ -1092,6 +1267,8 @@ int main(void) {
             P.scene = pipeline(d, lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
             P.hist = pipeline(d, lib, @"cloudhist_fs", MTLPixelFormatRGBA16Float, false);
             P.ds = pm_depth_state_create(d, 1, 0, 1);
+            test_underwater_light(d, &seq, &P, m4 ? NULL : dir);
+            if (getenv("PM_ATMOS_UW_ONLY")) { pm_release(P.ds); pm_wait_idle(d); pm_device_destroy(d); printf("PASS underwater light\n"); continue; }
             test_shaft_lines(d, &seq, &P);
             if (getenv("PM_ATMOS_LINES_ONLY")) { pm_release(P.ds); pm_wait_idle(d); pm_device_destroy(d); continue; }
             test_looks(d, &seq, &P, m4 ? NULL : dir);

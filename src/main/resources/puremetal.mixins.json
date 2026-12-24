@@ -19,6 +19,7 @@
     "LevelRendererAccessor",
     "FrontendRenderPassAccessor",
     "FrontendRenderPassFormatMixin",
+    "PreparedFrameAccessor",
     "LevelRendererReactiveMixin",
     "SkyRendererTiltMixin",
     "SkyRendererSkyMixin",

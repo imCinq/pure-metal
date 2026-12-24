@@ -73,7 +73,7 @@ public final class VoxelFeed {
 
     /** True for the presets that build the volume (Medium, High) unless -Dpuremetal.shadersVoxels=false. */
     public static boolean wanted() {
-        return wantedFor(Shaders.preset(), FORCED_OFF) && Shaders.shadows();
+        return wantedFor(Shaders.preset(), FORCED_OFF) && (Shaders.shadows() || Shaders.reflections());
     }
 
     static boolean wantedFor(final Shaders.Preset preset, final boolean forcedOff) {
@@ -285,6 +285,33 @@ public final class VoxelFeed {
         return s != null && s.window.hasCenter() && MetalVoxels.active();
     }
 
+    /** True when the volume holds any reflective block (the frame then needs the light data; cheap, once per frame). */
+    public static boolean hasReflective() {
+        State s = state;
+        return s != null && !s.reflective.isEmpty();
+    }
+
+    /**
+     * True when a section with a reflective block is in view and near enough to reflect ({@link io.github.imcinq.puremetal.visual.ReflectionModel#RANGE}).
+     * {@code vp}: the effective camera-relative view-projection.
+     */
+    public static boolean reflectiveVisible(final float[] vp, final double camX, final double camY, final double camZ) {
+        State s = state;
+        if (s == null) {
+            return false;
+        }
+        for (int bit = s.reflective.nextSetBit(0); bit >= 0; bit = s.reflective.nextSetBit(bit + 1)) {
+            int slot = bit / 24;
+            double x = (s.window.ownerX[slot] << 4) + 8 - camX;
+            double y = s.volumeMinY + (bit % 24) * 16 + 8 - camY;
+            double z = (s.window.ownerZ[slot] << 4) + 8 - camZ;
+            if (io.github.imcinq.puremetal.visual.ReflectionModel.sectionVisible(vp, x, y, z)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Window origin and filled-column mask for the debug view: out[0] = window min block x, [1] = volume min y, [2] = window min block z, [3..10] = mask. */
     public static boolean debugWindow(final int[] out) {
         State s = state;
@@ -334,6 +361,9 @@ public final class VoxelFeed {
         final PalettedContainer<BlockState>[] containers = new PalettedContainer[VoxelMath.SECTIONS];
         /** Column or section shape bytes, coarse bytes, then one packed south arm bit per block. */
         byte[] out;
+        /** Reflective material levels, 2 bits per block, MATERIAL_BYTES per volume section; only the sections in materialMask are valid. Allocated on first use. */
+        byte @Nullable [] materials;
+        int materialMask;
         boolean failed;
         boolean skipped;
 
@@ -343,6 +373,7 @@ public final class VoxelFeed {
             this.sectionCount = 0;
             this.top = -1;
             this.panes = false;
+            this.materialMask = 0;
             this.failed = false;
             this.skipped = false;
         }
@@ -354,6 +385,14 @@ public final class VoxelFeed {
     private static final int ARM_BYTES = VoxelMath.SECTION_BYTES / 8;
     private static final int FULL_OUT = FULL_BASE + ARM_BYTES * VoxelMath.SECTIONS;
     private static final int SECTION_OUT = SECTION_BASE + ARM_BYTES;
+
+    /** One section of the material volume: 16 x 16 texels, 4 layers, each texel 4 blocks high (2 bits per block). */
+    static final int MATERIAL_BYTES = 16 * 16 * 4;
+
+    /** The two bits of one block in a section's material bytes. */
+    static void putMaterial(final byte[] out, final int base, final int x, final int y, final int z, final int level) {
+        out[base + (y >> 2) * 256 + z * 16 + x] |= (byte)(level << ((y & 3) * 2));
+    }
 
     private static void uploadArms(int at, int slot, int first, int count) {
         // Separate overlap keys keep the two disjoint copies in the same batch.
@@ -387,6 +426,8 @@ public final class VoxelFeed {
         volatile int cacheGeneration;
         volatile boolean glass;
         int inFlight;
+        /** Bit slot * 24 + section: the material volume holds a reflective block there. */
+        final java.util.BitSet reflective = new java.util.BitSet(VoxelMath.SLOTS * VoxelMath.SECTIONS);
         final byte[] heightScratch = new byte[512];
         final BlockPos.MutableBlockPos rainPos = new BlockPos.MutableBlockPos();
         boolean raining;
@@ -526,6 +567,8 @@ public final class VoxelFeed {
                 int sz = slot >> 4;
                 MetalVoxels.copy(MetalVoxels.TARGET_VOLUME, true, 0L, 16, 256, sx * 16, sz * 16, 0, 16, 16, VoxelMath.HEIGHT_Y, slot * 24, slot * 24 + 24);
                 MetalVoxels.copy(MetalVoxels.TARGET_COARSE, true, 0L, 2, 4, sx * 2, sz * 2, 0, 2, 2, VoxelMath.COARSE_Y, slot * 24, slot * 24 + 24);
+                MetalVoxels.copy(MetalVoxels.TARGET_MATERIAL, true, 0L, 16, 256, sx * 16, sz * 16, 0, 16, 16, MetalVoxels.MATERIAL_Y, slot * 24, slot * 24 + 24);
+                this.reflective.clear(slot * 24, slot * 24 + 24);
                 this.window.zeroed(slot);
                 count++;
             }
@@ -546,6 +589,18 @@ public final class VoxelFeed {
         }
 
         // ---- worker results -> uploads --------------------------------------------------------------------------------------
+
+        /** Uploads a section's reflective blocks, or zeros it when it lost its last one. Sections that never had any cost nothing. */
+        private void uploadMaterial(final Job j, final int section, final int stagedAt) {
+            int key = j.slot * 24 + section;
+            boolean has = (j.materialMask & (1 << section)) != 0;
+            if (!has && !this.reflective.get(key)) {
+                return;
+            }
+            MetalVoxels.copy(MetalVoxels.TARGET_MATERIAL, !has, has ? stagedAt + section * MATERIAL_BYTES : 0L, 16, 256,
+                (j.slot & 15) * 16, (j.slot >> 4) * 16, section * 4, 16, 16, 4, key, key + 1);
+            this.reflective.set(key, has);
+        }
 
         private final int[] sectionOffsets = new int[VoxelMath.SECTIONS];
 
@@ -580,17 +635,23 @@ public final class VoxelFeed {
             }
             int sx = j.slot & 15;
             int sz = j.slot >> 4;
-            if (j.full) {
-                int length = j.panes ? FULL_OUT : FULL_BASE;
-                if (!MetalVoxels.stagingFits(length, 1)) {
+            // The materials are staged first, so that a refusal below only has to give back one offset.
+            int materialAt = -1;
+            if (j.materialMask != 0) {
+                materialAt = MetalVoxels.stage(j.materials, 0, MATERIAL_BYTES * VoxelMath.SECTIONS);
+                if (materialAt < 0) {
                     return false;
                 }
-                int at = MetalVoxels.stage(j.out, 0, length);
+            }
+            if (j.full) {
+                int length = j.panes ? FULL_OUT : FULL_BASE;
+                int at = MetalVoxels.stagingFits(length, 1) ? MetalVoxels.stage(j.out, 0, length) : -1;
                 if (at < 0) {
+                    MetalVoxels.unstage(materialAt);
                     return false; // never upload an invalid offset: the job stays queued
                 }
                 if (!this.window.acceptColumn(j.slot, j.epoch, j.rev, j.cx, j.cz)) {
-                    MetalVoxels.unstage(at);
+                    MetalVoxels.unstage(materialAt >= 0 ? materialAt : at);
                     return true;
                 }
                 if (j.top >= 0) {
@@ -599,12 +660,16 @@ public final class VoxelFeed {
                 MetalVoxels.copy(MetalVoxels.TARGET_VOLUME, false, at, 16, 256, sx * 16, sz * 16, 0, 16, 16, VoxelMath.HEIGHT_Y, j.slot * 24, j.slot * 24 + 24);
                 MetalVoxels.copy(MetalVoxels.TARGET_COARSE, false, at + VoxelMath.COLUMN_BYTES, 2, 4, sx * 2, sz * 2, 0, 2, 2, VoxelMath.COARSE_Y, j.slot * 24, j.slot * 24 + 24);
                 if (j.panes) uploadArms(at + FULL_BASE, j.slot, 0, VoxelMath.SECTIONS);
+                for (int s = 0; s < VoxelMath.SECTIONS; s++) {
+                    this.uploadMaterial(j, s, materialAt);
+                }
                 this.uploadsThisSecond++;
                 return true;
             }
             // Stage every accepted section first (all or nothing), then issue the copies.
             int length = j.panes ? SECTION_OUT : SECTION_BASE;
             if (!MetalVoxels.stagingFits(length, j.sectionCount)) {
+                MetalVoxels.unstage(materialAt);
                 return false;
             }
             int[] offsets = this.sectionOffsets;
@@ -623,9 +688,7 @@ public final class VoxelFeed {
                 }
                 int at = MetalVoxels.stage(j.out, base, length);
                 if (at < 0) {
-                    if (first >= 0) {
-                        MetalVoxels.unstage(first);
-                    }
+                    MetalVoxels.unstage(materialAt >= 0 ? materialAt : first);
                     return false;
                 }
                 if (first < 0) {
@@ -645,6 +708,7 @@ public final class VoxelFeed {
                 MetalVoxels.copy(MetalVoxels.TARGET_VOLUME, false, at, 16, 256, sx * 16, sz * 16, s * 16, 16, 16, 16, j.slot * 24 + s, j.slot * 24 + s + 1);
                 MetalVoxels.copy(MetalVoxels.TARGET_COARSE, false, at + VoxelMath.SECTION_BYTES, 2, 4, sx * 2, sz * 2, s * 2, 2, 2, 2, j.slot * 24 + s, j.slot * 24 + s + 1);
                 if (j.panes) uploadArms(at + SECTION_BASE, j.slot, s, 1);
+                this.uploadMaterial(j, s, materialAt);
                 this.uploadsThisSecond++;
             }
             return true;
@@ -910,7 +974,7 @@ public final class VoxelFeed {
         byte[] out = job.out;
         if (bulk != null) {
             if (src == null || src.bitsPerEntry() == 0) {
-                boolean occupied = classify(src, shapes, out, offset, job, arms);
+                boolean occupied = classify(src, shapes, out, offset, job, arms, s);
                 if (occupied) job.top = s;
                 // Same coarse encoding as the default path (shadow cell tops store per-cell heights).
                 VoxelMath.coarseOfSection(out, offset, out, coarse);
@@ -924,7 +988,7 @@ public final class VoxelFeed {
                 return;
             }
         }
-        if (classify(src, shapes, out, offset, job, arms)) job.top = s;
+        if (classify(src, shapes, out, offset, job, arms, s)) job.top = s;
         VoxelMath.coarseOfSection(out, offset, out, coarse);
     }
 
@@ -972,10 +1036,11 @@ public final class VoxelFeed {
                     || count < 1 || count > (1 << cells.getBits())) return false;
 
                 // Map each entry once, including different states sharing a shape. Any pane takes
-                // the standard path so its south-arm bits and pooled buffer semantics stay identical.
+                // the standard path so its south-arm bits and pooled buffer semantics stay identical,
+                // and so does a reflective block, whose level goes into the material volume.
                 boolean uniform = true;
                 for (int i = 0; i < count; i++) {
-                    int id = shapes.idOf((BlockState)entries.valueFor(i));
+                    int id = shapes.packedOf((BlockState)entries.valueFor(i));
                     if (id >= 112) return false;
                     ids[i] = (byte)id;
                     uniform &= ids[i] == ids[0];
@@ -1001,19 +1066,36 @@ public final class VoxelFeed {
         }
     }
 
+    /** Marks the section as holding materials and returns the offset of its cleared bytes. */
+    private static int materialSection(final Job job, final int section) {
+        if (job.materials == null) {
+            job.materials = new byte[MATERIAL_BYTES * VoxelMath.SECTIONS];
+        }
+        int base = section * MATERIAL_BYTES;
+        Arrays.fill(job.materials, base, base + MATERIAL_BYTES, (byte)0);
+        job.materialMask |= 1 << section;
+        return base;
+    }
+
     /** One section into 4096 shape ids (y * 256 + z * 16 + x); a null container is all air. */
     static boolean classify(final @Nullable PalettedContainer<BlockState> container, final VoxelShapes shapes, final byte[] out, final int offset) {
-        return classify(container, shapes, out, offset, null, 0);
+        return classify(container, shapes, out, offset, null, 0, 0);
     }
 
     private static boolean classify(final @Nullable PalettedContainer<BlockState> container, final VoxelShapes shapes,
-                                    final byte[] out, final int offset, final @Nullable Job job, final int arms) {
+                                    final byte[] out, final int offset, final @Nullable Job job, final int arms, final int section) {
         if (container == null) {
             Arrays.fill(out, offset, offset + VoxelMath.SECTION_BYTES, (byte)0);
             return false;
         }
         if (container.bitsPerEntry() == 0) {
-            int packed = shapes.idOf(container.get(0, 0, 0));
+            int both = shapes.packedOf(container.get(0, 0, 0));
+            int packed = both & VoxelShapes.ID_MASK;
+            int level = both >> VoxelShapes.MATERIAL_SHIFT;
+            if (job != null && level != 0) {
+                int base = materialSection(job, section);
+                Arrays.fill(job.materials, base, base + MATERIAL_BYTES, (byte)(level * 0x55));
+            }
             byte id = (byte)packed;
             if (job != null && packed >= 112) {
                 job.panes = true;
@@ -1025,6 +1107,8 @@ public final class VoxelFeed {
         boolean any = false;
         BlockState last = null;
         int lastId = 0;
+        int level = 0;
+        int materials = -1;
         boolean hasPane = false;
         int i = offset;
         for (int y = 0; y < 16; y++) {
@@ -1033,7 +1117,9 @@ public final class VoxelFeed {
                     BlockState s = container.get(x, y, z);
                     if (s != last) {
                         last = s;
-                        lastId = shapes.idOf(s);
+                        int both = shapes.packedOf(s);
+                        lastId = both & VoxelShapes.ID_MASK;
+                        level = both >> VoxelShapes.MATERIAL_SHIFT;
                     }
                     any |= lastId != 0;
                     if (lastId >= 112 && job != null) {
@@ -1042,6 +1128,10 @@ public final class VoxelFeed {
                             hasPane = job.panes = true;
                         }
                         if (lastId > 255) out[arms + (y >> 3) * 256 + z * 16 + x] |= (byte)(1 << (y & 7));
+                    }
+                    if (level != 0 && job != null) {
+                        if (materials < 0) materials = materialSection(job, section);
+                        putMaterial(job.materials, materials, x, y, z, level);
                     }
                     out[i++] = (byte)lastId;
                 }

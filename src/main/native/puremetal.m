@@ -738,8 +738,8 @@ typedef struct PMDevice {
     // Shaders phase 9 (pm_shaders_atmos): the library and pipelines (ensure_atmos_pipeline), the bloom chain (down and up levels, RG11B10Float, half resolution
     // and below), the three quarter resolution shaft targets (mask and the radial blur ping-pong, R16Float) and 1x1 dummies bound in place of unused inputs.
     // shCloudFresh and shLightFresh: this frame's cloud history and light texture were written (set by their passes, consumed by the atmosphere pass).
-    void *shAtLibrary, *shAtPipe[14], *shAtBloomD[6], *shAtBloomU[6], *shAtShaft[3], *shAtDummyF, *shAtDummyU;
-    int shAtLibFailed, shAtPipeFailed[14], shAtLevels, shAtFailWait, shAtDummyFailed, shAtDrawn, shCloudFresh, shLightFresh, shAtSnapFresh;
+    void *shAtLibrary, *shAtPipe[16], *shAtBloomD[6], *shAtBloomU[6], *shAtShaft[3], *shAtDummyF, *shAtDummyU;
+    int shAtLibFailed, shAtPipeFailed[16], shAtLevels, shAtFailWait, shAtDummyFailed, shAtDrawn, shCloudFresh, shLightFresh, shAtSnapFresh;
     NSUInteger shAtBloomW, shAtBloomH, shAtShaftW, shAtShaftH, shAtFailW, shAtFailH;
     // Shaders phase 8 (pm_shaders_water*): the library and pipelines (ensure_water_pipeline), the sideband mark buffer (two words per pixel: the nearest water
     // depth bits and the info word, see WaterMarkPatch), the P1 snapshot (color RGBA16F and depth R32Float, taken after the sun pass and before the clouds),
@@ -751,6 +751,12 @@ typedef struct PMDevice {
     struct PMAsyncPipeJob *shWaterJob[60]; // specialized variants built off the render thread
     void *shWaterMark, *shWaterSnapC, *shWaterSnapD, *shWaterHiz, *shWaterHiz2, *shWaterHizView[14], *shWaterHemi, *shWaterTile;
     int shWaterHizLevels, shWaterTileFailed;
+    void *shUwRoof[4]; int shUwRoofCur; int32_t shUwBlock[4]; float shUwFrac[4]; // pm_shaders_underwater
+    int shWaterHemiDrawn; // the hemisphere map holds a drawn sky (a recent frame's: the reflective materials read it before this frame's is drawn)
+    // Reflective Materials (High and Ultra): one pipeline per world color format, built on a worker, and the world color snapshot the reflections read.
+    void *shReflPipe[4], *shReflT, *shReflB, *shReflCode; // composite (RGBA8, RGBA16F), trace, blur; half resolution: color and inverse distance, blurred, plane code
+    int shReflFailed[4];
+    struct PMAsyncPipeJob *shReflJob[4];
     bool shWaterHizGather; // opt-in Ultra reduction; keeps the original reflection walk and all seven levels
     void *shWaterGate;    // the water Hi-Z gate, written by the GPU only (pm_wa_hemi_fs): the pyramid is built only within PM_WATER_GATE_HOLD frames of shaded water
     NSUInteger shWaterW, shWaterH, shWaterFailW, shWaterFailH;
@@ -4887,10 +4893,21 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         d->waveGrid = NULL;
         pm_release(d->shWaterTile);
         d->shWaterTile = NULL;
+        for (int i = 0; i < 4; i++) { pm_release(d->shUwRoof[i]); d->shUwRoof[i] = NULL; }
+        d->shUwBlock[3] = 0;
         for (int f = 0; f < 60; f++) {
             pm_release(d->shWaterPipe[f]); d->shWaterPipe[f] = NULL;
             if (d->shWaterJob[f]) { async_pipe_job_drop(d->shWaterJob[f]); d->shWaterJob[f] = NULL; }
         }
+        for (int f = 0; f < 4; f++) {
+            pm_release(d->shReflPipe[f]);
+            d->shReflPipe[f] = NULL;
+            if (d->shReflJob[f]) { async_pipe_job_drop(d->shReflJob[f]); d->shReflJob[f] = NULL; }
+        }
+        pm_release(d->shReflT);
+        pm_release(d->shReflB);
+        pm_release(d->shReflCode);
+        d->shReflT = d->shReflB = d->shReflCode = NULL;
         pm_release(d->shWaterDepthState);
         d->shWaterDepthState = NULL;
         pm_release(d->shWaterLibrary);
@@ -8967,6 +8984,10 @@ PM_EXPORT void pm_shaders_light_release(PMDevice *d) {
     d->shSunFailW = d->shSunFailH = 0;
     water_release_targets(d);
     atmos_release_targets(d);
+    pm_release(d->shReflT);
+    pm_release(d->shReflB);
+    pm_release(d->shReflCode);
+    d->shReflT = d->shReflB = d->shReflCode = NULL;
 }
 
 // Stages the phase 6 sky parameter block (PMSkyParams) for the next pm_shaders_light_pass with flags bit 1 (or pm_shaders_sky_inpass). Refused (0, nothing staged)
@@ -13784,16 +13805,16 @@ static id<MTLRenderCommandEncoder> sun_open_relight_pass(PMDevice *d, id<MTLComm
 // One fullscreen pass of the sun pass: descriptor with the given attachment, timed under `label`, viewport and state set. Returns the open encoder or nil
 // (nothing encoded then). `loadColor`: the attachment is loaded (the world color), otherwise it is fully written.
 static id<MTLRenderCommandEncoder> sun_open_pass4(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> a0, id<MTLTexture> a1, id<MTLTexture> a2, id<MTLTexture> a3,
-                                                   bool loadFirst, const char *label, id<MTLRenderPipelineState> pipe) {
+                                                   int loads, const char *label, id<MTLRenderPipelineState> pipe) { // loads: 0 none, 1 the first target, 2 all
     MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
     rp.colorAttachments[0].texture = a0;
-    rp.colorAttachments[0].loadAction = loadFirst ? MTLLoadActionLoad : MTLLoadActionDontCare;
+    rp.colorAttachments[0].loadAction = loads ? MTLLoadActionLoad : MTLLoadActionDontCare;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLTexture> more[3] = { a1, a2, a3 };
     for (int i = 0; i < 3; i++) {
         if (!more[i]) continue;
         rp.colorAttachments[i + 1].texture = more[i];
-        rp.colorAttachments[i + 1].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[i + 1].loadAction = loads == 2 ? MTLLoadActionLoad : MTLLoadActionDontCare;
         rp.colorAttachments[i + 1].storeAction = MTLStoreActionStore;
     }
     NSUInteger w = a0.width, h = a0.height;
@@ -15811,7 +15832,7 @@ PM_EXPORT void pm_shaders_clouds_release(PMDevice *d) {
 // Library: the metal header, PM_SKY_FN, SHADERS_CLOUD_SHADER (CloudP, the cloud functions and cl_composite) and this. Fast math like the sun and cloud libraries;
 // NaN and infinity are caught on the integer bits.
 // WaterP mirrors PMWaterParams: inverse and forward effective (jittered) view-projection; size (w, h, 1 / w, 1 / h); cam (camera world position modulo 1024, w: blocks
-// per pixel at distance 1); sun and moon (direction, w: glint strength); sunCol (w: 1 = the cloud shadow map is bound); moonCol (w: rain); amb (sky light on the water
+// per pixel at distance 1); sun and moon (direction, w: glint strength; under water moon.w: the height of the surface over the camera, negative with the haze off); sunCol (w: 1 = the cloud shadow map is bound); moonCol (w: rain); amb (sky light on the water
 // body, w: sun on the body); blk (block light color); wave (x still and y flowing slope, z ripple slope, w rain boost); offs (wave layer offsets, two per float4);
 // absorb (x absorption scale, y turbidity, z scatter albedo, w refraction); misc (x debug view, y reactive strength, z clouds in the hemisphere map, w SSR distance);
 // fog (vanilla environmental start, end, render distance start, end); fogCol (rgb, a); still, flow, over (atlas rectangles, used by the mark binding only); shadowO,
@@ -15950,6 +15971,18 @@ fragment WaPrepOut pm_wa_prep_fs(ClV in [[stage_in]], texture2d<half, access::re
         mark[i + 1u] = 0u;
         mark[i + 2u] = 0u;
     }
+    return o;
+}
+// Classic path: players (the one translucent entity model) and other translucent features draw after the snapshot, before the water. Whatever of them is nearer than
+// the snapshot goes into it, or the water would be shaded as if they were not there. The clouds, composited in between, stay out (their pixels keep their depth).
+fragment WaPrepOut pm_wa_features_fs(ClV in [[stage_in]], half4 oldC [[color(0)]], float oldD [[color(1)]], texture2d<half, access::read> world [[texture(0)]],
+                                     texture2d<float, access::read> depth [[texture(1)]]) {
+    uint2 px = uint2(in.pos.xy);
+    float z = depth.read(px).x;
+    bool nearer = z > oldD;
+    WaPrepOut o;
+    o.color = nearer ? world.read(px) : oldC;
+    o.depth = nearer ? z : oldD;
     return o;
 }
 // Hi-Z max pyramid (reverse Z: the nearest depth of the footprint). Level 0 is the snapshot depth itself; level n (size max(1, size >> n)) takes the max of the
@@ -16119,7 +16152,8 @@ float4 wa_ssr(constant WaterP &w, uint levels, texture2d<float, access::read> sn
     int maxLevel = int(levels) - 1;
     bool zDec = st.z < 0.0;
     float t = 1.5, tPrev = 0.0;
-    int level = minLevel;
+    // Starting three levels up skips the empty space over the water in a few steps (a fifth to a quarter off the whole water pass, about 0.1 % of the pixels differ).
+    int level = min(minLevel + 3, maxLevel);
     bool hit = false;
     float hitT = 0.0;
     for (int it = 0; it < maxIt && t < nLoop; it++) {
@@ -16252,12 +16286,20 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         bool flow = (info & (1u << 30)) != 0u;
         float3 fcU = max(w.fogCol.rgb, 0.0);
         float fbU = clamp(fcU.b, 0.04, 1.0);
-        float3 aquaU = mix(fcU, float3(max(fcU.r, fbU * 0.25) * 0.60, max(fcU.g, fbU * 0.72) * 0.88, fbU * 0.86), 0.78);
+        // Match the underwater atmosphere, including the distant vanilla fog fade.
+        // The water's color over the day: the same curves as AtmosModel.waterTint.
+        float lowU = smoothstep(-0.12, 0.06, w.sun.y) * (1.0 - smoothstep(0.06, 0.45, w.sun.y));
+        float3 dayU = mix(float3(0.24, 0.27, 0.33), float3(1.0), smoothstep(-0.12, 0.25, w.sun.y))
+            * mix(float3(1.0), float3(2.40, 0.94, 0.72), lowU) * mix(float3(1.0), float3(1.0, 1.12, 1.03), smoothstep(0.40, 0.95, w.sun.y));
+        if (w.moon.w <= 0.0) dayU = float3(1.0); // the haze is off: the water around keeps vanilla's color all day
+        float3 aquaU = mix(fcU, float3(fcU.r, max(fcU.g, fbU * 0.52), fbU * 0.80), 0.85) * dayU;
         float3 rgb;
+        bool ceilU = V.y > 0.0;
         if (face >= 1u) {
             float3 Ng = npack != 0u ? wa_unpack_oct(npack) : (face == 1u ? float3(0.0, -1.0, 0.0) : face == 2u ? float3(1.0, 0.0, 0.0)
                 : face == 3u ? float3(-1.0, 0.0, 0.0) : face == 4u ? float3(0.0, 0.0, 1.0) : face == 5u ? float3(0.0, 0.0, -1.0) : float3(0.0, -1.0, 0.0));
             if (dot(Ng, V) > 0.0) Ng = -Ng;
+            ceilU = Ng.y < -0.5;
             float fpu = dist * w.cam.w;
             float invFpu = 1.0 / max(fpu, 1e-6);
             const float lmin2 = 1024.0 / 125.0 / 12.0;
@@ -16265,7 +16307,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             float f2 = saturate((lmin2 * invFpu - 3.0) * (1.0 / 3.0));
             float f3 = saturate((lmin3 * invFpu - 3.0) * (1.0 / 3.0));
             // Same calm ripple amplitude across still/flow transitions for seamless continuity.
-            float ampU = 0.40 * (1.0 + w.wave.w * w.moonCol.w);
+            float ampU = 0.32 * (1.0 + w.wave.w * w.moonCol.w);
             float3 G = float3(0.0);
             if (f2 > 0.0 || f3 > 0.0) {
                 // Local plane ray-intersection derivatives for exact 3D footprint gradients on any face orientation.
@@ -16312,13 +16354,25 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             float kk = 1.0 - eta * eta * (1.0 - ci * ci);
             float F = 1.0;
             float3 Lair = float3(0.0);
-            if (kk > 0.0) {
+            // Water at an air pocket or a tunnel below the surface is not see-through: it shows the water's own look (Lwater) at every angle, or the pocket has no
+            // visible entrance. The sides of a waterfall stay clear: they get more daylight than open water has at that depth (one level less per block). In stepped
+            // flowing water that depth jumps as the camera moves, so it alone must not decide: next to open air (14 and up), and with the camera in flowing water
+            // (blk.w + 0.25), sides are always clear.
+            float clearU = 1.0, depthU = abs(w.moon.w) - P.y, sideU = saturate(1.5 - 2.0 * abs(Ng.y));
+            uint dayU15 = (info >> 19) & 15u;
+            if (!ceilU && depthU > 0.05 && dayU15 < 14u && fract(w.blk.w) < 0.1) clearU = smoothstep(1.0, 2.5, float(dayU15) - max(15.0 - depthU, 0.0));
+            if (kk > 0.0 && clearU > 0.0) {
                 float ct = sqrt(kk);
                 float3 Tr = normalize(eta * V + (eta * ci - ct) * Nd);
                 // Exact unpolarized Fresnel (water -> air): reaches 1.0 continuously at the critical angle.
                 float rs = (eta * ci - ct) / max(eta * ci + ct, 1e-5);
                 float rp = (ci - eta * ct) / max(ci + eta * ct, 1e-5);
                 F = clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
+                // Ease transmission just inside the critical angle to soften the moving rim.
+                // The sides of a waterfall take much longer: there the critical angle is in the middle of the view and drew a hard, hump shaped edge.
+                F = mix(1.0, F, smoothstep(0.0, mix(0.025, 0.45, sideU), kk));
+                // Falling water is full of bubbles: a part of its own color at every angle.
+                F = mix(F, 1.0, 0.30 * sideU);
                 // Sky/sun fallback along refracted ray Tr.
                 float sky = float((info >> 19) & 15u) * (1.0 / 15.0);
                 float skyVis = smoothstep(0.30, 1.0, sky);
@@ -16326,10 +16380,13 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                 float3 skyCol;
                 if (Tr.y >= -0.02) {
                     float3 TrUp = Tr.y < 0.0 ? normalize(float3(Tr.x, 0.0, Tr.z)) : Tr;
-                    skyCol = max(float3(hemi.sample(wa_lin, wa_hemi_uv(TrUp)).rgb), 0.0) * (1.30 * sv2);
+                    skyCol = max(float3(hemi.sample(wa_lin, wa_hemi_uv(TrUp)).rgb), 0.0) * (1.32 * skyVis);
                     float tws = 1.5 * w.cam.w * (1.0 + 1.0 / max(ct, 0.15));
                     float lk = 1.0 / (1.0 / 6500.0 + 0.5 * tws * tws);
                     skyCol += w.sunCol.rgb * (1.6 * w.sun.w * (lk * (1.0 / 6500.0)) * exp2(-(1.0 - dot(TrUp, w.sun.xyz)) * lk * 1.44269504f) * sv2);
+                    // A broad skirt of scattered light around the refracted sun.
+                    float sunCos = saturate(dot(TrUp, w.sun.xyz));
+                    skyCol += w.sunCol.rgb * (0.045 * w.sun.w * sv2 * exp2(56.0 * (sunCos - 1.0)));
                     skyCol *= clamp(1.0 + 0.45 * dot(G.xz, w.sun.xz * rsqrt(max(dot(w.sun.xz, w.sun.xz), 1e-4))), 0.85, 1.20);
                 } else {
                     skyCol = aquaU * 0.85;
@@ -16337,27 +16394,77 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                 // Trace refracted ray P + t*Tr against opaque snapD/snapC so blocks/leaves behind waterfalls or ceilings refract cleanly.
                 float3 hitCol = skyCol;
                 float hitW = 0.0;
-                const float steps[6] = { 0.35, 0.9, 2.0, 4.0, 8.0, 16.0 };
-                for (int si = 0; si < 6; si++) {
-                    float4 cp = w.vp * float4(P + Tr * steps[si], 1.0);
+                // The scene is looked up along a calmer normal than the sky: at tens of blocks the full ripple slope scatters neighbor pixels into noise.
+                float3 Ns = normalize(Ng + G * 0.30);
+                float cs = clamp(-dot(Ns, V), 0.02, 1.0);
+                float ks = 1.0 - eta * eta * (1.0 - cs * cs);
+                float3 Ts = ks > 0.0 ? normalize(eta * V + (eta * cs - sqrt(ks)) * Ns) : Tr;
+                // Keep more of the projected scene in bounds at grazing angles on horizontal surfaces.
+                // Through a side the scenery is close to where it is: fully bent it was stretched into long smears.
+                float3 sceneRay = mix(Ts, V, max(0.36 * saturate(-Ng.y), 0.75 * sideU));
+                const float steps[8] = { 0.35, 0.9, 2.0, 4.0, 8.0, 16.0, 36.0, 80.0 };
+                bool blocked = false; // the bent ray passes behind something in front of the water: the edge of an opening
+                for (int si = 0; si < 8; si++) {
+                    float4 cp = w.vp * float4(P + sceneRay * steps[si], 1.0);
                     if (cp.w <= 1e-4) break;
                     float2 suv = cp.xy / cp.w * 0.5 + 0.5;
                     if (any(suv < 0.0) || any(suv > 1.0)) break;
-                    float rayZ = cp.z / cp.w;
-                    uint2 spx = uint2(clamp(suv * w.size.xy, float2(0.0), w.size.xy - 1.0));
-                    float zs = snapD.read(spx).x;
-                    if (zs > 0.0 && zs < zW && rayZ <= zs) {
+                    float zs = snapD.read(uint2(clamp(suv * w.size.xy, float2(0.0), w.size.xy - 1.0))).x;
+                    blocked = blocked || zs >= zW;
+                    if (zs > 0.0 && zs < zW && cp.z / cp.w <= zs) {
+                        float hi = steps[si];
                         float2 ef = min(suv, 1.0 - suv);
                         hitW = saturate(min(ef.x, ef.y) * 16.0);
-                        hitCol = max(float3(snapC.sample(wa_lin, suv).rgb), 0.0);
+                        float2 br = w.size.zw * clamp(hi * 0.12, 0.6, 2.0);
+                        // Only solid pixels count: sky mixed into a leaf's edge drew a pale outline around every tree.
+                        float4 acc = float4(snapC.read(uint2(clamp(suv * w.size.xy, float2(0.0), w.size.xy - 1.0))).rgb, 1.0) * 2.0;
+                        for (int bi = 0; bi < 4; bi++) {
+                            float2 bp = clamp((suv + br * float2(bi & 1 ? -1.0 : 1.0, bi & 2 ? -1.0 : 1.0)) * w.size.xy, float2(0.0), w.size.xy - 1.0);
+                            if (snapD.read(uint2(bp)).x > 0.0) acc += float4(snapC.read(uint2(bp)).rgb, 1.0);
+                        }
+                        hitCol = acc.rgb / acc.w;
+                        hitCol = max(hitCol, 0.0);
+                        // The game fogs what stands above the water with the water's own fog: take it out, very far scenery fades into the sky instead.
+                        // Its own distance, not the ray's: a coarse step can land far behind a near tree.
+                        float4 hq = w.invVP * float4(suv * 2.0 - 1.0, zs, 1.0);
+                        float3 hp3 = hq.xyz / hq.w;
+                        float fh = saturate(max(wa_linfog(length(hp3), w.fog.x, w.fog.y), wa_linfog(max(length(hp3.xz), abs(hp3.y)), w.fog.z, w.fog.w))
+                            * w.fogCol.a);
+                        hitCol = max(hitCol - fcU * fh, 0.0) / max(1.0 - fh, 0.2);
+                        // Fade the hit's weight, so what is left is exactly the sky around it (mixing the sky in here drew pale outlines).
+                        hitW *= 1.0 - smoothstep(0.60, 0.95, fh);
                         break;
                     }
                 }
-                Lair = mix(skyCol, hitCol, hitW);
+                // Filter skylight along the submerged segment. Opaque hits already carry scene lighting.
+                skyCol *= exp(-dist * float3(0.010, 0.004, 0.002)) * (1.0 - 0.40 * sideU); // the horizon glared through the sides
+                float rim = 1.0 - smoothstep(0.0, 0.085, kk);
+                skyCol += float3(0.04, 0.12, 0.15) * (rim * sv2 * w.sun.w);
+                // A water side whose bent ray found nothing: what is straight behind it, not the sky or the water's color (they drew bright strips along the
+                // edges of a tunnel's entrance). Open sky stays sky.
+                if (hitW < 1.0 && abs(Ng.y) < 0.5) {
+                    float zb = snapD.read(px).x;
+                    if (zb > 0.0 && zb < zW) {
+                        float4 bq = w.invVP * float4(ndc, zb, 1.0);
+                        float3 bp3 = bq.xyz / bq.w;
+                        float fb = saturate(max(wa_linfog(length(bp3), w.fog.x, w.fog.y), wa_linfog(max(length(bp3.xz), abs(bp3.y)), w.fog.z, w.fog.w)) * w.fogCol.a);
+                        float3 behind = max(float3(snapC.read(px).rgb) - fcU * fb, 0.0) / max(1.0 - fb, 0.2);
+                        float use = blocked || Tr.y < -0.02 ? 1.0 : 1.0 - skyVis;
+                        skyCol = mix(skyCol, behind * (1.0 + 0.28 * sv2), use * (1.0 - smoothstep(0.60, 0.95, fb)));
+                    }
+                }
+                Lair = mix(skyCol, hitCol * (1.0 + 0.28 * sv2), hitW);
             }
             // Unified liquid-water TIR reflection on every face.
             float rip = clamp(dot(G, float3(2.4, 2.0, 2.2)), -0.32, 0.45);
-            float3 Lwater = aquaU * (0.72 + 0.30 * rip) + float3(0.04, 0.12, 0.15) * pow(max(rip, 0.0), 1.4);
+            // Reflections looking down sample darker water than those grazing the surface.
+            float3 reflected = reflect(V, Nd);
+            // The same curve and horizon brightness as the open water behind it (S in uw_shade: 1 + AtmosModel.UNDERWATER_SCATTER).
+            float3 body = mix(float3(0.48, 0.62, 0.74), float3(1.35), smoothstep(-0.95, 0.05, reflected.y));
+            float crest = max(rip, 0.0);
+            float detail = (0.16 * rip + 0.40 * crest * crest) * (1.0 - smoothstep(4.0, 24.0, dist));
+            float3 Lwater = aquaU * (body + detail);
+            F = mix(1.0, F, clearU);
             rgb = Lair * (1.0 - F) + Lwater * F;
             if (!wa_dbg0_c) {
                 if (dbg == 2u) rgb = Nd * 0.5 + 0.5;
@@ -16370,7 +16477,10 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             rgb = tint * w.offs[3].rgb * (sky * sky) + max(dst.rgb, 0.0) * w.offs[3].w;
         }
         float fogu = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
-        rgb = mix(rgb, w.fogCol.rgb, saturate(fogu));
+        // Fade to what the terrain around fades to. The haze (uw_shade) leaves the surface (atSurf there, the same test) as it is, so that gets the body color here;
+        // water sides at an air pocket below it get vanilla's fog like the terrain, which the haze exchanges for the body color.
+        bool surfU = w.moon.w > 0.0 && (P.y > w.moon.w + 0.05 || (ceilU && P.y > w.moon.w - 0.25));
+        rgb = mix(rgb, surfU ? aquaU * 1.35 : fcU, saturate(fogu));
         if (!wa_dbg0_c && dbg == 1u) {
             float3 tint = float3(float(info & 63u) * (1.0 / 63.0), float((info >> 6) & 127u) * (1.0 / 127.0), float((info >> 13) & 63u) * (1.0 / 63.0));
             rgb = tint * 0.5 + float3(flow ? 0.3 : 0.0, 0.0, face == 1u ? 0.3 : 0.0);
@@ -16766,7 +16876,7 @@ fragment float pm_wa_hiz_gather_fs(float4 pos [[position]], texture2d<float> src
 
 #define PM_WATER_HEMI 256
 #define PM_WATER_TILE 256
-#define PM_WATER_HIZ_LEVELS 7
+#define PM_WATER_HIZ_LEVELS 9
 #define PM_WATER_GATE_HOLD 30 // frames the water Hi-Z keeps being built after the last frame that shaded water (also in pm_wa_hemi_fs)
 // Pipelines: [0] hemisphere, [1] hemisphere with clouds, [2] prep, [3] prep with the mark clear, [4] Hi-Z, [5..20] the shading, drawn inside the open world pass:
 // 5 + (depth Depth32Float_Stencil8 ? 8 : 0) + (RGBA16F ? 4 : 0) + (SSR ? 2 : 0) + (clouds ? 1 : 0); [21..24] the shading under water (phase 9, no SSR, no
@@ -16780,8 +16890,8 @@ static id<MTLRenderPipelineState> water_make_pipeline(id<MTLDevice> dev, id<MTLL
         fn = @"pm_wa_hemi_fs"; clouds = which == 1;
         p.label = @"Pure Metal water sky";
         p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-    } else if (which <= 3) {
-        fn = @"pm_wa_prep_fs"; clear = which == 3;
+    } else if (which <= 3 || which == 58) {
+        fn = which == 58 ? @"pm_wa_features_fs" : @"pm_wa_prep_fs"; clear = which == 3;
         p.label = @"Pure Metal water mark";
         p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
         p.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
@@ -16827,7 +16937,7 @@ static id<MTLRenderPipelineState> water_make_pipeline(id<MTLDevice> dev, id<MTLL
 }
 
 static id<MTLRenderPipelineState> ensure_water_pipeline(PMDevice *d, int which) {
-    if (which < 0 || which >= 58) return nil;
+    if (which < 0 || which >= 59) return nil;
     if (d->shWaterPipe[which]) return PM_OBJ(id<MTLRenderPipelineState>, d->shWaterPipe[which]);
     if (d->shWaterPipeFailed[which] || d->shWaterLibFailed) return nil;
     if (d->shWaterJob[which]) {
@@ -16904,6 +17014,7 @@ static void water_release_targets(PMDevice *d) {
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) { pm_release(*all[i]); *all[i] = NULL; }
     for (int i = 0; i < 14; i++) { pm_release(d->shWaterHizView[i]); d->shWaterHizView[i] = NULL; }
     d->shWaterHizLevels = 0;
+    d->shWaterHemiDrawn = 0;
     d->shWaterW = d->shWaterH = 0;
     d->shWaterPrepared = 0;
     d->shWaterDirty = 1;
@@ -17083,9 +17194,75 @@ PM_EXPORT int pm_shaders_water_params(PMDevice *d, const void *params, int bytes
     return 1;
 }
 
+// The pipelines of the Hi-Z reduction: the first level and the later ones.
+static bool water_hiz_pipes(PMDevice *d, id<MTLRenderPipelineState> *first, id<MTLRenderPipelineState> *later) {
+    // Positive SSR distance selects Ultra. High, underwater and the existing indirect gate are unchanged.
+    bool gather = d->shWaterHizGather && d->shWater.misc[3] > 0.0f;
+    *first = gather ? ensure_water_pipeline(d, 25) : nil;
+    if (!*first) *first = ensure_water_pipeline(d, 4);
+    // Metal 4 can sample level zero through a view, but on some devices a nonzero
+    // view bound by resource ID can return the wrong depth. Name the source mip explicitly
+    // for later reductions. Gather has no explicit LOD, so keep it for the first
+    // (largest) reduction. Metal 3 keeps its single-mip views throughout.
+    *later = d->m4 && d->shWaterHizLevels > 2 ? ensure_water_pipeline(d, 4) : *first;
+    return *first && *later;
+}
+// The Hi-Z max pyramid of the snapshot depth. Again after the players were added to the snapshot, or the reflections would march through them.
+static void water_build_hiz(PMDevice *d, id<MTLCommandBuffer> cb) {
+    d->shWaterHizBuilt = 0;
+    id<MTLRenderPipelineState> hizPipe, nextPipe;
+    id<MTLBuffer> gate = PM_OBJ(id<MTLBuffer>, d->shWaterGate);
+    if (!gate || !water_hiz_pipes(d, &hizPipe, &nextPipe)) return;
+    bool explicitMip = d->m4 && d->shWaterHizLevels > 2;
+    // The Hi-Z draws through the gate's indirect block (3 vertices within PM_WATER_GATE_HOLD frames of shaded water, else none: no fragment work, and the
+    // shading then reflects the sky only, never this stale pyramid).
+    int n = 1;
+    for (; n < d->shWaterHizLevels; n++) {
+        id<MTLTexture> dst = PM_OBJ(id<MTLTexture>, d->shWaterHizView[n]);
+        uint32_t mip = explicitMip ? (uint32_t)(n - 1) : 0;
+        id<MTLTexture> src = PM_OBJ(id<MTLTexture>, mip ? d->shWaterSnapD : d->shWaterHizView[n - 1]);
+        id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, dst, nil, false, "Pure Metal water ssr", n == 1 ? hizPipe : nextPipe);
+        if (!e) break;
+        uint32_t lv[4] = { (uint32_t)dst.width, (uint32_t)dst.height, mip, 0 };
+        bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, lv, sizeof(lv), 0);
+        uint64_t off = 0;
+        bool m4Drawn = false;
+        PM_IF_M4(d) {
+            m4_use(d, (id<MTL4CommandEncoder>)e, d->shWaterGate, MTLStageVertex | MTLStageFragment, true, false, "water gate");
+            [(id<MTL4RenderCommandEncoder>)e drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:gate.gpuAddress + off];
+            m4Drawn = true;
+        }
+        if (!m4Drawn) [e drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:gate indirectBufferOffset:(NSUInteger)off];
+        PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
+        [e endEncoding];
+    }
+    d->shWaterHizBuilt = n == d->shWaterHizLevels;
+}
+
 // P1, after the sun pass and before the clouds: the snapshot of the world color and depth (the seabed and the SSR source; the clouds are not in it), the mark
 // clear when the buffer is not known to be clear, and the frame's cloud shadow lookup. Opens the mark binding (pm_pass_bind_water) until pm_shaders_water.
 // `colorView` (RGBA8Unorm or RGBA16Float) must be shader-readable. 1 when prepared.
+// Classic path, between the translucent features and the translucent terrain: adds the players to the snapshot (pm_wa_features_fs). 1 = done.
+PM_EXPORT int pm_shaders_water_features(PMDevice *d, void *colorView, void *depthView) {
+    @autoreleasepool {
+        if (!d->shWaterPrepared || !colorView || !depthView) return 0;
+        id<MTLTexture> color = PM_OBJ(id<MTLTexture>, colorView), depth = PM_OBJ(id<MTLTexture>, depthView);
+        id<MTLTexture> snapC = PM_OBJ(id<MTLTexture>, d->shWaterSnapC), snapD = PM_OBJ(id<MTLTexture>, d->shWaterSnapD);
+        if (!snapC || !snapD || color.width != snapC.width || color.height != snapC.height || depth.width != color.width || depth.height != color.height) return 0;
+        end_blit(d);
+        id<MTLRenderPipelineState> pipe = ensure_water_pipeline(d, 58);
+        id<MTLCommandBuffer> cb = pipe ? current_cb(d) : nil;
+        if (!cb) return 0;
+        id<MTLRenderCommandEncoder> e = sun_open_pass4(d, cb, snapC, snapD, nil, nil, 2, "Pure Metal water features", pipe);
+        if (!e) return 0;
+        bind_texture(d, e, PM_STAGE_FRAGMENT, color, 0);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 1);
+        sun_close_pass(d, e);
+        if (d->shWaterHizBuilt) water_build_hiz(d, cb);
+        return 1;
+    }
+}
 PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthView) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
@@ -17305,17 +17482,8 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
         if (d->shCloudValid && (!d->shCloudShape || !d->shCloudWeather)) cloud_noise_upload(d);
         bool hemiClouds = (d->shWaterClouds || d->shCloudValid) && d->shCloudShape && d->shCloudWeather;
         id<MTLRenderPipelineState> hemiPipe = ensure_water_pipeline(d, hemiClouds ? 1 : 0);
-        // Positive SSR distance selects Ultra. High, underwater and the existing indirect gate are unchanged.
-        bool gather = ssr && d->shWaterHizGather && d->shWater.misc[3] > 0.0f;
-        id<MTLRenderPipelineState> hizPipe = gather ? ensure_water_pipeline(d, 25) : nil;
-        if (ssr && !hizPipe) hizPipe = ensure_water_pipeline(d, 4);
-        // Metal 4 can sample level zero through a view, but on some devices a nonzero
-        // view bound by resource ID can return the wrong depth. Name the source mip explicitly
-        // for later reductions. Gather has no explicit LOD, so keep it for the first
-        // (largest) reduction. Metal 3 keeps its single-mip views throughout.
-        bool explicitMip = d->m4 && ssr && d->shWaterHizLevels > 2;
-        id<MTLRenderPipelineState> nextPipe = explicitMip ? ensure_water_pipeline(d, 4) : hizPipe;
-        if (!hemiPipe || (ssr && (!hizPipe || !nextPipe))) return 0;
+        id<MTLRenderPipelineState> hizPipe, nextPipe;
+        if (!hemiPipe || (ssr && !water_hiz_pipes(d, &hizPipe, &nextPipe))) return 0;
         end_blit(d);
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
@@ -17377,33 +17545,11 @@ PM_EXPORT int pm_shaders_water_sky(PMDevice *d) {
             if (!m4Gate) [e setFragmentBuffer:gate offset:0 atIndex:3];
             bind_bytes(d, e, PM_STAGE_FRAGMENT, &hf, sizeof(hf), 4);
             sun_close_pass(d, e);
+            d->shWaterHemiDrawn = 1;
         }
         d->shWaterHizBuilt = 0;
         if (ssr) {
-            // The Hi-Z draws through the gate's indirect block (3 vertices within PM_WATER_GATE_HOLD frames of shaded water, else none: no fragment work, and the
-            // shading then reflects the sky only, never this stale pyramid).
-            int n = 1;
-            for (; n < d->shWaterHizLevels; n++) {
-                id<MTLTexture> dst = PM_OBJ(id<MTLTexture>, d->shWaterHizView[n]);
-                uint32_t mip = explicitMip ? (uint32_t)(n - 1) : 0;
-                id<MTLTexture> src = PM_OBJ(id<MTLTexture>, mip ? d->shWaterSnapD : d->shWaterHizView[n - 1]);
-                id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, dst, nil, false, "Pure Metal water ssr", n == 1 ? hizPipe : nextPipe);
-                if (!e) break;
-                uint32_t lv[4] = { (uint32_t)dst.width, (uint32_t)dst.height, mip, 0 };
-                bind_texture(d, e, PM_STAGE_FRAGMENT, src, 0);
-                bind_bytes(d, e, PM_STAGE_FRAGMENT, lv, sizeof(lv), 0);
-                uint64_t off = 0;
-                bool m4Drawn = false;
-                PM_IF_M4(d) {
-                    m4_use(d, (id<MTL4CommandEncoder>)e, d->shWaterGate, MTLStageVertex | MTLStageFragment, true, false, "water gate");
-                    [(id<MTL4RenderCommandEncoder>)e drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:gate.gpuAddress + off];
-                    m4Drawn = true;
-                }
-                if (!m4Drawn) [e drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:gate indirectBufferOffset:(NSUInteger)off];
-                PM_IF_M4(d) m4_ts_render_close(d, (id<MTL4RenderCommandEncoder>)e);
-                [e endEncoding];
-            }
-            d->shWaterHizBuilt = n == d->shWaterHizLevels;
+            water_build_hiz(d, cb);
         }
         d->shWaterSkyDone = 1;
         return 1;
@@ -17484,7 +17630,8 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         }
         PMWaterParams wp = d->shWater;
         if (!(flags & 1)) wp.misc[1] = 0.0f;
-        if (under) wp.blk[3] = (flags & 4) ? 2.0f : 1.0f; // 4: the OIT path (the water was discarded from the OIT stages)
+        // 4: the OIT path (the water was discarded from the OIT stages); a quarter more: the camera is in flowing water (WaterModel)
+        if (under) wp.blk[3] = ((flags & 4) ? 2.0f : 1.0f) + (wp.blk[3] > 1.1f ? 0.25f : 0.0f);
         if (!(d->shWaterCloudSh && d->shCloudShadowMap)) wp.sunCol[3] = 0.0f;
         id<MTLTexture> snapC = PM_OBJ(id<MTLTexture>, d->shWaterSnapC), snapD = PM_OBJ(id<MTLTexture>, d->shWaterSnapD);
         id<MTLTexture> hemi = PM_OBJ(id<MTLTexture>, d->shWaterHemi);
@@ -17552,6 +17699,341 @@ PM_EXPORT void pm_shaders_water_release(PMDevice *d) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Shaders: Reflective Materials (High and Ultra). Three passes over the world color, right after the sun pass and before the water snapshot and the clouds, only on
+// frames where a section with a reflective block is in view (VoxelFeed.reflectiveVisible). See docs/SHADERS.md "Reflective Materials".
+//   which pixels  the pixel's world position lies on an axis plane at a block or half block boundary; the block under that plane is looked up in the material
+//                 volume (R8Uint 256 x 256 x 96, texel (x, z, y >> 2), 2 bits per block: 0 none, 1 gem, 2 satin metal, 3 polished metal). Entities have no
+//                 light data (255 in the P1 light texture) and are skipped, so an iron golem in front of an iron block stays as it is.
+//   trace         half resolution: the mirror ray through the voxel volume (it also finds what is behind the camera). The hit takes its color from the world
+//                 color when the camera sees that surface; otherwise a neutral surface under the light level here. A ray that leaves the volume sees far
+//                 terrain on screen, else the sky (the water's hemisphere map with last frame's clouds when there is one, the analytic sky otherwise).
+//                 Stored with the inverse hit distance and a code of the face plane.
+//   blur          half resolution: 24 samples of the trace on the same plane, over the width a surface of this roughness blurs a mirror image to (sharp where
+//                 something touches the block, soft farther away).
+//   composite     full resolution: mix(own color, reflection, k): k by level, rising to grazing angles, fading with distance and vanilla's fog. The block's
+//                 own texture always carries most of the look.
+// PMReflParams mirrors ReflectionModel. vp: the effective (jittered) view-projection; size: w, h, 1 / w, 1 / h; sunDir: toward the light (w: glint strength);
+// sunCol; cfg: x 1 = the sky block is valid, y debug view (1 levels, 2 reflection only), z ray length, w blocks per pixel at distance 1; fog: vanilla's distances;
+// fogCol: rgb, a.
+typedef struct { float vp[16], size[4], sunDir[4], sunCol[4], cfg[4], fog[4], fogCol[4]; } PMReflParams;
+_Static_assert(sizeof(PMReflParams) == 160, "PMReflParams layout is shared with ReflectionModel");
+
+static NSString *const SHADERS_REFLECT_SHADER = PM_MSL(
+struct ReflP { float4x4 vp; float4 size; float4 sunDir; float4 sunCol; float4 cfg; float4 fog; float4 fogCol; };
+constexpr sampler re_lin(coord::normalized, address::clamp_to_edge, filter::linear);
+float re_max3(float3 c) { return max(c.x, max(c.y, c.z)); }
+float re_fog(float d, float s, float e) { return saturate((d - s) / max(e - s, 1e-3)); }
+uint re_level(texture3d<uint, access::read> mat, constant VoxP &p, int3 w) {
+    if (w.y < 0 || w.y >= 384 || any(w.xz < 0) || any(w.xz > 255)) return 0u;
+    uint tx = as_type<uint>(p.winMin.x + w.x) & 255u;
+    uint tz = as_type<uint>(p.winMin.z + w.z) & 255u;
+    return (mat.read(uint3(tx, tz, uint(w.y >> 2))).x >> (uint(w.y & 3) * 2u)) & 3u;
+}
+float3 re_sky(float3 d, constant ReflP &r, constant PMSky &k, texture2d<float> hemi, bool hasHemi) {
+    if (r.cfg.x < 0.5) return r.fogCol.rgb;
+    if (!hasHemi) return pm_sky_color(d, k);
+    float3 a = abs(d);
+    float2 q = d.xz / max(a.x + a.z + max(d.y, 0.0), 1e-6);
+    return max(hemi.sample(re_lin, float2(q.x + q.y, q.x - q.y) * 0.5 + 0.5, level(0.0)).rgb, 0.0);
+}
+struct ReSurf { float3 P; float3 V; float3 N; float3 pb; int3 org; float dist; uint lvl; uint code; };
+bool re_surface(uint2 px, float z, constant VoxP &p, constant ReflP &r, texture3d<uint, access::read> mat, thread ReSurf &o) {
+    float2 ndc = (float2(px) + 0.5) * r.size.zw * 2.0 - 1.0;
+    float4 hp = p.invProj * float4(ndc, z, 1.0);
+    float4 hn = p.invProj * float4(ndc, 1.0, 1.0);
+    o.P = hp.xyz / hp.w;
+    float3 V = o.P - hn.xyz / hn.w;
+    o.dist = length(V);
+    if (!(o.dist > 1e-4) || o.dist > 112.0) return false;
+    o.V = V / o.dist;
+    o.pb = o.P + p.camFrac.xyz;
+    float3 q = o.pb * 2.0;
+    float3 off = abs(q - round(q)) * 0.5;
+    off = select(off, float3(1.0), abs(o.V) < 1e-3);
+    int ax = off.x <= off.y && off.x <= off.z ? 0 : (off.y <= off.z ? 1 : 2);
+    if (off[ax] > min(0.004 + 0.0001 * o.dist, 0.01)) return false;
+    o.N = float3(0.0);
+    o.N[ax] = o.V[ax] > 0.0 ? -1.0 : 1.0;
+    o.org = p.camBlock.xyz - p.winMin.xyz;
+    o.lvl = re_level(mat, p, int3(floor(o.pb - o.N * 0.03)) + o.org);
+    o.code = uint(ax + 1) | (uint(int(round(q[ax])) + 4096) << 2);
+    return o.lvl != 0u;
+}
+struct ReTrace { float4 c [[color(0)]]; uint code [[color(1)]]; };
+fragment ReTrace pm_sh_reflect_trace_fs(VoxV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]],
+                                 texture2d<uint, access::read> light [[texture(1)]], texture3d<uint, access::read> vol [[texture(2)]],
+                                 texture3d<uint, access::read> coarse [[texture(3)]], texture3d<uint, access::read> mat [[texture(4)]],
+                                 texture2d<float> world [[texture(5)]], texture2d<float> hemi [[texture(6)]], constant VoxP &p [[buffer(0)]],
+                                 constant ReflP &r [[buffer(1)]], constant PMSky &k [[buffer(2)]], constant uint4 &opt [[buffer(3)]]) {
+    ReTrace o;
+    o.c = float4(0.0);
+    o.code = 0u;
+    uint2 px = min(uint2(in.pos.xy) * 2u + 1u, uint2(r.size.xy) - 1u);
+    float z = depth.read(px).x;
+    if (z <= 0.0) return o;
+    uint2 ld = light.read(px).xy;
+    ReSurf s;
+    if (ld.x == 255u || !re_surface(px, z, p, r, mat, s)) return o;
+    float3 P = s.P, V = s.V, N = s.N;
+    float dist = s.dist;
+    float3 R = reflect(V, N);
+    float rn = dot(R, N);
+    if (rn < 0.01) R = normalize(R + N * (0.01 - rn));
+    VoxHit hit = vox_trace_ex(p, vol, coarse, s.pb + float3(s.org) + N * 0.01, R, r.cfg.z, 2u, -1.0e30);
+    float3 H = P + N * 0.01 + R * (hit.hit ? hit.t : 2000.0);
+    H += N * max(2.0 * dist * r.cfg.w - dot(H - P, N), 0.0);
+    float4 c = r.vp * float4(H, 1.0);
+    float seen = 0.0;
+    float3 scr = float3(0.0);
+    if (c.w > 1e-3) {
+        float2 uv = c.xy / c.w * 0.5 + 0.5;
+        float2 e = min(uv, 1.0 - uv);
+        float edge = saturate(min(e.x, e.y) * 8.0);
+        if (edge > 0.0) {
+            uint2 sp = uint2(clamp(uv * r.size.xy, float2(0.0), r.size.xy - 1.0));
+            float zs = depth.read(sp).x;
+            if (zs > 0.0) {
+                float4 hs = p.invProj * float4((float2(sp) + 0.5) * r.size.zw * 2.0 - 1.0, zs, 1.0);
+                float ds = length(hs.xyz / hs.w);
+                float dh = length(H);
+                bool ok = hit.hit ? (ds > dh - 1.75 && ds < dh + 0.6 + 0.02 * dh) : ds > r.cfg.z;
+                scr = world.sample(re_lin, uv, level(0.0)).rgb;
+                seen = ok && pm_sky_finite(scr) ? edge : 0.0;
+            }
+        }
+    }
+    float3 env;
+    if (hit.hit) {
+        // Not on screen: a neutral surface under the light level of this block, never under the block's own color (a dark block made a black mirror).
+        bool leaf = hit.id == 2u || (hit.id >= 64u && hit.id < 95u);
+        float shade = hit.n.y > 0.5 ? 1.0 : hit.n.y < -0.5 ? 0.5 : (abs(hit.n.x) > 0.5 ? 0.65 : 0.8);
+        float2 l = ld.x <= 15u ? float2(ld) * (1.0 / 15.0) : float2(1.0, 0.0);
+        l *= l;
+        float day = min(dot(re_sky(float3(0.0, 1.0, 0.0), r, k, hemi, opt.x != 0u), float3(0.4, 0.4, 0.2)) * 1.3, 1.0);
+        env = (leaf ? float3(0.26, 0.38, 0.16) : float3(0.48, 0.46, 0.42)) * (shade * (float3(day * l.x) + float3(0.70, 0.55, 0.38) * l.y + 0.02));
+    } else {
+        env = re_sky(R, r, k, hemi, opt.x != 0u);
+        if (r.sunDir.w > 0.0) {
+            float g = max(dot(R, r.sunDir.xyz), 0.0);
+            env += r.sunCol.rgb * (r.sunDir.w * pow(g, s.lvl == 2u ? 60.0 : 300.0) * (s.lvl == 2u ? 0.35 : 0.8));
+        }
+    }
+    env = seen > 0.0 ? mix(env, max(scr, 0.0), seen) : env;
+    if (!pm_sky_finite(env)) return o;
+    o.c = float4(min(env, 8.0), hit.hit ? 1.0 / max(hit.t, 0.05) : 0.0);
+    o.code = s.code | (s.lvl << 20) | (min(uint(dist * 8.0), 1023u) << 22);
+    return o;
+}
+// The blur of the mirror image: a rough surface spreads it by a fixed angle, so on screen by cone / (1 + d / t) (t: how far the mirrored thing is).
+fragment float4 pm_sh_reflect_blur_fs(VoxV in [[stage_in]], texture2d<float, access::read> refl [[texture(0)]],
+                                      texture2d<uint, access::read> codes [[texture(1)]], constant ReflP &r [[buffer(1)]]) {
+    uint2 px = uint2(in.pos.xy);
+    uint code = codes.read(px).x;
+    if (code == 0u) discard_fragment();
+    uint lvl = (code >> 20) & 3u;
+    float dist = max(float(code >> 22) * 0.125, 0.25);
+    uint plane = code & 0xfffffu;
+    float cone = lvl == 3u ? 0.050 : lvl == 2u ? 0.110 : 0.022;
+    float rmax = min(cone, 0.35 / dist) * (0.5 / max(r.cfg.w, 1e-6));
+    float2 at = float2(px);
+    float2 lim = float2(refl.get_width(), refl.get_height()) - 1.0;
+    float4 mid = refl.read(px);
+    float it = mid.a;
+    float n = 1.0;
+    for (int i = 1; i < 9; i++) {
+        float a = float(i) * 2.3999632;
+        uint2 tp = uint2(clamp(round(at + float2(cos(a), sin(a)) * (rmax * 0.9 * sqrt(float(i) / 8.0))), float2(0.0), lim));
+        if ((codes.read(tp).x & 0xfffffu) != plane) continue;
+        it += refl.read(tp).a;
+        n += 1.0;
+    }
+    float rad = max(rmax / (1.0 + dist * it / n), 1.0);
+    float3 env = mid.rgb;
+    float wsum = 1.0;
+    for (int i = 0; i < 24; i++) {
+        float f = (float(i) + 0.5) / 24.0;
+        float a = float(i) * 2.3999632;
+        uint2 tp = uint2(clamp(round(at + float2(cos(a), sin(a)) * (rad * sqrt(f))), float2(0.0), lim));
+        if ((codes.read(tp).x & 0xfffffu) != plane) continue;
+        float w = exp(-1.6 * f);
+        env += refl.read(tp).rgb * w;
+        wsum += w;
+    }
+    return float4(env / wsum, 1.0);
+}
+fragment float4 pm_sh_reflect_fs(VoxV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
+                                 texture2d<uint, access::read> light [[texture(1)]], texture3d<uint, access::read> mat [[texture(4)]],
+                                 texture2d<float, access::read> refl [[texture(5)]], texture2d<uint, access::read> codes [[texture(6)]],
+                                 constant VoxP &p [[buffer(0)]], constant ReflP &r [[buffer(1)]]) {
+    uint2 px = uint2(in.pos.xy);
+    uint dbg = uint(r.cfg.y + 0.5);
+    if (dbg != 1u) {
+        // Nothing reflects in the four half resolution pixels used below: done before any other read.
+        int2 b = int2(floor(in.pos.xy * 0.5 - 0.75)), top = int2(codes.get_width(), codes.get_height()) - 1;
+        uint any = 0u;
+        for (int i = 0; i < 4; i++) any |= codes.read(uint2(clamp(b + int2(i & 1, i >> 1), int2(0), top))).x;
+        if (any == 0u) { discard_fragment(); return dst; }
+    }
+    float z = depth.read(px).x;
+    if (z <= 0.0 || light.read(px).x == 255u) discard_fragment();
+    ReSurf s;
+    if (!re_surface(px, z, p, r, mat, s)) discard_fragment();
+    uint lvl = s.lvl;
+    if (dbg == 1u) return float4(lvl == 3u ? float3(0.1, 1.0, 0.2) : lvl == 2u ? float3(1.0, 0.8, 0.1) : float3(1.0, 0.2, 0.1), dst.a);
+    // The blurred image from the four half resolution pixels around, only those on this face.
+    float2 g = in.pos.xy * 0.5 - 0.75;
+    float2 fl = floor(g);
+    float2 ff = g - fl;
+    int2 lim = int2(refl.get_width(), refl.get_height()) - 1;
+    float3 env = float3(0.0);
+    float wsum = 0.0;
+    for (int i = 0; i < 4; i++) {
+        int2 o2 = int2(i & 1, i >> 1);
+        uint2 tp = uint2(clamp(int2(fl) + o2, int2(0), lim));
+        if ((codes.read(tp).x & 0x3fffffu) != (s.code | (lvl << 20))) continue;
+        float w = (o2.x ? ff.x : 1.0 - ff.x) * (o2.y ? ff.y : 1.0 - ff.y) + 0.002;
+        env += refl.read(tp).rgb * w;
+        wsum += w;
+    }
+    if (wsum <= 0.0) return dst;
+    env /= wsum;
+    float3 base = max(dst.rgb, 0.0);
+    float3 hue = base / max(re_max3(base), 1e-4);
+    float fr = pow(1.0 - saturate(-dot(s.V, s.N)), 5.0);
+    // Metals tint what they mirror with their own color; gems add a clear coat like glass: little head on, more at grazing angles.
+    float k0 = lvl == 3u ? 0.24 : lvl == 2u ? 0.13 : 0.08;
+    float k1 = lvl == 3u ? 0.58 : lvl == 2u ? 0.36 : 0.50;
+    float fog = max(re_fog(length(s.P), r.fog.x, r.fog.y), re_fog(max(length(s.P.xz), abs(s.P.y)), r.fog.z, r.fog.w)) * r.fogCol.a;
+    float amt = mix(k0, k1, fr) * (1.0 - smoothstep(88.0, 110.0, s.dist)) * (1.0 - saturate(fog));
+    if (lvl != 1u) env = mix(env, float3(dot(env, float3(0.2126, 0.7152, 0.0722))), 0.35) * mix(hue, float3(1.0), 0.6 * fr);
+    float3 o = dbg == 2u ? env : mix(base, env, amt);
+    if (!pm_sky_finite(o)) return dst;
+    return float4(clamp(o, 0.0, 60000.0), dst.a);
+}
+);
+
+// 0, 1: the composite into RGBA8 or RGBA16F; 2: the half resolution trace; 3: its blur.
+static id<MTLRenderPipelineState> ensure_reflect_pipeline(PMDevice *d, int f) {
+    if (d->shReflPipe[f]) return PM_OBJ(id<MTLRenderPipelineState>, d->shReflPipe[f]);
+    if (d->shReflFailed[f]) return nil;
+    if (!d->shReflJob[f]) {
+        // Library and pipeline both build on a worker: the first reflective block that comes into view must not stop the frame.
+        id<MTLDevice> dev = DEV_MTL(d);
+        d->shReflJob[f] = async_pipe_start(^id<MTLRenderPipelineState>(NSError **err) {
+            NSString *src = [[SHADERS_VOXEL_SHADER stringByAppendingString:@"\n" PM_SKY_FN] stringByAppendingString:SHADERS_REFLECT_SHADER];
+            id<MTLLibrary> lib = [dev newLibraryWithSource:src options:shaders_sun_options() error:err];
+            if (!lib) return nil;
+            MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+            p.label = @"Pure Metal reflective materials";
+            p.vertexFunction = [lib newFunctionWithName:@"pm_sh_vox_vs"];
+            p.fragmentFunction = [lib newFunctionWithName:f == 2 ? @"pm_sh_reflect_trace_fs" : f == 3 ? @"pm_sh_reflect_blur_fs" : @"pm_sh_reflect_fs"];
+            p.colorAttachments[0].pixelFormat = f ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+            if (f == 2) p.colorAttachments[1].pixelFormat = MTLPixelFormatR32Uint;
+            return [dev newRenderPipelineStateWithDescriptor:p error:err];
+        }, @"Pure Metal: the reflective materials shader failed to build", @"reflective materials are off");
+        if (!d->shReflJob[f]) { d->shReflFailed[f] = 1; return nil; }
+    }
+    void *pipe = NULL;
+    int st = async_pipe_poll(&d->shReflJob[f], &pipe);
+    if (st == 0) return nil;
+    if (st == 2 || !pipe) { d->shReflFailed[f] = 1; return nil; }
+    d->shReflPipe[f] = pipe;
+    return PM_OBJ(id<MTLRenderPipelineState>, pipe);
+}
+
+PM_EXPORT void pm_shaders_reflect_release(PMDevice *d);
+// Same contract as pm_shaders_sun_pass_lit, in the same gap and after it. `material` is the material volume, `voxParams` a PMVoxDebugParams, `params` a
+// PMReflParams, `sky` a PMSkyParams or NULL (no sky this frame). Returns 1 when encoded, 0 when skipped (nothing encoded).
+PM_EXPORT int pm_shaders_reflect(PMDevice *d, void *colorView, void *depthView, void *volume, void *coarse, void *material, const void *voxParams, int voxBytes,
+                                 const void *params, int bytes, const void *sky, int skyBytes) {
+    PM_ENC_SCOPE(PM_ENC_UPSCALE);
+    @autoreleasepool {
+        if (!d || !colorView || !depthView || !volume || !coarse || !material || !voxParams || !params) return 0;
+        if (voxBytes != (int)sizeof(PMVoxDebugParams) || bytes != (int)sizeof(PMReflParams) || (sky && skyBytes != (int)sizeof(PMSkyParams))) return 0;
+        const uint32_t *words = (const uint32_t *)params;
+        for (size_t i = 0; i < sizeof(PMReflParams) / 4; i++) if ((words[i] & 0x7f800000u) == 0x7f800000u) return 0;
+        PMReflParams rp;
+        memcpy(&rp, params, sizeof(rp));
+        if (!sky) rp.cfg[0] = 0.0f;
+        id<MTLTexture> color = PM_OBJ(id<MTLTexture>, colorView), depth = PM_OBJ(id<MTLTexture>, depthView);
+        id<MTLTexture> vol = PM_OBJ(id<MTLTexture>, volume), crs = PM_OBJ(id<MTLTexture>, coarse), mat = PM_OBJ(id<MTLTexture>, material);
+        if (!temporal_depth_ok(depth.pixelFormat) || !(depth.usage & MTLTextureUsageShaderRead) || depth.storageMode == MTLStorageModeMemoryless
+                || depth.sampleCount != 1 || depth.textureType != MTLTextureType2D) return 0;
+        if (color.sampleCount != 1 || color.textureType != MTLTextureType2D || color.width != depth.width || color.height != depth.height
+                || (color.pixelFormat != MTLPixelFormatRGBA8Unorm && color.pixelFormat != MTLPixelFormatRGBA16Float)
+                || !(color.usage & MTLTextureUsageRenderTarget) || !(color.usage & MTLTextureUsageShaderRead) || color.storageMode == MTLStorageModeMemoryless) return 0;
+        if (vol.textureType != MTLTextureType3D || vol.width != 256 || vol.height != 256 || (vol.depth != 384 && vol.depth != 432)
+                || crs.textureType != MTLTextureType3D || crs.width != 32 || crs.height != 32 || crs.depth != 48
+                || mat.textureType != MTLTextureType3D || mat.pixelFormat != MTLPixelFormatR8Uint || mat.width != 256 || mat.height != 256 || mat.depth != 96) return 0;
+        if (rp.size[0] != (float)color.width || rp.size[1] != (float)color.height) return 0;
+        if (!d->shLight || d->shLightW != depth.width || d->shLightH != depth.height) return 0;
+        // All start building on the first call.
+        id<MTLRenderPipelineState> pipe = ensure_reflect_pipeline(d, color.pixelFormat == MTLPixelFormatRGBA16Float ? 1 : 0);
+        id<MTLRenderPipelineState> trace = ensure_reflect_pipeline(d, 2);
+        id<MTLRenderPipelineState> blur = ensure_reflect_pipeline(d, 3);
+        if (!pipe || !trace || !blur) return 0;
+        NSUInteger hw = (color.width + 1) / 2, hh = (color.height + 1) / 2;
+        id<MTLTexture> half0 = PM_OBJ(id<MTLTexture>, d->shReflT), codes = PM_OBJ(id<MTLTexture>, d->shReflCode), soft = PM_OBJ(id<MTLTexture>, d->shReflB);
+        if (!half0 || !soft || !codes || half0.width != hw || half0.height != hh) {
+            pm_shaders_reflect_release(d);
+            half0 = sun_target(d, MTLPixelFormatRGBA16Float, hw, hh, @"Pure Metal reflection trace");
+            codes = sun_target(d, MTLPixelFormatR32Uint, hw, hh, @"Pure Metal reflection planes");
+            soft = sun_target(d, MTLPixelFormatRGBA16Float, hw, hh, @"Pure Metal reflection blur");
+            if (!half0 || !codes || !soft) return 0;
+            d->shReflB = pm_retain(soft);
+            d->shReflT = pm_retain(half0);
+            d->shReflCode = pm_retain(codes);
+        }
+        end_blit(d);
+        id<MTLCommandBuffer> cb = current_cb(d);
+        if (!cb) return 0;
+        id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, half0, codes, false, "Pure Metal reflection trace", trace);
+        if (!e) return 0;
+        bool hemi = sky && d->shWaterHemi && d->shWaterHemiDrawn;
+        static const PMSkyParams noSky;
+        uint32_t opt[4] = { hemi ? 1u : 0u, 0, 0, 0 };
+        bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shLight), 1);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, vol, 2);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, crs, 3);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, mat, 4);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, color, 5);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, hemi ? PM_OBJ(id<MTLTexture>, d->shWaterHemi) : color, 6);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, voxParams, sizeof(PMVoxDebugParams), 0);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, &rp, sizeof(rp), 1);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, sky ? sky : (const void *)&noSky, sizeof(PMSkyParams), 2);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, opt, sizeof(opt), 3);
+        sun_close_pass(d, e);
+        e = sun_open_pass(d, cb, soft, nil, false, "Pure Metal reflection blur", blur);
+        if (!e) return 0;
+        bind_texture(d, e, PM_STAGE_FRAGMENT, half0, 0);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, codes, 1);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, &rp, sizeof(rp), 1);
+        sun_close_pass(d, e);
+        e = sun_open_pass(d, cb, color, nil, true, "Pure Metal reflective materials", pipe);
+        if (!e) return 0;
+        bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shLight), 1);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, mat, 4);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, soft, 5);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, codes, 6);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, voxParams, sizeof(PMVoxDebugParams), 0);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, &rp, sizeof(rp), 1);
+        sun_close_pass(d, e);
+        return 1;
+    }
+}
+
+// Frees the trace targets (reflective materials turned off); the pipelines stay.
+PM_EXPORT void pm_shaders_reflect_release(PMDevice *d) {
+    if (!d) return;
+    pm_release(d->shReflT);
+    pm_release(d->shReflB);
+    pm_release(d->shReflCode);
+    d->shReflT = d->shReflB = d->shReflCode = NULL;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Shaders phase 9, P2a (before the hand, the existing Temporal prepare hook): aerial haze, light shafts, bloom and the dimension looks, on the RGBA16F world.
 // One composite pass over the world color (Load / Store, rgb written, alpha kept: it carries the reactive and HDR marks) does everything per pixel; before it,
 // at reduced resolution: the bloom mip chain (half resolution prefilter with a Karis average and the emissive / HDR source boost, 13-tap downsamples, tent
@@ -17585,6 +18067,7 @@ constant uint fc_at_taps [[function_constant(41)]];
 constant bool fc_at_ow [[function_constant(42)]];
 constant bool fc_at_shafts [[function_constant(43)]];
 constant bool fc_at_bloom [[function_constant(44)]];
+constant bool fc_at_uw [[function_constant(45)]];
 constexpr sampler at_lin(coord::normalized, address::clamp_to_edge, filter::linear);
 constexpr sampler at_pt(coord::normalized, address::clamp_to_edge, filter::nearest);
 bool at_fin3(float3 v) { return all((as_type<uint3>(v) & 0x7f800000u) != 0x7f800000u); }
@@ -17949,11 +18432,185 @@ float at_vfog_pre(float3 P, float dist, constant AtP &p, float2 fogInv) {
     return max(e, r) * p.hazeCol.w;
 }
 
+// ---- Under water -----------------------------------------------------------------------------------------------------------------------------------
+// Sunlight entering the surface is a pattern L(q) over the entry point q (world x z). A point X in the water is lit by the q found by following the refracted
+// sun back up to the surface, so beams are fixed in the world, run parallel to the sun and pass the camera with parallax. L is a sum of moving waves, whose
+// integral along the view ray with exponential falloff has a closed form: no steps, no noise. Wave vectors are whole numbers of turns per 256 blocks and per
+// 4096 s, so the wrapped camera position and clock never jump.
+constant float4 uw_waves[14] = {
+    float4(27.0, 44.0, 342.0, 0.60), float4(-56.0, 24.0, -446.0, 0.70), float4(48.0, -61.0, 494.0, 0.78), float4(85.0, 15.0, -578.0, 0.85),
+    float4(-34.0, -92.0, 622.0, 0.90), float4(105.0, 58.0, 706.0, 0.92), float4(-97.0, 87.0, -802.0, 0.92), float4(20.0, 146.0, 866.0, 0.90),
+    float4(156.0, -54.0, -934.0, 0.86), float4(-133.0, -119.0, 1018.0, 0.80), float4(75.0, 189.0, -1114.0, 0.74), float4(211.0, 78.0, 1202.0, 0.68),
+    float4(-180.0, 173.0, 1306.0, 0.60), float4(119.0, -245.0, -1418.0, 0.54)
+};
+constant float UW_TURN = 6.2831853 / 256.0;
+// Above 0 where the sun reaches this point through the water, below 0 under land, a ledge or a cave roof: the height over the shade height of its column
+// (WaterFloor, filtered).
+float uw_sun(float3 P, float surf, texture2d<float> roof, constant int4 &hb, constant float4 &hf) {
+    if (hb.w == 0) return 1.0;
+    constexpr sampler wrap(coord::normalized, address::repeat, filter::linear);
+    float top = roof.sample(wrap, (float2(hb.xy & 255) + hf.xy + P.xz) * (1.0 / 256.0), level(0.0)).x - (hf.z - surf);
+    return P.y - top;
+}
+// The same for the light on a surface, 0..1, with a soft edge about three blocks wide: the shade of 4 x 4 columns with cubic weights. Columns up to a block higher do
+// not count as shade (stairs), and a wall looks at the columns in front of it.
+float uw_sun_soft(float3 P, float3 N, float surf, texture2d<float> roof, constant int4 &hb, constant float4 &hf) {
+    if (hb.w == 0) return 1.0;
+    constexpr sampler wrap(coord::normalized, address::repeat, filter::linear);
+    float2 g = float2(hb.xy & 255) + hf.xy + P.xz + 2.0 * N.xz - 0.5, i = floor(g), f = g - i, r = 1.0 - f;
+    float2 w0 = r * r * r, w3 = f * f * f, w1 = 3.0 * w3 - 6.0 * f * f + 4.0, w2 = 6.0 - w0 - w1 - w3;
+    float y = P.y + 0.6 * N.y + hf.z - surf;
+    float v = 0.0;
+    for (int k = 0; k < 4; k++) {
+        bool2 far = bool2((k & 1) != 0, k > 1);
+        float4 lit = saturate((y - roof.gather(wrap, (i + select(float2(0.0), float2(2.0), far)) * (1.0 / 256.0))) * 0.5 + 1.25);
+        float2 a = select(w0, w2, far), b = select(w1, w3, far);
+        v += dot(lit, float4(a.x * b.y, b.x * b.y, b.x * a.y, a.x * a.y));
+    }
+    return smoothstep(0.0, 0.95, v * (1.0 / 36.0));
+}
+// Walls: uw_sun_soft looks two blocks ahead, in a narrow room that is past the other wall. So the water right in front of the wall counts as well: 1 under open water,
+// under a roof falling to 0 within a block of the nearest open column.
+float uw_wall_open(float3 P, float3 N, float surf, texture2d<float> roof, constant int4 &hb, constant float4 &hf) {
+    if (hb.w == 0) return 1.0;
+    float2 g = float2(hb.xy & 255) + hf.xy + P.xz + 0.5 * N.xz, c = floor(g), f = g - c;
+    float y = P.y + hf.z - surf + 0.01, v = 0.0;
+    if (y > roof.read(uint2(int2(c) & 255)).y) return 1.0;
+    for (int i = 0; i < 9; i++) {
+        int2 o = int2(i % 3, i / 3) - 1;
+        float2 away = select(select(float2(0.0), f, o < 0), 1.0 - f, o > 0);
+        float near = saturate(1.0 - length(away));
+        if (near > v && y > roof.read(uint2((int2(c) + o) & 255)).y) v = near;
+    }
+    return v;
+}
+// Fine bright lines where the surface focuses the sun on what it falls on; mean about 0.
+float uw_caustic(float2 q, float t) {
+    float2 a = q * UW_TURN;
+    float2 w1 = float2(sin(dot(a, float2(31.0, 22.0)) + t * 611.0), sin(dot(a, float2(-19.0, 37.0)) - t * 547.0));
+    float2 w2 = float2(sin(dot(a, float2(67.0, -41.0)) - t * 803.0), sin(dot(a, float2(38.0, 73.0)) + t * 877.0));
+    float u = sin(dot(a, float2(88.0, 27.0)) + 1.5 * w1.x + 0.8 * w2.y + t * 701.0) + sin(dot(a, float2(-35.0, 94.0)) + 1.5 * w1.y + 0.8 * w2.x - t * 659.0);
+    float v = sin(dot(a, float2(121.0, -66.0)) + 1.3 * w2.x + 1.1 * w1.y - t * 907.0) + sin(dot(a, float2(71.0, 128.0)) + 1.3 * w2.y - 1.1 * w1.x + t * 853.0);
+    float ra = saturate(1.0 - abs(u) * 0.95), rb = saturate(1.0 - abs(v) * 0.95);
+    return ra * ra * ra + 0.6 * rb * rb * rb - 0.22;
+}
+float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, float skyLight, constant AtP &p, float2 fogInv,
+                texture2d<float> roof, constant int4 &hb, constant float4 &hf, constant float2 *ph0) {
+    float surf = max(p.dim2.x, 0.05);
+    // The surface itself, seen from below. Walls that end just under it are not part of it: they kept vanilla's raw fog there, a purple edge.
+    bool atSurf = !sky && ((N.y < -0.5 && P.y > surf - 0.25) || P.y > surf + 0.05);
+    // The body: darker looking down into it.
+    float3 S = p.hazeCol.rgb * ((1.0 + p.dim.w) * mix(0.48, 1.0, smoothstep(-0.95, 0.05, dir.y)));
+    float sun = p.dim2.w;
+    float2 sxz = p.sun.xz * (1.0 / 1.333);
+    float3 axis = float3(sxz.x, sqrt(max(1.0 - dot(sxz, sxz), 0.0)), sxz.y);
+    float2 slope = axis.xz / axis.y;
+    float t = p.mode.w * (6.2831853 / 4096.0);
+    if (sky) {
+        c = S;
+    } else {
+        // Water Effects off: the surface is vanilla's, far more purple than the water around it. Keep its pattern, take the body's color.
+        if (atSurf && p.dim2.y > 0.5) {
+            const float3 lw = float3(0.2126, 0.7152, 0.0722);
+            c = mix(c, S * min(dot(max(c, 0.0), lw) / max(dot(S, lw), 1e-3), 2.0), 0.85);
+        }
+        // Vanilla fogs with its raw, very saturated water color: exchange that share for the body color (the surface shader did it for its own pixels).
+        if (!atSurf) {
+            c = max(c + (S - p.glow.rgb) * at_vfog_pre(P, dist, p, fogInv), 0.0);
+            float below = surf - P.y;
+            float fine = 1.0 - smoothstep(0.10, 0.45, dist * p.cam.z * 3.0);
+            float vf = at_vfog_pre(P, dist, p, fogInv);
+            c *= 1.0 + 0.12 * (1.0 - vf);
+            if (sun > 0.0) {
+                float2 q = P.xz + slope * below;
+                // The pattern runs down at a slant also under a high sun: straight down it would smear into vertical stripes on walls. One slant for all faces,
+                // so it continues around the block edges.
+                // Across noon the slant turns around slowly, or the pattern would jump by blocks.
+                float2 slopeC = slope + float2(0.62 * clamp(slope.x * 4.0, -1.0, 1.0), slope.y < 0.0 ? -0.44 : 0.44);
+                // Water takes one light level per block: compare with what open water has at this depth, or everything deep would count as a cave.
+                // Walls get about half of what the ground gets (the waves bend the light well off the sun's direction), undersides none; nothing in the fog.
+                float face = max(saturate(dot(N, axis)), 0.5 * saturate(1.0 + 2.0 * N.y));
+                float lit = face * (1.0 - vf) * (1.0 - vf) * smoothstep(-6.0, -2.0, skyLight - max(15.0 - below, 0.0)) * smoothstep(0.0, 1.0, skyLight + max(below - 13.0, 0.0))
+                    * exp(-0.035 * below) * smoothstep(0.1, 1.2, below);
+                if (lit > 0.01) lit *= uw_sun_soft(P, N, surf, roof, hb, hf);
+                if (lit > 0.01 && abs(N.y) < 0.5) lit *= uw_wall_open(P, N, surf, roof, hb, hf);
+                if (lit > 0.01) {
+                    // Where a beam lands it leaves a soft bright patch: the same waves as the beams, at the point this light came in through the surface.
+                    float2 a = (q + p.haze.xy) * UW_TURN;
+                    float L = 0.0;
+                    for (int i = 0; i < 14; i++) {
+                        float4 k = uw_waves[i];
+                        L += k.w * cos(dot(k.xy, a) + k.z * t + float(i * i) * 1.7);
+                    }
+                    float patch = 0.24 * exp(-0.018 * below) * L / sqrt(4.0 + L * L);
+                    float lines = fine > 0.0 ? 0.80 * fine * (0.18 + uw_caustic(P.xz + p.haze.xy + slopeC * below, t)) : 0.0;
+                    c *= max(1.0 + sun * lit * (patch + lines), 0.6);
+                }
+            }
+        }
+        float3 T = exp(-p.dim.rgb * dist);
+        c = c * T + S * (1.0 - T);
+    }
+    if (sun > 0.0) {
+        float tm = min(dist, 56.0);
+        if (dir.y > 1e-3) tm = min(tm, surf / dir.y);
+        // Falloff along the ray: what the water takes on the way to the eye, plus the sun's own way down changing with the height of the sample.
+        const float down = 0.040;
+        float sg = max(0.075 - down * dir.y / axis.y, 0.030);
+        float eT = exp(-sg * tm);
+        float I0 = (1.0 - eT) / sg;
+        // How much of the ray is in the sun, in equal shares of the light that arrives. Where it enters or leaves the shade the crossing itself is searched:
+        // counting samples would draw their steps in front of every cave.
+        float open = 0.0, last = uw_sun(float3(0.0), surf, roof, hb, hf), t0 = 0.0;
+        for (int i = 1; i <= 6; i++) {
+            float u0 = float(i - 1) * (1.0 / 6.0), t1 = -log(1.0 - min(float(i) * (1.0 / 6.0), 0.985) * (1.0 - eT)) / sg;
+            float next = uw_sun(dir * t1, surf, roof, hb, hf);
+            if ((last > 0.0) == (next > 0.0)) {
+                open += last > 0.0 ? 1.0 / 6.0 : 0.0;
+            } else {
+                float lo = t0, hi = t1;
+                for (int k = 0; k < 5; k++) {
+                    float m = 0.5 * (lo + hi);
+                    if ((uw_sun(dir * m, surf, roof, hb, hf) > 0.0) == (last > 0.0)) lo = m; else hi = m;
+                }
+                float cut = clamp((1.0 - exp(-0.5 * sg * (lo + hi))) / (1.0 - eT) - u0, 0.0, 1.0 / 6.0);
+                open += last > 0.0 ? cut : 1.0 / 6.0 - cut;
+            }
+            last = next;
+            t0 = t1;
+        }
+        if (!(open > 0.0)) return c;
+        // ph0: sine and cosine of every wave's phase at the camera, the same for all pixels (uw_phases).
+        float2 av = (dir.xz - slope * dir.y) * UW_TURN;
+        float I = 0.0;
+        for (int i = 0; i < 14; i++) {
+            float4 k = uw_waves[i];
+            float om = dot(k.xy, av), cd, sd = sincos(om * tm, cd);
+            float2 b = ph0[i];
+            float sn = b.x * cd + b.y * sd, cn = b.y * cd - b.x * sd;
+            I += k.w * (eT * (om * sn - sg * cn) - (om * b.x - sg * b.y)) / (sg * sg + om * om);
+        }
+        float rel = I / max(I0, 1e-3);
+        // Soft peaks without a flat middle or a hard edge; the light spreads on its way down, so the streaks wash out with depth.
+        float deep = max(surf - dir.y * I0, 0.0);
+        float beams = exp(0.90 * asinh(1.7 * rel) * exp(-0.018 * deep) - 0.26);
+        float mu = dot(dir, axis);
+        float ph = 0.24 + 0.42 * at_lobe(mu, 0.45) + 0.55 * at_lobe(mu, 0.75);
+        // Against the bright sky in the window a beam barely shows.
+        float veil = 1.0 / (1.0 + 2.2 * dot(max(c, 0.0), float3(0.2126, 0.7152, 0.0722)));
+        // haze.z: how low the sun stands, the beams turn golden with it.
+        c += float3(0.017, 0.038, 0.046) * mix(float3(1.0), float3(2.30, 1.10, 0.62), p.haze.z) * (veil * sun * I0 * exp(-down * surf / axis.y) * beams * ph * open);
+    }
+    return c;
+}
+
 // Composite. Specialized for Overworld production (fc_at_ow) to strip Nether/End/Underwater/Debug registers and branches;
 // uses vertex-interpolated invVP for 1-FMA position reconstruction and CPU-precomputed rhoEff / fogInv / shaftCol.
 fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
                                   texture2d<half> bloomT [[texture(1)]], texture2d<half> shaftT [[texture(2)]], texture2d<uint, access::read> light [[texture(3)]],
-                                  constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], constant AtCompEx &ex [[buffer(2)]]) {
+                                  constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], constant AtCompEx &ex [[buffer(2)]],
+                                  texture2d<float> roof [[texture(4)]], constant int4 &hb [[buffer(3)]], constant float4 &hf [[buffer(4)]],
+                                  constant float2 *ph0 [[buffer(5)]]) {
     uint2 pix = uint2(in.pos.xy);
     float z = depth.read(pix).r;
     bool sky = !(z > 0.0);
@@ -18004,7 +18661,8 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
         return half4(c, dst.a);
     }
     float3 c = float3(dst.rgb);
-    uint mode = uint(p.mode.x + 0.5), fl = cfg.x, dbg = uint(p.mode.z + 0.5);
+    // fc_at_uw: under water, only haze and maybe bloom.
+    uint mode = fc_at_uw ? 3u : uint(p.mode.x + 0.5), fl = fc_at_uw ? (fc_at_bloom ? 5u : 1u) : cfg.x, dbg = fc_at_uw ? 0u : uint(p.mode.z + 0.5);
     float3 dir = at_ray(in.ray);
     float3 P = dir * 1.0e5;
     float dist = 1.0e5;
@@ -18013,11 +18671,18 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
         P = hp.xyz / hp.w;
         dist = max(length(P), 1e-3);
     }
-    if ((fl & 1u) != 0u && !sky) {
-        if (mode == 3u) {
-            float3 T = exp(-p.dim.rgb * dist);
-            c = c * T + p.hazeCol.rgb * (1.0 + p.dim.w) * (1.0 - T);
-        } else {
+    if (mode == 3u && (fl & 1u) != 0u) {
+        float3 N = cross(dfdx(P), dfdy(P));
+        N = dot(N, N) > 1e-16 ? normalize(N) : float3(0.0, 1.0, 0.0);
+        if (dot(N, dir) > 0.0) N = -N;
+        // Block faces are axis aligned: snapping keeps depth edges and plants from sparkling.
+        float3 an = abs(N);
+        if (max(an.x, max(an.y, an.z)) > 0.9) N = sign(N) * float3(an > 0.9);
+        float sl = 15.0 * p.cam.w;
+        if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) sl = float(ld.x); }
+        c = uw_shade(c, sky, dir, P, N, dist, sl, p, ex.fogInv.xy, roof, hb, hf, ph0);
+    } else if ((fl & 1u) != 0u && !sky) {
+        {
             float od = ex.fogInv.z > 0.0 ? at_od_pre(ex.fogInv.z, p.haze.y, P.y, dist) : 0.0;
             if (mode <= 1u && ex.fogInv.w > 0.0) od += at_od_pre(ex.fogInv.w, p.haze.w, P.y, dist);
             float a = 1.0 - exp(-od);
@@ -18081,8 +18746,10 @@ enum {
     PM_AT_PRE, PM_AT_DOWN, PM_AT_UP, PM_AT_MASK, PM_AT_BLUR, PM_AT_COMPOSITE,
     PM_AT_PRE_NOLIGHT, PM_AT_BLUR_8, PM_AT_BLUR_12,
     PM_AT_COMP_OW_H, PM_AT_COMP_OW_HB, PM_AT_COMP_OW_HS, PM_AT_COMP_OW_HSB,
+    PM_AT_COMP_UW_H, PM_AT_COMP_UW_HB,
     PM_AT_PIPES
 };
+_Static_assert(PM_AT_PIPES <= 16, "shAtPipe");
 
 typedef struct {
     float uvScale[4];
@@ -18094,6 +18761,21 @@ typedef struct {
     float st[4];
     float w[12];
 } PMAtBlurP;
+
+// Sine and cosine of the phase each wave of uw_waves (the same table) has where the light through the camera entered the surface.
+static void uw_phases(const PMAtmosParams *p, float out[14][2]) {
+    static const float waves[14][3] = {
+        { 27, 44, 342 }, { -56, 24, -446 }, { 48, -61, 494 }, { 85, 15, -578 }, { -34, -92, 622 }, { 105, 58, 706 }, { -97, 87, -802 },
+        { 20, 146, 866 }, { 156, -54, -934 }, { -133, -119, 1018 }, { 75, 189, -1114 }, { 211, 78, 1202 }, { -180, 173, 1306 }, { 119, -245, -1418 }
+    };
+    double sx = p->sun[0] / 1.333, sz = p->sun[2] / 1.333, up = sqrt(fmax(1.0 - sx * sx - sz * sz, 1e-6)), surf = fmax(p->dim2[0], 0.05);
+    double ax = (sx / up * surf + p->haze[0]) * (2.0 * M_PI / 256.0), az = (sz / up * surf + p->haze[1]) * (2.0 * M_PI / 256.0), t = p->mode[3] * (2.0 * M_PI / 4096.0);
+    for (int i = 0; i < 14; i++) {
+        double ph = waves[i][0] * ax + waves[i][1] * az + waves[i][2] * t + i * i * 1.7;
+        out[i][0] = (float)sin(ph);
+        out[i][1] = (float)cos(ph);
+    }
+}
 
 static id<MTLRenderPipelineState> ensure_atmos_pipeline(PMDevice *d, int which) {
     if (d->shAtPipe[which]) return PM_OBJ(id<MTLRenderPipelineState>, d->shAtPipe[which]);
@@ -18113,14 +18795,16 @@ static id<MTLRenderPipelineState> ensure_atmos_pipeline(PMDevice *d, int which) 
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
     bool fcLight = (which == PM_AT_PRE);
     uint32_t fcTaps = (which == PM_AT_BLUR_8) ? 8u : (which == PM_AT_BLUR_12) ? 12u : 0u;
-    bool fcOw = (which >= PM_AT_COMP_OW_H);
+    bool fcOw = (which >= PM_AT_COMP_OW_H && which <= PM_AT_COMP_OW_HSB);
+    bool fcUw = (which == PM_AT_COMP_UW_H || which == PM_AT_COMP_UW_HB);
     bool fcShafts = (which == PM_AT_COMP_OW_HS || which == PM_AT_COMP_OW_HSB);
-    bool fcBloom = (which == PM_AT_COMP_OW_HB || which == PM_AT_COMP_OW_HSB);
+    bool fcBloom = (which == PM_AT_COMP_OW_HB || which == PM_AT_COMP_OW_HSB || which == PM_AT_COMP_UW_HB);
     [cv setConstantValue:&fcLight type:MTLDataTypeBool atIndex:40];
     [cv setConstantValue:&fcTaps type:MTLDataTypeUInt atIndex:41];
     [cv setConstantValue:&fcOw type:MTLDataTypeBool atIndex:42];
     [cv setConstantValue:&fcShafts type:MTLDataTypeBool atIndex:43];
     [cv setConstantValue:&fcBloom type:MTLDataTypeBool atIndex:44];
+    [cv setConstantValue:&fcUw type:MTLDataTypeBool atIndex:45];
     NSString *fsName = nil;
     bool needRayVS = false;
     if (which == PM_AT_PRE || which == PM_AT_PRE_NOLIGHT) {
@@ -18175,7 +18859,7 @@ static void atmos_release_targets(PMDevice *d) {
 
 static void atmos_release_all(PMDevice *d) {
     atmos_release_targets(d);
-    for (int i = 0; i < 14; i++) { pm_release(d->shAtPipe[i]); d->shAtPipe[i] = NULL; }
+    for (int i = 0; i < PM_AT_PIPES; i++) { pm_release(d->shAtPipe[i]); d->shAtPipe[i] = NULL; }
     pm_release(d->shAtLibrary);
     pm_release(d->shAtDummyF); pm_release(d->shAtDummyU);
     d->shAtLibrary = d->shAtDummyF = d->shAtDummyU = NULL;
@@ -18261,6 +18945,37 @@ PM_EXPORT void pm_shaders_atmos_release(PMDevice *d) {
 // fade are derived here from viewProj; the cloud camera from this frame's phase 7 block when the clouds ran; the light texture when this frame's light pass ran.
 // Runs outside any render pass (the parked world pass ends with its normal store actions). Returns the bits of what was encoded (0: nothing; every refusal comes
 // before the first encoder). Consumes the per frame cloud and light marks.
+// Under water: the voxel feed's height map (R16Uint 512 x 512, first free layer + 1 over volumeMinY, 0 unknown) for the sun shafts, or NULL for none. camX, camZ:
+// the camera's block; fracX, fracZ: its position inside it; surfaceY: world height of the water surface. Kept until the next call.
+// roof: 256 x 256 pairs of half floats, the height per column below which the sun is blocked and the top of its highest solid block, wrapped by the world position (NULL: everything is open). Copied only when `changed`,
+// into the next of four textures, so frames in flight keep theirs. Returns 0 when nothing is stored yet and the caller has to send the data again.
+PM_EXPORT int pm_shaders_underwater(PMDevice *d, const void *roof, int changed, int camX, int camZ, float fracX, float fracZ, float surfaceY) {
+    if (!d) return 0;
+    @autoreleasepool {
+        int ok = roof != NULL;
+        if (ok && (changed || !d->shUwRoof[d->shUwRoofCur])) {
+            int next = (d->shUwRoofCur + 1) & 3;
+            if (!d->shUwRoof[next]) {
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:256 height:256 mipmapped:NO];
+                td.usage = MTLTextureUsageShaderRead;
+                td.storageMode = MTLStorageModeShared;
+                id<MTLTexture> t = [PM_OBJ(id<MTLDevice>, d->device) newTextureWithDescriptor:td];
+                t.label = @"Pure Metal underwater roof";
+                d->shUwRoof[next] = t ? pm_retain(t) : NULL;
+            }
+            if (d->shUwRoof[next]) {
+                [PM_OBJ(id<MTLTexture>, d->shUwRoof[next]) replaceRegion:MTLRegionMake2D(0, 0, 256, 256) mipmapLevel:0 withBytes:roof bytesPerRow:1024];
+                d->shUwRoofCur = next;
+            } else {
+                ok = 0;
+            }
+        }
+        d->shUwBlock[0] = camX; d->shUwBlock[1] = camZ; d->shUwBlock[2] = 0; d->shUwBlock[3] = ok;
+        d->shUwFrac[0] = fracX; d->shUwFrac[1] = fracZ; d->shUwFrac[2] = surfaceY; d->shUwFrac[3] = 0.0f;
+        return ok;
+    }
+}
+
 PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, const void *params, int bytes) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
@@ -18325,6 +19040,8 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
         if (mode == 0 && dbg == 0 && (flags & 1) != 0) {
             compPipe = (flags & 2) ? ((flags & 4) ? PM_AT_COMP_OW_HSB : PM_AT_COMP_OW_HS)
                                    : ((flags & 4) ? PM_AT_COMP_OW_HB : PM_AT_COMP_OW_H);
+        } else if (mode == 3 && dbg == 0 && (flags & ~4) == 1) {
+            compPipe = (flags & 4) ? PM_AT_COMP_UW_HB : PM_AT_COMP_UW_H;
         }
         if ((bloom && (!ensure_atmos_pipeline(d, prePipe) || !ensure_atmos_pipeline(d, PM_AT_DOWN) || !ensure_atmos_pipeline(d, PM_AT_UP)))
                 || (shafts && (!ensure_atmos_pipeline(d, PM_AT_MASK) || !ensure_atmos_pipeline(d, blurPipe)))
@@ -18431,8 +19148,23 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
         ex.shaftCol[0] = p.sunCol[0] * shGain;
         ex.shaftCol[1] = p.sunCol[1] * shGain;
         ex.shaftCol[2] = p.sunCol[2] * shGain;
+        // Under water: the column heights around the camera (staged by pm_shaders_underwater for this frame only).
+        int32_t hb[4] = { 0 };
+        float hf[4] = { 0 };
+        id<MTLTexture> roof = dummyF;
+        if (mode == 3 && d->shUwBlock[3] && d->shUwRoof[d->shUwRoofCur]) {
+            roof = PM_OBJ(id<MTLTexture>, d->shUwRoof[d->shUwRoofCur]);
+            memcpy(hb, d->shUwBlock, sizeof(hb));
+            memcpy(hf, d->shUwFrac, sizeof(hf));
+        }
+        float ph0[14][2] = { { 0 } };
+        if (mode == 3) uw_phases(&p, ph0);
         id<MTLRenderCommandEncoder> e = atmos_open(d, cb, color, true, "Pure Metal haze", compPipe, &p);
         if (!e) return 0;
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, ph0, sizeof(ph0), 5);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, roof, 4);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, hb, sizeof(hb), 3);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, hf, sizeof(hf), 4);
         bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
         bind_texture(d, e, PM_STAGE_FRAGMENT, bloomOut, 1);
         bind_texture(d, e, PM_STAGE_FRAGMENT, shaftOut, 2);
@@ -18874,7 +19606,7 @@ PM_EXPORT int pm_shaders_prewarm(PMDevice *d, int quality, int flags) {
         for (int s = 0; s < 4; s++) { add(4, 1, s); add(4, 3, s); }
         if (clouds) { add(1, 0, 0); add(1, 1, 0); add(1, 2, 0); add(1, 6, 0); add(1, 7, 0); add(1, 8, 0); }
         if (atmos) {
-            static const uint8_t at[] = { PM_AT_PRE, PM_AT_PRE_NOLIGHT, PM_AT_UP, PM_AT_MASK, PM_AT_BLUR_8, PM_AT_BLUR_12, PM_AT_COMP_OW_H, PM_AT_COMP_OW_HB, PM_AT_COMP_OW_HS, PM_AT_COMP_OW_HSB };
+            static const uint8_t at[] = { PM_AT_PRE, PM_AT_PRE_NOLIGHT, PM_AT_UP, PM_AT_MASK, PM_AT_BLUR_8, PM_AT_BLUR_12, PM_AT_COMP_OW_H, PM_AT_COMP_OW_HB, PM_AT_COMP_OW_HS, PM_AT_COMP_OW_HSB, PM_AT_COMP_UW_H, PM_AT_COMP_UW_HB };
             for (size_t i = 0; i < sizeof(at); i++) add(3, at[i], 0);
         }
         if (water) {

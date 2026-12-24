@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.4.0
+
+![Pure Metal 1.4.0 Shaders: sun rays and light patterns underwater](docs/gallery/10-underwater-1.4.0.webp)
+
+**Shaders**
+- Added Reflective Materials on High and Ultra. Iron, gold, diamond, emerald, netherite and clean copper blocks now softly reflect the world around them.
+- Added sun rays and moving light patterns underwater on High and Ultra (on Medium with Glow and Light Shafts on). They only show where the sun reaches, so caves and ledges stay dark.
+- With Glow and Light Shafts on, water changes color with the time of day when you're underwater, with darker depths and nights and golden rays when the sun is low.
+- Underwater looks deeper blue, with calmer ripples.
+- Clearer view of the world above when you look up through the water surface.
+
+**Performance**
+- Terrain is faster on Fabric without Sodium, because Pure Metal now recognizes Fabric API's terrain shader instead of falling back to slower math.
+- Water reflections are cheaper on High and Ultra.
+- Distant terrain is cheaper to draw with Texture Filtering set to RGSS.
+- Light shafts are slightly cheaper on Medium, High and Ultra.
+- Some GPU buffer copies are faster.
+
+**Settings**
+- Water Reflections is now called Water Effects and also turns the underwater rays and light patterns on or off.
+- The Pure Metal button is now at the top of Video Settings.
+- The F3 screen now shows Pure Metal as the renderer.
+
+**Fixes**
+- Fixed distant shadows flickering while moving on Fabric without Sodium, when Fabric API is installed.
+- Fixed players disappearing in water when seen from above with Improved Transparency off.
+- Fixed some combined draws being drawn in the wrong order.
+
 ## 1.3.2
 
 ![Pure Metal 1.3.2 Shaders: 1.3.1 (left) and 1.3.2 (right)](docs/gallery/9-shaders-1.3.2.webp)

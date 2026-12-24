@@ -13,10 +13,10 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** Adds a "Pure Metal" section to Video Settings with one button that opens Pure Metal's own screen; Sodium's screen gets its own page instead. */
+/** Adds a "Pure Metal" section to the top of Video Settings with one button that opens Pure Metal's own screen; Sodium's screen gets its own page instead. */
 @Mixin(VideoSettingsScreen.class)
 public abstract class VideoSettingsScreenMixin {
-    @Inject(method = "addOptions", at = @At("TAIL"))
+    @Inject(method = "addOptions", at = @At("HEAD"))
     private void puremetal$addSection(final CallbackInfo ci) {
         OptionsList list = ((OptionsSubScreenAccessor) this).puremetal$list();
         VideoSettingsScreen screen = (VideoSettingsScreen) (Object) this;

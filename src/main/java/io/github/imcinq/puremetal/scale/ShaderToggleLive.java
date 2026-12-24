@@ -9,14 +9,14 @@ import net.caffeinemc.mods.sodium.client.config.structure.StatefulOption;
 import net.minecraft.resources.Identifier;
 
 /**
- * Sodium page: picking a preset sets the four toggles' pending values to that preset's defaults, so the boxes show them before Apply.
+ * Sodium page: picking a preset sets the toggles' pending values to that preset's defaults, so the boxes show them before Apply.
  * Called by the optional mixin on StatefulOption.modifyValue (mixin/ui/sodium/ShaderToggleLiveMixin), only for the preset option.
  */
 public final class ShaderToggleLive {
     private ShaderToggleLive() {
     }
 
-    /** The same ids SodiumScaleOptions registers: puremetal:shaders_shadows, _clouds, _water and _glow. */
+    /** The same ids SodiumScaleOptions registers: puremetal:shaders_shadows, _clouds, _water, _glow and _reflective. */
     public static Identifier toggleId(final Shaders.Toggle toggle) {
         return Identifier.fromNamespaceAndPath("puremetal", "shaders_" + toggle.name().toLowerCase(Locale.ROOT));
     }

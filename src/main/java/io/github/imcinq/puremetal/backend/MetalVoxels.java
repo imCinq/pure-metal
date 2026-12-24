@@ -10,7 +10,7 @@ import org.lwjgl.system.MemoryUtil;
 /**
  * Native resources and the upload path of the Shaders voxel volume (phase 3). Render thread only, never touched with Shaders Off or Low.
  *
- * <p>Three private textures: the volume (R8Uint 256 x 256 x 432 including 48 slices of packed pane arms, texel (x, z, y)), the coarse grid (R8Uint 32 x 32 x 48) and the heightmap (R16Uint
+ * <p>Four private textures: the reflective materials (R8Uint 256 x 256 x 96, 2 bits per block), the volume (R8Uint 256 x 256 x 432 including 48 slices of packed pane arms, texel (x, z, y)), the coarse grid (R8Uint 32 x 32 x 48) and the heightmap (R16Uint
  * 512 x 512, 2D). Uploads are batched copies from a staging ring of shared buffers into them on the frame's blit encoder, ahead of the world passes
  * that read them (the native copy path takes care of the Metal 4 barriers and residency exactly like the other texture uploads). One staging slot
  * is open per frame; a slot may be reused once the GPU has finished the submit that last recorded copies from it ({@code MetalNative.completed}).
@@ -23,6 +23,8 @@ public final class MetalVoxels {
     public static final int TARGET_VOLUME = 0;
     public static final int TARGET_COARSE = 1;
     public static final int TARGET_HEIGHT = 2;
+    public static final int TARGET_MATERIAL = 3;
+    private static final int TARGETS = 4;
     public static final int VOLUME_X = 256;
     public static final int VOLUME_Z = 256;
     public static final int VOLUME_Y = 384;
@@ -31,6 +33,8 @@ public final class MetalVoxels {
     public static final int COARSE_Z = 32;
     public static final int COARSE_Y = 48;
     public static final int HEIGHT_XZ = 512;
+    /** Layers of the material volume (R8Uint 256 x 256, texel (x, z, y / 4)): 2 bits per block, see ReflectiveBlocks. */
+    public static final int MATERIAL_Y = VOLUME_Y / 4;
     /** Bytes of one staging slot and the number of slots (8 MB of shared memory in all). */
     public static final int SLOT_BYTES = 2 * 1024 * 1024;
     public static final int SLOTS = 4;
@@ -45,6 +49,7 @@ public final class MetalVoxels {
     private static long volume;
     private static long coarse;
     private static long height;
+    private static long material;
     private static long colored;
     private static int colorSize, colorX, colorY, colorZ;
     private static boolean colorReady;
@@ -55,9 +60,9 @@ public final class MetalVoxels {
     private static int open = -1;
     private static int used;
     // Pending copies per target and source kind (0 staging, 1 zero buffer).
-    private static final long[][] pending = new long[3][2];
-    private static final int[][] pendingCount = new int[3][2];
-    private static final long[][] touched = new long[3][];
+    private static final long[][] pending = new long[TARGETS][2];
+    private static final int[][] pendingCount = new int[TARGETS][2];
+    private static final long[][] touched = new long[TARGETS][];
     private static long debugParams;
     private static long sunParams;
     private static long copiesIssued;
@@ -78,7 +83,7 @@ public final class MetalVoxels {
 
     /** Bytes of GPU and shared memory this feature holds while active (textures + staging + zero buffer). */
     public static long memoryBytes() {
-        return active() ? 256L * 256 * STORAGE_Y + 32 * 32 * 48 + 512L * 512 * 2 + (long)SLOTS * SLOT_BYTES + ZERO_BYTES : 0L;
+        return active() ? 256L * 256 * (STORAGE_Y + MATERIAL_Y) + 32 * 32 * 48 + 512L * 512 * 2 + (long)SLOTS * SLOT_BYTES + ZERO_BYTES : 0L;
     }
 
     /**
@@ -95,12 +100,13 @@ public final class MetalVoxels {
             volume = MetalNative.texture3dCreate(device, 0, VOLUME_X, VOLUME_Z, STORAGE_Y);
             coarse = MetalNative.texture3dCreate(device, 0, COARSE_X, COARSE_Z, COARSE_Y);
             height = MetalNative.texture3dCreate(device, 1, HEIGHT_XZ, HEIGHT_XZ, 0);
+            material = MetalNative.texture3dCreate(device, 0, VOLUME_X, VOLUME_Z, MATERIAL_Y);
             zeroBuffer = MetalNative.bufferCreate(device, ZERO_BYTES);
             for (int i = 0; i < SLOTS; i++) {
                 staging[i] = MetalNative.bufferCreate(device, SLOT_BYTES);
                 stagingView[i] = staging[i] == 0L ? null : MemoryUtil.memByteBuffer(MetalNative.bufferContents(staging[i]), SLOT_BYTES).order(ByteOrder.LITTLE_ENDIAN);
             }
-            if (volume == 0L || coarse == 0L || height == 0L || zeroBuffer == 0L || stagingView[SLOTS - 1] == null) {
+            if (volume == 0L || coarse == 0L || height == 0L || material == 0L || zeroBuffer == 0L || stagingView[SLOTS - 1] == null) {
                 release();
                 return false;
             }
@@ -111,7 +117,7 @@ public final class MetalVoxels {
                 }
             }
             MemoryUtil.memSet(MetalNative.bufferContents(zeroBuffer), 0, ZERO_BYTES);
-            for (int t = 0; t < 3; t++) {
+            for (int t = 0; t < TARGETS; t++) {
                 for (int s = 0; s < 2; s++) {
                     pending[t][s] = MemoryUtil.nmemAlloc((long)MAX_PENDING * COPY_BYTES);
                     pendingCount[t][s] = 0;
@@ -119,6 +125,7 @@ public final class MetalVoxels {
             }
             touched[TARGET_VOLUME] = new long[(2 * 256 * 24 + 63) / 64];
             touched[TARGET_COARSE] = new long[(256 * 24 + 63) / 64];
+            touched[TARGET_MATERIAL] = new long[(256 * 24 + 63) / 64];
             touched[TARGET_HEIGHT] = new long[(1024 + 63) / 64];
             debugParams = MemoryUtil.nmemAlloc(DEBUG_PARAM_BYTES);
             sunParams = MemoryUtil.nmemAlloc(io.github.imcinq.puremetal.visual.SunPass.PARAM_BYTES);
@@ -135,15 +142,15 @@ public final class MetalVoxels {
     /** Frees everything; the GPU may still read the textures this frame (native release is deferred past in-flight frames). Safe to call twice. */
     public static void release() {
         // Pending copies target textures that are about to be freed: drop them instead of encoding them.
-        for (int t = 0; t < 3; t++) {
+        for (int t = 0; t < TARGETS; t++) {
             for (int s = 0; s < 2; s++) {
                 pendingCount[t][s] = 0;
             }
         }
-        long[] handles = {volume, coarse, height, zeroBuffer, colored};
+        long[] handles = {volume, coarse, height, material, zeroBuffer, colored};
         colored = 0L;
         colorReady = false;
-        volume = coarse = height = zeroBuffer = 0L;
+        volume = coarse = height = material = zeroBuffer = 0L;
         for (long h : handles) {
             if (h != 0L) {
                 MetalNative.release(h);
@@ -156,7 +163,7 @@ public final class MetalVoxels {
             staging[i] = 0L;
             stagingView[i] = null;
         }
-        for (int t = 0; t < 3; t++) {
+        for (int t = 0; t < TARGETS; t++) {
             for (int s = 0; s < 2; s++) {
                 if (pending[t][s] != 0L) {
                     MemoryUtil.nmemFree(pending[t][s]);
@@ -278,12 +285,12 @@ public final class MetalVoxels {
     }
 
     private static long texture(final int target) {
-        return target == TARGET_VOLUME ? volume : target == TARGET_COARSE ? coarse : height;
+        return target == TARGET_VOLUME ? volume : target == TARGET_COARSE ? coarse : target == TARGET_MATERIAL ? material : height;
     }
 
     /**
      * Queues a copy into {@code target}. {@code zero}: the source is the zero buffer (offset 0 unless given), else the open staging slot at
-     * {@code srcOffset}. {@code keyLo..keyHi} (exclusive) is the id range this copy occupies in its target (volume and coarse: slot * 24 + section;
+     * {@code srcOffset}. {@code keyLo..keyHi} (exclusive) is the id range this copy occupies in its target (volume, coarse and materials: slot * 24 + section;
      * heightmap: slot); a key used earlier in the open batch flushes the target first so the copies are ordered.
      */
     public static void copy(
@@ -352,7 +359,7 @@ public final class MetalVoxels {
         if (!active()) {
             return;
         }
-        for (int t = 0; t < 3; t++) {
+        for (int t = 0; t < TARGETS; t++) {
             if (touched[t] != null) {
                 flushTarget(t);
             }
@@ -399,6 +406,43 @@ public final class MetalVoxels {
             && MetalNative.shadersSunPass(deviceHandle, colorView, depthView, volume, coarse, height, debugParams, DEBUG_PARAM_BYTES, sunParams,
                 io.github.imcinq.puremetal.visual.SunPass.PARAM_BYTES, colorReady ? colored : 0L, colorX, colorY, colorZ,
                 colorReady ? io.github.imcinq.puremetal.visual.Shaders.coloredLightStrength() : 0) != 0;
+    }
+
+    // Reflective Materials: staged by ShaderPasses for this frame's P1 step, consumed by it (the voxel block is debugParams()).
+    private static long reflectParams, reflectSky;
+    private static int reflectSkyBytes;
+
+    /** Stages the reflection pass for this frame's P1 step, or clears it ({@code params} null). {@code sky} null: no sky block this frame. */
+    public static void stageReflect(final @Nullable ByteBuffer params, final @Nullable ByteBuffer sky, final int skyBytes) {
+        reflectParams = params == null ? 0L : MemoryUtil.memAddress(params);
+        reflectSky = sky == null ? 0L : MemoryUtil.memAddress(sky);
+        reflectSkyBytes = skyBytes;
+    }
+
+    /** Runs the staged reflection pass right after the sun pass, in the same gap (the light pass must have run). True when it was encoded. */
+    static boolean reflectPass(final long deviceHandle, final long colorView, final long depthView) {
+        long params = reflectParams;
+        reflectParams = 0L;
+        return params != 0L && active() && debugParams != 0L
+            && MetalNative.shadersReflect(deviceHandle, colorView, depthView, volume, coarse, material, debugParams, DEBUG_PARAM_BYTES, params,
+                io.github.imcinq.puremetal.visual.ReflectionModel.PARAM_BYTES, reflectSky, reflectSkyBytes) != 0;
+    }
+
+    /** Hands the roof map (null: none) to the underwater sun shafts. False when it has to be sent again. See pm_shaders_underwater. */
+    public static boolean stageUnderwater(final java.nio.@Nullable ByteBuffer roof, final boolean changed, final int camX, final int camZ, final float fracX,
+                                          final float fracZ, final float surfaceY) {
+        MetalDevice dev = MetalDevice.current;
+        return dev != null && MetalNative.shadersUnderwater(dev.handle(), roof == null ? 0L : org.lwjgl.system.MemoryUtil.memAddress(roof, 0), changed ? 1 : 0,
+            camX, camZ, fracX, fracZ, surfaceY) != 0;
+    }
+
+    /** Frees the reflection snapshot (Reflective Materials turned off). */
+    public static void releaseReflect() {
+        reflectParams = 0L;
+        MetalDevice dev = MetalDevice.current;
+        if (dev != null) {
+            MetalNative.shadersReflectRelease(dev.handle());
+        }
     }
 
     /** Standalone debug pass for the OIT path (no render pass open): the color is loaded and stored. */

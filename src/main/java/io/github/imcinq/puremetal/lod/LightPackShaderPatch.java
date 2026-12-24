@@ -151,7 +151,8 @@ public final class LightPackShaderPatch {
             }
             boolean attribute = !sodium && source.contains("layout(location = 3) in ivec2 UV2;");
             int decodeAt = source.indexOf(VANILLA_DECODE);
-            boolean decoded = !sodium && !attribute && decodeAt > mainAt && decodeAt == source.lastIndexOf(VANILLA_DECODE);
+            boolean decoded = !sodium && !attribute && decodeAt > mainAt && decodeAt == source.lastIndexOf(VANILLA_DECODE)
+                && source.contains("sample_lightmap(Sampler2, vertexData.UV2)"); // a resource pack may name or encode the light differently
             if (!sodium && !attribute && !decoded) {
                 throw new IllegalArgumentException("Unsupported vanilla light input");
             }

@@ -16,7 +16,7 @@ import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.ClassNode;
 
 /**
- * Offline test of the Shaders preset toggles (Shader Shadows, Volumetric Clouds, Water Reflections, Glow and Light Shafts). Never writes the real
+ * Offline test of the Shaders preset toggles (Shader Shadows, Volumetric Clouds, Water Effects, Glow and Light Shafts). Never writes the real
  * settings file: {@link Shaders#writer} is replaced with an in-memory Properties.
  *
  * Usage (after ./gradlew compileJava, from the repo root; needs the slf4j jar on the classpath):
@@ -98,6 +98,7 @@ public final class TestShaderToggles {
             case CLOUDS -> flagFalse("puremetal.shadersClouds");
             case WATER -> flagFalse("puremetal.shadersWater");
             case GLOW -> flagFalse("puremetal.shadersBloom") && flagFalse("puremetal.shadersHaze") && flagFalse("puremetal.shadersShafts");
+            case REFLECTIVE -> flagFalse("puremetal.shadersReflective");
         };
     }
 
@@ -125,6 +126,10 @@ public final class TestShaderToggles {
         check("Medium: Glow defaults off", !Shaders.isOn(Shaders.Toggle.GLOW));
         check("Medium: Shadows, Clouds, Water default on", Shaders.isOn(Shaders.Toggle.SHADOWS) && Shaders.isOn(Shaders.Toggle.CLOUDS)
             && Shaders.isOn(Shaders.Toggle.WATER));
+        check("Medium: Reflective Materials off and blocked HIGH", !Shaders.isOn(Shaders.Toggle.REFLECTIVE)
+            && Shaders.blocked(Shaders.Toggle.REFLECTIVE, Shaders.Preset.MEDIUM) == Shaders.Blocked.HIGH);
+        check("High and Ultra: Reflective Materials default on", Shaders.presetDefault(Shaders.Preset.HIGH, Shaders.Toggle.REFLECTIVE)
+            && Shaders.presetDefault(Shaders.Preset.ULTRA, Shaders.Toggle.REFLECTIVE));
         check("High: Glow defaults on", Shaders.presetDefault(Shaders.Preset.HIGH, Shaders.Toggle.GLOW));
         check("Ultra: all default on", Shaders.presetDefault(Shaders.Preset.ULTRA, Shaders.Toggle.GLOW));
 
@@ -191,12 +196,17 @@ public final class TestShaderToggles {
                     check("Medium: GLOW off turns off haze()", !Shaders.haze());
                     check("Medium: GLOW off turns off shafts()", !Shaders.shafts());
                 }
+                case REFLECTIVE -> check("Medium: reflections() is off whatever the toggle says", !Shaders.reflections());
             }
         }
 
-        // 3b. SSR is High only: it follows Water Reflections at High.
+        // 3b. SSR is High only: it follows Water Effects at High.
         setPreset(Shaders.Preset.HIGH);
         allToggles(true);
+        check("High: reflections() follows its toggle (on)", Shaders.reflections() != forcedBy(Shaders.Toggle.REFLECTIVE));
+        Shaders.setToggle(Shaders.Toggle.REFLECTIVE, false);
+        check("High: reflections() follows its toggle (off)", !Shaders.reflections());
+        Shaders.setToggle(Shaders.Toggle.REFLECTIVE, true);
         if (!flagFalse("puremetal.shadersWater")) {
             check("High all on: waterSsr() true", Shaders.waterSsr());
             Shaders.setToggle(Shaders.Toggle.WATER, false);
@@ -307,8 +317,8 @@ public final class TestShaderToggles {
             Shaders.Blocked b = Shaders.blocked(t, Shaders.Preset.HIGH);
             if (forcedBy(t)) {
                 check("forced flag disables " + t, b == Shaders.Blocked.DEBUG);
-            } else if (t == Shaders.Toggle.WATER) {
-                check("water blocked METAL while Metal renderer is off", b == Shaders.Blocked.METAL);
+            } else if (t == Shaders.Toggle.WATER || t == Shaders.Toggle.REFLECTIVE) {
+                check(t + " blocked METAL while Metal renderer is off", b == Shaders.Blocked.METAL);
             } else {
                 check("unforced " + t + " is enabled", b == Shaders.Blocked.NONE);
             }
