@@ -18,7 +18,7 @@
 - Fixed looking up from underwater with Water Effects on: plants no longer cut the view above into strips, and fish, flowing water and holes in ice no longer show bright outlines, streaks or wrong colors ([#37](https://github.com/imCinq/pure-metal/issues/37)).
 - Fixed flickering dark lines, jumping light and patches of shade that followed you underwater.
 - Fixed bright blocks near lights burning out to white, and mobs, players and particles glowing in front of lights, with Glow and Light Shafts on ([#36](https://github.com/imCinq/pure-metal/issues/36)).
-- Fixed thin dark lines along block edges on dirt paths and farmland with shadows on.
+- Fixed thin dark lines along block edges on dirt paths and farmland with shadows on ([#38](https://github.com/imCinq/pure-metal/issues/38)).
 
 ## 1.4.0
 
