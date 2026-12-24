@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.1
 
 **Shaders**
 - Shadow edges crawl and shimmer much less with MetalFX Temporal.
