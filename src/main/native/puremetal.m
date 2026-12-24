@@ -12015,18 +12015,15 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     uint4 u2 = ry ? pk.read(uint2(h0 + int2(0, 1))) : uint4(0u);
     uint4 u3 = (rx && ry) ? pk.read(uint2(h0 + int2(1, 1))) : uint4(0u);
     if (sun_glass_c) { u0.z &= ~16u; u1.z &= ~16u; u2.z &= ~16u; u3.z &= ~16u; }
-    if (sun_nojit_c || all(s.jit.xy == 0.0)) {
-        if (!rx) { u1 = u0; u3 = u2; }
-        if (!ry) { u2 = u0; u3 = u1; }
-    }
+    if (!rx) { u1 = u0; u3 = u2; }
+    if (!ry) { u2 = u0; u3 = u1; }
     // sun_pack tags: valid with light data (96), solid faces 0..5, leaf 8, moving 128, contact occlusion in the upper nibble of w.
     // Every gate is continuous over the bilinear weights of the 2x2, so the choice between the exact sharp edge and the filtered
     // soft edge cannot flip for whole runs of pixels as the half res grid slides with the camera.
     uint4 uz = uint4(u0.z, u1.z, u2.z, u3.z);
     // Far leaf shadows take part: there the leaf cover is an average over many leaves, the same for a texel and a pixel, and the blocky edge of a canopy's shadow
     // on the coarse grid jumped with the camera. Nearer their texels (bit 7) keep the soft filtered edge.
-    bool still = sun_nojit_c || all(s.jit.xy == 0.0); // no Temporal shift this frame
-    bool farOk = c0.w >= (still ? 26.0 : 32.0); // swaying leaf shadows have nearly come to rest there (sun_shadow)
+    bool farOk = c0.w >= 26.0; // swaying leaf shadows have nearly come to rest there (sun_shadow)
     bool4 leafS = farOk && uz >= 128u;
     if (farOk) uz &= 127u;
     bool4 plantT = uz == 102u; // a grass tuft texel: skipped, not cancelling
@@ -12034,7 +12031,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     // Like the release: any leaf (moving) or other non solid texel cancels the retrace. Skipping it instead left only the
     // blockerless back facing samples of a shaded corner, and the short retrace relit the crease (thin lit lines on block edges).
     // Far away a block is as small as a texel, so what the texels around a pixel hit changes with every step of the camera. There the pixel's own ray decides alone.
-    float own = !farOk ? 0.0 : (still ? smoothstep(26.0, 34.0, c0.w) : smoothstep(32.0, 48.0, c0.w)); // with Temporal the softer edge is steadier close by
+    float own = !farOk ? 0.0 : smoothstep(26.0, 34.0, c0.w);
     bool mixed = any(uz >= 128u) || !all(solidT || plantT);
     if (mixed && own <= 0.0) return vis;
     uint4 uw = uint4(u0.w, u1.w, u2.w, u3.w);
@@ -12078,10 +12075,11 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     float4 bW = select(float4(0.0), okW, uy > 0u);
     float bWSum = bW.x + bW.y + bW.z + bW.w;
     float bAvg = bWSum > 1.0e-4 ? dot(float4(uy), bW) / bWSum : 0.0;
-    bool noJitter = farOk || sun_nojit_c || all(s.jit.xy == 0.0);
-    if (bAvg >= (noJitter ? 240.0 : 128.0) && own <= 0.0) return vis;
+    // Temporal frames follow the same rules as still ones: their own, stricter rules changed more from frame to frame.
+    if (bAvg >= 240.0 && own <= 0.0) return vis;
     float baseW = gateW;
-    float3 origin = vb + n * (plane + 0.0002) + (sun_nojit_c ? float3(0.0) : sun_unjitter(s, depth.read(uint2(f)).x, f, c0.p, n));
+    // From the jittered point on purpose: MetalFX Temporal expects every edge to move with the jitter. A shadow edge that stays put crawls.
+    float3 origin = vb + n * (plane + 0.0002);
     float3 ray = s.light.xyz;
     float3 st = sign(ray);
     float3 dt = 1.0 / max(abs(ray), 1.0e-6);
@@ -12092,10 +12090,9 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     uint qtz = as_type<uint>(p.winMin.z + q.z) & 255u;
     uint wmx4 = as_type<uint>(p.winMin.x >> 4);
     uint wmz4 = as_type<uint>(p.winMin.z >> 4);
-    // Allow for the adjacent texel hitting a different part of a cube. Without jitter, grow a minimum search distance as the
+    // Allow for the adjacent texel hitting a different part of a cube. Grow a minimum search distance as the
     // shadow grid gets coarser (a thin receiver can lose its blocker estimate altogether).
-    float limit = noJitter ? max(sun_refine_reach(c0.w), 2.0 + float(bMax) * (16.0 / 255.0))
-                           : max(2.0, float(bMax) * (16.0 / 255.0) + 0.75);
+    float limit = max(sun_refine_reach(c0.w), 2.0 + float(bMax) * (16.0 / 255.0));
     limit = max(limit, leafReach);
     float trans = 1.0;
     float leafFp = c0.w / max(s.pen.y, 1.0e-3);
@@ -12110,15 +12107,11 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     for (int k = 0; k < steps; k++) {
         float t = min(next.x, min(next.y, next.z));
         if (t >= limit) {
-            float blend = noJitter ? mix((1.0 - smoothstep(192.0, 240.0, bAvg)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bAvg)), 1.0, own)
-                                   : 1.0 - 0.8 * smoothstep(32.0, 128.0, bAvg);
+            float blend = mix((1.0 - smoothstep(192.0, 240.0, bAvg)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bAvg)), 1.0, own);
             blend *= baseW;
-            // Jittered pixels keep the original limit on recovered light. Without jitter, even the
-            // brightest tap can be on the wrong side of an edge, so use the clear ray itself.
-            uint4 ux = select(uint4(0u), uint4(u0.x, u1.x, u2.x, u3.x), solidT);
-            float lit = float(max(max(ux.x, ux.y), max(ux.z, ux.w))) / 255.0;
+            // Even the brightest tap can be on the wrong side of an edge, so use the clear ray itself.
             if (any(leafS) || trans < 1.0) blend *= smoothstep(26.0, 34.0, c0.w);
-            return mix(vis, noJitter ? farLit * mix(s.shape.z, 1.0, trans) : lit, blend);
+            return mix(vis, farLit * mix(s.shape.z, 1.0, trans), blend);
         }
         uint axis = next.x < min(next.y, next.z) ? 0u : (next.y < next.z ? 1u : 2u);
         if (idIn != 0u) trans *= 1.0 - nearW * sun_leaf_cov(s, idIn, origin + ray * t - float3(q), axis, leafFp);
@@ -12149,8 +12142,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
         if (id == 1u) {
             // The exact hit distance is anchored to the world, unlike the filtered blocker estimate.
             float bHit = clamp(t * (255.0 / 16.0), 0.0, 255.0);
-            float blend = noJitter ? mix((1.0 - smoothstep(192.0, 240.0, bHit)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bHit)), 1.0, own)
-                                   : 1.0 - 0.8 * smoothstep(32.0, 128.0, bHit);
+            float blend = mix((1.0 - smoothstep(192.0, 240.0, bHit)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bHit)), 1.0, own);
             return vis * (1.0 - blend * baseW);
         }
         if (farOk && sun_is_leaf(id)) {
@@ -12161,7 +12153,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
         // A bottom box (snow, slab, path) is (id - 2) / 8 high, at most 15/16: a ray that enters its cell above that goes on, like the trace's.
         if (farOk && id >= 3u && id <= 10u) {
             if (origin.y + ray.y * t - float(q.y) >= min(float(id - 2u) * 0.125, 0.9375)) continue;
-            return mix(vis, 0.0, (noJitter ? own : 0.0) * baseW);
+            return mix(vis, 0.0, own * baseW);
         }
         if (id != 0u && id != 26u && id != 27u) return vis;
     }
@@ -12421,7 +12413,7 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
         u0.z &= ~16u; u1.z &= ~16u; u2.z &= ~16u; u3.z &= ~16u;
     }
     refineCand = (u0.x != u1.x || u0.x != u2.x || u0.x != u3.x ||
-                  ((c0.w >= 26.0 || sun_nojit_c || all(s.jit.xy == 0.0)) && u0.x < 255u && (u0.x > 0u || c0.w >= 26.0)));
+                  (u0.x < 255u && (u0.x > 0u || c0.w >= 26.0)));
     // Leaves: the pixel's own face (exact and world locked, see sun_leaf_face) and visibility only from leaf texels of that face on the pixel's own plane (bilinear
     // weights). At a distance a quarter resolution texel often lands on another leaf layer seen through a cutout hole, and its depth normal flips between faces; taking
     // its face or value made light and shade speckles that moved with the camera. Matched leaf pixels skip the generic texel search below.
@@ -13143,7 +13135,7 @@ fragment SunHalf pm_sh_sun_relight_q_fs(SunRelightV in [[stage_in]], texture2d<f
     uint4 ux = uint4(u[0].x, u[1].x, u[2].x, u[3].x);
     uint lo = min(min(ux.x, ux.y), min(ux.z, ux.w)), hi = max(max(ux.x, ux.y), max(ux.z, ux.w));
     bool same = hi - lo <= (c0.w >= 26.0 ? 24u : 0u);
-    bool refine = !same || ((sun_nojit_c || all(s.jit.xy == 0.0)) && u[0].x > 0u && u[0].x < 255u);
+    bool refine = !same || (u[0].x > 0u && u[0].x < 255u);
     if (!refine && c0.w >= 26.0)
         refine = (u[0].x > 0u && u[0].x < 255u) || sum < 0.5 || c0.w >= 96.0 || c0.w * length(c0.p) > 0.2 * s.pen.y * max(abs(cp), 1.0e-3);
     if (refine && same && (flag & 8u) == 0u && face < 6u && c0.w >= 34.0) {
