@@ -160,7 +160,7 @@ Vanilla and Sodium terrain shaders sample the lightmap in the vertex stage and b
 AO and fog into the color. Relighting needs the two light values per pixel:
 - Patch the GLSL of minecraft:core/terrain, minecraft:core/block and sodium:blocks/block_layer_opaque through the existing
   ShaderSource hook (as LodTextureRepeat does) to pass the light coordinate as a flat varying and, in the opaque fragment
-  stage after the cutout discard, write alpha = packed value: bit 7 = 0, 4 bits sky (0..15), 3 bits block (0..7, 7 = 14..15).
+  stage after the cutout discard, write alpha = packed value: bit 7 = 0, 4 bits sky (0..15), 3 bits block (0..7, 7 = emissive).
   Alpha >= 128/255 (sky, entities, anything unpatched) means "no light data": relight treats it neutrally and estimates sky
   exposure from the voxel column above.
 - Fast Terrain's proof accepts this exact own patch (as it does the LOD patch) so relaxed math stays on.
@@ -172,9 +172,10 @@ Phase 2 as built:
   interpolated, so the pixel's light must be the interpolated one. Light = sky, block as floats 0..15 from UV2 / 16 (Sodium: tex light coord * 16).
 - Packing is gated by a specialization constant (id 78, default false), so the stock pipeline state is unchanged. The packing variant is built
   lazily on a worker when Shaders is on and chosen per draw only for passes that render into the world color (window from executeSolid HEAD to P1).
-- block3 = block >= 14 ? 7 : (block * 6 + 6) / 13, so 7 means exactly 14..15; else decoded block = (block3 * 13 + 3) / 6 (error 1).
-  With 7 the sky bits hold round(sky * 7 / 15) (sky error 1 there) and, lowest, 1 for block light over 14.75: decoded block = 15 or 14. Only a light source has 15 on
-  its whole face; the ground next to it averages its corners to 14 at most and must not get the bloom boost of a source (it burned out white around fires).
+- block3 = 7 (emissive) from light 14.5 in solid programs and 13.5 in cutout ones (torches emit 14), else min(6, (block * 6 + 6) / 13); else decoded
+  block = (block3 * 13 + 3) / 6. With 7 the sky bits hold round(sky * 7 / 15) (sky error 1 there) and, lowest, 1 for block light over 14.75: decoded block = 15 or 14.
+  Ground next to a source averages its corners to 14 at most and must not get the bloom boost of a source (it burned out white around fires).
+  P1 restores emissive pixels to alpha 254/255 and bloom boosts only those, so later draws over them (mobs, particles) do not glow.
 - Every fragment after the cutout discard is packed whatever its alpha (see limitation 2 below).
 - P1 is a render pass with framebuffer fetch (the world color has no shader write usage): color 0 world (alpha write only), color 1 private RG8Uint
   light texture (R sky, G block, 255/255 = no data). Packed = depth > 0 and alpha < 0.5 (vanilla clears the world color alpha to 0, so sky has alpha 0).

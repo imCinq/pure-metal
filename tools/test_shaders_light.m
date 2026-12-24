@@ -87,7 +87,8 @@ typedef struct { int packed; int sky, block; } Expect;
 static int pack_code(float lightBlock, float lightSky) {
     unsigned block = (unsigned)fminf(fmaxf(lightBlock + 0.5f, 0.0f), 15.0f);
     unsigned sky = (unsigned)fminf(fmaxf(lightSky + 0.5f, 0.0f), 15.0f);
-    unsigned b3 = block >= 14 ? 7 : (block * 6 + 6) / 13;
+    unsigned b3 = lightBlock >= 14.5f ? 7 : (block * 6 + 6) / 13; // solid programs
+    if (lightBlock < 14.5f && b3 > 6) b3 = 6;
     if (b3 == 7) sky = ((sky * 7 + 7) / 15) * 2 + (lightBlock > 14.75f ? 1 : 0); // three bits of sky light, one that tells 15 from 14
     return (int)((sky << 3) | b3);
 }
@@ -188,15 +189,16 @@ static void run_one(PMDevice *d, uint64_t *seq, MTLPixelFormat format, int debug
             }
             if (e.packed) {
                 packedCount++;
-                // RGB untouched (unless the debug view recolors it), alpha exactly 1.0.
+                // RGB untouched (unless the debug view recolors it), alpha 1.0, or 254/255 for an emissive pixel.
                 if (!debug) assert(memcmp(before + i, after + i, 6 * (sixteen ? 1 : 0) + (sixteen ? 0 : 3)) == 0);
-                if (sixteen) assert(*(const uint16_t *)(after + i + 6) == 0x3C00);
-                else assert(after[i + 3] == 255);
+                if (sixteen) assert(fabsf(half_to_float(*(const uint16_t *)(after + i + 6)) - (e.block >= 14 ? 254.0f / 255.0f : 1.0f)) < 0.5f / 255.0f);
+                else assert(after[i + 3] == (e.block >= 14 ? 254 : 255));
                 assert(light[(y * W + x) * 2] == e.sky && light[(y * W + x) * 2 + 1] == e.block);
                 if (y < GRID && x < GRID) {
                     int sky = y / 4, block = x / 4;
-                    assert(block >= 14 ? abs(e.sky - sky) <= 1 && (sky % 15 != 0 || e.sky == sky) : e.sky == sky);
-                    assert(block >= 14 ? e.block == block : abs(e.block - block) <= 1 && e.block < 14); // 14 and 15 are exact
+                    assert(block == 15 ? abs(e.sky - sky) <= 1 && (sky % 15 != 0 || e.sky == sky) : e.sky == sky);
+                    assert(abs(e.block - block) <= 1);
+                    assert((e.block == 15) == (block == 15)); // the emissive flag: a solid program flags light 15 only
                     if (e.block == 15) seenEmissive = 1;
                     seenBlock[e.block] = 1;
                 }

@@ -8367,8 +8367,8 @@ static void dispatch_temporal(id<MTLComputeCommandEncoder> e, id<MTLComputePipel
 
 // ---------------------------------------------------------------------------------------------------------------
 // Shaders phase 2, P1 light pass. P0 (the patched opaque terrain programs, see LightPackShaderPatch) packs the light of every opaque terrain
-// pixel into the world color's alpha: alpha = ((sky4 << 3) | block3) / 255, always below 128/255, where block3 = 7 means block light 14..15
-// (the four sky bits are then 3 bits of sky light and one that tells 15 from 14) and 0..6 stand for round(block * 6 / 13). A terrain pixel with any other alpha holds "no light data": entities, sky (cleared to alpha 0,
+// pixel into the world color's alpha: alpha = ((sky4 << 3) | block3) / 255, always below 128/255, where block3 = 7 means emissive (see light_pack.glsl;
+// the four sky bits are then 3 bits of sky light and one that tells 15 from 14) and 0..6 stand for round(block * 6 / 13). A terrain pixel with any other alpha holds "no light data": entities, sky (cleared to alpha 0,
 // which is why the geometry mask below is needed), unpatched programs, a terrain fragment of any alpha is packed (mipmapped cutout has averaged alpha below 1).
 // This pass decodes a pixel as packed when it has geometry (depth > 0, reverse Z, cleared to 0) and alpha < 0.5, writes
 // the light texture for every pixel, and restores alpha to exactly 1.0 for every packed pixel, because the opaque stage has no blending and the
@@ -8534,7 +8534,7 @@ static NSString *const SHADERS_LIGHT_SHADER =
      "  if (debug) {\n"
      "    rgb = packed ? clamp(float3(0.0, 0.25, 1.0) * (float(sky) / 15.0) + float3(1.0, 0.5, 0.0) * (float(blk) / 15.0), 0.0, 1.0) : float3(1.0, 0.0, 1.0);\n"
      "  }\n"
-     "  o.color = float4(rgb, packed ? 1.0 : a);\n"
+     "  o.color = float4(rgb, packed ? (blk >= 14u ? 254.0 / 255.0 : 1.0) : a);\n"
      "  o.light = packed ? uint4(sky, blk, 0u, 0u) : uint4(255u, 255u, 0u, 0u);\n"
      "  return o;\n"
      "}\n"
@@ -8682,7 +8682,7 @@ static NSString *const SHADERS_SKY_FAST_SHADER =
      "  uint sky = b3 == 7u ? ((code >> 4u) * 15u + 3u) / 7u : code >> 3u;\n"
      "  uint blk = b3 == 7u ? 14u + ((code >> 3u) & 1u) : (b3 * 13u + 3u) / 6u;\n"
      "  O o;\n"
-     "  o.color = float4(dst.rgb, packed ? 1.0 : a);\n"
+     "  o.color = float4(dst.rgb, packed ? (blk >= 14u ? 254.0 / 255.0 : 1.0) : a);\n"
      "  o.light = packed ? uint4(sky, blk, 0u, 0u) : uint4(255u, 255u, 0u, 0u);\n"
      "  if (!(z > 0.0)) {\n"
      "    float3 dir = in.ray * rsqrt(max(dot(in.ray, in.ray), 1e-30));\n"
@@ -8700,7 +8700,7 @@ static NSString *const SHADERS_SKY_FAST_SHADER =
      "  uint sky = b3 == 7u ? ((code >> 4u) * 15u + 3u) / 7u : code >> 3u;\n"
      "  uint blk = b3 == 7u ? 14u + ((code >> 3u) & 1u) : (b3 * 13u + 3u) / 6u;\n"
      "  O o;\n"
-     "  o.color = float4(dst.rgb, packed ? 1.0 : a);\n"
+     "  o.color = float4(dst.rgb, packed ? (blk >= 14u ? 254.0 / 255.0 : 1.0) : a);\n"
      "  o.light = packed ? uint4(sky, blk, 0u, 0u) : uint4(255u, 255u, 0u, 0u);\n"
      "  return o;\n"
      "}\n"
@@ -18222,17 +18222,17 @@ fragment float4 pm_at_bloom_pre_fs(AtSV in [[stage_in]], texture2d<float> src [[
     uint2 q10 = uint2(min(base + int2(1, 0), lim));
     uint2 q01 = uint2(min(base + int2(0, 1), lim));
     uint2 q11 = uint2(min(base + int2(1, 1), lim));
-    float3 r00 = src.read(q00).rgb;
-    float3 r10 = src.read(q10).rgb;
-    float3 r01 = src.read(q01).rgb;
-    float3 r11 = src.read(q11).rgb;
-    float3 se = at_sane((r00 + r10 + r01 + r11) * 0.25);
+    float4 r00 = src.read(q00);
+    float4 r10 = src.read(q10);
+    float4 r01 = src.read(q01);
+    float4 r11 = src.read(q11);
+    float3 se = at_sane((r00.rgb + r10.rgb + r01.rgb + r11.rgb) * 0.25);
     float2 uv = float2(base) * t + t;
     At13 s = at_13_quad(src, uv, t, uint2(px) & 1u, se, true);
     float4 g = at_kg_f(s.j, s.k, s.l, s.m, 0.5) + at_kg_f(s.a, s.b, s.d, s.e, 0.125) + at_kg_f(s.b, s.c, s.e, s.f, 0.125)
              + at_kg_f(s.d, s.e, s.g, s.h, 0.125) + at_kg_f(s.e, s.f, s.h, s.i, 0.125);
     float3 col = g.rgb * (1.0 / max(g.w, 1e-6));
-    float3 c00 = at_sane(r00), c10 = at_sane(r10), c01 = at_sane(r01), c11 = at_sane(r11);
+    float3 c00 = at_sane(r00.rgb), c10 = at_sane(r10.rgb), c01 = at_sane(r01.rgb), c11 = at_sane(r11.rgb);
     float l00 = at_luma(c00), l10 = at_luma(c10), l01 = at_luma(c01), l11 = at_luma(c11);
     float lmax = max(max(l00, l10), max(l01, l11));
     if (lmax > 0.30) {
@@ -18241,11 +18241,14 @@ fragment float4 pm_at_bloom_pre_fs(AtSV in [[stage_in]], texture2d<float> src [[
         float3 cs[4] = { c00, c10, c01, c11 };
         float ls[4] = { l00, l10, l01, l11 };
         uint2 qs[4] = { q00, q10, q01, q11 };
+        float as[4] = { r00.a, r10.a, r01.a, r11.a };
         for (int k = 0; k < 4; k++) {
             float l = ls[k];
             if (l <= 0.30) continue;
             float cap = min(1.0, 4.0 / l);
-            if (fc_at_light) {
+            // The light data is from before the translucent draws (piglins, players, particles): only an emitter pixel nothing
+            // was drawn over still holds the 254/255 alpha the light pass left.
+            if (fc_at_light && abs(as[k] - 254.0 / 255.0) < 0.5 / 255.0) {
                 uint2 ld = light.read(qs[k]).xy;
                 if (ld.y >= 14u && ld.x <= 15u && at_emits(opaque, qs[k], ld.y, p)) {
                     float e = ld.y == 15u ? smoothstep(0.30, 0.75, l) : smoothstep(0.50, 0.80, l);
