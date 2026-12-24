@@ -3,7 +3,6 @@ package io.github.imcinq.puremetal.mixin.compat;
 import com.mojang.blaze3d.systems.RenderSystem;
 import io.github.imcinq.puremetal.Lang;
 import io.github.imcinq.puremetal.backend.DistantHorizonsExperiment;
-import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import org.spongepowered.asm.mixin.Mixin;
@@ -38,6 +37,6 @@ abstract class DistantHorizonsChatMixin {
                 || !DistantHorizonsExperiment.antiAliasingOn()) return;
         puremetal$told = true;
         Minecraft.getInstance().gui.hud.getChat()
-            .addClientSystemMessage(Lang.text("puremetal.dh.antiAliasingHint").copy().withStyle(ChatFormatting.BLUE));
+            .addClientSystemMessage(Lang.text("puremetal.dh.antiAliasingHint").copy().withColor(0x7FD4FF)); // light blue: the chat's own blue is hard to read on its dark box
     }
 }
