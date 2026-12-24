@@ -2,29 +2,23 @@
 
 ## Unreleased
 
-**Fixes**
-- Fixed the world above the water being cut into strips by seagrass and other plants when you look up from underwater with Water Effects on (#37).
-- Fixed bright sun streaks on the edges of flowing water (#37).
-- Fixed bright outlines around fish and other things in front of the water surface (#37).
-- Fixed a square of open water showing under the ice around a hole in a frozen lake, and purple ice seen from below (#37).
-- Fixed dark blue lines flickering along the water line when you look up from underwater.
-- Fixed the light underwater jumping and distant blocks turning dark blue when you swim under a hole in the ice or in the surface.
-- Fixed patches of shade underwater that moved along with you instead of staying in place.
-- Fixed the ground around fires, sea pickles and other lights burning out to white with Glow and Light Shafts on (#36).
-- Fixed mobs, players and particles glowing when they stand in front of a light source (#36).
-- Fixed thin dark lines along block edges on dirt paths and farmland with shadows on (#38).
+**Shaders**
 - Shadow edges crawl and shimmer much less with MetalFX Temporal.
-- Distant textures are a little sharper with MetalFX Temporal (needs macOS 26 or newer).
-- Fixed far Distant Horizons terrain sparkling while you move with Shaders on.
+- Textures in the distance are a little sharper with Temporal (macOS 26 or newer).
 
 **Performance**
-- Shadows, clouds and the water's copy of the world are drawn in one step on Medium, High and Ultra when no reflective block is in view.
+- Medium, High and Ultra are a bit faster when no reflective block is in view.
+- The download is much smaller, about 1.3 MB instead of 3.1 MB.
 
 **Distant Horizons**
-- When DH's Anti-Aliasing is on, a chat message now says where to turn it off if far terrain flickers.
+- Far terrain sparkles less while you move with shaders on.
+- If far terrain may flicker because Distant Horizons' Anti-Aliasing is on, a chat message now says where to turn it off.
 
-**Download**
-- The mod file is now about 1.3 MB instead of 3.1 MB.
+**Fixes**
+- Fixed looking up from underwater with Water Effects on: plants no longer cut the view above into strips, and fish, flowing water and holes in ice no longer show bright outlines, streaks or wrong colors ([#37](https://github.com/imCinq/pure-metal/issues/37)).
+- Fixed flickering dark lines, jumping light and patches of shade that followed you underwater.
+- Fixed bright blocks near lights burning out to white, and mobs, players and particles glowing in front of lights, with Glow and Light Shafts on ([#36](https://github.com/imCinq/pure-metal/issues/36)).
+- Fixed thin dark lines along block edges on dirt paths and farmland with shadows on.
 
 ## 1.4.0
 
