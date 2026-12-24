@@ -324,6 +324,7 @@ public final class ShaderPasses {
      * into the colors); everything else leaves {@link #sunWanted} false so the image stays what vanilla draws.
      */
     public static void captureFrame(final GameRenderState state) {
+        IceCeiling.frame();
         if (MetalShaders.lateCloudsPending()) {
             MetalShaders.cancelLateClouds();
             CLOUDS.invalidate();
@@ -753,8 +754,6 @@ public final class ShaderPasses {
         double x = camera.pos.x, y = camera.pos.y, z = camera.pos.z;
         int bx = (int)Math.floor(x), bz = (int)Math.floor(z);
         findSurface(level, camera);
-        m.camX = x;
-        m.camZ = z;
         m.surfaceAbove = Math.max(0.05, waterSurfaceY - y);
         underwaterStaged &= m.underwaterRays == roofStaged; // rays switched on: fill the map at once, like on the first frame
         roofStaged = m.underwaterRays;
@@ -832,7 +831,9 @@ public final class ShaderPasses {
             m.fogColor[2] = camera.fogData.color.z();
             m.fogColor[3] = camera.fogData.color.w();
         }
+        m.camX = camera.pos.x;
         m.camY = camera.pos.y;
+        m.camZ = camera.pos.z;
         int skyLight = level.getBrightness(net.minecraft.world.level.LightLayer.SKY, net.minecraft.core.BlockPos.containing(camera.pos.x, camera.pos.y, camera.pos.z));
         double skyNow = Math.max(0, Math.min(15, skyLight)) / 15.0;
         // Smoothed within one level; a new level (a dimension change) or a resumed capture starts from the current value.

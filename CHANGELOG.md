@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+**Fixes**
+- Fixed the world above the water being cut into strips by seagrass and other plants when you look up from underwater with Water Effects on (#37).
+- Fixed bright sun streaks on the edges of flowing water (#37).
+- Fixed bright outlines around fish and other things in front of the water surface (#37).
+- Fixed a square of open water showing under the ice around a hole in a frozen lake, and purple ice seen from below (#37).
+- Fixed the ground around fires, sea pickles and other lights burning out to white with Glow and Light Shafts on (#36).
+
 ## 1.4.0
 
 ![Pure Metal 1.4.0 Shaders: sun rays and light patterns underwater](docs/gallery/10-underwater-1.4.0.webp)

@@ -55,6 +55,8 @@
     "lod.sodium.RenderSectionMixin",
     "lod.sodium.RenderSectionManagerMixin",
     "visual.SnowOnLeavesAtlasMixin",
+    "visual.IceCeilingMixin",
+    "visual.sodium.IceCeilingMixin",
     "voxel.ClientChunkCacheVoxelMixin",
     "voxel.LevelChunkVoxelMixin"
   ],

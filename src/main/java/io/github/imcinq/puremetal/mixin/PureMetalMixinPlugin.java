@@ -141,6 +141,9 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
             // The state interfaces, mesher and manager hooks only work together; one shared shape check skips all of them.
             return SODIUM && isSodiumLodSupported();
         }
+        if (mixinClassName.contains(".visual.sodium.")) {
+            return SODIUM;
+        }
         if (mixinClassName.contains(".lod.")) {
             return !SODIUM;
         }

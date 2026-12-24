@@ -8368,7 +8368,7 @@ static void dispatch_temporal(id<MTLComputeCommandEncoder> e, id<MTLComputePipel
 // ---------------------------------------------------------------------------------------------------------------
 // Shaders phase 2, P1 light pass. P0 (the patched opaque terrain programs, see LightPackShaderPatch) packs the light of every opaque terrain
 // pixel into the world color's alpha: alpha = ((sky4 << 3) | block3) / 255, always below 128/255, where block3 = 7 means block light 14..15
-// (emissive) and 0..6 stand for round(block * 6 / 13). A terrain pixel with any other alpha holds "no light data": entities, sky (cleared to alpha 0,
+// (the four sky bits are then 3 bits of sky light and one that tells 15 from 14) and 0..6 stand for round(block * 6 / 13). A terrain pixel with any other alpha holds "no light data": entities, sky (cleared to alpha 0,
 // which is why the geometry mask below is needed), unpatched programs, a terrain fragment of any alpha is packed (mipmapped cutout has averaged alpha below 1).
 // This pass decodes a pixel as packed when it has geometry (depth > 0, reverse Z, cleared to 0) and alpha < 0.5, writes
 // the light texture for every pixel, and restores alpha to exactly 1.0 for every packed pixel, because the opaque stage has no blending and the
@@ -8526,9 +8526,9 @@ static NSString *const SHADERS_LIGHT_SHADER =
      "  float a = dst.a;\n"
      "  bool packed = z > 0.0 && a >= 0.0 && a < 0.5;\n"
      "  uint code = packed ? uint(a * 255.0 + 0.5) : 0u;\n"
-     "  uint sky = code >> 3u;\n"
      "  uint b3 = code & 7u;\n"
-     "  uint blk = b3 == 7u ? 15u : (b3 * 13u + 3u) / 6u;\n"
+     "  uint sky = b3 == 7u ? ((code >> 4u) * 15u + 3u) / 7u : code >> 3u;\n"
+     "  uint blk = b3 == 7u ? 14u + ((code >> 3u) & 1u) : (b3 * 13u + 3u) / 6u;\n"
      "  O o;\n"
      "  float3 rgb = dst.rgb;\n"
      "  if (debug) {\n"
@@ -8678,9 +8678,9 @@ static NSString *const SHADERS_SKY_FAST_SHADER =
      "  float a = dst.a;\n"
      "  bool packed = z > 0.0 && a >= 0.0 && a < 0.5;\n"
      "  uint code = packed ? uint(a * 255.0 + 0.5) : 0u;\n"
-     "  uint sky = code >> 3u;\n"
      "  uint b3 = code & 7u;\n"
-     "  uint blk = b3 == 7u ? 15u : (b3 * 13u + 3u) / 6u;\n"
+     "  uint sky = b3 == 7u ? ((code >> 4u) * 15u + 3u) / 7u : code >> 3u;\n"
+     "  uint blk = b3 == 7u ? 14u + ((code >> 3u) & 1u) : (b3 * 13u + 3u) / 6u;\n"
      "  O o;\n"
      "  o.color = float4(dst.rgb, packed ? 1.0 : a);\n"
      "  o.light = packed ? uint4(sky, blk, 0u, 0u) : uint4(255u, 255u, 0u, 0u);\n"
@@ -8696,9 +8696,9 @@ static NSString *const SHADERS_SKY_FAST_SHADER =
      "  float a = dst.a;\n"
      "  bool packed = a >= 0.0 && a < 0.5;\n"
      "  uint code = packed ? uint(a * 255.0 + 0.5) : 0u;\n"
-     "  uint sky = code >> 3u;\n"
      "  uint b3 = code & 7u;\n"
-     "  uint blk = b3 == 7u ? 15u : (b3 * 13u + 3u) / 6u;\n"
+     "  uint sky = b3 == 7u ? ((code >> 4u) * 15u + 3u) / 7u : code >> 3u;\n"
+     "  uint blk = b3 == 7u ? 14u + ((code >> 3u) & 1u) : (b3 * 13u + 3u) / 6u;\n"
      "  O o;\n"
      "  o.color = float4(dst.rgb, packed ? 1.0 : a);\n"
      "  o.light = packed ? uint4(sky, blk, 0u, 0u) : uint4(255u, 255u, 0u, 0u);\n"
@@ -11426,7 +11426,7 @@ SunAoDownOut sun_ao_down(int2 h, int D, Surf c0, SunCls cl, uint2 ld, texture2d<
     }
     bool has = ld.x != 255u;
     bool plant = has && cl.face == 6u;
-    bool recv = has && ld.y < 15u; // caves (sky light 4 or less) included: the relight applies AO to vanilla's own non-block light there
+    bool recv = has && ld.y < 14u; // caves (sky light 4 or less) included: the relight applies AO to vanilla's own non-block light there
     // Flat cover: store the supporting ground plane (along the view ray), so the 1/64 block litter never occludes the ground in its own gaps.
     float aw = c0.w;
     if (has && cl.face == 2u && c0.p.y < -0.1) {
@@ -11806,7 +11806,7 @@ fragment float4 pm_sh_rain_fs(SunV in [[stage_in]], texture2d<float, access::rea
     float stride = ultra ? 4.0 : 6.0;
     int2 f = min(int2(in.pos.xy * stride), int2(s.dims.xy) - 1);
     uint2 ld = light.read(uint2(f)).xy;
-    if (ld.x > 15u || ld.x < 10u || ld.y >= 15u) return 0.0;
+    if (ld.x > 15u || ld.x < 10u || ld.y >= 14u) return 0.0;
     Surf a = sun_surf(s, depth, f);
     if (!a.ok || a.p.y >= -0.01 || a.w > 56.0) return 0.0;
     float3 vb = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + a.p;
@@ -11913,7 +11913,7 @@ float3 sun_colored_light(texture2d<float> grid, constant int4 &origin, float3 q,
     float3 edge = min(cell, size - cell);
     float margin = min(edge.x, min(edge.y, edge.z));
     if (margin < 1.0) return base;
-    // Packed 14 and 15 both decode to 15. Read the actual receiving cell:
+    // Lit surfaces can reach 14 and 15 as well. Read the actual receiving cell:
     // alpha 128 marks emitters, 255 marks ore. Air and walls receive light.
     int3 own = int3(floor(q - n * 0.05));
     float4 material = grid.read(uint2(own.x, own.y + own.z * int(size)));
@@ -12334,7 +12334,7 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
     // colored light lookup even where the vanilla lightmap is saturated.
     float sphD2 = dot(c0.p, c0.p);
     bool localLight = sun_local_c && blockOrigin.w > 0 && has && sphD2 < 121.0;
-    bool aoCave = has && ld.x <= 4u && ((aoE && ld.y < 15u) || localLight);
+    bool aoCave = has && ld.x <= 4u && ((aoE && ld.y < 14u) || localLight);
     if (sun_half_c == 2u && g.a.y == 0u) return dst; // left alone by the first half
     if (sun_half_c != 2u && mode == 0u && ((flags & 4u) == 0u || (has && ld.x <= 4u && !aoCave))) { return dst; }
     float3 vb = float3(p.camBlock.xyz - p.winMin.xyz) + p.camFrac.xyz + c0.p;
@@ -12763,7 +12763,7 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
     float aoV = 1.0;
     float3 indirect = 0.0;
     // Far foliage fades its AO out with the face dependent terms: the AO of a far leaf/plant pixel follows the depth of whatever hole or face it hits.
-    if (aoE && has && face != 7u && ld.y < 15u && aoFar < 0.999) {
+    if (aoE && has && face != 7u && ld.y < 14u && aoFar < 0.999) {
         float radius = a.c.w * a.k.x / c0.w;
         float plane = dot(vb, N);
         bool cube = !leafPix && face < 6u && abs(plane-round(plane)) < 0.01 && radius > 7.0
@@ -12931,7 +12931,7 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
     }
     // Check the actual receiving face so the low-resolution film cannot spill onto
     // walls, plants, a neighbouring dry column or the floor underneath a roof.
-    if (sun_rain_c && s.jit.z > 0.0 && face == 2u && !foliage && has && ld.x >= 10u && ld.y < 15u && sphD < 52.0) {
+    if (sun_rain_c && s.jit.z > 0.0 && face == 2u && !foliage && has && ld.x >= 10u && ld.y < 14u && sphD < 52.0) {
         int2 b = int2(floor(vb.xz)) + p.winMin.xz;
         uint col = hmap.read(uint2(b) & 511u).x;
         if ((col & 0x8000u) != 0u && abs(vb.y - float(col & 0x7fffu) + 1.0) < 0.04) {
@@ -12978,7 +12978,7 @@ fragment SunHalf pm_sh_sun_relight_q_fs(SunRelightV in [[stage_in]], texture2d<f
     if (!c0.ok) return g;
     uint2 ld = light.read(uint2(f)).xy;
     float sphD2 = dot(c0.p, c0.p);
-    bool aoCave = ld.x <= 4u && ((sun_ao_c && ld.y < 15u) || (sun_local_c && blockOrigin.w > 0 && sphD2 < 121.0));
+    bool aoCave = ld.x <= 4u && ((sun_ao_c && ld.y < 14u) || (sun_local_c && blockOrigin.w > 0 && sphD2 < 121.0));
     if (ld.x <= 4u && !aoCave) return g;
     float cylD = max(length(c0.p.xz), abs(c0.p.y));
     if (max(sun_lin_fog(sqrt(sphD2), s.fog.x, s.fog.y), sun_lin_fog(cylD, s.fog.z, s.fog.w)) * s.cfg.y >= 0.999) return g;
@@ -16404,6 +16404,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                 float3 sceneRay = mix(Ts, V, max(0.36 * saturate(-Ng.y), 0.75 * sideU));
                 const float steps[8] = { 0.35, 0.9, 2.0, 4.0, 8.0, 16.0, 36.0, 80.0 };
                 bool blocked = false; // the bent ray passes behind something in front of the water: the edge of an opening
+                float3 hid[8]; // looking up: the points of the ray (uv, depth) behind something that stands under water
+                int hidN = 0;
                 for (int si = 0; si < 8; si++) {
                     float4 cp = w.vp * float4(P + sceneRay * steps[si], 1.0);
                     if (cp.w <= 1e-4) break;
@@ -16411,7 +16413,14 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                     if (any(suv < 0.0) || any(suv > 1.0)) break;
                     float zs = snapD.read(uint2(clamp(suv * w.size.xy, float2(0.0), w.size.xy - 1.0))).x;
                     blocked = blocked || zs >= zW;
-                    if (zs > 0.0 && zs < zW && cp.z / cp.w <= zs) {
+                    // Looking up, what stands below the surface (plants, the shore) is not seen through it: it only hides what is behind it.
+                    bool wet = zs >= zW;
+                    if (ceilU && zs > 0.0 && !wet) {
+                        float4 wq = w.invVP * float4(suv * 2.0 - 1.0, zs, 1.0);
+                        wet = dot(wq.xyz / wq.w - P, Ng) > 0.03;
+                    }
+                    if (ceilU && wet) hid[hidN++] = float3(suv, cp.z / cp.w);
+                    if (zs > 0.0 && !wet && cp.z / cp.w <= zs) {
                         float hi = steps[si];
                         float2 ef = min(suv, 1.0 - suv);
                         hitW = saturate(min(ef.x, ef.y) * 16.0);
@@ -16420,7 +16429,9 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                         float4 acc = float4(snapC.read(uint2(clamp(suv * w.size.xy, float2(0.0), w.size.xy - 1.0))).rgb, 1.0) * 2.0;
                         for (int bi = 0; bi < 4; bi++) {
                             float2 bp = clamp((suv + br * float2(bi & 1 ? -1.0 : 1.0, bi & 2 ? -1.0 : 1.0)) * w.size.xy, float2(0.0), w.size.xy - 1.0);
-                            if (snapD.read(uint2(bp)).x > 0.0) acc += float4(snapC.read(uint2(bp)).rgb, 1.0);
+                            float zt = snapD.read(uint2(bp)).x;
+                            // (within a tenth of the hit's distance: not the plant in front of it)
+                            if (zt > 0.0 && (!ceilU || abs(zt - zs) < 0.1 * zs)) acc += float4(snapC.read(uint2(bp)).rgb, 1.0);
                         }
                         hitCol = acc.rgb / acc.w;
                         hitCol = max(hitCol, 0.0);
@@ -16434,6 +16445,33 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                         // Fade the hit's weight, so what is left is exactly the sky around it (mixing the sky in here drew pale outlines).
                         hitW *= 1.0 - smoothstep(0.60, 0.95, fh);
                         break;
+                    }
+                }
+                // The screen has no color for what a plant or the shore hides: take the nearest ring around that point that sees past it, and test the ray against
+                // the scenery there. With the sky instead, the world above was cut into strips the shape of the plants.
+                for (int hi = 0; hi < hidN && hitW <= 0.0; hi++) {
+                    const float2 dirs[8] = { float2(1.0, 0.0), float2(0.707, 0.707), float2(0.0, 1.0), float2(-0.707, 0.707),
+                                             float2(-1.0, 0.0), float2(-0.707, -0.707), float2(0.0, -1.0), float2(0.707, -0.707) };
+                    float rad = 0.008 * w.size.y;
+                    float seen = 0.0;
+                    for (int ri = 0; ri < 4 && seen <= 0.0; ri++, rad *= 2.0) {
+                        float4 acc = float4(0.0);
+                        for (int di = 0; di < 8; di++) {
+                            float2 q = hid[hi].xy * w.size.xy + dirs[di] * rad;
+                            if (any(q < 0.0) || any(q >= w.size.xy)) continue;
+                            float zt = snapD.read(uint2(q)).x;
+                            if (zt >= zW) continue;
+                            if (!(zt > 0.0)) { seen += 1.0; continue; }
+                            float4 wq = w.invVP * float4(q * w.size.zw * 2.0 - 1.0, zt, 1.0);
+                            float3 hp3 = wq.xyz / wq.w;
+                            if (dot(hp3 - P, Ng) > 0.03) continue;
+                            seen += 1.0;
+                            if (hid[hi].z > zt) continue; // the ray is still in front of it
+                            float fh = saturate(max(wa_linfog(length(hp3), w.fog.x, w.fog.y), wa_linfog(max(length(hp3.xz), abs(hp3.y)), w.fog.z, w.fog.w)) * w.fogCol.a);
+                            float keep = 1.0 - smoothstep(0.60, 0.95, fh);
+                            acc += float4(max(float3(snapC.read(uint2(q)).rgb) - fcU * fh, 0.0) / max(1.0 - fh, 0.2), 1.0) * keep;
+                        }
+                        if (acc.w > 0.0) { hitCol = acc.rgb / acc.w; hitW = acc.w / seen; }
                     }
                 }
                 // Filter skylight along the submerged segment. Opaque hits already carry scene lighting.
@@ -16648,6 +16686,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             glint += w.moonCol.rgb * (min(spec, 400.0) * Fh * w.moon.w * cloudT * skyVis);
         }
     }
+    // Something the reflection hits stands between this water and the sun or moon as well.
+    glint *= 1.0 - ssa;
     // the water body: the seabed seen through the water (refracted where the offset pixel is also behind this water), Beer-Lambert along the view path plus the
     // seabed's own depth below the surface (light comes down to it first), and the light the water scatters toward the camera
     float3 sigma = w.absorb.x * (-log(max(tint, float3(0.02)))) + w.absorb.y;
@@ -16695,7 +16735,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float3 snapC0 = max(snapC.read(px).rgb, 0.0);
     body = max(body, tint * w.offs[3].rgb * (sky * sky) + snapC0 * w.offs[3].w);
     // Upward faces reflect at full Fresnel; waterfall side faces reflect softly so falling water looks glossy and realistic too.
-    float Fr = flat ? F : (side ? F * 0.65 : 0.0);
+    // Seen from above, a side mirrors what lies below it, not the sky: the map's horizon there drew bright (at sunset orange) strips down every step.
+    float Fr = flat ? F : (side ? F * 0.65 * smoothstep(0.0, 0.25, R.y) : 0.0);
     float3 rgb = mix(body, refl, Fr) + glint;
     // vanilla's fog over the water (the same distances as the terrain shader: spherical and cylindrical, camera relative)
     float fogv = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
@@ -18050,6 +18091,7 @@ struct AtP {
     float4x4 invVP; float4x4 vp; float4x4 cloudVP;
     float4 size; float4 mode; float4 cam; float4 haze; float4 hazeCol; float4 glow; float4 sun; float4 sunCol; float4 fog; float4 bloom;
     float4 dim; float4 dim2; float4 shaft;
+    float4 origin; // xyz: the camera's position inside its block
 };
 struct AtV { float4 pos [[position]]; float4 a [[center_no_perspective]]; float3 ray [[center_no_perspective]]; };
 struct AtSV { float4 pos [[position]]; };
@@ -18157,10 +18199,21 @@ At13 at_13_quad(texture2d<float> src, float2 uv, float2 t, uint2 qxy, float3 se,
     o.m = qxy.x == 0u ? (qxy.y == 0u ? midM : botM) : (qxy.y == 0u ? rgtM : qOut);
     return o;
 }
+// Whether a pixel at block light 14 or 15 gives off that light. 15 is the light of the source itself: the ground around a fire averages its corners to 14 at
+// most (boosted like a source it burned out white). At 14 only torches, end rods and the like do, and none of them has a face on a block's boundary.
+bool at_emits(texture2d<float, access::read> opaque, uint2 q, uint blk, constant AtP &p) {
+    if (blk == 15u) return true;
+    float z = opaque.read(q).r;
+    if (!(z > 0.0)) return false;
+    float4 h = p.invVP * float4((float2(q) + 0.5) * p.size.zw * 2.0 - 1.0, z, 1.0);
+    float3 b = h.xyz / h.w + p.origin.xyz;
+    float3 e = abs(b - round(b));
+    return min(e.x, min(e.y, e.z)) > 0.07;
+}
 // Prefilter: full resolution world -> half resolution. Karis average of the five 2x2 groups plus the source boost over the texel's own 2x2 footprint.
 // Reuses the 4 exact reads for the center tap `e` and shares outer/inner taps across the 2x2 quad via quad_shuffle (5.25 bilinear taps instead of 13).
 fragment float4 pm_at_bloom_pre_fs(AtSV in [[stage_in]], texture2d<float> src [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
-                                   constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]]) {
+                                   texture2d<float, access::read> opaque [[texture(2)]], constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]]) {
     float2 t = p.size.zw;
     int2 px = int2(floor(in.pos.xy));
     int2 base = px * 2;
@@ -18194,8 +18247,8 @@ fragment float4 pm_at_bloom_pre_fs(AtSV in [[stage_in]], texture2d<float> src [[
             float cap = min(1.0, 4.0 / l);
             if (fc_at_light) {
                 uint2 ld = light.read(qs[k]).xy;
-                if (ld.y == 15u && ld.x <= 15u) {
-                    float e = smoothstep(0.30, 0.75, l);
+                if (ld.y >= 14u && ld.x <= 15u && at_emits(opaque, qs[k], ld.y, p)) {
+                    float e = ld.y == 15u ? smoothstep(0.30, 0.75, l) : smoothstep(0.50, 0.80, l);
                     emN += 1.0;
                     exE += cs[k] * (p.bloom.y * e * cap);
                 }
@@ -18495,10 +18548,11 @@ float uw_caustic(float2 q, float t) {
     return ra * ra * ra + 0.6 * rb * rb * rb - 0.22;
 }
 float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, float skyLight, constant AtP &p, float2 fogInv,
-                texture2d<float> roof, constant int4 &hb, constant float4 &hf, constant float2 *ph0) {
+                texture2d<float> roof, constant int4 &hb, constant float4 &hf, constant float2 *ph0, bool blockUnder) {
     float surf = max(p.dim2.x, 0.05);
     // The surface itself, seen from below. Walls that end just under it are not part of it: they kept vanilla's raw fog there, a purple edge.
-    bool atSurf = !sky && ((N.y < -0.5 && P.y > surf - 0.25) || P.y > surf + 0.05);
+    // Neither is the underside of a block on the water (ice): vanilla's fog left it purple.
+    bool atSurf = !sky && !blockUnder && ((N.y < -0.5 && P.y > surf - 0.25) || P.y > surf + 0.05);
     // The body: darker looking down into it.
     float3 S = p.hazeCol.rgb * ((1.0 + p.dim.w) * mix(0.48, 1.0, smoothstep(-0.95, 0.05, dir.y)));
     float sun = p.dim2.w;
@@ -18672,15 +18726,32 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
         dist = max(length(P), 1e-3);
     }
     if (mode == 3u && (fl & 1u) != 0u) {
-        float3 N = cross(dfdx(P), dfdy(P));
+        float3 px = dfdx(P), py = dfdy(P);
+        float4 ax = dfdx(in.a), ay = dfdy(in.a);
+        float dz = fwidth(z);
+        if (!sky && dz > 0.02 * z) {
+            // The pixel's 2 x 2 group may lie across the edge of something nearer: its slope is then no surface at all, and the water around a fish took the
+            // wrong branch below (a bright outline). Take the neighbor on the same surface instead, on each axis the one closer in depth.
+            int2 ip = int2(pix), lim = int2(p.size.xy) - 1;
+            float zl = ip.x > 0 ? depth.read(uint2(ip - int2(1, 0))).r : -1.0, zr = ip.x < lim.x ? depth.read(uint2(ip + int2(1, 0))).r : -1.0;
+            float zu = ip.y > 0 ? depth.read(uint2(ip - int2(0, 1))).r : -1.0, zd = ip.y < lim.y ? depth.read(uint2(ip + int2(0, 1))).r : -1.0;
+            float sx = abs(zr - z) <= abs(zl - z) ? 1.0 : -1.0, sy = abs(zd - z) <= abs(zu - z) ? 1.0 : -1.0;
+            float4 hx = in.a + ax * sx + p.invVP[2] * (sx > 0.0 ? zr : zl), hy = in.a + ay * sy + p.invVP[2] * (sy > 0.0 ? zd : zu);
+            px = (hx.xyz / hx.w - P) * sx;
+            py = (hy.xyz / hy.w - P) * sy;
+        }
+        float3 N = cross(px, py);
         N = dot(N, N) > 1e-16 ? normalize(N) : float3(0.0, 1.0, 0.0);
         if (dot(N, dir) > 0.0) N = -N;
+        // A flat underside at a whole height is a block's; the water's surface is a ninth of a block lower.
+        float wy = P.y + p.origin.y;
+        bool blockUnder = !sky && N.y < -0.9965 && abs(wy - round(wy)) < min(0.02 + 0.0005 * dist, 0.06);
         // Block faces are axis aligned: snapping keeps depth edges and plants from sparkling.
         float3 an = abs(N);
         if (max(an.x, max(an.y, an.z)) > 0.9) N = sign(N) * float3(an > 0.9);
         float sl = 15.0 * p.cam.w;
         if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) sl = float(ld.x); }
-        c = uw_shade(c, sky, dir, P, N, dist, sl, p, ex.fogInv.xy, roof, hb, hf, ph0);
+        c = uw_shade(c, sky, dir, P, N, dist, sl, p, ex.fogInv.xy, roof, hb, hf, ph0, blockUnder);
     } else if ((fl & 1u) != 0u && !sky) {
         {
             float od = ex.fogInv.z > 0.0 ? at_od_pre(ex.fogInv.z, p.haze.y, P.y, dist) : 0.0;
@@ -18737,9 +18808,9 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
 
 typedef struct {
     float invViewProj[16], viewProj[16], cloudViewProj[16];
-    float size[4], mode[4], cam[4], haze[4], hazeCol[4], glow[4], sun[4], sunCol[4], fog[4], bloom[4], dim[4], dim2[4], shaft[4];
+    float size[4], mode[4], cam[4], haze[4], hazeCol[4], glow[4], sun[4], sunCol[4], fog[4], bloom[4], dim[4], dim2[4], shaft[4], origin[4];
 } PMAtmosParams;
-_Static_assert(sizeof(PMAtmosParams) == 192 + 13 * 16, "PMAtmosParams layout (AtmosModel.PARAM_BYTES)");
+_Static_assert(sizeof(PMAtmosParams) == 192 + 14 * 16, "PMAtmosParams layout (AtmosModel.PARAM_BYTES)");
 
 #define PM_AT_LEVELS 6
 enum {
@@ -19067,6 +19138,7 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
             if (!e) return 0;
             bind_texture(d, e, PM_STAGE_FRAGMENT, color, 0);
             bind_texture(d, e, PM_STAGE_FRAGMENT, lightT, 1);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, opaque, 2);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, cfg, sizeof(cfg), 1);
             sun_close_pass(d, e);
             for (int i = 1; i < L; i++) {

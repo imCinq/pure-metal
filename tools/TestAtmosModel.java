@@ -74,7 +74,7 @@ public final class TestAtmosModel {
     }
 
     public static void main(final String[] args) throws IOException {
-        check(AtmosModel.PARAM_BYTES == 192 + 13 * 16, "PMAtmosParams size");
+        check(AtmosModel.PARAM_BYTES == 192 + 14 * 16, "PMAtmosParams size");
         ByteBuffer b = ByteBuffer.allocate(AtmosModel.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
         double[] sun = new double[3];
         // A day in every weather and mode: finite blocks; the shaft strength 0 below the horizon and in heavy rain.
