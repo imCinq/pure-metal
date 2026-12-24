@@ -7,6 +7,9 @@
 - Fixed bright sun streaks on the edges of flowing water (#37).
 - Fixed bright outlines around fish and other things in front of the water surface (#37).
 - Fixed a square of open water showing under the ice around a hole in a frozen lake, and purple ice seen from below (#37).
+- Fixed dark blue lines flickering along the water line when you look up from underwater.
+- Fixed the light underwater jumping and distant blocks turning dark blue when you swim under a hole in the ice or in the surface.
+- Fixed patches of shade underwater that moved along with you instead of staying in place.
 - Fixed the ground around fires, sea pickles and other lights burning out to white with Glow and Light Shafts on (#36).
 - Fixed mobs, players and particles glowing when they stand in front of a light source (#36).
 

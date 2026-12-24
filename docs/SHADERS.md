@@ -708,14 +708,14 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
 - **Settings**: haze and water color follow Glow and Light Shafts. Sun shafts, caustics and landing beams need Water Effects too (they belong to the waves of the shaded surface); with it off, `dim2.y` = 1 fits vanilla's purple surface to the water's color.
 - **Shade edge**: `uw_sun_soft` blends caustics and landing beams out over about 3 to 4 blocks (cubic weights over 4 x 4 columns); picture: `underwater_shade.png` of `tools/test_shaders_atmos.m`.
 - **Landing beams**: `uw_shade` evaluates the beam waves again where the light hits, for a faint bright patch (up to 24 %) on ground and walls; about 0.1 ms at 2940x1846.
-- **Shade**: `WaterFloor` maps the highest solid block of each column around the camera (seen through water); `WaterShade` turns that into a shade height per column for the sun of the moment (near to far, about 0.3 ms per frame at most; until then a column only shades what is straight below its roof) and `uw_sun` compares the view ray (6 steps, then a search for the crossing; a shadow narrower than a step can be missed) and the lit surface with it. So sun shows exactly where it gets to, also from inside a cave. `OpenWater` only finds the surface when a block is overhead (test: `tools/TestOpenWater.java`).
+- **Shade**: `WaterFloor` maps the highest solid block of each column around the camera (seen through water); `WaterShade` turns that into a shade height per column for the sun of the moment (near to far, about 0.3 ms per frame at most; until then a column only shades what is straight below its roof) and `uw_sun` compares the view ray (16 shares of equal light, then one halving and a linear cut at the crossing; with 6 the shade of a few blocks fell between two of them and left patches that moved with the camera) and the lit surface with it. So sun shows exactly where it gets to, also from inside a cave. `OpenWater` finds the surface: the height most columns with full sky light within 12 blocks agree on, so a hole in the ice does not move it (test: `tools/TestOpenWater.java`).
 - **Depth**: beams do not depend on vanilla's light level, and caustics compare a pixel's light with open water at its depth (water takes one level
   per block), so both reach deep open water and stay out of caves.
 - **Players**: on the classic path the player model draws after the water's snapshot; `pm_shaders_water_features` adds it before the water (only in frames with a
   translucent model). Test: `PM_WATER_ONLY=player`.
 - **Time of day**: `AtmosModel.waterTint` (same curves as `dayU` in `wa_shade`): deep blue at night, muted teal with a low sun, clearer and greener at noon; the beams turn golden with a low sun.
 - **Body**: vanilla's raw water fog is exchanged for the body color, darker looking down and after sunset (30 %; the surface shader uses the same curve).
-- **At the surface**: only faces looking down count as the surface; walls ending under it get the body color like any other (they showed a purple edge). Shafts
+- **At the surface**: a pixel whose depth is still the one from before the translucent draws is never the surface (dark dashes along the water line; test: `test_underwater_line`). Of the rest only faces looking down count as the surface; walls ending under it get the body color like any other (they showed a purple edge). Shafts
   weaken in front of a bright sky.
 - **Air pockets**: water at a pocket or tunnel below the surface shows the water's own look and is not see-through; the sides of a waterfall, which get more daylight, stay clear.
 - **Through the surface**: scenery is looked up along a calmer normal (30 % of the ripple) and vanilla's water fog is taken out of it. What stands under water
@@ -724,7 +724,7 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
 - **Ice**: a flat underside at a whole world height is a block, not the surface. The water's underside right under ice is left out of the chunk meshes while Water
   Effects are on (`IceCeiling`; chunks are built again when that changes).
 - **Sides from above**: a water side has no sun glint and mirrors the sky only where the reflected ray goes up; it drew bright streaks along flowing water.
-- The pattern repeats after 256 blocks and 4096 s. Cost about 2.9 ms at 2940 x 1846 (M5 Air, offline). Test: `test_underwater_light` in tools/test_shaders_atmos.m.
+- The pattern repeats after 256 blocks and 4096 s. Cost about 3.5 ms at 2940 x 1846 (M5 Air, offline; 2.9 ms with 6 shares). Test: `test_underwater_light` in tools/test_shaders_atmos.m.
 
 ## Atmosphere (P2a)
 

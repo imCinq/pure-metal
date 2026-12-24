@@ -18784,11 +18784,13 @@ float uw_caustic(float2 q, float t) {
     return ra * ra * ra + 0.6 * rb * rb * rb - 0.22;
 }
 float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, float skyLight, constant AtP &p, float2 fogInv,
-                texture2d<float> roof, constant int4 &hb, constant float4 &hf, constant float2 *ph0, bool blockUnder) {
+                texture2d<float> roof, constant int4 &hb, constant float4 &hf, constant float2 *ph0, bool blockUnder, bool solid, bool layered) {
     float surf = max(p.dim2.x, 0.05);
     // The surface itself, seen from below. Walls that end just under it are not part of it: they kept vanilla's raw fog there, a purple edge.
     // Neither is the underside of a block on the water (ice): vanilla's fog left it purple.
-    bool atSurf = !sky && !blockUnder && ((N.y < -0.5 && P.y > surf - 0.25) || P.y > surf + 0.05);
+    // Neither is anything nothing translucent was drawn over (solid): where a wall or the far ground meets the surface the slope is taken across both, and single
+    // pixels of it counted as surface, dark blue dashes along the water line. There a pixel of the surface itself is known by its exact height instead.
+    bool atSurf = !sky && !solid && !blockUnder && ((N.y < -0.5 && P.y > surf - 0.25) || P.y > surf + 0.05 || (layered && abs(P.y - surf) < 0.003));
     // The body: darker looking down into it.
     float3 S = p.hazeCol.rgb * ((1.0 + p.dim.w) * mix(0.48, 1.0, smoothstep(-0.95, 0.05, dir.y)));
     float sun = p.dim2.w;
@@ -18850,21 +18852,22 @@ float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, 
         float eT = exp(-sg * tm);
         float I0 = (1.0 - eT) / sg;
         // How much of the ray is in the sun, in equal shares of the light that arrives. Where it enters or leaves the shade the crossing itself is searched:
-        // counting samples would draw their steps in front of every cave.
+        // counting samples would draw their steps in front of every cave. With too few shares the shade of a few blocks falls between two of them: patches of
+        // light and shade that kept their distance to the camera instead of their place in the world.
+        const int shares = 16;
+        const float share = 1.0 / float(shares);
         float open = 0.0, last = uw_sun(float3(0.0), surf, roof, hb, hf), t0 = 0.0;
-        for (int i = 1; i <= 6; i++) {
-            float u0 = float(i - 1) * (1.0 / 6.0), t1 = -log(1.0 - min(float(i) * (1.0 / 6.0), 0.985) * (1.0 - eT)) / sg;
+        for (int i = 1; i <= shares; i++) {
+            float u0 = float(i - 1) * share, t1 = -log(1.0 - min(float(i) * share, 0.985) * (1.0 - eT)) / sg;
             float next = uw_sun(dir * t1, surf, roof, hb, hf);
             if ((last > 0.0) == (next > 0.0)) {
-                open += last > 0.0 ? 1.0 / 6.0 : 0.0;
+                open += last > 0.0 ? share : 0.0;
             } else {
-                float lo = t0, hi = t1;
-                for (int k = 0; k < 5; k++) {
-                    float m = 0.5 * (lo + hi);
-                    if ((uw_sun(dir * m, surf, roof, hb, hf) > 0.0) == (last > 0.0)) lo = m; else hi = m;
-                }
-                float cut = clamp((1.0 - exp(-0.5 * sg * (lo + hi))) / (1.0 - eT) - u0, 0.0, 1.0 / 6.0);
-                open += last > 0.0 ? cut : 1.0 / 6.0 - cut;
+                float lo = t0, hi = t1, a = last, b = next, m = 0.5 * (lo + hi), v = uw_sun(dir * m, surf, roof, hb, hf);
+                if ((v > 0.0) == (last > 0.0)) { lo = m; a = v; } else { hi = m; b = v; }
+                float at = lo + (hi - lo) * abs(a) / max(abs(a) + abs(b), 1e-6);
+                float cut = clamp((1.0 - exp(-sg * at)) / (1.0 - eT) - u0, 0.0, share);
+                open += last > 0.0 ? cut : share - cut;
             }
             last = next;
             t0 = t1;
@@ -18900,7 +18903,7 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
                                   texture2d<half> bloomT [[texture(1)]], texture2d<half> shaftT [[texture(2)]], texture2d<uint, access::read> light [[texture(3)]],
                                   constant AtP &p [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], constant AtCompEx &ex [[buffer(2)]],
                                   texture2d<float> roof [[texture(4)]], constant int4 &hb [[buffer(3)]], constant float4 &hf [[buffer(4)]],
-                                  constant float2 *ph0 [[buffer(5)]]) {
+                                  constant float2 *ph0 [[buffer(5)]], texture2d<float, access::read> opaque [[texture(5)]]) {
     uint2 pix = uint2(in.pos.xy);
     float z = depth.read(pix).r;
     bool sky = !(z > 0.0);
@@ -18982,12 +18985,13 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
         // A flat underside at a whole height is a block's; the water's surface is a ninth of a block lower.
         float wy = P.y + p.origin.y;
         bool blockUnder = !sky && N.y < -0.9965 && abs(wy - round(wy)) < min(0.02 + 0.0005 * dist, 0.06);
+        bool solid = cfg.w != 0u && opaque.read(pix).r == z; // cfg.w: the depth from before the translucent draws is there
         // Block faces are axis aligned: snapping keeps depth edges and plants from sparkling.
         float3 an = abs(N);
         if (max(an.x, max(an.y, an.z)) > 0.9) N = sign(N) * float3(an > 0.9);
         float sl = 15.0 * p.cam.w;
         if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) sl = float(ld.x); }
-        c = uw_shade(c, sky, dir, P, N, dist, sl, p, ex.fogInv.xy, roof, hb, hf, ph0, blockUnder);
+        c = uw_shade(c, sky, dir, P, N, dist, sl, p, ex.fogInv.xy, roof, hb, hf, ph0, blockUnder, solid, cfg.w != 0u);
     } else if ((fl & 1u) != 0u && !sky) {
         {
             float od = ex.fogInv.z > 0.0 ? at_od_pre(ex.fogInv.z, p.haze.y, P.y, dist) : 0.0;
@@ -19477,6 +19481,7 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
         bind_texture(d, e, PM_STAGE_FRAGMENT, bloomOut, 1);
         bind_texture(d, e, PM_STAGE_FRAGMENT, shaftOut, 2);
         bind_texture(d, e, PM_STAGE_FRAGMENT, lightT, 3);
+        bind_texture(d, e, PM_STAGE_FRAGMENT, opaque, 5);
         bind_bytes(d, e, PM_STAGE_FRAGMENT, cfg, sizeof(cfg), 1);
         bind_bytes(d, e, PM_STAGE_FRAGMENT, &ex, sizeof(ex), 2);
         sun_close_pass(d, e);

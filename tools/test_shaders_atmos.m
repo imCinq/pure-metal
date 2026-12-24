@@ -1061,6 +1061,62 @@ static void test_underwater_edges(PMDevice *d, uint64_t *seq, Pipes *P) {
     for (int k = 0; k < 3; k++) free(out[k]);
     free_targets(d, &T);
 }
+// Walls and far ground that end at the surface, with vanilla's fog on everything solid and none on the surface (its shader exchanged it already): no pixel along the
+// water line keeps the raw fog color, also with the surface found a block too low; none of the surface gets the exchange a second time.
+static void test_underwater_line(PMDevice *d, uint64_t *seq) {
+    const int W = 960, H = 540;
+    const size_t n = (size_t)W * H;
+    const simd_float3 fwd = { 1.0f, 0.02f, -0.3f };
+    const float up = 4.0f - 1.0f / 9.0f;
+    Targets T = make_targets(d, W, H);
+    float *in = malloc(n * 12), *out = malloc(n * 12);
+    uint8_t *kind = malloc(n);
+    void *db = pm_buffer_create(d, n * 4), *sb = pm_buffer_create(d, n * 4);
+    PMAtmosParams at; Scn s; PMSkyParams k0;
+    g_uwForward = &fwd;
+    simd_float4x4 vp = setup(UNDERWATER, W, H, 0, 0, &s, &at, &k0), inv = simd_inverse(vp);
+    uw_params(&at, 3.0f, 5.0f, 0.0f);
+    at.cam[0] = 58.0f; at.origin[1] = 0.0f;
+    at.fog[0] = 0.0f; at.fog[1] = 0.01f; at.hazeCol[3] = 1.0f; at.dim[0] = at.dim[1] = at.dim[2] = 0.0f;
+    CHECK(ensure_water_targets(d, W, H, false), "water targets");
+    float *z = pm_buffer_contents(db), *zo = pm_buffer_contents(sb);
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        size_t i = (size_t)y * W + x;
+        simd_float2 ndc = { (x + 0.5f) / W * 2.0f - 1.0f, (y + 0.5f) / H * 2.0f - 1.0f };
+        simd_float4 pa = simd_mul(inv, (simd_float4){ ndc.x, ndc.y, 1, 1 }), pb = simd_mul(inv, (simd_float4){ ndc.x, ndc.y, 0.5f, 1 });
+        simd_float3 dir = simd_normalize(pb.xyz / pb.w - pa.xyz / pa.w);
+        // Steps of wall, 12 to 90 blocks away, up to the surface.
+        float wall = (12.0f + 6.0f * floorf((float)x / W * 14.0f)) / dir.x;
+        bool water = dir.y > 0.0f && up / dir.y < wall;
+        simd_float4 cw = simd_mul(vp, simd_make_float4(dir * wall, 1.0f)), cs = simd_mul(vp, simd_make_float4(dir * (water ? up / dir.y : wall), 1.0f));
+        zo[i] = cw.z / cw.w;
+        z[i] = water ? cs.z / cs.w : zo[i];
+        kind[i] = water;
+        for (int j = 0; j < 3; j++) in[i * 3 + j] = water ? at.hazeCol[j] : g_uwFog[j];
+    }
+    int raw[2] = { 0 }, twice = 0, line = 0;
+    for (int k = 0; k < 2; k++) {
+        at.dim2[0] = up - (float)k;
+        pm_copy_buffer_to_texture(d, db, 0, W * 4, H, T.depth, 0, 0, 0, 0, W, H);
+        pm_copy_buffer_to_texture(d, sb, 0, W * 4, H, d->shWaterSnapD, 0, 0, 0, 0, W, H);
+        upload16(d, seq, T.color, W, H, in);
+        d->shLightFresh = 0; d->shAtSnapFresh = 1;
+        CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "water line ran");
+        readback16(d, seq, T.color, W, H, out);
+        for (size_t i = 0; i < n; i++) {
+            if (!kind[i]) raw[k] += out[i * 3 + 1] < 0.4f * out[i * 3 + 2];
+            else if (k == 0) twice += fabsf(out[i * 3 + 1] - at.hazeCol[1]) > 0.02f;
+            if (k == 0 && i >= (size_t)W && kind[i] != kind[i - W]) line++;
+        }
+    }
+    printf("  %s water line: %d px of edge, %d of the walls in vanilla's fog color (%d with the surface a block low), %d of the surface exchanged twice\n",
+           d->m4 ? "Metal 4" : "Metal 3", line, raw[0], raw[1], twice);
+    if (!getenv("PM_ATMOS_LINE_REPORT")) CHECK(line > 500 && raw[0] == 0 && raw[1] == 0 && twice * 50 < line, "dashes along the water line");
+    g_uwForward = NULL;
+    pm_release(db); pm_release(sb);
+    free(in); free(out); free(kind);
+    free_targets(d, &T);
+}
 static void take_totals(PMDevice *d, char *buf, double *bloom, double *shafts, double *haze);
 static void test_underwater_light(PMDevice *d, uint64_t *seq, Pipes *P, const char *dir) {
     enum { VIEWS = 6 };
@@ -1381,6 +1437,7 @@ int main(void) {
             P.hist = pipeline(d, lib, @"cloudhist_fs", MTLPixelFormatRGBA16Float, false);
             P.ds = pm_depth_state_create(d, 1, 0, 1);
             test_underwater_edges(d, &seq, &P);
+            test_underwater_line(d, &seq);
             test_underwater_light(d, &seq, &P, m4 ? NULL : dir);
             if (getenv("PM_ATMOS_UW_ONLY")) { pm_release(P.ds); pm_wait_idle(d); pm_device_destroy(d); printf("PASS underwater light\n"); continue; }
             test_shaft_lines(d, &seq, &P);
