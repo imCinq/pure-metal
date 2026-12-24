@@ -1,5 +1,6 @@
 package io.github.imcinq.puremetal.backend;
 
+import io.github.imcinq.puremetal.scale.TemporalUpscaler;
 import com.mojang.logging.LogUtils;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
@@ -627,7 +628,7 @@ final class MetalRenderPass implements RenderPassBackend {
                 case COMBINED_IMAGE_SAMPLER -> {
                     TextureViewAndSampler ts = (TextureViewAndSampler)value;
                     count = this.put(count, 1, b.textureIndex(i), ((MetalTextureView)ts.view()).handle(), 0L);
-                    count = this.put(count, 2, b.samplerIndex(i), ((MetalSampler)ts.sampler()).handle(), 0L);
+                    count = this.put(count, 2, b.samplerIndex(i), ((MetalSampler)ts.sampler()).handle(TemporalUpscaler.textureLodBias()), 0L);
                 }
                 case TEXEL_BUFFER -> {
                     GpuBufferSlice slice = (GpuBufferSlice)value;

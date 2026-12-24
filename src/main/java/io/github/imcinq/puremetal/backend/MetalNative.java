@@ -166,7 +166,7 @@ public final class MetalNative {
         H_textureCreate = fn("pm_texture_create", false, L, L, I, I, I, I, I, I);
         H_textureView = fn("pm_texture_view", false, L, L, I, I, I);
         H_bufferTexture = fn("pm_buffer_texture", false, L, L, L, L, I, I);
-        H_samplerCreate = fn("pm_sampler_create", false, L, L, I, I, I, I, I, I, F);
+        H_samplerCreate = fn("pm_sampler_create", false, L, L, I, I, I, I, I, I, F, F);
         H_libraryCreate = fn("pm_library_create", false, L, L, L, L, I, I);
         H_libraryFunction = fn("pm_library_function", false, L, L, L);
         H_libraryFunctionBool = fn("pm_library_function_bool", false, L, L, L, I, I);
@@ -499,9 +499,9 @@ public final class MetalNative {
         }
     }
 
-    static long samplerCreate(final long a0, final int a1, final int a2, final int a3, final int a4, final int a5, final int a6, final float a7) {
+    static long samplerCreate(final long a0, final int a1, final int a2, final int a3, final int a4, final int a5, final int a6, final float a7, final float a8) {
         try {
-            return (long) H_samplerCreate.invokeExact(a0, a1, a2, a3, a4, a5, a6, a7);
+            return (long) H_samplerCreate.invokeExact(a0, a1, a2, a3, a4, a5, a6, a7, a8);
         } catch (Throwable t) {
             throw rethrow(t);
         }

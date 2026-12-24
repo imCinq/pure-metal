@@ -5054,7 +5054,7 @@ PM_EXPORT void *pm_buffer_texture(void *buffer, uint64_t offset, uint64_t length
 
 // address: 0 repeat, 1 clamp. filter: 0 nearest, 1 linear. mipFilter: 0 none, 1 nearest, 2 linear.
 PM_EXPORT void *pm_sampler_create(PMDevice *d, int addressU, int addressV, int minFilter, int magFilter, int mipFilter,
-                                  int maxAnisotropy, float maxLod) {
+                                  int maxAnisotropy, float maxLod, float lodBias) {
     @autoreleasepool {
         MTLSamplerDescriptor *desc = [MTLSamplerDescriptor new];
         desc.sAddressMode = addressU == 0 ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
@@ -5067,6 +5067,8 @@ PM_EXPORT void *pm_sampler_create(PMDevice *d, int addressU, int addressV, int m
         desc.maxAnisotropy = (NSUInteger)(maxAnisotropy < 1 ? 1 : maxAnisotropy > 16 ? 16 : maxAnisotropy);
         desc.lodMinClamp = 0.0f;
         desc.lodMaxClamp = maxLod;
+        // Applies to explicit level() and gradient2d() sampling too, which is how terrain samples.
+        if (@available(macOS 26.0, *)) desc.lodBias = lodBias;
         desc.supportArgumentBuffers = d->m4 != 0; // argument tables bind samplers by resource ID
         return pm_retain([DEV_MTL(d) newSamplerStateWithDescriptor:desc]);
     }

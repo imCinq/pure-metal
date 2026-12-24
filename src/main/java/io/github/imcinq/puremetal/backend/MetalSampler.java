@@ -3,6 +3,8 @@ package io.github.imcinq.puremetal.backend;
 import com.mojang.renderpearl.api.textures.AddressMode;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.OptionalDouble;
 
 final class MetalSampler implements GpuSampler {
@@ -15,6 +17,7 @@ final class MetalSampler implements GpuSampler {
     private final int maxAnisotropy;
     private final OptionalDouble maxLod;
     private boolean closed;
+    private final Map<Float, Long> biased = new HashMap<>(0);
 
     MetalSampler(
         final MetalDevice device,
@@ -32,22 +35,42 @@ final class MetalSampler implements GpuSampler {
         this.magFilter = magFilter;
         this.maxAnisotropy = maxAnisotropy;
         this.maxLod = maxLod;
-        // Same mip rules as VulkanGpuSampler: mipmapping unless maxLod is (near) zero, linear between levels.
-        double lod = maxLod.orElse(1000.0);
-        int mipFilter = lod > 0.25 ? 2 : 1;
-        this.handle = device.acquireSamplerState(
-            addressModeU == AddressMode.REPEAT ? 0 : 1,
-            addressModeV == AddressMode.REPEAT ? 0 : 1,
-            minFilter == FilterMode.LINEAR ? 1 : 0,
-            magFilter == FilterMode.LINEAR ? 1 : 0,
-            mipFilter,
-            maxAnisotropy,
-            (float)Math.max(0.25, lod)
+        this.handle = this.acquire(0.0F);
+    }
+
+    private long acquire(final float lodBias) {
+        return this.device.acquireSamplerState(
+            this.addressModeU == AddressMode.REPEAT ? 0 : 1,
+            this.addressModeV == AddressMode.REPEAT ? 0 : 1,
+            this.minFilter == FilterMode.LINEAR ? 1 : 0,
+            this.magFilter == FilterMode.LINEAR ? 1 : 0,
+            this.mipmapped() ? 2 : 1,
+            this.maxAnisotropy,
+            (float)Math.max(0.25, this.maxLod.orElse(1000.0)),
+            lodBias
         );
+    }
+
+    // Same mip rules as VulkanGpuSampler: mipmapping unless maxLod is (near) zero, linear between levels.
+    private boolean mipmapped() {
+        return this.maxLod.orElse(1000.0) > 0.25;
     }
 
     long handle() {
         return this.handle;
+    }
+
+    /** The state to bind with a mip bias. Each bias is created once and kept until the sampler closes (MetalFX steps are few). */
+    long handle(final float lodBias) {
+        if (lodBias == 0.0F || !this.mipmapped()) {
+            return this.handle;
+        }
+        Long biased = this.biased.get(lodBias);
+        if (biased == null) {
+            biased = this.acquire(lodBias);
+            this.biased.put(lodBias, biased);
+        }
+        return biased;
     }
 
     @Override
@@ -94,6 +117,8 @@ final class MetalSampler implements GpuSampler {
         if (!this.closed) {
             this.closed = true;
             this.device.releaseSamplerState(this.handle);
+            this.biased.values().forEach(this.device::releaseSamplerState);
+            this.biased.clear();
         }
     }
 }
