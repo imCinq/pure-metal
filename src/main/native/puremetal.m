@@ -7131,8 +7131,9 @@ static NSString *const ALPHA_ZERO_SHADER =
      "  return float4(0.0, 0.0, 0.0, 1.0 - pm_hdr_recover(cur.rgb, scene, in.pos.xy * p[0].xy, p[1]));\n"
      "}\n"
      // Zeroes world target alpha in-pass after opaque draws so translucent draws accumulate coverage into alpha cleanly.
-     "fragment float4 pm_zero_alpha_only_fs() {\n"
-     "  return float4(0.0);\n"
+     // The light pass's emitter mark (254/255, read by the bloom prefilter) is kept as 1/255, which the reactive kernels read as nothing.
+     "fragment float4 pm_zero_alpha_only_fs(float4 cur [[color(0)]]) {\n"
+     "  return float4(0.0, 0.0, 0.0, abs(cur.a - 254.0 / 255.0) < 0.5 / 255.0 ? 1.0 / 255.0 : 0.0);\n"
      "}\n";
 
 static int alpha_zero_depth_slot(MTLPixelFormat depthFormat) {
@@ -7718,7 +7719,7 @@ static NSString *const TEMPORAL_SHADER =
      "  float r = 0.0;\n"
      "  if (p.camDelta.w > 0.0) {\n"
      "    float a = saturate(colorIn.read(gid).a);\n"
-     "    if (a > 0.001) r = saturate(sqrt(a) * p.camDelta.w);\n"
+     "    if (a > 1.5 / 255.0) r = saturate(sqrt(a) * p.camDelta.w);\n"
      "  }\n"
      "  reactiveOut.write(float4(r, 0.0, 0.0, 0.0), gid);\n"
      "}\n"
@@ -18481,7 +18482,7 @@ fragment float4 pm_at_bloom_pre_fs(AtSV in [[stage_in]], texture2d<float> src [[
             float cap = min(1.0, 4.0 / l);
             // The light data is from before the translucent draws (piglins, players, particles): only an emitter pixel nothing
             // was drawn over still holds the 254/255 alpha the light pass left.
-            if (fc_at_light && abs(as[k] - 254.0 / 255.0) < 0.5 / 255.0) {
+            if (fc_at_light && (abs(as[k] - 254.0 / 255.0) < 0.5 / 255.0 || abs(as[k] - 1.0 / 255.0) < 0.5 / 255.0)) {
                 uint2 ld = light.read(qs[k]).xy;
                 if (ld.y >= 14u && ld.x <= 15u && at_emits(opaque, qs[k], ld.y, p)) {
                     float e = ld.y == 15u ? smoothstep(0.30, 0.75, l) : smoothstep(0.50, 0.80, l);

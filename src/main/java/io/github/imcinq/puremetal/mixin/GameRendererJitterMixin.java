@@ -47,6 +47,7 @@ public abstract class GameRendererJitterMixin {
         } else {
             // Shaders turned Off: no wave variant may bind (captureFrame, which clears the flag, only runs while Shaders is on)
             io.github.imcinq.puremetal.visual.WaveSprites.clear();
+            io.github.imcinq.puremetal.visual.IceCeiling.frame();
         }
         if (!RenderScale.temporalFrame()) {
             if (ShaderPasses.enabled()) {

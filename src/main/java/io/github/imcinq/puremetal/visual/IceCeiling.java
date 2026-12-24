@@ -1,5 +1,6 @@
 package io.github.imcinq.puremetal.visual;
 
+import io.github.imcinq.puremetal.backend.MetalUpscaler;
 import io.github.imcinq.puremetal.scale.ScaleConfig;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
@@ -12,14 +13,15 @@ import net.minecraft.world.level.block.IceBlock;
  * meshes while Water Effects are on, and the ice itself shows. Chunks are built again when that changes. The top side stays.
  */
 public final class IceCeiling {
-    private static volatile boolean hidden = Shaders.water();
+    private static volatile boolean hidden;
 
     private IceCeiling() {
     }
 
-    /** Once per level frame, on the render thread. */
-    static void frame() {
-        boolean now = Shaders.water();
+    /** Once per level frame, on the render thread, also while Shaders is off (that is what brings the underside back). */
+    public static void frame() {
+        // Without Metal no Water Effects run, whatever the saved settings say.
+        boolean now = Shaders.water() && MetalUpscaler.active();
         if (now == hidden || ScaleConfig.benchLocked()) {
             return;
         }
