@@ -18,8 +18,21 @@ abstract class DistantHorizonsChatMixin {
     @Unique
     private static boolean puremetal$told;
 
+    /** 10 seconds: after the chat lines DH writes itself when a world opens, so this one is not buried under them. */
+    @Unique
+    private static final int DELAY_TICKS = 200;
+
+    @Unique
+    private int puremetal$wait;
+
     @Inject(method = "handleLogin", at = @At("TAIL"), require = 0)
+    private void puremetal$dhJoined(CallbackInfo callback) {
+        puremetal$wait = DELAY_TICKS;
+    }
+
+    @Inject(method = "tick", at = @At("TAIL"), require = 0)
     private void puremetal$dhHint(CallbackInfo callback) {
+        if (puremetal$wait <= 0 || --puremetal$wait > 0) return;
         var device = RenderSystem.tryGetDevice();
         if (puremetal$told || device == null || !"Metal".equals(device.getDeviceInfo().backendName())
                 || !DistantHorizonsExperiment.antiAliasingOn()) return;
