@@ -560,10 +560,11 @@ static void test_haze(PMDevice *d, uint64_t *seq, Pipes *P) {
 }
 
 // ---- 3: bloom ------------------------------------------------------------------------------------------------------------------------------------------
+static float uploadAlpha = 1.0f; // 254/255: the light pass's mark on an emissive pixel
 static void upload16(PMDevice *d, uint64_t *seq, void *tex, int w, int h, const float *rgb) {
     void *up = pm_buffer_create(d, (size_t)w * h * 8);
     uint16_t *p = pm_buffer_contents(up);
-    for (int i = 0; i < w * h; i++) { for (int j = 0; j < 3; j++) p[i * 4 + j] = f2h(rgb[i * 3 + j]); p[i * 4 + 3] = f2h(1.0f); }
+    for (int i = 0; i < w * h; i++) { for (int j = 0; j < 3; j++) p[i * 4 + j] = f2h(rgb[i * 3 + j]); p[i * 4 + 3] = f2h(uploadAlpha); }
     pm_copy_buffer_to_texture(d, up, 0, w * 8, h, tex, 0, 0, 0, 0, w, h);
     submit_and_wait(d, seq);
     pm_release(up);
@@ -641,7 +642,9 @@ static void test_bloom(PMDevice *d, uint64_t *seq, Pipes *P) {
         void *oldL = d->shLight; NSUInteger oldW = d->shLightW, oldH = d->shLightH;
         for (int k = 0; k < 2; k++) {
             for (size_t i = 0; i < n * 3; i++) in[i] = lvl[k];
+            uploadAlpha = k == 1 ? 254.0f / 255.0f : 1.0f;
             upload16(d, seq, T.color, BW, BH, in);
+            uploadAlpha = 1.0f;
             if (k == 1) { d->shLight = lt; d->shLightW = BW; d->shLightH = BH; d->shLightFresh = 1; }
             CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "bloom ran");
             readback16(d, seq, T.color, BW, BH, out);
@@ -654,6 +657,20 @@ static void test_bloom(PMDevice *d, uint64_t *seq, Pipes *P) {
             CHECK(fabs(g - want[k]) < 0.01, "boosted bloom gain %.4f, intended %.4f", g, want[k]);
             CHECK(g < (k ? 1.90 : 1.40), "boosted bloom gain %.4f is over its absolute bound", g); // absolute, whatever the params say
         }
+        // Drawn over after the light pass (alpha back to 1): the stale emissive light data must not boost.
+        {
+            for (size_t i = 0; i < n * 3; i++) in[i] = 0.8f;
+            upload16(d, seq, T.color, BW, BH, in);
+            d->shLight = lt; d->shLightW = BW; d->shLightH = BH; d->shLightFresh = 1;
+            CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "bloom ran");
+            readback16(d, seq, T.color, BW, BH, out);
+            d->shLight = oldL; d->shLightW = oldW; d->shLightH = oldH; d->shLightFresh = 0;
+            double m = 0;
+            for (size_t i = 0; i < n * 3; i++) m += out[i];
+            double g = m / (double)(n * 3) / 0.8;
+            printf("  %s bloom drawn-over emitter: gain %.4f\n", d->m4 ? "Metal 4" : "Metal 3", g);
+            CHECK(fabs(g - 1.0) < 0.01, "a surface drawn over an emitter is boosted (gain %.4f)", g);
+        }
         // e. a lone emissive pixel (0.8 on black, light data 15 everywhere) must not get a larger halo than its plain twin: the halo energy gain over the same
         // pixel with no light data stays under LONE_EMISSIVE_MAX (the boost is weighted by the footprint's emissive share), and the flat gain stays under FLAT_MAX.
         {
@@ -661,7 +678,9 @@ static void test_bloom(PMDevice *d, uint64_t *seq, Pipes *P) {
             for (int k = 0; k < 2; k++) {
                 for (size_t i = 0; i < n * 3; i++) in[i] = 0.0f;
                 for (int j = 0; j < 3; j++) in[((size_t)192 * BW + 256) * 3 + j] = 0.8f;
+                uploadAlpha = k == 1 ? 254.0f / 255.0f : 1.0f;
                 upload16(d, seq, T.color, BW, BH, in);
+                uploadAlpha = 1.0f;
                 if (k == 1) { d->shLight = lt; d->shLightW = BW; d->shLightH = BH; d->shLightFresh = 1; }
                 CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at)) != 0, "bloom ran");
                 readback16(d, seq, T.color, BW, BH, out);
