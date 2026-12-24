@@ -419,6 +419,11 @@ public final class MetalVoxels {
         reflectSkyBytes = skyBytes;
     }
 
+    /** Will {@link #reflectPass} draw this frame? */
+    static boolean reflectWaiting() {
+        return reflectParams != 0L;
+    }
+
     /** Runs the staged reflection pass right after the sun pass, in the same gap (the light pass must have run). True when it was encoded. */
     static boolean reflectPass(final long deviceHandle, final long colorView, final long depthView) {
         long params = reflectParams;

@@ -8,6 +8,10 @@
 - Fixed bright outlines around fish and other things in front of the water surface (#37).
 - Fixed a square of open water showing under the ice around a hole in a frozen lake, and purple ice seen from below (#37).
 - Fixed the ground around fires, sea pickles and other lights burning out to white with Glow and Light Shafts on (#36).
+- Fixed mobs, players and particles glowing when they stand in front of a light source (#36).
+
+**Performance**
+- Shadows, clouds and the water's copy of the world are drawn in one step on Medium, High and Ultra when no reflective block is in view.
 
 ## 1.4.0
 

@@ -9,6 +9,11 @@ import org.lwjgl.system.MemoryUtil;
 
 /** Entry points of the Shaders feature into the Metal backend; everything else here stays package private. */
 public final class MetalShaders {
+    /**
+     * The water snapshot and the clouds are drawn inside the relight pass, which saves two trips of the whole world color through memory. Not in frames with
+     * Reflective Materials in view: those are drawn between the relight and the snapshot, so the water and the clouds would miss them.
+     */
+    private static final boolean FUSE_RELIGHT = !Boolean.getBoolean("puremetal.disableRelightFusion");
     /** Floats of frame data handed to the native side with the resolve (see {@code PMShFrame} in puremetal.m). */
     public static final int FRAME_FLOATS = 40;
 
@@ -39,6 +44,7 @@ public final class MetalShaders {
                 // Phase 7: the cloud shadow map before the sun pass (its relight reads it), the clouds after it. Both do nothing unless a cloud block was staged.
                 MetalNative.shadersCloudShadow(device);
                 if (sun && light) {
+                    if (FUSE_RELIGHT && !MetalVoxels.reflectWaiting()) MetalNative.shadersP1Plan(device, (waterStaged ? 1 : 0) | (lateClouds ? 0 : 2));
                     MetalVoxels.sunPass(device, color, depth);
                 }
                 if (light) {
@@ -93,6 +99,7 @@ public final class MetalShaders {
         } else {
             MetalNative.shadersCloudShadow(device.handle());
             if (sun) {
+                if (FUSE_RELIGHT && !MetalVoxels.reflectWaiting()) MetalNative.shadersP1Plan(device.handle(), (waterStaged ? 1 : 0) | (lateClouds ? 0 : 2));
                 MetalVoxels.sunPass(device.handle(), c.handle(), d.handle());
             }
             MetalVoxels.reflectPass(device.handle(), c.handle(), d.handle());

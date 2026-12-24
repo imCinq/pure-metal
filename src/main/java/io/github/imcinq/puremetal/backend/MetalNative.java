@@ -58,7 +58,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetDisplayP3, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersSkyInpass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_clearAlphaScene, H_shadersPrewarm, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterFeatures, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_wavePlayer, H_dhParams, H_passBindDh, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease, H_shadersReflect, H_shadersReflectRelease, H_shadersUnderwater;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersSkyInpass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_clearAlphaScene, H_shadersPrewarm, H_shadersCloudsReady, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterFeatures, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_wavePlayer, H_dhParams, H_passBindDh, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease, H_shadersReflect, H_shadersReflectRelease, H_shadersUnderwater, H_shadersP1Plan;
 
     private MetalNative() {
     }
@@ -248,6 +248,7 @@ public final class MetalNative {
         H_shadersCloudsReady = fn("pm_shaders_clouds_ready", false, I, L);
         H_shadersCloudParams = fn("pm_shaders_cloud_params", false, I, L, L, I, L, I);
         H_shadersCloudShadow = fn("pm_shaders_cloud_shadow", false, I, L);
+        H_shadersP1Plan = fn("pm_shaders_p1_plan", false, null, L, I);
         H_shadersClouds = fn("pm_shaders_clouds", false, I, L, L, L);
         H_shadersCloudsRelease = fn("pm_shaders_clouds_release", false, null, L);
         H_shadersWaterParams = fn("pm_shaders_water_params", false, I, L, L, I, L, I);
@@ -1104,6 +1105,15 @@ public final class MetalNative {
     static int shadersCloudShadow(final long device) {
         try {
             return (int) H_shadersCloudShadow.invokeExact(device);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** What follows the next sun pass in the same gap (1: water prep, 2: clouds), so its relight pass can take their final draws. */
+    static void shadersP1Plan(final long device, final int flags) {
+        try {
+            H_shadersP1Plan.invokeExact(device, flags);
         } catch (Throwable t) {
             throw rethrow(t);
         }

@@ -769,6 +769,11 @@ typedef struct PMDevice {
     float dhParams[32];
     void *shWaterDepthSource, *shWaterDepthRoot; // Identity only, during the prep-to-resolve window.
     int shWaterBound;
+    // P1 finalizer (pm_shaders_p1_plan): the water snapshot and the cloud composite drawn inside the relight pass, consumed by pm_shaders_water_prep / pm_shaders_clouds.
+    int shP1Plan, shP1Snap, shP1Clouds; // clouds: 1 traced (the composite is still to draw), 2 composited
+    void *shP1Color, *shP1Depth, *shP1CloudState, *shP1Ds, *shP1Pipe[36];
+    struct PMAsyncPipeJob *shP1Job[36];
+    int shP1Failed[36];
     int shWaterValid, shWaterPrepared, shWaterDirty, shWaterClouds, shWaterCloudSh, shWaterReadLogged, shWaterSkyDone, shWaterHizBuilt;
     PMWaterParams shWater;
     PMSkyParams shWaterSky;
@@ -4738,6 +4743,14 @@ PM_EXPORT int pm_wait_idle(PMDevice *d) {
 }
 
 static void shaders_prewarm_stop(PMDevice *d);
+static void p1_release(PMDevice *d) {
+    for (int i = 0; i < 36; i++) {
+        if (d->shP1Job[i]) { async_pipe_job_drop(d->shP1Job[i]); d->shP1Job[i] = NULL; }
+        pm_release(d->shP1Pipe[i]); d->shP1Pipe[i] = NULL;
+    }
+    pm_release(d->shP1Ds); d->shP1Ds = NULL;
+    free(d->shP1CloudState); d->shP1CloudState = NULL;
+}
 PM_EXPORT void pm_device_destroy(PMDevice *d) {
     @autoreleasepool {
         shaders_prewarm_stop(d);
@@ -4857,6 +4870,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         for (int f = 0; f < 2; f++) for (int df = 0; df < 2; df++) { pm_release(d->shSkyLightDepthPipe[f][df]); d->shSkyLightDepthPipe[f][df] = NULL; }
         for (int f = 0; f < 2; f++) for (int l = 0; l < 5; l++) for (int s = 0; s < 16; s++) { pm_release(d->shSkyFastPipe[f][l][s]); d->shSkyFastPipe[f][l][s] = NULL; }
         for (int i = 0; i < 8; i++) { pm_release(d->shSkyLut[i]); d->shSkyLut[i] = NULL; d->shSkyLutSub[i] = 0; }
+        p1_release(d);
         pm_release(d->shSunDsPlain); pm_release(d->shSunDsRest); d->shSunDsPlain = d->shSunDsRest = NULL;
         pm_release(d->shSkyDsLess); pm_release(d->shSkyDsGe); pm_release(d->shSkyFastLibrary);
         d->shLight = d->shLightLibrary = d->shSkyDsLess = d->shSkyDsGe = d->shSkyFastLibrary = NULL;
@@ -9068,6 +9082,7 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
         if (!d || !colorView || !depthView) return 0;
+        d->shP1Plan = d->shP1Snap = d->shP1Clouds = 0;
         d->shCloudFresh = 0; // phase 9: a new frame's P1; the clouds mark their history again when they run after this pass
         id<MTLTexture> color = PM_OBJ(id<MTLTexture>, colorView);
         id<MTLTexture> depth = PM_OBJ(id<MTLTexture>, depthView);
@@ -13544,6 +13559,8 @@ static id<MTLRenderPipelineState> ensure_sun_relight_pipeline(PMDevice *d, int w
     uint32_t key = ((uint32_t)which << 24) | ((uint32_t)half << 8) | ((uint32_t)(spec & 15) << 16) | ((uint32_t)(depthMode & 3) << 12)
                  | (rain ? 1u : 0u) | (localLight ? 2u : 0u) | (noJitter ? 4u : 0u)
                  | (hasCover ? 16u : 0u) | (hasPlant ? 32u : 0u) | (hasTall ? 64u : 0u) | (windOn ? 128u : 0u);
+    const bool snap = (half & 4) != 0; // half + 4: the pass also carries the water snapshot attachments (P1 finalizer)
+    half &= 3;
     void *cached = NULL;
     int hit = sun_cache_lookup(d, key, &cached);
     if (hit == 1) return PM_OBJ(id<MTLRenderPipelineState>, cached);
@@ -13594,6 +13611,11 @@ static id<MTLRenderPipelineState> ensure_sun_relight_pipeline(PMDevice *d, int w
                 p.colorAttachments[2].pixelFormat = MTLPixelFormatRG32Uint;
                 if (half == 2) p.colorAttachments[2].writeMask = MTLColorWriteMaskNone;
             }
+        }
+        if (snap) {
+            p.colorAttachments[3].pixelFormat = MTLPixelFormatRGBA16Float;
+            p.colorAttachments[4].pixelFormat = MTLPixelFormatR32Float;
+            p.colorAttachments[3].writeMask = p.colorAttachments[4].writeMask = MTLColorWriteMaskNone;
         }
         if (depthMode == 1) {
             p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
@@ -13756,7 +13778,8 @@ static id<MTLRenderPipelineState> ensure_sun_ao_pipeline(PMDevice *d, bool bounc
 }
 
 static id<MTLRenderCommandEncoder> sun_open_relight_pass(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> color, id<MTLTexture> depth,
-                                                         int depthMode, id<MTLRenderPipelineState> pipe, id<MTLTexture> half, id<MTLTexture> halfTint, id<MTLTexture> halfStencil) {
+                                                         int depthMode, id<MTLRenderPipelineState> pipe, id<MTLTexture> half, id<MTLTexture> halfTint, id<MTLTexture> halfStencil,
+                                                         id<MTLTexture> snapC, id<MTLTexture> snapD) {
     MTLRenderPassDescriptor *rp = new_pass_descriptor(d);
     rp.colorAttachments[0].texture = color;
     rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -13767,6 +13790,11 @@ static id<MTLRenderCommandEncoder> sun_open_relight_pass(PMDevice *d, id<MTLComm
         rp.colorAttachments[i].texture = t;
         rp.colorAttachments[i].loadAction = MTLLoadActionDontCare;
         rp.colorAttachments[i].storeAction = MTLStoreActionDontCare;
+    }
+    for (int i = 3; i < 5 && snapC && snapD; i++) { // the water snapshot, written by a later draw of this pass
+        rp.colorAttachments[i].texture = i == 3 ? snapC : snapD;
+        rp.colorAttachments[i].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[i].storeAction = MTLStoreActionStore;
     }
     if (depthMode != 0 && depth) {
         rp.depthAttachment.texture = depth;
@@ -13883,11 +13911,34 @@ static int32_t sun_loading_strips(const PMVoxDebugParams *v) {
     }
     return strips;
 }
+// P1 finalizer. The relight writes the world color, the water prep copies it and the clouds blend over it: three passes that each move the whole RGBA16F world through
+// memory. With `flags` (1: pm_shaders_water_prep, 2: pm_shaders_clouds follow in the same gap, same color and depth) the next sun pass draws the copy and the
+// composite as further draws of its relight pass, in the same order; the two calls then only do their bookkeeping. Whatever is not ready (a pipeline still
+// building, another format) takes the separate passes, whose output is the same.
+PM_EXPORT void pm_shaders_p1_plan(PMDevice *d, int flags) { if (d) d->shP1Plan = flags & 3; }
+static int p1_snap_ready(PMDevice *d, id<MTLTexture> color, id<MTLTexture> depth);
+static int p1_clouds_trace(PMDevice *d, id<MTLTexture> color, id<MTLTexture> depth);
+static void p1_clouds_bind(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> depth);
+static id<MTLRenderPipelineState> ensure_p1_pipeline(PMDevice *d, int kind, bool snap, bool glass, int depthMode);
+static int ensure_p1_state(PMDevice *d) {
+    if (d->shP1Ds) return 1;
+    MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+    dd.depthCompareFunction = MTLCompareFunctionAlways;
+    dd.depthWriteEnabled = NO;
+    id<MTLDepthStencilState> s = [DEV_MTL(d) newDepthStencilStateWithDescriptor:dd];
+    if (!s) return 0;
+    d->shP1Ds = pm_retain(s);
+    return 1;
+}
+
 PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthView, void *volume, void *coarse, void *height, const void *voxParams, int voxBytes,
                                   const void *sunParams, int sunBytes, void *colored, int x, int y, int z, int strength) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
-        if (!d || !colorView || !depthView || !volume || !coarse || !height || !voxParams || !sunParams) return 0;
+        if (!d) return 0;
+        const int plan = d->shP1Plan;
+        d->shP1Plan = 0;
+        if (!colorView || !depthView || !volume || !coarse || !height || !voxParams || !sunParams) return 0;
         if (voxBytes != (int)sizeof(PMVoxDebugParams) || sunBytes != (int)sizeof(PMSunParams)) return 0;
         PMVoxDebugParams vox;
         memcpy(&vox, voxParams, sizeof(vox));
@@ -14250,15 +14301,45 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
                 if (aoOn) rSpec += (cloudSh ? 6 : 2) + (bounce ? 1 : 0);
                 else rSpec += (cloudSh ? 5 : 1);
             }
-            id<MTLRenderPipelineState> rPipe = ensure_sun_relight_pipeline(d, relightIdx, rSpec, depthMode, rainOn, localOn, noJit, volHasCover, volHasPlant, volHasTall, waving, 1);
-            id<MTLRenderPipelineState> rPipe2 = ensure_sun_relight_pipeline(d, relightIdx, rSpec, depthMode, rainOn, localOn, noJit, volHasCover, volHasPlant, volHasTall, waving, 2);
-            // The plain pixels first: needs a stencil of its own, so not with a world depth that has one.
-            id<MTLRenderPipelineState> rPlain = gameCfg && depthMode == 1 && ensure_sun_half_states(d)
-                ? ensure_sun_relight_pipeline(d, relightIdx, rSpec, depthMode, rainOn, localOn, noJit, volHasCover, volHasPlant, volHasTall, waving, 3) : nil;
-            if (!rPipe || !rPipe2 || !ensure_sun_half_targets(d, color.width, color.height, glass)) { depthMode = 0; rPipe = relight; rPipe2 = rPlain = nil; }
+            // P1 finalizer: the snapshot and the composite join this pass when every pipeline for it is ready.
+            id<MTLRenderPipelineState> rPipe = nil, rPipe2 = nil, rPlain = nil, snapPipe = nil, upPipe = nil;
+            bool wantSnap = (plan & 1) != 0, wantClouds = (plan & 2) != 0 && d->shCloudValid && (int)(d->shCloud.haze[3] + 0.5f) == 0, fused = false;
+            bool plainOn = gameCfg && depthMode == 1 && ensure_sun_half_states(d);
+            if (wantSnap || wantClouds) {
+                // A staged snapshot that cannot join keeps the clouds out too: it must not hold them.
+                int snapKind = wantSnap ? p1_snap_ready(d, color, depth) : 0;
+                if (gameCfg && relightIdx == 3 && (!wantSnap || snapKind) && ensure_p1_state(d) && ensure_sun_half_targets(d, color.width, color.height, glass)) {
+                    int hs = wantSnap ? 4 : 0;
+                    rPipe = ensure_sun_relight_pipeline(d, relightIdx, rSpec, depthMode, rainOn, localOn, noJit, volHasCover, volHasPlant, volHasTall, waving, 1 | hs);
+                    rPipe2 = ensure_sun_relight_pipeline(d, relightIdx, rSpec, depthMode, rainOn, localOn, noJit, volHasCover, volHasPlant, volHasTall, waving, 2 | hs);
+                    if (plainOn) rPlain = ensure_sun_relight_pipeline(d, relightIdx, rSpec, depthMode, rainOn, localOn, noJit, volHasCover, volHasPlant, volHasTall, waving, 3 | hs);
+                    if (wantSnap) snapPipe = ensure_p1_pipeline(d, snapKind - 1, true, glass, depthMode);
+                    if (wantClouds) upPipe = ensure_p1_pipeline(d, 2, wantSnap, glass, depthMode);
+                    fused = rPipe && rPipe2 && (!plainOn || rPlain) && (!wantSnap || snapPipe);
+                    if (fused && upPipe && p1_clouds_trace(d, color, depth)) {
+                        d->shP1Clouds = 1;
+                        d->shP1Color = colorView; d->shP1Depth = depthView;
+                    } else {
+                        upPipe = nil;
+                    }
+                    fused = fused && (snapPipe || upPipe);
+                    end_blit(d);
+                    cb = current_cb(d);
+                    if (!cb) return 1;
+                }
+            }
+            if (!fused) {
+                snapPipe = upPipe = nil;
+                rPipe = ensure_sun_relight_pipeline(d, relightIdx, rSpec, depthMode, rainOn, localOn, noJit, volHasCover, volHasPlant, volHasTall, waving, 1);
+                rPipe2 = ensure_sun_relight_pipeline(d, relightIdx, rSpec, depthMode, rainOn, localOn, noJit, volHasCover, volHasPlant, volHasTall, waving, 2);
+                // The plain pixels first: needs a stencil of its own, so not with a world depth that has one.
+                rPlain = plainOn ? ensure_sun_relight_pipeline(d, relightIdx, rSpec, depthMode, rainOn, localOn, noJit, volHasCover, volHasPlant, volHasTall, waving, 3) : nil;
+                if (!rPipe || !rPipe2 || !ensure_sun_half_targets(d, color.width, color.height, glass)) { depthMode = 0; rPipe = relight; rPipe2 = rPlain = nil; }
+            }
             id<MTLRenderCommandEncoder> e = sun_open_relight_pass(d, cb, color, depth, depthMode, rPipe, rPipe2 ? PM_OBJ(id<MTLTexture>, d->shSunHalf) : nil,
                                                                   rPipe2 && glass ? PM_OBJ(id<MTLTexture>, d->shSunHalfTint) : nil,
-                                                                  rPipe2 && depthMode == 1 ? PM_OBJ(id<MTLTexture>, d->shSunHalfStencil) : nil);
+                                                                  rPipe2 && depthMode == 1 ? PM_OBJ(id<MTLTexture>, d->shSunHalfStencil) : nil,
+                                                                  snapPipe ? PM_OBJ(id<MTLTexture>, d->shWaterSnapC) : nil, snapPipe ? PM_OBJ(id<MTLTexture>, d->shWaterSnapD) : nil);
             if (!e) return 1;
             bind_texture(d, e, PM_STAGE_FRAGMENT, grid ?: tp, 10);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, origin, sizeof(origin), 4);
@@ -14299,6 +14380,33 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
                 [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 if (rPlain) [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shSkyDsLess)];
                 [e setRenderPipelineState:rPipe2];
+            }
+            if (snapPipe) {
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [e setRenderPipelineState:snapPipe];
+                if (depthMode != 0) [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shP1Ds)];
+                if (d->shWaterDirty) {
+                    id<MTLBuffer> mark = PM_OBJ(id<MTLBuffer>, d->shWaterMark);
+                    uint32_t sz[4] = { (uint32_t)color.width, (uint32_t)color.height, 0, 0 };
+                    bool m4Bound = false;
+                    PM_IF_M4(d) {
+                        m4_use(d, (id<MTL4CommandEncoder>)e, (__bridge void *)mark, MTLStageFragment, true, true, "water mark clear");
+                        m4_set_buffer(d, 0, mark, 0);
+                        m4Bound = true;
+                    }
+                    if (!m4Bound) [e setFragmentBuffer:mark offset:0 atIndex:0];
+                    bind_bytes(d, e, PM_STAGE_FRAGMENT, sz, sizeof(sz), 1);
+                }
+                bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 1);
+                d->shP1Snap = 1;
+                d->shP1Color = colorView; d->shP1Depth = depthView;
+            }
+            if (upPipe) {
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [e setRenderPipelineState:upPipe];
+                if (depthMode != 0) [e setDepthStencilState:PM_OBJ(id<MTLDepthStencilState>, d->shP1Ds)];
+                p1_clouds_bind(d, e, depth);
+                d->shP1Clouds = 2;
             }
             sun_close_pass(d, e);
         }
@@ -15510,6 +15618,18 @@ static void cloud_fill_frame(PMClFrame *f, const PMCloudParams *c, const PMSkyPa
     cloud_fill_light_steps(f->ltHalf, nlHalf, c->haze[2]);
 }
 
+static void cloud_up_blend(MTLRenderPipelineDescriptor *p) {
+    p.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+    // Hardware blend: 1 * cl.rgb + cl.a * dst.rgb (avoids programmable-blending dst read stall and allows discard_fragment!).
+    p.colorAttachments[0].blendingEnabled = YES;
+    p.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+    p.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    p.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    p.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+    p.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+    p.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+}
+
 static id<MTLRenderPipelineState> ensure_cloud_pipeline(PMDevice *d, int which) {
     if (d->shCloudPipe[which]) return PM_OBJ(id<MTLRenderPipelineState>, d->shCloudPipe[which]);
     if (d->shCloudPipeFailed[which] || d->shCloudLibFailed) return nil;
@@ -15583,15 +15703,7 @@ static id<MTLRenderPipelineState> ensure_cloud_pipeline(PMDevice *d, int which) 
         p.vertexFunction = [lib newFunctionWithName:@"pm_cl_up_vs"];
         p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_upsample_fs" constantValues:cv error:&error];
         p.colorAttachments[0].pixelFormat = (which == 4 || which == 6) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
-        p.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
-        // Hardware blend: 1 * cl.rgb + cl.a * dst.rgb (avoids programmable-blending dst read stall and allows discard_fragment!).
-        p.colorAttachments[0].blendingEnabled = YES;
-        p.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
-        p.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorSourceAlpha;
-        p.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
-        p.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
-        p.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
-        p.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+        cloud_up_blend(p);
     }
     id<MTLRenderPipelineState> state = p.fragmentFunction ? [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error] : nil;
     if (!state) {
@@ -15709,16 +15821,14 @@ PM_EXPORT int pm_shaders_cloud_shadow(PMDevice *d) {
 // The clouds of this frame over the world: trace (reduced resolution), temporal, upsample and composite into `colorView` (RGBA8Unorm or RGBA16Float, loaded and
 // stored, rgb written), `depthView` read as a texture. Same contract as the other P1 steps (runs in the pass gap after the sun pass, or standalone). Returns 1 when
 // the composite was encoded; 0 when skipped (nothing encoded: every refusal comes before the first encoder). Consumes the staged parameters.
-PM_EXPORT int pm_shaders_clouds(PMDevice *d, void *colorView, void *depthView) {
-    PM_ENC_SCOPE(PM_ENC_UPSCALE);
+// The parameters the composite shares with the trace of its frame.
+typedef struct { PMCloudParams cp; PMClFrame cf; } PMP1Clouds;
+
+// Trace and temporal of the staged clouds (they read the opaque depth and their own history, never the world color). 0: nothing to composite.
+static int p1_clouds_trace(PMDevice *d, id<MTLTexture> color, id<MTLTexture> depth) {
     @autoreleasepool {
-        if (!d) return 0;
-        int valid = d->shCloudValid;
-        d->shCloudValid = 0;
-        d->shCloudShadowReady = 0;
-        if (!valid || !colorView || !depthView) return 0;
-        id<MTLTexture> color = PM_OBJ(id<MTLTexture>, colorView);
-        id<MTLTexture> depth = PM_OBJ(id<MTLTexture>, depthView);
+        if (!d->shCloudValid) return 0;
+        if (!d->shP1CloudState && !(d->shP1CloudState = calloc(1, sizeof(PMP1Clouds)))) return 0;
         if (!temporal_depth_ok(depth.pixelFormat) || !(depth.usage & MTLTextureUsageShaderRead) || depth.storageMode == MTLStorageModeMemoryless
                 || depth.sampleCount != 1 || depth.textureType != MTLTextureType2D) return 0;
         if (color.sampleCount != 1 || color.textureType != MTLTextureType2D || color.width != depth.width || color.height != depth.height
@@ -15790,16 +15900,47 @@ PM_EXPORT int pm_shaders_clouds(PMDevice *d, void *colorView, void *depthView) {
         }
         d->shCloudCur = next;
         d->shCloudHistValid = 1;
-        // 3. upsample and composite (full resolution, rgb only)
-        {
+        PMP1Clouds *st = d->shP1CloudState;
+        st->cp = cp;
+        st->cf = cf;
+        return 1;
+    }
+}
+
+// Everything the composite reads: the history this frame's temporal wrote and the parameters it was traced with.
+static void p1_clouds_bind(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> depth) {
+    const PMP1Clouds *st = d->shP1CloudState;
+    bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+    bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudHistC[d->shCloudCur]), 1);
+    bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudHistD[d->shCloudCur]), 2);
+    bind_bytes(d, e, PM_STAGE_FRAGMENT, &st->cp, sizeof(st->cp), 0);
+    bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &d->shCloudSky, sizeof(PMSkyParams), 1);
+    bind_bytes(d, e, PM_STAGE_FRAGMENT, &st->cf, sizeof(st->cf), 2);
+}
+
+PM_EXPORT int pm_shaders_clouds(PMDevice *d, void *colorView, void *depthView) {
+    PM_ENC_SCOPE(PM_ENC_UPSCALE);
+    @autoreleasepool {
+        if (!d) return 0;
+        int done = d->shP1Color == colorView && d->shP1Depth == depthView ? d->shP1Clouds : 0; // by the relight pass of this gap
+        d->shP1Clouds = 0;
+        int valid = d->shCloudValid;
+        if (valid && colorView && depthView && !done) done = p1_clouds_trace(d, PM_OBJ(id<MTLTexture>, colorView), PM_OBJ(id<MTLTexture>, depthView));
+        d->shCloudValid = 0;
+        d->shCloudShadowReady = 0;
+        if (!valid || !colorView || !depthView || !done) return 0;
+        if (done == 1) {
+            // upsample and composite (full resolution, rgb only)
+            id<MTLTexture> color = PM_OBJ(id<MTLTexture>, colorView);
+            int upIdx = (color.pixelFormat == MTLPixelFormatRGBA16Float ? 4 : 3) + ((int)(d->shCloud.haze[3] + 0.5f) == 0 ? 2 : 0);
+            id<MTLRenderPipelineState> up = ensure_cloud_pipeline(d, upIdx);
+            if (!up) return 0;
+            end_blit(d);
+            id<MTLCommandBuffer> cb = current_cb(d);
+            if (!cb) return 0;
             id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, color, nil, true, "Pure Metal cloud upsample", up);
             if (!e) return 0;
-            bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
-            bind_texture(d, e, PM_STAGE_FRAGMENT, hcNext, 1);
-            bind_texture(d, e, PM_STAGE_FRAGMENT, hdNext, 2);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, &cp, sizeof(cp), 0);
-            bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &d->shCloudSky, sizeof(PMSkyParams), 1);
-            bind_bytes(d, e, PM_STAGE_FRAGMENT, &cf, sizeof(cf), 2);
+            p1_clouds_bind(d, e, PM_OBJ(id<MTLTexture>, depthView));
             cloud_close(d, e);
         }
         d->shWaterClouds = 1; // phase 8: the water pass recomposites these clouds over the water it draws
@@ -15983,6 +16124,22 @@ fragment WaPrepOut pm_wa_features_fs(ClV in [[stage_in]], half4 oldC [[color(0)]
     WaPrepOut o;
     o.color = nearer ? world.read(px) : oldC;
     o.depth = nearer ? z : oldD;
+    return o;
+}
+// The same snapshot as a draw of the relight pass: the world color comes from the attachment (the value the relight left, already rounded to its format).
+struct WaSnapOut { half4 color [[color(3)]]; float depth [[color(4)]]; };
+fragment WaSnapOut pm_wa_snap_fs(ClV in [[stage_in]], half4 world [[color(0)]], texture2d<float, access::read> depth [[texture(1)]],
+                                 device uint *mark [[buffer(0)]], constant uint4 &sz [[buffer(1)]]) {
+    uint2 px = uint2(in.pos.xy);
+    WaSnapOut o;
+    o.color = world;
+    o.depth = depth.read(px).x;
+    if (wa_clear_c && px.x < sz.x && px.y < sz.y) {
+        uint i = (px.y * sz.x + px.x) * 3u;
+        mark[i] = 0u;
+        mark[i + 1u] = 0u;
+        mark[i + 2u] = 0u;
+    }
     return o;
 }
 // Hi-Z max pyramid (reverse Z: the nearest depth of the footprint). Level 0 is the snapshot depth itself; level n (size max(1, size >> n)) takes the max of the
@@ -17304,10 +17461,84 @@ PM_EXPORT int pm_shaders_water_features(PMDevice *d, void *colorView, void *dept
         return 1;
     }
 }
+// Before the relight pass that takes the snapshot: the checks, uploads and targets of pm_shaders_water_prep. 0: not in that pass, 1: snapshot, 2: snapshot and mark clear.
+static int p1_snap_ready(PMDevice *d, id<MTLTexture> color, id<MTLTexture> depth) {
+    if (!d->shWaterValid || color.pixelFormat != MTLPixelFormatRGBA16Float || !(color.usage & MTLTextureUsageShaderRead)) return 0;
+    if (d->shWater.size[0] != (float)color.width || d->shWater.size[1] != (float)color.height) return 0;
+    if (d->shWaterPrepared) d->shWaterDirty = 1; // as in pm_shaders_water_prep: the last prep was never consumed
+    end_blit(d);
+    if (!water_tile_upload(d) || !ensure_water_targets(d, color.width, color.height, d->shWater.misc[3] != 0.0f)) return 0;
+    if (!ensure_water_pipeline(d, d->shWaterDirty ? 3 : 2)) return 0; // also compiles the library
+    return d->shWaterDirty ? 2 : 1;
+}
+
+// The two extra draws of the relight pass. kind 0 snapshot, 1 snapshot with the mark clear, 2 cloud composite. The formats are those of the pass: `snap` with the
+// snapshot attachments, `glass` with the relight's second hand-over target, depthMode as in the relight.
+static id<MTLRenderPipelineState> ensure_p1_pipeline(PMDevice *d, int kind, bool snap, bool glass, int depthMode) {
+    int idx = ((kind * 2 + (snap ? 1 : 0)) * 2 + (glass ? 1 : 0)) * 3 + depthMode;
+    if (d->shP1Pipe[idx]) return PM_OBJ(id<MTLRenderPipelineState>, d->shP1Pipe[idx]);
+    if (d->shP1Failed[idx]) return nil;
+    if (!d->shP1Job[idx]) {
+        if (kind == 2 && !d->shCloudLibrary && !ensure_cloud_pipeline(d, 6)) return nil;
+        void *libp = kind == 2 ? d->shCloudLibrary : d->shWaterLibrary;
+        if (!libp) return nil;
+        id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, libp);
+        id<MTLDevice> dev = DEV_MTL(d);
+        d->shP1Job[idx] = async_pipe_start(^id<MTLRenderPipelineState>(NSError **error) {
+            MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+            MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+            bool on = true, off = false, clear = kind == 1;
+            p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            if (kind == 2) {
+                p.label = @"Pure Metal cloud upsample (relight pass)";
+                [cv setConstantValue:&on type:MTLDataTypeBool atIndex:30];
+                p.vertexFunction = [lib newFunctionWithName:@"pm_cl_up_vs"];
+                p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_upsample_fs" constantValues:cv error:error];
+                cloud_up_blend(p);
+            } else {
+                p.label = @"Pure Metal water snapshot (relight pass)";
+                for (NSUInteger i = 20; i <= 25; i++) [cv setConstantValue:i == 22 ? &clear : &off type:MTLDataTypeBool atIndex:i];
+                p.vertexFunction = [lib newFunctionWithName:@"pm_cl_vs"];
+                p.fragmentFunction = [lib newFunctionWithName:@"pm_wa_snap_fs" constantValues:cv error:error];
+                p.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+            }
+            p.colorAttachments[1].pixelFormat = MTLPixelFormatRG32Uint;
+            p.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+            if (glass) {
+                p.colorAttachments[2].pixelFormat = MTLPixelFormatRG32Uint;
+                p.colorAttachments[2].writeMask = MTLColorWriteMaskNone;
+            }
+            if (snap) {
+                p.colorAttachments[3].pixelFormat = MTLPixelFormatRGBA16Float;
+                p.colorAttachments[4].pixelFormat = MTLPixelFormatR32Float;
+                if (kind == 2) p.colorAttachments[3].writeMask = p.colorAttachments[4].writeMask = MTLColorWriteMaskNone;
+            }
+            if (depthMode == 1) {
+                p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+                p.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+            } else if (depthMode == 2) {
+                p.depthAttachmentPixelFormat = p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+            }
+            return p.vertexFunction && p.fragmentFunction ? [dev newRenderPipelineStateWithDescriptor:p error:error] : nil;
+        }, [NSString stringWithFormat:@"Pure Metal: the P1 finalizer pipeline %d failed to build", idx], @"the separate passes are used");
+        if (!d->shP1Job[idx]) { d->shP1Failed[idx] = 1; return nil; }
+#ifndef PM_TEST_SYNC_PIPES
+        return nil;
+#endif
+    }
+    void *p = NULL;
+    int st = async_pipe_poll(&d->shP1Job[idx], &p);
+    if (st == 1) { d->shP1Pipe[idx] = p; return PM_OBJ(id<MTLRenderPipelineState>, p); }
+    if (st == 2) d->shP1Failed[idx] = 1;
+    return nil;
+}
+
 PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthView) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
     @autoreleasepool {
         if (!d) return 0;
+        const bool snapped = d->shP1Snap && d->shP1Color == colorView && d->shP1Depth == depthView; // by the relight pass of this gap
+        d->shP1Snap = 0;
         if (d->shWaterPrepared) d->shWaterDirty = 1; // the last prep was never consumed: its marks may still be in the buffer
         d->shWaterPrepared = 0;
         int valid = d->shWaterValid;
@@ -17339,7 +17570,9 @@ PM_EXPORT int pm_shaders_water_prep(PMDevice *d, void *colorView, void *depthVie
         if (!pipe) return 0;
         id<MTLCommandBuffer> cb = current_cb(d);
         if (!cb) return 0;
-        if (slim && clear) {
+        if (snapped) {
+            // taken (and the marks cleared) in the relight pass
+        } else if (slim && clear) {
             // the slim pass clears the mark buffer alone (a fill, no snapshot)
             id<MTLBuffer> mark = PM_OBJ(id<MTLBuffer>, d->shWaterMark);
             id<MTLBlitCommandEncoder> blit = blit_encoder(d, 3);
