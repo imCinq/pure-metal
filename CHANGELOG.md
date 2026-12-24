@@ -17,6 +17,9 @@
 **Performance**
 - Shadows, clouds and the water's copy of the world are drawn in one step on Medium, High and Ultra when no reflective block is in view.
 
+**Download**
+- The mod file is now about 1.3 MB instead of 3.1 MB.
+
 ## 1.4.0
 
 ![Pure Metal 1.4.0 Shaders: sun rays and light patterns underwater](docs/gallery/10-underwater-1.4.0.webp)
