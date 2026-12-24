@@ -36,7 +36,7 @@ import org.slf4j.LoggerFactory;
  *            glass blocks, ice, slime and honey (TransparentBlock except tinted glass), glass panes. They cast no sun shadow.
  *   1        full opaque cube: a full-cube collision shape that occludes or does not let skylight through (stone, spawner, tinted glass)
  *   2        leaves (tag minecraft:leaves): full cube geometry, the later trace applies a world-locked hash mask for dappled light
- *   3..10    bottom box, full width, height id - 2 eighths (3 = 1/8 ... 10 = 8/8, i.e. 15/16 and taller non-cube boxes), rounded UP:
+ *   3..10    bottom box, full width, height id - 2 eighths (3 = 1/8 ... 10 = 15/16, also used for taller non-cube boxes), rounded UP:
  *            carpet (1/16 -> 3), snow layers, slabs, path and farmland (15/16 -> 10), chests (14/16 -> 9), cakes, beds, soul sand
  *   11       top slab (y 8..16, full width): top slabs, top trapdoors, anything wide that starts at y >= 8/16 and reaches the top
  *   12..25   stairs and other half-block plus quadrants shapes: bottom half full plus a nonempty, not full set q of the four upper quadrants
@@ -122,7 +122,8 @@ public final class VoxelShapes {
         box(FULL, 0, 0, 0, 0, 16, 16, 16);
         box(LEAVES, 0, 0, 0, 0, 16, 16, 16);
         for (int e = 1; e <= 8; e++) {
-            box(BOTTOM_BASE + e, 0, 0, 0, 0, 16, 2 * e, 16);
+            // The top step is 15/16: as a full cube, a path or farmland block shades a line onto its neighbour's top along every edge.
+            box(BOTTOM_BASE + e, 0, 0, 0, 0, 16, Math.min(15, 2 * e), 16);
         }
         box(TOP_SLAB, 0, 0, 8, 0, 16, 16, 16);
         for (int q = 1; q <= 14; q++) {

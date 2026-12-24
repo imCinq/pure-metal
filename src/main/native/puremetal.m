@@ -12155,9 +12155,9 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
             idIn = id;
             continue;
         }
-        // A bottom box (snow, slab, path) is (id - 2) / 8 high: a ray that enters its cell above that goes on, like the trace's.
+        // A bottom box (snow, slab, path) is (id - 2) / 8 high, at most 15/16: a ray that enters its cell above that goes on, like the trace's.
         if (farOk && id >= 3u && id <= 10u) {
-            if (origin.y + ray.y * t - float(q.y) >= float(id - 2u) * 0.125) continue;
+            if (origin.y + ray.y * t - float(q.y) >= min(float(id - 2u) * 0.125, 0.9375)) continue;
             return mix(vis, 0.0, (noJitter ? own : 0.0) * baseW);
         }
         if (id != 0u && id != 26u && id != 27u) return vis;
