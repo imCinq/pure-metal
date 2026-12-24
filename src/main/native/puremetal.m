@@ -726,6 +726,10 @@ typedef struct PMDevice {
     int shCloudNoiseFailed;
     void *shCloudLibrary, *shCloudPipe[10];
     int shCloudLibFailed, shCloudPipeFailed[10];
+    // Distant Horizons terrain is not in the world depth: its depth and inverse view-projection of this frame, and the merged depth the cloud passes read.
+    void *shDhSrc, *shDhMerged, *shDhPipe;
+    float shDhInv[16];
+    int shDhUsed, shDhFailed;
     struct PMAsyncPipeJob *shCloudPipeJob[10]; // specialized variants built off the render thread
     void *shCloudShadowMap, *shCloudShadowOd;
     void *shCloudTraceC, *shCloudTraceD, *shCloudHistC[2], *shCloudHistD[2];
@@ -4928,6 +4932,9 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         d->shWaterLibrary = NULL;
         pm_release(d->shWaterGatherLibrary);
         d->shWaterGatherLibrary = NULL;
+        pm_release(d->shDhSrc); pm_release(d->shDhMerged); pm_release(d->shDhPipe);
+        d->shDhSrc = d->shDhMerged = d->shDhPipe = NULL;
+        d->shDhUsed = d->shDhFailed = 0;
         for (int f = 0; f < 10; f++) {
             pm_release(d->shCloudPipe[f]); d->shCloudPipe[f] = NULL;
             if (d->shCloudPipeJob[f]) { async_pipe_job_drop(d->shCloudPipeJob[f]); d->shCloudPipeJob[f] = NULL; }
@@ -14645,15 +14652,15 @@ static void cloud_release_all(PMDevice *d) {
 
 // 1 when the noise textures exist or are about to be uploaded by the next cloud pass (the job finished); starts the job on first use. Never encodes anything.
 PM_EXPORT int pm_shaders_clouds_ready(PMDevice *d) {
-    if (!d || d->shCloudNoiseFailed) return 0;
+    if (!d || d->shCloudNoiseFailed) return -1;
     if (d->shCloudShape) return 1;
     if (!d->shCloudJob) {
         PMCloudNoise *job = calloc(1, sizeof(PMCloudNoise));
-        if (!job) { d->shCloudNoiseFailed = 1; return 0; }
+        if (!job) { d->shCloudNoiseFailed = 1; return -1; }
         atomic_store(&job->state, 1);
         atomic_store(&job->refs, 2);
         d->shCloudJob = job;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             int ok = cloud_noise_build(job);
             atomic_store(&job->state, ok ? 2 : 3);
             cloud_noise_drop(job);
@@ -14664,7 +14671,7 @@ PM_EXPORT int pm_shaders_clouds_ready(PMDevice *d) {
     if (st == 3) {
         d->shCloudNoiseFailed = 1;
         NSLog(@"Pure Metal: the cloud noise could not be built; the volumetric clouds stay off");
-        return 0;
+        return -1;
     }
     return st == 2;
 }
@@ -15350,6 +15357,22 @@ float4 cl_composite(constant CloudP &c, constant PMSky &k, float2 fpos, float z,
     if (!cl_fin4(cl)) cl = float4(0.0, 0.0, 0.0, 1.0);
     return float4(max(cl.rgb, 0.0), saturate(cl.a));
 }
+// The world depth, with Distant Horizons terrain added where it is empty. The same camera-relative space, so DH's inverse and our forward matrix are enough.
+// Terrain beyond the world's far plane is held just in front of the sky.
+fragment float pm_cl_dh_depth_fs(ClV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]], texture2d<float, access::read> dh [[texture(1)]],
+                                 constant float4x4 &dhInv [[buffer(0)]], constant float4x4 &vp [[buffer(1)]]) {
+    uint2 pix = uint2(in.pos.xy);
+    float z = depth.read(pix).x;
+    if (z > 0.0) return z;
+    float d = dh.read(pix).x;
+    if (d <= 0.0 || d >= 1.0) return 0.0;
+    float2 ndc = in.pos.xy / float2(depth.get_width(), depth.get_height()) * 2.0 - 1.0;
+    float4 rel = dhInv * float4(ndc, d, 1.0);
+    if (abs(rel.w) < 1e-12) return 0.0;
+    float4 clip = vp * float4(rel.xyz / rel.w, 1.0);
+    return clip.w > 1e-5 ? clamp(clip.z / clip.w, 1e-7, 1.0) : 0.0;
+}
+
 fragment float4 pm_cl_upsample_fs(ClRayV in [[stage_in]], texture2d<float, access::read> depth [[texture(0)]],
                                   texture2d<half> hc [[texture(1)]], texture2d<half> hdep [[texture(2)]],
                                   constant CloudP &c [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant ClFrame &fr [[buffer(2)]]) {
@@ -15820,6 +15843,69 @@ PM_EXPORT int pm_shaders_cloud_shadow(PMDevice *d) {
 typedef struct { PMCloudParams cp; PMClFrame cf; } PMP1Clouds;
 
 // Trace and temporal of the staged clouds (they read the opaque depth and their own history, never the world color). 0: nothing to composite.
+static int p1_clouds_trace(PMDevice *d, id<MTLTexture> color, id<MTLTexture> depth);
+
+// Hands over Distant Horizons' depth for this frame's clouds; `inverse` is its inverse view-projection (column-major, camera-relative).
+PM_EXPORT void pm_shaders_cloud_dh(PMDevice *d, void *dhDepthView, const float *inverse) {
+    if (!d) return;
+    pm_release(d->shDhSrc);
+    d->shDhSrc = NULL;
+    if (!dhDepthView || !inverse) return;
+    d->shDhSrc = pm_retain(PM_OBJ(id<MTLTexture>, dhDepthView));
+    memcpy(d->shDhInv, inverse, sizeof(d->shDhInv));
+}
+
+// The depth the cloud passes read: the world's, or the merged one when DH handed over a matching depth this frame.
+static id<MTLTexture> cloud_merge_dh(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> depth, const float *viewProj) {
+    d->shDhUsed = 0;
+    if (!d->shDhSrc) return depth;
+    id<MTLTexture> dh = PM_OBJ(id<MTLTexture>, d->shDhSrc);
+    id<MTLTexture> out = nil;
+    if (!d->shDhFailed && temporal_depth_ok(dh.pixelFormat) && (dh.usage & MTLTextureUsageShaderRead) && dh.storageMode != MTLStorageModeMemoryless
+            && dh.sampleCount == 1 && dh.width == depth.width && dh.height == depth.height) {
+        if (!d->shDhPipe) {
+            id<MTLLibrary> lib = PM_OBJ(id<MTLLibrary>, d->shCloudLibrary);
+            MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+            p.label = @"Pure Metal cloud DH depth";
+            p.vertexFunction = [lib newFunctionWithName:@"pm_cl_vs"];
+            p.fragmentFunction = [lib newFunctionWithName:@"pm_cl_dh_depth_fs"];
+            p.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+            NSError *error = nil;
+            id<MTLRenderPipelineState> built = p.fragmentFunction ? [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p error:&error] : nil;
+            if (built) d->shDhPipe = pm_retain(built);
+            else {
+                d->shDhFailed = 1;
+                NSLog(@"Pure Metal: the cloud depth for Distant Horizons failed to build (%@); clouds ignore its terrain", error.localizedDescription);
+            }
+        }
+        out = d->shDhMerged ? PM_OBJ(id<MTLTexture>, d->shDhMerged) : nil;
+        if (d->shDhPipe && (!out || out.width != depth.width || out.height != depth.height)) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:depth.width
+                                                                                          height:depth.height mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            out = [DEV_MTL(d) newTextureWithDescriptor:td];
+            out.label = @"Pure Metal cloud depth with DH";
+            pm_release(d->shDhMerged);
+            d->shDhMerged = out ? pm_retain(out) : NULL;
+        }
+        if (d->shDhPipe && out) {
+            id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, out, nil, false, "Pure Metal cloud DH depth", PM_OBJ(id<MTLRenderPipelineState>, d->shDhPipe));
+            if (e) {
+                bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+                bind_texture(d, e, PM_STAGE_FRAGMENT, dh, 1);
+                bind_bytes(d, e, PM_STAGE_FRAGMENT, d->shDhInv, sizeof(d->shDhInv), 0);
+                bind_bytes(d, e, PM_STAGE_FRAGMENT, viewProj, 16 * sizeof(float), 1);
+                cloud_close(d, e);
+                d->shDhUsed = 1;
+            }
+        }
+    }
+    pm_release(d->shDhSrc); // one frame only: without a new handover the next one reads the world depth alone
+    d->shDhSrc = NULL;
+    return d->shDhUsed ? out : depth;
+}
+
 static int p1_clouds_trace(PMDevice *d, id<MTLTexture> color, id<MTLTexture> depth) {
     @autoreleasepool {
         if (!d->shCloudValid) return 0;
@@ -15866,6 +15952,7 @@ static int p1_clouds_trace(PMDevice *d, id<MTLTexture> color, id<MTLTexture> dep
         const uint32_t *ph = blockW == 4 ? phase8[step & 7u] : phase4[step & 3u];
         PMClFrame cf;
         cloud_fill_frame(&cf, &cp, &d->shCloudSky, ph[0] | (uint32_t)blockW << 8, ph[1]);
+        depth = cloud_merge_dh(d, cb, depth, cp.viewProj);
         // 1. trace
         {
             id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, tc, tdp, false, "Pure Metal clouds", trace);
@@ -15905,7 +15992,7 @@ static int p1_clouds_trace(PMDevice *d, id<MTLTexture> color, id<MTLTexture> dep
 // Everything the composite reads: the history this frame's temporal wrote and the parameters it was traced with.
 static void p1_clouds_bind(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> depth) {
     const PMP1Clouds *st = d->shP1CloudState;
-    bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+    bind_texture(d, e, PM_STAGE_FRAGMENT, d->shDhUsed ? PM_OBJ(id<MTLTexture>, d->shDhMerged) : depth, 0);
     bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudHistC[d->shCloudCur]), 1);
     bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shCloudHistD[d->shCloudCur]), 2);
     bind_bytes(d, e, PM_STAGE_FRAGMENT, &st->cp, sizeof(st->cp), 0);

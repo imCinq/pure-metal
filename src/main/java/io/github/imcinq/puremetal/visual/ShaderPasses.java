@@ -333,6 +333,7 @@ public final class ShaderPasses {
         skyTilt = false;
         boolean cloudsBefore = cloudsWanted;
         cloudsWanted = false;
+        cloudsLoading = false;
         waterWanted = false;
         reflectWanted = false;
         waterUnder = false;
@@ -389,12 +390,15 @@ public final class ShaderPasses {
             // color that vanilla would draw). Vanilla skips its clouds when the color is transparent, so this frame's extracted color loses its alpha; the next extraction restores it.
             net.minecraft.client.renderer.state.level.LevelRenderState level0 = state.levelRenderState;
             if (Shaders.clouds() && (state.optionsRenderState.cloudStatus != net.minecraft.client.CloudStatus.OFF || DH_LOADED)
-                && (level0.cloudColor >>> 24) != 0 && io.github.imcinq.puremetal.backend.MetalUpscaler.active() && cloudBackoff == 0
-                && MetalShaders.cloudsReady()) {
-                cloudsWanted = true;
-                cloudHeight = level0.cloudHeight;
-                cloudFogEnd = camera.fogData.renderDistanceEnd;
-                level0.cloudColor &= 0x00FFFFFF;
+                && (level0.cloudColor >>> 24) != 0 && io.github.imcinq.puremetal.backend.MetalUpscaler.active() && cloudBackoff == 0) {
+                if (MetalShaders.cloudsReady()) {
+                    cloudsWanted = true;
+                    cloudHeight = level0.cloudHeight;
+                    cloudFogEnd = camera.fogData.renderDistanceEnd;
+                    level0.cloudColor &= 0x00FFFFFF;
+                } else {
+                    cloudsLoading = MetalShaders.cloudsLoading();
+                }
             }
         }
         if (cloudBackoff > 0) {
@@ -586,6 +590,8 @@ public final class ShaderPasses {
     private static final double[] CLOUD_CAMERA = new double[3];
     /** Our clouds replace vanilla's this frame (captureFrame). */
     private static boolean cloudsWanted;
+    /** Our clouds are on but still being built: Distant Horizons' stay hidden meanwhile, so they do not flash up in their place. */
+    private static boolean cloudsLoading;
     private static boolean cloudsAllocated;
     private static double cloudHeight;
     private static double cloudFogEnd;
@@ -861,10 +867,21 @@ public final class ShaderPasses {
         return dhReady;
     }
 
-    /** True when Pure Metal's volumetric clouds are active and Distant Horizons' own blocky clouds should be suppressed. */
+    /** True when Pure Metal's volumetric clouds are active or loading and Distant Horizons' own blocky clouds should be suppressed. */
     public static boolean dhHideClouds() {
-        return cloudsWanted;
+        return cloudsWanted || cloudsLoading;
     }
+
+    /** Distant Horizons is compositing its terrain: our clouds need its depth, or they draw over its hills. {@code viewProjection}: column-major, camera-relative. */
+    public static void dhTerrainDepth(final com.mojang.renderpearl.api.textures.GpuTextureView depth, final float[] viewProjection) {
+        if (!cloudsWanted) {
+            return;
+        }
+        new Matrix4f().set(new org.joml.Matrix4d(new Matrix4f().set(viewProjection)).invert()).get(0, DH_INVERSE);
+        MetalShaders.cloudDistantHorizons(depth, DH_INVERSE);
+    }
+
+    private static final java.nio.ByteBuffer DH_INVERSE = java.nio.ByteBuffer.allocateDirect(64).order(java.nio.ByteOrder.LITTLE_ENDIAN);
 
     private static void stageDhParams(final CameraRenderState camera, final boolean active, final double rain, final double thunder) {
         if (!active || camera.fogData == null || camera.fogData.color == null) {
