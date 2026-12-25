@@ -4,6 +4,7 @@
 
 **Shaders**
 - Ice, stained glass and other see-through blocks under water no longer vanish when seen from above with Improved Transparency off (#40).
+- Fixed a hard shading line across shulker boxes and chests in shade ([#41](https://github.com/imCinq/pure-metal/issues/41)).
 
 ## 1.4.1
 

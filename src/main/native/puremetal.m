@@ -11932,7 +11932,9 @@ float sun_sky_estimate(constant VoxP &p, constant SunP &s, texture2d<uint, acces
     if (s.hMin.y == 0 || ix < 0 || ix >= 512 || iz < 0 || iz >= 512) return -1.0;
     uint raw = hmap.read(uint2(as_type<uint>(bx) & 511u, as_type<uint>(bz) & 511u)).x & 0x7fffu;
     if (raw == 0u) return -1.0;
-    return vb.y + 0.25 >= float(raw) - 1.0 ? 1.0 : 0.0;
+    // raw - 1 is the top face of the column's highest block. Block entities (shulker boxes, chests) are that block, so take its whole height: a smaller margin
+    // relights only the top of the model and leaves a hard band across its sides.
+    return vb.y + 1.002 >= float(raw) - 1.0 ? 1.0 : 0.0;
 }
 // Local block light. XY slices are stacked vertically, one per world Z.
 // Sample half a block outside the receiving face. Interpolate within the
