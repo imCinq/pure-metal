@@ -177,7 +177,7 @@ static void test_mark_patch(PMDevice *d, const char *mslDir) {
             pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
             id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
             CHECK(ps, "%s pipeline: %s", name.UTF8String, err.localizedDescription.UTF8String);
-            id<MTLBuffer> mark = [dev newBufferWithLength:(NSUInteger)W * H * 12 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> mark = [dev newBufferWithLength:(NSUInteger)W * H * 20 options:MTLResourceStorageModeShared];
             memset(mark.contents, 0, mark.length);
             id<MTLBuffer> zeros = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
             memset(zeros.contents, 0, zeros.length);

@@ -16199,6 +16199,9 @@ fragment WaPrepOut pm_wa_prep_fs(ClV in [[stage_in]], texture2d<half, access::re
         mark[i] = 0u;
         mark[i + 1u] = 0u;
         mark[i + 2u] = 0u;
+        uint g = sz.x * sz.y * 3u + (px.y * sz.x + px.x) * 2u;
+        mark[g] = 0u;
+        mark[g + 1u] = 0u;
     }
     return o;
 }
@@ -16227,6 +16230,9 @@ fragment WaSnapOut pm_wa_snap_fs(ClV in [[stage_in]], half4 world [[color(0)]], 
         mark[i] = 0u;
         mark[i + 1u] = 0u;
         mark[i + 2u] = 0u;
+        uint g = sz.x * sz.y * 3u + (px.y * sz.x + px.x) * 2u;
+        mark[g] = 0u;
+        mark[g + 1u] = 0u;
     }
     return o;
 }
@@ -16510,6 +16516,12 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     mark[idx] = 0u;
     mark[idx + 1u] = 0u;
     mark[idx + 2u] = 0u;
+    // Ice, stained glass and other translucent blocks the classic path drew (WaterMarkPatch): premultiplied color and nearest depth.
+    uint gi = uint(w.size.x) * uint(w.size.y) * 3u + (px.y * uint(w.size.x) + px.x) * 2u;
+    uint gc = mark[gi];
+    float zG = as_type<float>(mark[gi + 1u]);
+    mark[gi] = 0u;
+    mark[gi + 1u] = 0u;
     uint dbg = wa_dbg0_c ? 0u : uint(w.misc.x + 0.5);
     float zW = as_type<float>(key);
     // (something nearer than the water, glass, a boat, an entity, terrain hiding this water, fails the pass's depth test against the water depth)
@@ -16946,6 +16958,13 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     bool samePx = false;
     if (!(zS < zW)) { pq = px; zS = zS0; sp = floor(fpos) + 0.5; samePx = true; }
     float3 S = max(snapC.sample(wa_lin, sp * w.size.zw).rgb, 0.0);
+    // A translucent block between this water and the solid scene: the snapshot was taken before it was drawn, so put it back over what is behind it.
+    float4 under = gc != 0u && zG < zW && zG > zS0 ? unpack_unorm4x8_to_float(gc) : float4(0.0);
+    if (under.a > 0.0) {
+        S = under.rgb + S * (1.0 - under.a);
+        pq = px;
+        zS = zG;
+    }
     float thick = 64.0, below = 16.0;
     float3 Pb = P;
     if (zS > 0.0 && zS <= 1.0) {
@@ -16977,7 +16996,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     body = mix(body, max(body, light * 0.85), shore * 0.16);
     // the body never darker than vanilla's water under the same sky light: vanilla's translucent texture over the seabed (offs[3].rgb: vanilla's lightmap at
     // full sky light times the texture's average and alpha, w: 1 - alpha, the share of the seabed vanilla lets through at any depth)
-    float3 snapC0 = max(snapC.read(px).rgb, 0.0);
+    float3 snapC0 = under.rgb + max(snapC.read(px).rgb, 0.0) * (1.0 - under.a);
     body = max(body, tint * w.offs[3].rgb * (sky * sky) + snapC0 * w.offs[3].w);
     // Upward faces reflect at full Fresnel; waterfall side faces reflect softly so falling water looks glossy and realistic too.
     // Seen from above, a side mirrors what lies below it, not the sky: the map's horizon there drew bright (at sunset orange) strips down every step.
@@ -17123,7 +17142,11 @@ fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], devi
     if (px.x >= W || px.y >= uint(w.size.y)) discard_fragment();
     uint idx = (px.y * W + px.x) * 3u;
     uint key = mark[idx];
-    if (key == 0u) discard_fragment();
+    if (key == 0u) {
+        uint gi = (W * uint(w.size.y)) * 3u + (px.y * W + px.x) * 2u;
+        if (mark[gi] != 0u) { mark[gi] = 0u; mark[gi + 1u] = 0u; }
+        discard_fragment();
+    }
     // SSR only when this frame's Hi-Z was built (the gate's indirect block drew 3 vertices); otherwise the sky reflection alone, never an older pyramid (the
     // first frame as water comes back into view after the gate closed).
     uint levels = wa_ssr_c && gate[0] == 0u ? 0u : lv.x;
@@ -17414,7 +17437,7 @@ static int ensure_water_targets(PMDevice *d, NSUInteger w, NSUInteger h, bool ss
     if (d->shWaterFailW == w && d->shWaterFailH == h) return 0;
     if (!(d->shWaterMark && d->shWaterW == w && d->shWaterH == h)) {
         water_release_targets(d);
-        id<MTLBuffer> mark = [DEV_MTL(d) newBufferWithLength:(NSUInteger)w * h * 12 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> mark = [DEV_MTL(d) newBufferWithLength:(NSUInteger)w * h * 20 options:MTLResourceStorageModePrivate];
         id<MTLTexture> sc = sun_target(d, MTLPixelFormatRGBA16Float, w, h, @"Pure Metal water snapshot");
         id<MTLTexture> sd = sun_target(d, MTLPixelFormatR32Float, w, h, @"Pure Metal water snapshot depth");
         id<MTLTexture> hm = sun_target(d, MTLPixelFormatRGBA16Float, PM_WATER_HEMI, PM_WATER_HEMI, @"Pure Metal water sky");

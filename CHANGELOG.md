@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+**Shaders**
+- Ice, stained glass and other see-through blocks under water no longer vanish when seen from above with Improved Transparency off (#40).
+
 ## 1.4.1
 
 **Shaders**
