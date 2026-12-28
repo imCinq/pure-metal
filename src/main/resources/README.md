@@ -64,7 +64,7 @@ _Minecraft 26.4, Pure Metal 1.3.0, MacBook Air M5, 2940x1846 fullscreen. Default
 
 ## Distant Horizons
 
-Runs on Metal on Fabric and NeoForge, with sunlight and animated water in the distance when Shaders are on. Tested with DH **3.4.1**. Keep DH's rendering engine on **AUTO**.
+Runs on Metal on Fabric and NeoForge, with sunlight and animated water in the distance when Shaders are on. Tested with DH **3.4.1** and **3.5.0**. Keep DH's rendering engine on **AUTO**.
 
 If DH can't use Metal, the game falls back to its default renderer while DH is installed, and F3 shows why.
 

@@ -43,6 +43,8 @@ static void one(PMDevice *d, uint64_t *seq, Img *im, void *marks, void *alt, Cas
     look.high = 2;
     if (scene == UNDERWATER) under_setup(&UNDER, w, h, 0, &f);
     else setup(&look, w, h, 0, 0, 1234.5, &f);
+    // At zero thickness the resolved color can equal the deck. Use the water coverage view.
+    if (scene == EQUAL) f.w.misc[0] = 13;
     void *colors[] = { im->color };
     float clear[] = { 0.25f, 0.125f, 0.375f, 1 };
     int load = 1;
@@ -92,7 +94,6 @@ static void verify(PMDevice *d, uint64_t *seq, Img *im, void *alt, Case scene, i
     img_read(d, seq, im);
     if (scene == CHANGE_TARGET) readback_depth(d, seq, alt, im->w, im->h, im->z);
     check_finite(im->px, n, "breakwater");
-    size_t changed = 0;
     for (size_t i = 0; i < n; i++) {
         bool hidden = scene == NO_WRITER || scene == ABANDON || (scene == MIX && (i % im->w) * 100 < im->w * percent);
         float *rgb = im->px + 4 * i;
@@ -101,9 +102,9 @@ static void verify(PMDevice *d, uint64_t *seq, Img *im, void *alt, Case scene, i
         if (scene == CLEAR_DEPTH || scene == CHANGE_TARGET || scene == COPY_DEPTH || scene == ALWAYS_WRITE)
             CHECK(im->z[i] == 0.005f && !same, "stale snapshot in case %d at %zu", scene, i);
         if (scene == MIX && !hidden) CHECK(im->z[i] == 0.0125f, "visible pixel %zu", i);
-        changed += !same;
+        if (scene == EQUAL) CHECK(im->z[i] == 0.01f && rgb[0] == 0.5f && rgb[1] == 0.5f && rgb[2] == 0.5f,
+                                  "equal depth was dropped at %zu", i);
     }
-    if (scene == EQUAL) CHECK(changed > n / 2, "equal depth was dropped");
     if (scene == MIX && percent == 100) {
         const uint32_t *gate = [PM_OBJ(id<MTLBuffer>, d->shWaterGate) contents];
         CHECK(gate[8] == 1u, "occlusion must not change the next SSR gate");

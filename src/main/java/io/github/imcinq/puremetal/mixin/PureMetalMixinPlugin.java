@@ -402,21 +402,7 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
 
     private static boolean hasWovenCall(final ClassNode targetClass, final String hookFragment) {
         for (final org.objectweb.asm.tree.MethodNode m : targetClass.methods) {
-            if (m.instructions == null) continue;
-            for (final org.objectweb.asm.tree.AbstractInsnNode insn : m.instructions) {
-                if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call
-                    && targetClass.name.equals(call.owner) && call.name.contains(hookFragment)) {
-                    return true;
-                }
-                if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode indy && indy.bsmArgs != null) {
-                    for (final Object arg : indy.bsmArgs) {
-                        if (arg instanceof org.objectweb.asm.Handle h
-                            && targetClass.name.equals(h.getOwner()) && h.getName().contains(hookFragment)) {
-                            return true;
-                        }
-                    }
-                }
-            }
+            if (methodHasWovenCall(targetClass, m, hookFragment)) return true;
         }
         return false;
     }

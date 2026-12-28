@@ -109,7 +109,7 @@ Off by default. Draws the 3D world at fewer pixels and scales it up. Menus, chat
 Runs on Metal on Fabric and NeoForge, on by default. Keep DH's rendering engine on **AUTO**. Distant terrain may take time to generate.
 
 - **With Shaders on:** distant terrain gets sun and sky light, and distant water gets animated waves, sky reflections and sun glints. With volumetric clouds on, they replace DH's blocky clouds.
-- **Versions:** DH **3.4.1** has been visually tested. Other versions run too as long as they keep the parts Pure Metal relies on, and F3 then shows an "untested version" note.
+- **Versions:** DH **3.4.1** and **3.5.0** have been tested. Other versions run too as long as they keep the parts Pure Metal relies on, and F3 then shows an "untested version" note.
 - **If distant terrain flickers:** turn off Anti-Aliasing in Distant Horizons' settings.
 - **If DH can't use Metal:** the game falls back to its default renderer while DH is installed, and F3 shows why. To keep Metal, remove DH.
 

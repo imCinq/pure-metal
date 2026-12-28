@@ -10,20 +10,10 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "metal_texture.h"
+#include "test_submit.h"
 
 enum { W = 64, H = 64 };
-
-static void submit_and_wait(PMDevice *d, uint64_t *seq) {
-    pm_submit(d, ++(*seq));
-    assert(pm_wait(d, *seq, 5000000000LL) && !pm_device_failed(d));
-}
-
-static id<MTLTexture> make_private_tex(PMDevice *d, MTLPixelFormat fmt, NSUInteger w, NSUInteger h, MTLTextureUsage usage) {
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
-    td.storageMode = MTLStorageModePrivate;
-    td.usage = usage;
-    return [DEV_MTL(d) newTextureWithDescriptor:td];
-}
 
 typedef struct {
     void *pipeline, *depthState;

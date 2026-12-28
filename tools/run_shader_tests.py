@@ -18,13 +18,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'build', 'shader-tests')
 FRAMEWORKS = ['Metal', 'MetalFX', 'QuartzCore', 'Foundation', 'AppKit', 'IOSurface']
 TESTS = ['sun', 'flicker', 'ao', 'light', 'resolve', 'segment', 'voxel']
-# Shown, but they do not fail the run: failures older than 1.3.0, and the canopy of the flicker test, which stands farther from the camera (145 blocks) than the
-# game's window reaches; leaf shadows fade out on purpose before that distance.
-KNOWN = {
-    'flicker': ['shadowed ground seen through canopy gaps is lit'],
-    'sun': ['shadow is not blue and 2 to 3.6 times darker', 'torch light is not kept'],
-    'voxel': ['function test_upload'],
-}
 
 
 def build(name):
@@ -32,21 +25,29 @@ def build(name):
     for f in FRAMEWORKS:
         cmd += ['-framework', f]
     done = subprocess.run(cmd + [f'tools/test_shaders_{name}.m', '-o', os.path.join(OUT, name)], cwd=ROOT, capture_output=True, text=True)
-    return done.stderr.strip()[-600:] if done.returncode else ''
+    if done.returncode:
+        return done.stderr.strip()[-600:] or f'clang exited with code {done.returncode}'
 
 
 def run(job):
-    name, label, env = job
+    name, version = job
+    label = f'sun Metal {version}' if version else name
+    env = {f'PM_SUN_M{version}_ONLY': '1'} if version else {}
     start = time.time()
     done = subprocess.run([os.path.join(OUT, name)], cwd=ROOT, capture_output=True, text=True, env=dict(os.environ, PM_KEEP_GOING='1', PM_SUN_SKIP_PERF='1', PM_AO_SKIP_PERF='1', **env))
     with open(os.path.join(OUT, label.replace(' ', '-') + '.log'), 'w') as log:
         log.write(done.stdout + done.stderr)
     found = [re.sub(r'^FAIL \S+: ', '', l) for l in (done.stdout + done.stderr).splitlines() if l.startswith(('FAIL ', 'Assertion failed'))]
-    known = [f for f in found if any(k in f for k in KNOWN.get(name, []))]
-    new = [f for f in found if f not in known]
-    if done.returncode and not found:
-        new = [f'stopped with code {done.returncode}']
-    return label, time.time() - start, known, new
+    output = done.stdout.splitlines()
+    versions = [version] if version else [3, 4]
+    for i in versions:
+        marker = f'shaders {name} (Metal {i})'
+        if not any(line.startswith('PASS ' + marker) for line in output):
+            found.append(next((line for line in output if line.startswith(f'SKIP Metal {i}')),
+                            f'Metal {i} did not finish'))
+    if done.returncode:
+        found.append(f'stopped with code {done.returncode}')
+    return label, time.time() - start, found
 
 
 def main():
@@ -66,19 +67,19 @@ def main():
     jobs = []
     for n in names:
         if n == 'sun':
-            jobs += [(n, 'sun Metal 3', {'PM_SUN_M3_ONLY': '1'}), (n, 'sun Metal 4', {'PM_SUN_M4_ONLY': '1'})]
+            jobs += [(n, 3), (n, 4)]
         else:
-            jobs.append((n, n, {}))
+            jobs.append((n, None))
     bad = 0
     with ThreadPoolExecutor(3) as pool:
-        for label, seconds, known, new in pool.map(run, jobs):
-            print(f'{"FAIL" if new else "ok  "} {label} ({seconds:.0f} s)', flush=True)
-            for f in new:
+        for label, seconds, found in pool.map(run, jobs):
+            status = 'FAIL' if found else 'ok'
+            print(f'{status:5} {label} ({seconds:.0f} s)', flush=True)
+            for f in found:
                 print('       ' + f[:200])
-            for f in known:
-                print('       known: ' + f[:160])
-            bad += bool(new)
-    print(f'{"FAILED" if bad else "ALL OK"} in {time.time() - start:.0f} s, logs in build/shader-tests')
+            bad += bool(found)
+    result = 'FAILED' if bad else 'ALL OK'
+    print(f'{result} in {time.time() - start:.0f} s, logs in build/shader-tests')
     sys.exit(1 if bad else 0)
 
 

@@ -7,40 +7,9 @@
 #include <simd/simd.h>
 #include <stdio.h>
 #include <string.h>
-
-static void submit_and_wait(PMDevice *d, uint64_t *seq) {
-    pm_submit(d, ++(*seq));
-    assert(pm_wait(d, *seq, 5000000000LL) && !pm_device_failed(d));
-}
-
-static id<MTLTexture> make_private_tex(PMDevice *d, MTLPixelFormat fmt, NSUInteger w, NSUInteger h, MTLTextureUsage usage) {
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
-    td.storageMode = MTLStorageModePrivate;
-    td.usage = usage;
-    return [DEV_MTL(d) newTextureWithDescriptor:td];
-}
-
-static simd_float4x4 revz_perspective(float fovy, float aspect, float zNear, float zFar) {
-    float f = 1.0f / tanf(fovy * 0.5f);
-    float m22 = zNear / (zFar - zNear);
-    float m32 = (zNear * zFar) / (zFar - zNear);
-    return (simd_float4x4){{
-        { f / aspect, 0, 0, 0 },
-        { 0, f, 0, 0 },
-        { 0, 0, m22, -1 },
-        { 0, 0, m32, 0 }
-    }};
-}
-
-static float halton_seq(int index, int base) {
-    float f = 1.0f, r = 0.0f;
-    while (index > 0) {
-        f /= (float)base;
-        r += f * (float)(index % base);
-        index /= base;
-    }
-    return r;
-}
+#include "metal_texture.h"
+#include "temporal_fixture.h"
+#include "test_submit.h"
 
 typedef struct {
     float jitterNdcX, jitterNdcY, pad0, pad1;
@@ -81,17 +50,6 @@ static size_t count_intermediate_pixels(const uint8_t *rgba, NSUInteger w, NSUIn
         if (r > 30 && r < 225) n++;
     }
     return n;
-}
-
-static void init_motion_params(float *params, float strength) {
-    simd_float4x4 proj = revz_perspective(1.2f, 1.0f, 0.05f, 100.0f);
-    simd_float4x4 invProj = simd_inverse(proj);
-    memset(params, 0, 38 * sizeof(float));
-    memcpy(&params[0], &invProj, sizeof(invProj));
-    memcpy(&params[16], &proj, sizeof(proj));
-    params[35] = strength;
-    params[36] = 1.0f;
-    params[37] = 0.0f;
 }
 
 static void test_native_aa(PMDevice *d, uint64_t *seq) {

@@ -269,7 +269,10 @@ final class MetalSurface implements GpuSurfaceBackend {
                     pixels.put(i, (byte)0xFF);
                 }
                 org.lwjgl.stb.STBImageWrite.stbi_flip_vertically_on_write(true);
-                org.lwjgl.stb.STBImageWrite.stbi_write_png(out.toString(), width, height, 4, pixels, width * 4);
+                if (!org.lwjgl.stb.STBImageWrite.stbi_write_png(out.toString(), width, height, 4, pixels, width * 4)) {
+                    org.slf4j.LoggerFactory.getLogger(MetalSurface.class).warn("Pure Metal capture: failed to write {}", out.getFileName());
+                    return;
+                }
                 org.slf4j.LoggerFactory.getLogger(MetalSurface.class).info("Pure Metal capture: frame {} saved to {}", CAPTURE_FRAME, out.getFileName());
             } finally {
                 org.lwjgl.stb.STBImageWrite.stbi_flip_vertically_on_write(false);

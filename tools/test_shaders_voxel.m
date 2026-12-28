@@ -18,6 +18,8 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "metal_texture.h"
+#include "voxel_reference.h"
 
 #define VX 256
 #define VZ 256
@@ -42,15 +44,6 @@ static PMCopy3D copy3d(uint64_t off, uint32_t bpr, uint32_t bpi, uint32_t x, uin
     PMCopy3D c = { off, bpr, bpi, x, y, z, w, h, dd, 0 };
     return c;
 }
-
-static uint32_t rng_state = 12345u;
-static uint32_t rnd(void) {
-    rng_state ^= rng_state << 13;
-    rng_state ^= rng_state >> 17;
-    rng_state ^= rng_state << 5;
-    return rng_state;
-}
-static double rndf(void) { return (double)(rnd() >> 8) / 16777216.0; }
 
 static const char *mode_name(PMDevice *d) { return d->m4 ? "Metal 4" : "Metal 3"; }
 
@@ -152,6 +145,15 @@ static void test_upload(PMDevice *d, uint64_t *seq) {
     const uint16_t *hp = pm_buffer_contents(hrb);
     for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) assert(hp[(29 * 16 + z) * 512 + 5 * 16 + x] == (uint16_t)(1000 + (z * 16 + x) * 37));
 
+    void *rgba = pm_texture3d_create(d, 3, 16, 16, 0);
+    assert(rgba);
+    PMCopy3D flat = copy3d(0, 64, 1024, 0, 0, 0, 16, 16, 1);
+    assert(pm_copy_buffer_to_texture3d_batch(d, stage, &flat, 1, rgba) == 1);
+    read_texture(d, rgba, hrb, 16, 16, 1, 4);
+    submit_and_wait(d, seq);
+    assert(memcmp(sp, pm_buffer_contents(hrb), 1024) == 0);
+    pm_release(rgba);
+
     // Refusals: nothing may be encoded, so the volume must not change.
     PMCopy3D beyondX = copy3d(0, 16, 256, 250, 0, 0, 16, 16, 1);
     PMCopy3D beyondZ = copy3d(0, 16, 256, 0, 0, 380, 16, 16, 8);
@@ -177,9 +179,9 @@ static void test_upload(PMDevice *d, uint64_t *seq) {
     assert(pm_copy_buffer_to_texture3d_batch(d, stage, &odd, 1, hgt) == 0);  // odd source offset for R16
     void *tiny = pm_buffer_create(d, 1000);
     assert(pm_copy_buffer_to_texture3d_batch(d, tiny, &fine, 1, vol) == 0);  // source too small
-    MTLTextureDescriptor *pd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+    MTLTextureDescriptor *pd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
     id<MTLTexture> plain = [DEV_MTL(d) newTextureWithDescriptor:pd];
-    PMCopy3D flat = copy3d(0, 64, 1024, 0, 0, 0, 16, 16, 1);
+    assert(plain);
     assert(pm_copy_buffer_to_texture3d_batch(d, stage, &flat, 1, (__bridge void *)plain) == 0); // unsupported pixel format
     read_texture(d, vol, rb, VX, VZ, VY, 1);
     submit_and_wait(d, seq);
@@ -222,46 +224,7 @@ static void build_table(void) {
     set_box(62, 0, 4, 0, 4, 12, 8, 12);
 }
 
-static int filled_at(int lx, int lz) {
-    uint32_t ix = ((uint32_t)(g_win[0] >> 4) + (uint32_t)(lx >> 4)) & 15u;
-    uint32_t iz = ((uint32_t)(g_win[2] >> 4) + (uint32_t)(lz >> 4)) & 15u;
-    uint32_t bit = iz * 16u + ix;
-    return (g_filled[bit >> 5] >> (bit & 31)) & 1;
-}
-
 typedef struct { int hit, unknown; double t; double n[3]; int id; } RefHit;
-
-static int ref_box(int id, const double ro[3], const double inv[3], const double dd[3], double tLo, const double nIn[3], double *tHit, double n[3]) {
-    int found = 0;
-    double best = 1e30;
-    for (int i = 0; i < 3; i++) {
-        const uint8_t *b = &g_boxes[(id * 3 + i) * 6];
-        double mn[3] = { b[0] / 16.0, b[1] / 16.0, b[2] / 16.0 }, mx[3] = { b[3] / 16.0, b[4] / 16.0, b[5] / 16.0 };
-        if (mx[0] <= mn[0] || mx[1] <= mn[1] || mx[2] <= mn[2]) continue;
-        double lo[3], hi[3];
-        for (int a = 0; a < 3; a++) {
-            double t0 = (mn[a] - ro[a]) * inv[a], t1 = (mx[a] - ro[a]) * inv[a];
-            lo[a] = fmin(t0, t1); hi[a] = fmax(t0, t1);
-        }
-        double tn = fmax(fmax(lo[0], lo[1]), lo[2]), tf = fmin(fmin(hi[0], hi[1]), hi[2]);
-        if (tn <= tf && tf >= tLo) {
-            double th = fmax(tn, tLo);
-            if (th < best) {
-                best = th;
-                double nn[3] = { nIn[0], nIn[1], nIn[2] };
-                if (tn > tLo) {
-                    int ax = (lo[0] >= lo[1] && lo[0] >= lo[2]) ? 0 : (lo[1] >= lo[2] ? 1 : 2);
-                    nn[0] = nn[1] = nn[2] = 0;
-                    nn[ax] = dd[ax] > 0 ? -1.0 : (dd[ax] < 0 ? 1.0 : 0.0);
-                }
-                memcpy(n, nn, sizeof(nn));
-                found = 1;
-            }
-        }
-    }
-    *tHit = best;
-    return found;
-}
 
 static RefHit ref_trace(const double o[3], const double d[3], double tMax) {
     RefHit r = { 0, 0, tMax, { 0, 1, 0 }, 0 };
@@ -294,13 +257,13 @@ static RefHit ref_trace(const double o[3], const double d[3], double tMax) {
         int col = ((g_win[0] + v[0]) >> 4) * 1000 + ((g_win[2] + v[2]) >> 4);
         if (col != lastCol) {
             lastCol = col;
-            if (!filled_at(v[0], v[2])) { r.hit = 1; r.unknown = 1; r.t = t; memcpy(r.n, nrm, sizeof(nrm)); return r; }
+            if (!filled_at(g_win, g_filled, v[0], v[2])) { r.hit = 1; r.unknown = 1; r.t = t; memcpy(r.n, nrm, sizeof(nrm)); return r; }
         }
         int id = g_vox[tex_index(v[0], v[1], v[2])];
         if (id) {
             if (id <= 2) { r.hit = 1; r.t = t; memcpy(r.n, nrm, sizeof(nrm)); r.id = id; return r; }
             double ro[3] = { o[0] - v[0], o[1] - v[1], o[2] - v[2] }, th, nh[3];
-            if (ref_box(id, ro, inv, dd, t, nrm, &th, nh)) { r.hit = 1; r.t = th; memcpy(r.n, nh, sizeof(nh)); r.id = id; return r; }
+            if (ref_box(g_boxes, id, ro, inv, dd, t, nrm, &th, nh)) { r.hit = 1; r.t = th; memcpy(r.n, nh, sizeof(nh)); r.id = id; return r; }
         }
         int ax = (tn[0] <= tn[1] && tn[0] <= tn[2]) ? 0 : (tn[1] <= tn[2] ? 1 : 2);
         if (tn[ax] >= tOut) break;
@@ -460,12 +423,6 @@ static void test_march(PMDevice *d, uint64_t *seq) {
 // ---- 4. the debug pass ---------------------------------------------------------------------------------------------------------
 
 enum { W = 64, H = 48 };
-
-static float half_to_float(uint16_t bits) {
-    _Float16 h;
-    memcpy(&h, &bits, sizeof(h));
-    return (float)h;
-}
 
 static void make_params(PMVoxDebugParams *p, int mode, int unknownWall) {
     memset(p, 0, sizeof(*p));
@@ -640,6 +597,7 @@ static void test_pass(PMDevice *d, uint64_t *seq) {
 }
 
 int main(void) {
+    int completed = 0;
     @autoreleasepool {
         build_table();
         rng_state = 987654321u;
@@ -660,6 +618,7 @@ int main(void) {
             test_march(d, &seq);
             // test_pass rebuilds g_vox as a wall scene, so it runs last.
             test_pass(d, &seq);
+            completed++;
             printf("PASS shaders voxel (%s)\n", d->m4 ? "Metal 4" : "Metal 3");
             pm_device_destroy(d);
             rng_state = 987654321u;
@@ -668,5 +627,5 @@ int main(void) {
             build_random_volume();
         }
     }
-    return 0;
+    return completed == 2 ? 0 : 77;
 }

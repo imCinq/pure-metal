@@ -29,6 +29,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include "metal_texture.h"
+#include "voxel_reference.h"
 
 #define VX 256
 #define VZ 256
@@ -48,10 +50,6 @@ static PMCopy3D copy3d(uint64_t off, uint32_t bpr, uint32_t bpi, uint32_t x, uin
     return c;
 }
 static const char *mode_name(PMDevice *d) { return d->m4 ? "Metal 4" : "Metal 3"; }
-static uint32_t rng_state = 12345u;
-static uint32_t rnd(void) { rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5; return rng_state; }
-static double rndf(void) { return (double)(rnd() >> 8) / 16777216.0; }
-static float half_to_float(uint16_t bits) { _Float16 h; memcpy(&h, &bits, sizeof(h)); return (float)h; }
 
 // ---- the scene ---------------------------------------------------------------------------------------------------------------------
 
@@ -146,43 +144,6 @@ static void build_stage(void) {
 // ---- CPU reference: ray cast through the voxels (double precision DDA, shapes by their box table) ------------------------------------
 
 typedef struct { int hit, unknown; double t; double n[3]; int id; } RefHit;
-static int filled_at(int lx, int lz) {
-    uint32_t ix = ((uint32_t)(g_win[0] >> 4) + (uint32_t)(lx >> 4)) & 15u;
-    uint32_t iz = ((uint32_t)(g_win[2] >> 4) + (uint32_t)(lz >> 4)) & 15u;
-    uint32_t bit = iz * 16u + ix;
-    return (g_filled[bit >> 5] >> (bit & 31)) & 1;
-}
-static int ref_box(int id, const double ro[3], const double inv[3], const double dd[3], double tLo, const double nIn[3], double *tHit, double n[3]) {
-    int found = 0;
-    double best = 1e30;
-    for (int i = 0; i < 3; i++) {
-        const uint8_t *b = &g_boxes[(id * 3 + i) * 6];
-        double mn[3] = { b[0] / 16.0, b[1] / 16.0, b[2] / 16.0 }, mx[3] = { b[3] / 16.0, b[4] / 16.0, b[5] / 16.0 };
-        if (mx[0] <= mn[0] || mx[1] <= mn[1] || mx[2] <= mn[2]) continue;
-        double lo[3], hi[3];
-        for (int a = 0; a < 3; a++) {
-            double t0 = (mn[a] - ro[a]) * inv[a], t1 = (mx[a] - ro[a]) * inv[a];
-            lo[a] = fmin(t0, t1); hi[a] = fmax(t0, t1);
-        }
-        double tn = fmax(fmax(lo[0], lo[1]), lo[2]), tf = fmin(fmin(hi[0], hi[1]), hi[2]);
-        if (tn <= tf && tf >= tLo) {
-            double th = fmax(tn, tLo);
-            if (th < best) {
-                best = th;
-                double nn[3] = { nIn[0], nIn[1], nIn[2] };
-                if (tn > tLo) {
-                    int ax = (lo[0] >= lo[1] && lo[0] >= lo[2]) ? 0 : (lo[1] >= lo[2] ? 1 : 2);
-                    nn[0] = nn[1] = nn[2] = 0;
-                    nn[ax] = dd[ax] > 0 ? -1.0 : (dd[ax] < 0 ? 1.0 : 0.0);
-                }
-                memcpy(n, nn, sizeof(nn));
-                found = 1;
-            }
-        }
-    }
-    *tHit = best;
-    return found;
-}
 // Benchmark realism (test_perf only): grass cells (id 26) are drawn as two crossed cutout quads and leaf faces have transparent texels, so the depth buffer has the
 // silhouettes of a real frame (the voxel volume, and so every shadow trace, is unchanged).
 static int g_plantQuads = 0, g_flatCover = 0;
@@ -332,7 +293,7 @@ static RefHit ref_trace(const double o[3], const double d[3], double tMax) {
         } else if (id) {
             if (id <= 2) { r.hit = 1; r.t = t; memcpy(r.n, nrm, sizeof(nrm)); r.id = id; return r; }
             double ro[3] = { o[0] - v[0], o[1] - v[1], o[2] - v[2] }, th, nh[3];
-            if (ref_box(id, ro, inv, dd, t, nrm, &th, nh)) { r.hit = 1; r.t = th; memcpy(r.n, nh, sizeof(nh)); r.id = id; return r; }
+            if (ref_box(g_boxes, id, ro, inv, dd, t, nrm, &th, nh)) { r.hit = 1; r.t = th; memcpy(r.n, nh, sizeof(nh)); r.id = id; return r; }
         }
         int ax = (tn[0] <= tn[1] && tn[0] <= tn[2]) ? 0 : (tn[1] <= tn[2] ? 1 : 2);
         if (tn[ax] >= tOut) break;
@@ -374,7 +335,7 @@ static int ref_shadow(const double P[3], const double N[3], const double L[3], d
             int v[3] = { (int)floor(q[0]), (int)floor(q[1]), (int)floor(q[2]) };
             int id = (v[1] >= 0 && v[1] < 384) ? g_vox[tex_index(v[0], v[1], v[2])] : 0;
             if (id && id <= 2 && v[0] == v0[0] && v[1] == v0[1] && v[2] == v0[2]) continue; // the start voxel of a full cube is skipped (acne guard)
-            if (filled_at(v[0], v[2]) && point_solid(q)) return 1;
+            if (filled_at(g_win, g_filled, v[0], v[2]) && point_solid(q)) return 1;
         } else if (t > 2.5 + 0.02 * w) {
             int wx = (int)floor(q[0] + g_win[0]), wz = (int)floor(q[2] + g_win[2]);
             int ix = wx - (g_win[0] - 128), iz = wz - (g_win[2] - 128);
@@ -1521,9 +1482,9 @@ static void test_rain(PMDevice *d, uint64_t *seq, Scene *scene) {
     test_rain_tier(d, seq, scene, 16);
 }
 
-static void test_relight(PMDevice *d, uint64_t *seq, Scene *scene) {
+static void test_relight(PMDevice *d, uint64_t *seq, Scene *scene, int scale) {
     Frame f; Cam cam = stage_cam();
-    make_frame(&f, 480, 320, &cam, 0, 0);
+    make_frame(&f, 480 * scale, 320 * scale, &cam, 0, 0);
     SunCfg c = default_cfg();
     set_light_elevation(&c, 35.0, 90.0);
     test_peter_panning(d, seq, scene, &f);
@@ -1636,7 +1597,6 @@ static void test_relight(PMDevice *d, uint64_t *seq, Scene *scene) {
     }
     free_frame(&f);
 }
-
 
 // Leaf shadows come from the texture mask: a one block thick leaf layer (variant 64, the checker mask of slot 1) above the floor, sun at 30 degrees, seen from above;
 // the visibility of each floor pixel must equal the CPU evaluation of the two mask lookups (entry and exit plane), apart from the penumbra at texel borders.
@@ -2415,7 +2375,6 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     g_plantQuads = 0; // the other tests (and the next device's) ray cast plain voxels
 }
 
-
 // Phase 7 cloud shadows in the relight (the specialized pipelines with function constant 14): a staged shadow map of transmittance 0 at strength 0.8 darkens the
 // lit floor (direct light x 0.2) and leaves the shadowed floor (no direct light) as it was; without a staged map the relight is the plain one.
 #ifdef PM_HAS_CLOUDS
@@ -2646,7 +2605,7 @@ static int terrace_lit(const double P[3], const double N[3], const double L[3]) 
     return 1;
 }
 // Tree shaped casters (solid trunk 5 tall, a 5 x 5 x 2 crown and a 3 x 3 top) on the flat ground in front of the hill and on its lower steps (moving shadow flicker).
-static int g_terrTrees = 0;
+static int g_terrTrees = 0, g_terrGrass = 0;
 static const int g_treeX[5] = { -26, -14, -2, 10, 22 }, g_treeZ[4] = { -30, -12, 6, -52 };
 static void terrace_trees(int winX, int winZ) {
     for (int a = 0; a < 5; a++) for (int b = 0; b < 4; b++) {
@@ -2667,6 +2626,7 @@ static void terrace_volume(int winX, int winZ) {
     for (int wz = winZ; wz < winZ + 256; wz++) for (int wx = winX; wx < winX + 256; wx++) {
         int h = terrace_h(wx, wz);
         for (int y = 104; y <= h; y++) put(wx, y, wz, 1);
+        if (g_terrGrass && ((wx * 7919u ^ wz * 12547u) % 10u) < 3u) put(wx, h + 1, wz, 26);
     }
     finish_scene();
     for (int wz = winZ - 128; wz < winZ - 128 + 512; wz++) for (int wx = winX - 128; wx < winX - 128 + 512; wx++)
@@ -3414,18 +3374,21 @@ static void test_low_sun_lines(PMDevice *d, uint64_t *seq) {
 static int g_terrStalks = 0;
 static int terrace_stalk(int wx, int wz) { return g_terrStalks && wx >= -40 && wx <= 40 && ((wx % 5) + 5) % 5 == 0 && ((wz % 7) + 7) % 7 == 0 && wz < g_terrZ0 + 4; }
 static double halton_d(int i, int b) { double f = 1.0, r = 0.0; while (i > 0) { f /= b; r += f * (i % b); i /= b; } return r; }
-typedef struct { long n, flips; } JfStats;
-static JfStats run_jflicker(PMDevice *d, uint64_t *seq, int div, int flags, int moving) {
-    JfStats st = { 0, 0 };
-    const int W = 960, H = 600, N = 9;
-    const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
+typedef struct { long n, flips, blades, flashes, swaps, sparkles; double worstPatch; } JfStats;
+static JfStats run_jflicker(PMDevice *d, uint64_t *seq, int div, int flags, int moving, bool lowScale, bool grass) {
+    JfStats st = { 0 };
+    const int W = lowScale ? 882 : 960, H = lowScale ? 554 : 600, N = grass ? 24 : 9;
+    const double fovy = lowScale ? 70.0 : 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
     const double pxAng = 2.0 * tan(fovy * M_PI / 360.0) / H;
     SunCfg c = default_cfg();
     c.div = div; c.taps = 12; c.passes = 1; c.top = 190; c.htop = 190;
     c.debug = 0; c.flags = flags;
-    set_light_elevation(&c, 35.0, 150.0);
+    if (grass) set_light_elevation(&c, 8.0, 85.35);
+    else set_light_elevation(&c, lowScale ? 12.0 : 35.0, 150.0);
     double L[3] = { c.light[0], c.light[1], c.light[2] };
-    g_terrStalks = 1;
+    int savedQuads = g_plantQuads;
+    g_terrStalks = !grass;
+    if (grass) g_plantQuads = g_terrGrass = g_terrTrees = 1;
     // PM_SUN_JFLICKER_WINZ=z: the sun pass sees the voxel window starting at z (the hill partly beyond it: heightmap only), the depth comes from the whole hill.
     int winZ = getenv("PM_SUN_JFLICKER_WINZ") ? atoi(getenv("PM_SUN_JFLICKER_WINZ")) : -200;
     uint8_t *gameVox = g_vox, *renderVox = malloc(VOL_BYTES);
@@ -3435,10 +3398,14 @@ static JfStats run_jflicker(PMDevice *d, uint64_t *seq, int div, int flags, int 
     terrace_volume(-128, winZ);
     Scene scene = upload_scene(d, seq);
     float *prevL = NULL; double *prevP = NULL, *prevN = NULL; int *prevT = NULL; float prevVp[16]; double prevCam[3] = { 0, 0, 0 };
+    const int stride = (W + 3) / 4, patches = stride * ((H + 3) / 4);
+    typedef struct { double delta; int count; } Patch;
+    Patch *grid = grass ? calloc(patches, sizeof(Patch)) : NULL;
     for (int k = 0; k < N; k++) {
-        Cam cam = { { 0.5 + (moving ? 0.03 * k : 0.0), 170.5, 40.0 }, 0.0, -18.0, fovy };
+        Cam cam = { { 0.5 + (moving ? 0.03 * k : 0.0), lowScale ? 144.5 : 170.5, lowScale ? -12.0 : 40.0 }, 0.0, -18.0, fovy };
+        if (grass) { cam.pos[1] = 140.5; cam.pos[2] = 15.0; }
         double jx = 0.0, jy = 0.0;
-        if (!moving) { jx = halton_d(k % 8 + 1, 2) - 0.5; jy = halton_d(k % 8 + 1, 3) - 0.5; }
+        if (!moving) { jx = halton_d(k % (N - 1) + 1, 2) - 0.5; jy = halton_d(k % (N - 1) + 1, 3) - 0.5; }
         Frame f;
         g_vox = renderVox; g_win[2] = -200;
         make_frame(&f, W, H, &cam, jx, jy);
@@ -3466,6 +3433,14 @@ static JfStats run_jflicker(PMDevice *d, uint64_t *seq, int div, int flags, int 
                 if (px < 0 || py < 0 || px >= W || py >= H) continue;
                 int j = py * W + px;
                 if (prevL[j] < 0.0f) continue;
+                // Reprojection can land in a cutout hole. Measure these transitions
+                // before the same-surface filter drops them from the motion test.
+                if (grass && f.view[i] > 28.0 && fabs(prevP[3*j+1] - P[3*i+1]) < 1.0 &&
+                    ((fabs(Nn[3*i]) > 0.1 && fabs(Nn[3*i+2]) > 0.1 && prevN[3*j+1] > 0.99) ||
+                     (fabs(prevN[3*j]) > 0.1 && fabs(prevN[3*j+2]) > 0.1 && Nn[3*i+1] > 0.99))) {
+                    st.swaps++;
+                    if (fabsf(lum[i] - prevL[j]) > 0.10f) st.sparkles++;
+                }
                 int same = 1;
                 for (int a = 0; a < 3; a++) {
                     if (fabs(prevN[j * 3 + a] - Nn[i * 3 + a]) > 1e-6) same = 0;
@@ -3474,8 +3449,24 @@ static JfStats run_jflicker(PMDevice *d, uint64_t *seq, int div, int flags, int 
                 double e0 = prevP[j * 3] - P[i * 3], e1 = prevP[j * 3 + 1] - P[i * 3 + 1], e2 = prevP[j * 3 + 2] - P[i * 3 + 2];
                 if (!same || sqrt(e0 * e0 + e1 * e1 + e2 * e2) > 1.5 * pxAng * f.view[i] + 0.01) continue;
                 if (tl[i] != prevT[j]) continue;
+                if (grass) {
+                    // Crossed quads have diagonal normals. Track them separately
+                    // so the much larger number of solid pixels cannot hide flashes.
+                    if (fabs(Nn[3*i]) > 0.1 && fabs(Nn[3*i+2]) > 0.1) {
+                        st.blades++;
+                        if (fabsf(lum[i] - prevL[j]) > 0.15f) st.flashes++;
+                    }
+                    Patch *patch = grid + (i / W / 4) * stride + (i % W) / 4;
+                    patch->delta += lum[i] - prevL[j];
+                    patch->count++;
+                }
                 st.n++;
-                if (fabsf(lum[i] - prevL[j]) > 0.1f * fmaxf(fmaxf(lum[i], prevL[j]), 0.05f)) st.flips++;
+                if (fabsf(lum[i] - prevL[j]) > (lowScale ? 0.05f : 0.1f) * fmaxf(fmaxf(lum[i], prevL[j]), 0.05f)) st.flips++;
+            }
+            if (grass) {
+                for (int q = 0; q < patches; q++) if (grid[q].count >= 12)
+                    st.worstPatch = fmax(st.worstPatch, fabs(grid[q].delta) / grid[q].count);
+                memset(grid, 0, patches * sizeof(Patch));
             }
             free(prevL); free(prevP); free(prevN); free(prevT);
         }
@@ -3487,20 +3478,80 @@ static JfStats run_jflicker(PMDevice *d, uint64_t *seq, int div, int flags, int 
     }
     free(prevL); free(prevP); free(prevN); free(prevT);
     free_scene(&scene);
+    free(grid);
     free(renderVox);
-    g_terrStalks = 0;
+    g_terrStalks = g_terrGrass = g_terrTrees = 0;
+    g_plantQuads = savedQuads;
     g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+    if (grass) printf("  %s blade/ground flashes %ld of %ld\n", mode_name(d), st.sparkles, st.swaps);
     return st;
 }
+// Flat-colour motion tests miss texture peaks. Compare a lone highlight
+// with an equally bright continuous stripe under the same lighting.
+static void test_terrain_peaks(PMDevice *d, uint64_t *seq) {
+    enum { W = 64, H = 64 };
+    build_flat_floor();
+    finish_scene();
+    fill_heightmap();
+    SunCfg c = default_cfg();
+    c.flags = 7; c.debug = 0; c.div = 4; c.taps = 12; c.passes = 1; c.sixteen = 1;
+    Scene scene = upload_scene(d, seq);
+    float rgb[W*H*3];
+    for (int dist = 12; dist <= 72; dist += 60) {
+        Cam cam = { {0.5, 64.0 + dist, 0.5}, 0, -89.9, 40 };
+        Frame f;
+        make_frame(&f, W, H, &cam, 0, 0);
+        for (int i = 0; i < W*H; ++i) {
+            // A thin cutout half a block above a flat floor.
+            if (i == W*32+29 || i%W == 35) f.depth[i] = 0.05f / (dist - 0.5f);
+            f.sky[i] = 15; f.blk[i] = 0;
+            for (int k = 0; k < 3; ++k)
+                rgb[3*i+k] = i == W*32+29 || i%W == 35 ? 0.45f : 0.12f;
+        }
+        int result = 0;
+        Out o = run_sun(d, seq, &scene, &f, &c, rgb, &result, NULL);
+        float peak = o.rgba[4*(W*32+29)], line = o.rgba[4*(W*32+35)], bg = o.rgba[4*(W*32+30)];
+        printf("  %s terrain %d: peak %.3f, line %.3f, background %.3f\n", mode_name(d), dist, peak, line, bg);
+        CHECK(result == 1 && line > bg*2 && (dist == 12 ? peak > line*0.85f : peak < line*0.6f),
+              "terrain highlight response at %d blocks", dist);
+        free_out(&o);
+        free_frame(&f);
+    }
+    free_scene(&scene);
+}
 static void test_jitter_flicker(PMDevice *d, uint64_t *seq) {
+    test_terrain_peaks(d, seq);
     const int divs[2] = { 4, 2 }, fl[2] = { 4, 7 };
     for (int m = 0; m < 2; m++) for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {
         if (getenv("PM_SUN_JFLICKER_CASE") && atoi(getenv("PM_SUN_JFLICKER_CASE")) != m * 4 + a * 2 + b) continue;
-        JfStats s = run_jflicker(d, seq, divs[a], fl[b], m);
+        JfStats s = run_jflicker(d, seq, divs[a], fl[b], m, false, false);
         printf("  %s flicker, %s, %s, %s: %.2f %% of %ld matched pixels change luminance by more than 10 %%\n", mode_name(d), m ? "camera moving, no jitter" : "still camera, Halton jitter",
                divs[a] == 4 ? "Medium" : "High", fl[b] == 4 ? "relight only" : "full", s.n ? 100.0 * s.flips / s.n : 0.0, s.n);
         // Before the fix (texel face at block edges) the relight alone flipped 2.36 % (Medium, jitter), 1.82 % (High), 0.51 % / 0.27 % (moving); after it 0.09 % or less.
         if (fl[b] == 4) CHECK(s.flips * 200 < s.n, "relight face flicker: %.2f %% of %ld pixels", 100.0 * s.flips / s.n, s.n);
+    }
+    if (!getenv("PM_SUN_JFLICKER_CASE")) {
+        int saved = g_aoMode;
+        g_aoMode = 1;
+        JfStats s = run_jflicker(d, seq, 4, 7, 0, true, false);
+        JfStats meadow = run_jflicker(d, seq, 4, 7, 0, true, true);
+        JfStats moving = run_jflicker(d, seq, 4, 7, 1, true, true);
+        g_aoMode = saved;
+        printf("  %s 60%% grass, 23 phases: %ld of %ld flips, worst 4x4 change %.4f\n",
+               mode_name(d), meadow.flips, meadow.n, meadow.worstPatch);
+        CHECK(meadow.n > 7000000 && meadow.worstPatch < 0.30 && meadow.flips * 100 < meadow.n,
+              "coherent shadow jumps on grass: %.4f, %ld of %ld", meadow.worstPatch, meadow.flips, meadow.n);
+        printf("  %s 60%% grass, moving without jitter: %ld of %ld flips, worst 4x4 change %.4f\n",
+               mode_name(d), moving.flips, moving.n, moving.worstPatch);
+        printf("  %s moving camera, no wind: %ld flashes on %ld matched blade pixels\n", mode_name(d), moving.flashes, moving.blades);
+        CHECK(moving.swaps > 100000 && moving.sparkles * 100 < moving.swaps,
+              "blade/ground flashes during a pan: %ld of %ld", moving.sparkles, moving.swaps);
+        CHECK(moving.blades > 1000000 && moving.flashes * 10000 < moving.blades,
+              "bright grass flashes without wind: %ld of %ld", moving.flashes, moving.blades);
+        CHECK(moving.n > 8000000 && moving.worstPatch < 0.35 && moving.flips * 160 < moving.n,
+              "moving shadow jumps on grass: %.4f, %ld of %ld", moving.worstPatch, moving.flips, moving.n);
+        printf("  %s Medium 60%% low sun: %ld of %ld matched pixels change by over 5%%\n", mode_name(d), s.flips, s.n);
+        CHECK(s.n > 2000000 && s.flips * 10000 < 6 * s.n, "low sun flicker at 60%%: %ld of %ld", s.flips, s.n);
     }
 }
 
@@ -3771,18 +3822,22 @@ static void test_plant_roof(PMDevice *d, uint64_t *seq) {
 
 // Render one narrow strip of a cross quad over a real depth buffer. Its tip
 // can leave the voxel, so a ray cast clipped to the voxel cannot generate it.
-static void test_blade_strip(PMDevice *d, uint64_t *seq, int edge) {
+static void test_blade_strip(PMDevice *d, uint64_t *seq, int edge, bool medium, bool distant) {
     memset(g_vox, 0, VOL_BYTES);
     for (int z = -8; z <= 8; ++z) for (int x = -8; x <= 8; ++x) {
         put(x, 63, z, 1);
         if (edge ? x < 0 : z < 0) put(x, 64, z, 1);
     }
+    // A one-block overhang beyond the old 32-block fallback. Its top is
+    // below the coarse terrain walk's tolerance, but both plant rays hit it.
+    if (distant) for (int z = -2; z <= 2; z++) put(40, 69, z, 1);
     put(0, 64, 0, 26);
     finish_scene();
     fill_heightmap();
     Scene scene = upload_scene(d, seq);
     SunCfg c = default_cfg();
     c.debug = 1; c.passes = 2; c.top = c.htop = 90;
+    if (medium) { c.div = 4; c.taps = 12; c.passes = 1; }
     uint8_t sprite = 127;
     CHECK(pm_wave_grid(d, &sprite, 1, 1), "blade grid");
     // The offset cross ends 0.003 blocks inside an open Z boundary.
@@ -3796,7 +3851,7 @@ static void test_blade_strip(PMDevice *d, uint64_t *seq, int edge) {
         // The centre just clears the step at 58 degrees. At 56.4 both
         // anchors are blocked. Check individual pixels, never a tuft mean.
         for (int j = 0; j < 8; ++j) {
-            double amp = wind * (j + 1) / 8.0;
+            double amp = wind * (j + 1) / (medium ? 4.0 : 8.0);
             double dx = 0.09 * amp * (0.9063 * 1.25 - 0.4226 * 0.14);
             double dz = 0.09 * amp * (0.4226 * 1.25 + 0.9063 * 0.14);
             double dy = -0.6 * (dx*dx + dz*dz);
@@ -3820,20 +3875,21 @@ static void test_blade_strip(PMDevice *d, uint64_t *seq, int edge) {
                 across += wx > 1;
             }
             for (int lit = 0; lit <= 1; ++lit) {
-                set_light_elevation(&c, lit ? 58.0 : 56.4, edge ? 300 : 150);
+                if (distant) set_light_elevation(&c, lit ? 12.0 : 8.36, 90.0);
+                else set_light_elevation(&c, lit ? 58.0 : 56.4, edge ? 300 : 150);
                 int r = 0;
                 Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
                 CHECK(r == 1, "blade sun pass");
                 for (int i = 0; i < size*size; ++i) if (f.material[i] == 26) {
                     ++total;
-                    bad += !(fabs(o.rgba[4*i] - 0.5 * lit) <= 0.01);
+                    bad += !(fabs(o.rgba[4*i] - (distant ? 1.0 : 0.5) * lit) <= 0.01);
                 }
                 free_out(&o);
             }
             free_frame(&f);
         }
-        if (edge) printf("  %s blade edge wind %d distance %d: %d/%d unstable\n", mode_name(d), wind, dist, bad, total);
-        CHECK(total > 0 && (edge || !wind || across > 0) && !bad, "blade wind %d distance %d: %d/%d unstable, %d across", wind, dist, bad, total, across);
+        if (edge) printf("  %s blade edge divisor %d wind %d distance %d: %d/%d unstable\n", mode_name(d), c.div, wind, dist, bad, total);
+        CHECK(total > 0 && (edge || !wind || across > 0) && !bad, "blade divisor %d wind %d distance %d: %d/%d unstable, %d across", c.div, wind, dist, bad, total, across);
     }
     pm_wave_params(d, NULL);
     pm_wave_grid(d, NULL, 0, 0);
@@ -3841,8 +3897,11 @@ static void test_blade_strip(PMDevice *d, uint64_t *seq, int edge) {
 }
 
 static void test_blade_motion(PMDevice *d, uint64_t *seq) {
-    test_blade_strip(d, seq, 0);
-    test_blade_strip(d, seq, 1);
+    test_blade_strip(d, seq, 0, false, false);
+    test_blade_strip(d, seq, 1, false, false);
+    test_blade_strip(d, seq, 0, true, false);
+    test_blade_strip(d, seq, 1, true, false);
+    test_blade_strip(d, seq, 1, true, true);
 }
 
 // ---- snow staircase edges (PM_SUN_SNOW_ONLY=1 runs only this) --------------------------------------------------------------------------------
@@ -3967,7 +4026,39 @@ static void test_snow_edges(PMDevice *d, uint64_t *seq) {
     printf("  %s snow edges: 4 shapes, close and mid, 4 sub-pixel positions\n", mode_name(d));
 }
 
+// A sign rotated 22.5 degrees, viewed head on. Its board is
+// continuous even where the interior crosses sixteenth-block grid planes.
+static void test_sign_face(PMDevice *d, uint64_t *seq) {
+    memset(g_vox, 0, VOL_BYTES);
+    finish_scene();
+    Scene scene = upload_scene(d, seq);
+    SunCfg c = default_cfg();
+    c.debug = 2;
+    Cam cam = { { 1.25, 65.81, 2.31 }, -22.5, 0, 6 };
+    Frame f;
+    make_frame(&f, 256, 128, &cam, 0, 0);
+    for (int i = 0; i < f.W * f.H; i++) {
+        f.depth[i] = 0.05f / 6.0f;
+        f.sky[i] = 15;
+    }
+    for (int step = 0; step < 3; step++) {
+        f.cam.pos[0] += 0.006;
+        f.cam.pos[1] += 0.007;
+        int res = 0, wrong = 0;
+        Out out = run_sun(d, seq, &scene, &f, &c, NULL, &res, NULL);
+        CHECK(res == 1, "sign face did not render");
+        for (int y = 16; y < f.H - 16; y++) for (int x = 32; x < f.W - 32; x++)
+            wrong += out.rgba[4 * (y * f.W + x) + 2] < 0.95;
+        printf("  %s sign step %d: %d incorrect face normals\n", mode_name(d), step, wrong);
+        CHECK(wrong == 0, "grid lines changed the sign board normal");
+        free_out(&out);
+    }
+    free_frame(&f);
+    free_scene(&scene);
+}
+
 int main(void) {
+    int ran = 0, skipped = 0;
     setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
         build_table();
@@ -3975,12 +4066,17 @@ int main(void) {
         g_coarse = calloc(32 * 32 * 48, 1);
         g_height = calloc(512 * 512, 2);
         for (int m4 = 0; m4 <= 1; m4++) {
+            if (getenv(m4 ? "PM_SUN_M3_ONLY" : "PM_SUN_M4_ONLY")) continue;
             PMDevice *d = pm_device_create(1, m4);
-            if (!d) { printf("SKIP %s (Metal unavailable)\n", m4 ? "Metal 4" : "Metal 3"); continue; }
-            if (!m4 && getenv("PM_SUN_M4_ONLY")) { pm_device_destroy(d); continue; }
-            if (m4 && getenv("PM_SUN_M3_ONLY")) { pm_device_destroy(d); continue; }
-            if (m4 && !d->m4) { printf("SKIP Metal 4 (%s)\n", d->m4Reason); pm_device_destroy(d); continue; }
+            if (!d || (m4 && !d->m4)) {
+                printf("SKIP Metal %d (%s)\n", m4 ? 4 : 3, d ? d->m4Reason : "Metal unavailable");
+                if (d) pm_device_destroy(d);
+                skipped++;
+                continue;
+            }
+            ran++;
             uint64_t seq = 0;
+            if (getenv("PM_SUN_SIGN_ONLY")) { test_sign_face(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_LONE_ONLY")) { test_lone_leaf_shadow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_ROOF_ONLY")) { test_plant_roof(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SNOW_ONLY")) { test_snow_edges(d, &seq); test_swaying_snow(d, &seq); pm_device_destroy(d); continue; }
@@ -4018,6 +4114,7 @@ int main(void) {
             test_plant_distance(d, &seq);
             test_waving_leaf_edges(d, &seq);
             test_waving_leaf_layers(d, &seq);
+            test_sign_face(d, &seq);
             build_stage();
             Scene scene = upload_scene(d, &seq);
             test_shadow_vs_reference(d, &seq, &scene);
@@ -4033,7 +4130,8 @@ int main(void) {
             scene = upload_scene(d, &seq);
             test_jitter(d, &seq, &scene);
             test_block_light(d, &seq, &scene);
-            test_relight(d, &seq, &scene);
+            test_relight(d, &seq, &scene, 1);
+            test_relight(d, &seq, &scene, 3);
             test_rain(d, &seq, &scene);
 #ifdef PM_HAS_CLOUDS
             if (!getenv("PM_SKIP_CLOUD_SHADOW")) test_cloud_shadow(d, &seq, &scene);
@@ -4064,5 +4162,6 @@ int main(void) {
         }
     }
     CHECK(!g_imageMismatch, "image differs from reference beyond tolerance");
-    return g_failed ? 1 : 0;
+    if (g_failed) return 1;
+    return ran && !skipped ? 0 : 77;
 }

@@ -12,10 +12,10 @@ import io.github.imcinq.puremetal.ModPlatform;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Compatibility with DH 3.4.x for Minecraft 26.4 (tested on 3.4.1). On by default; -Dpuremetal.experimentalDistantHorizons=false turns it off. */
+/** Compatibility with DH for Minecraft 26.4 and 26.4.1. On by default; -Dpuremetal.experimentalDistantHorizons=false turns it off. */
 public final class DistantHorizonsExperiment {
     public static final String PROPERTY = "puremetal.experimentalDistantHorizons";
-    private static final String TESTED_VERSION = "3.4.1";
+    private static final java.util.List<String> TESTED_VERSIONS = java.util.List.of("3.4.1", "3.5.0");
     private static final Logger LOGGER = LoggerFactory.getLogger("Pure Metal");
     private static final int MAX_CLASS_BYTES = 2 * 1024 * 1024;
     private static final int MAX_CONFIG_BYTES = 4 * 1024 * 1024;
@@ -110,11 +110,11 @@ public final class DistantHorizonsExperiment {
                 LOGGER.warn("Pure Metal: DistantHorizons.toml could not be read or its renderingEngine entry is not understood. Set DH's rendering engine to AUTO and restart; until then the game uses its normal graphics backend instead of Metal.");
                 return Status.CONFIG_UNREADABLE;
             }
-            if (!TESTED_VERSION.equals(version)) {
-                LOGGER.warn("Pure Metal: Distant Horizons {} found; it keeps everything Pure Metal's DH support relies on, but the tested version is {}. The DH path is on.", version, TESTED_VERSION);
+            if (!TESTED_VERSIONS.contains(version)) {
+                LOGGER.warn("Pure Metal: Distant Horizons {} found; it keeps everything Pure Metal's DH support relies on, but the tested versions are {}. The DH path is on.", version, TESTED_VERSIONS);
                 return Status.ACTIVE_UNTESTED;
             }
-            LOGGER.info("Pure Metal: Distant Horizons path is on (DH 3.4.1 is the tested version). If Metal is selected, DH sees the Vulkan API label while rendering through Metal.");
+            LOGGER.info("Pure Metal: Distant Horizons path is on (tested DH {}). If Metal is selected, DH sees the Vulkan API label while rendering through Metal.", version);
             return Status.ACTIVE;
         } catch (Exception | LinkageError error) {
             LOGGER.warn("Pure Metal: DH preflight failed; using the normal backend fallback ({})", error.getClass().getSimpleName());

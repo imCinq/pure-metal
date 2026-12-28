@@ -1,6 +1,5 @@
 package io.github.imcinq.puremetal.mixin.diagnostics;
 
-import com.mojang.renderpearl.api.GpuFormat;
 import io.github.imcinq.puremetal.perf.LayerBounds;
 import io.github.imcinq.puremetal.perf.MeshBounds;
 import java.util.HashMap;

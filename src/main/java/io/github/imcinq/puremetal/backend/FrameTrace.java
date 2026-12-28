@@ -204,7 +204,7 @@ public final class FrameTrace {
                 submits.put(e.a, e.t);
             }
         }
-        long feedbacks = 0, feedbackLag = 0, feedbackLagMax = 0;
+        long feedbacks = 0, feedbackMatched = 0, feedbackLag = 0, feedbackLagMax = 0;
         java.util.Map<Long, Long> feedbackByFrame = new java.util.HashMap<>();
         for (Ev e : evs) {
             if (e.type != FEEDBACK) {
@@ -212,7 +212,8 @@ public final class FrameTrace {
             }
             feedbacks++;
             Long submit = submits.get(e.a);
-            if (submit != null && e.t > submit) {
+            if (submit != null && e.t >= submit) {
+                feedbackMatched++;
                 long lag = e.t - submit;
                 feedbackLag += lag;
                 feedbackLagMax = Math.max(feedbackLagMax, lag);
@@ -314,12 +315,7 @@ public final class FrameTrace {
                 cause = "wait: ?";
                 for (Ev e : evs) {
                     if (e.type == RCB && e.a == waitIdx) {
-                        long submit = 0;
-                        for (Ev s : evs) {
-                            if (s.type == SUBMIT && s.a == waitIdx) {
-                                submit = s.t;
-                            }
-                        }
+                        long submit = submits.getOrDefault(waitIdx, 0L);
                         double lag = ms(e.t - e.c), startDelay = submit == 0 ? -1 : ms(e.b - submit), exec = ms(e.c - e.b);
                         sub = String.format(java.util.Locale.ROOT, " submit#%d commit->gpuStart=%.1f gpuExec=%.1f gpuEnd->callback=%.1f", waitIdx, startDelay, exec, lag);
                         if (lag > 5.0) {
@@ -345,9 +341,9 @@ public final class FrameTrace {
             }
         }
         int windows = Math.max(frames.size() - 1, 0);
-        LOGGER.info("FRAMETRACE slow(>{}ms)={} of {} frames; causes={} | commitFeedback={} submitToFeedbackAvg={} max={} | eventListener={} matched={} feedbackToEventAvg={} max={}",
+        LOGGER.info("FRAMETRACE slow(>{}ms)={} of {} frames; causes={} | commitFeedback={} matched={} submitToFeedbackAvg={} max={} | eventListener={} matched={} feedbackToEventAvg={} max={}",
             SLOW_MS, slow, windows, causes,
-            feedbacks, feedbacks == 0 ? "n/a" : String.format(java.util.Locale.ROOT, "%.2f", ms(feedbackLag) / feedbacks),
+            feedbacks, feedbackMatched, feedbackMatched == 0 ? "n/a" : String.format(java.util.Locale.ROOT, "%.2f", ms(feedbackLag) / feedbackMatched),
             String.format(java.util.Locale.ROOT, "%.2f", ms(feedbackLagMax)),
             signals, signalMatched,
             signalMatched == 0 ? "n/a" : String.format(java.util.Locale.ROOT, "%.2f", ms(signalLag) / signalMatched),

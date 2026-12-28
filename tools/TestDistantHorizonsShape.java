@@ -102,7 +102,6 @@ public final class TestDistantHorizonsShape {
             expect(tag + " official", true, jar);
             if (j != 0) continue;
             String dev = "com/mojang/renderpearl/api/device/DeviceInfo";
-            String apiDesc = "()Lcom/seibel/distanthorizons/api/enums/config/EDhApiRenderingApi;";
             // Rule 1: the hook target.
             expect("getMcRenderingApi removed", false, jar.with(WRAPPER, c -> {c.methods.removeIf(m -> m.name.equals("getMcRenderingApi")); return c;}));
             expect("getMcRenderingApi renamed", false, jar.with(WRAPPER, c -> {method(c, "getMcRenderingApi").name = "getRenderingApi"; return c;}));

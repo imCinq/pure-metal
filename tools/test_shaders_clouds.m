@@ -45,14 +45,7 @@ static void submit_and_wait(PMDevice *d, uint64_t *seq) {
     assert(ok);
 }
 
-static id<MTLTexture> make_tex(PMDevice *d, MTLPixelFormat fmt, NSUInteger w, NSUInteger h) {
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
-    td.storageMode = MTLStorageModePrivate;
-    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    return [DEV_MTL(d) newTextureWithDescriptor:td];
-}
-
-static float h2f(uint16_t bits) { _Float16 h; memcpy(&h, &bits, 2); return (float)h; }
+#include "shader_scene.h"
 
 static void load_blocks(const char *dir) {
     for (int i = 0; i < NSCENES; i++) {
@@ -220,29 +213,6 @@ static NSString *probe_source(void) {
 typedef struct { simd_float4x4 vp; float a[4]; float b[4]; float wall[4]; } Cam;
 typedef struct { float color[4]; float misc[4]; } VanillaP;
 
-static id<MTLRenderPipelineState> pipeline(PMDevice *d, id<MTLLibrary> lib, NSString *fs, MTLPixelFormat fmt, bool depth) {
-    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-    pd.vertexFunction = [lib newFunctionWithName:@"scene_vs"];
-    pd.fragmentFunction = [lib newFunctionWithName:fs];
-    pd.colorAttachments[0].pixelFormat = fmt;
-    if (depth) pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-    NSError *err = nil;
-    id<MTLRenderPipelineState> p = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:pd error:&err];
-    CHECK(p, "pipeline %s: %s", fs.UTF8String, err.localizedDescription.UTF8String);
-    return p;
-}
-
-static void write_png(const char *path, const uint8_t *rgba, int w, int h) {
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = CGBitmapContextCreate((void *)rgba, w, h, 8, (size_t)w * 4, cs, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
-    CGImageRef img = CGBitmapContextCreateImage(ctx);
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
-    CGImageDestinationRef dst = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL);
-    CGImageDestinationAddImage(dst, img, NULL);
-    CHECK(CGImageDestinationFinalize(dst), "png %s", path);
-    CFRelease(dst); CFRelease(url); CGImageRelease(img); CGContextRelease(ctx); CGColorSpaceRelease(cs);
-}
-
 static void draw_full(PMDevice *d, id<MTLRenderPipelineState> pipe, void *depthState, void *color, void *depth, int w, int h, const float clear[4],
                       const void *b0, int n0, const void *b1, int n1, bool load) {
     void *colors[1] = { color };
@@ -374,15 +344,6 @@ static void vanilla_pass(PMDevice *d, Ctx *x, Frame *f, const View *v, void *col
     pm_pass_end(d);
 }
 
-static void readback16(PMDevice *d, uint64_t *seq, void *tex, int w, int h, float *out) {
-    void *rb = pm_buffer_create(d, (size_t)w * h * 8);
-    pm_copy_texture_to_buffer(d, tex, 0, 0, 0, 0, w, h, rb, 0, w * 8);
-    submit_and_wait(d, seq);
-    const uint16_t *p = pm_buffer_contents(rb);
-    for (size_t i = 0; i < (size_t)w * h * 4; i++) out[i] = h2f(p[i]);
-    pm_release(rb);
-}
-
 static void graded8(PMDevice *d, uint64_t *seq, void *tex, void *out8, int w, int h, int scene, uint8_t *out) {
     void *rb = pm_buffer_create(d, (size_t)w * h * 4);
     float frame[40] = { 0 };
@@ -400,8 +361,8 @@ static void check_finite(const float *px, size_t n, const char *what) {
 // ---- 1: coverage ----------------------------------------------------------------------------------------------------------------------------------------
 static void test_coverage(PMDevice *d, uint64_t *seq, Ctx *x) {
     enum { CW = 512, CH = 512 };
-    id<MTLRenderPipelineState> pipe = pipeline(d, x->lib, @"cov_fs", MTLPixelFormatR32Float, false);
-    id<MTLRenderPipelineState> wpipe = pipeline(d, x->lib, @"weather_fs", MTLPixelFormatR32Float, false);
+    id<MTLRenderPipelineState> pipe = scene_pipeline(d, x->lib, @"cov_fs", MTLPixelFormatR32Float, false);
+    id<MTLRenderPipelineState> wpipe = scene_pipeline(d, x->lib, @"weather_fs", MTLPixelFormatR32Float, false);
     void *t = pm_retain(make_tex(d, MTLPixelFormatR32Float, CW, CH));
     void *rb = pm_buffer_create(d, CW * CH * 4);
     PMCloudParams c = blocks[NOON].cloud[0];
@@ -467,7 +428,6 @@ static void test_coverage(PMDevice *d, uint64_t *seq, Ctx *x) {
     pm_release(t); pm_release(rb);
 }
 
-
 // ---- shared helpers for the image tests ------------------------------------------------------------------------------------------------------------------
 enum { TW = 480, TH = 270 };
 typedef struct { void *color, *depth; float *px, *base; } Img;
@@ -486,7 +446,7 @@ static void render_base(PMDevice *d, uint64_t *seq, Ctx *x, Frame *f, Img *m) {
     assert(pm_shaders_sky_params(d, &f->k, (int)sizeof(f->k)) == 1);
     assert(pm_shaders_light_pass(d, m->color, m->depth, 2) == 1);
     submit_and_wait(d, seq);
-    readback16(d, seq, m->color, TW, TH, m->base);
+    readback_rgba16(d, seq, m->color, TW, TH, m->base);
 }
 
 // Cloud statistics over the image: fraction of pixels the clouds changed (by more than 2 % of the base luminance plus 0.003) and the mean luminance there.
@@ -538,7 +498,7 @@ static void test_stability(PMDevice *d, uint64_t *seq, Ctx *x) {
             memcpy(g.c.prevViewProj, &prevVP, 64);
             memcpy(&prevVP, g.c.viewProj, 64);
             render_clouds(d, seq, x, &g, m.color, m.depth, TW, TH, 1, 32 + i, false);
-            readback16(d, seq, m.color, TW, TH, m.px);
+            readback_rgba16(d, seq, m.color, TW, TH, m.px);
             check_finite(m.px, (size_t)TW * TH, "stability");
             if (getenv("PM_CLOUD_TRACE_PX") && run == 0) {
                 int tx = 0, ty = 0; sscanf(getenv("PM_CLOUD_TRACE_PX"), "%d,%d", &tx, &ty);
@@ -547,7 +507,7 @@ static void test_stability(PMDevice *d, uint64_t *seq, Ctx *x) {
                 void *hb = pm_buffer_create(d, 8);
                 pm_copy_texture_to_buffer(d, d->shCloudHistD[d->shCloudCur], 0, 0, tx, ty, 1, 1, hb, 0, 8);
                 submit_and_wait(d, seq);
-                for (int c = 0; c < 4; c++) hd[c] = h2f(((const uint16_t *)pm_buffer_contents(hb))[c]);
+                for (int c = 0; c < 4; c++) hd[c] = half_to_float(((const uint16_t *)pm_buffer_contents(hb))[c]);
                 pm_release(hb);
                 printf("    frame %d px %d,%d: %.4f %.4f %.4f depth %.1f %.1f %.1f path %.0f\n", i, tx, ty, q[0], q[1], q[2], hd[0], hd[1], hd[2], hd[3]);
             }
@@ -586,7 +546,7 @@ static void test_stability(PMDevice *d, uint64_t *seq, Ctx *x) {
             r.c.march[0] = 9.0f; r.c.march[1] = 256.0f;   // the same reach (48 x 48 = 9 x 256 blocks)
             pm_shaders_clouds_release(d);
             render_clouds(d, seq, x, &r, m.color, m.depth, TW, TH, 32, 0, true);
-            readback16(d, seq, m.color, TW, TH, m.px);
+            readback_rgba16(d, seq, m.color, TW, TH, m.px);
             pm_shaders_clouds_release(d);
             if (panPx == 0.0f) for (int p = 0; p < TW * TH; p++) acc[p] -= luma3(m.px + p * 4);
             else for (int p = 0; p < TW * TH; p++) acc[p] = 0.0f;   // the pan's average is not comparable to a still reference: flicker only
@@ -621,18 +581,18 @@ static void test_history(PMDevice *d, uint64_t *seq, Ctx *x) {
     // A reset frame is the trace alone: after 30 frames of history, frame 40 with reset equals frame 40 rendered from nothing.
     render_clouds(d, seq, x, &f, m.color, m.depth, TW, TH, 30, 0, true);
     render_clouds(d, seq, x, &f, m.color, m.depth, TW, TH, 1, 40, true);
-    readback16(d, seq, m.color, TW, TH, m.px);
+    readback_rgba16(d, seq, m.color, TW, TH, m.px);
     pm_shaders_clouds_release(d);
     render_clouds(d, seq, x, &f, m.color, m.depth, TW, TH, 1, 40, true);
-    readback16(d, seq, m.color, TW, TH, fresh);
+    readback_rgba16(d, seq, m.color, TW, TH, fresh);
     CHECK(memcmp(m.px, fresh, sizeof(float) * TW * TH * 4) == 0, "a reset frame still uses the history");
     // Without the reset the history blends: frames 41 to 44 continue the cycle, so frame 44 traces the same pixels (phase 0: even x and y, the trace is at full
     // resolution here) as a fresh reset frame 44; at those pixels a blended result differs from the fresh trace, an unblended one would equal it.
     render_clouds(d, seq, x, &f, m.color, m.depth, TW, TH, 4, 41, false);
-    readback16(d, seq, m.color, TW, TH, m.px);
+    readback_rgba16(d, seq, m.color, TW, TH, m.px);
     pm_shaders_clouds_release(d);
     render_clouds(d, seq, x, &f, m.color, m.depth, TW, TH, 1, 44, true);
-    readback16(d, seq, m.color, TW, TH, fresh);
+    readback_rgba16(d, seq, m.color, TW, TH, fresh);
     {
         render_base(d, seq, x, &f, &m);
         int traced = 0, blended = 0;
@@ -663,10 +623,10 @@ static void test_history(PMDevice *d, uint64_t *seq, Ctx *x) {
     submit_and_wait(d, seq);
     memcpy(wallZ, pm_buffer_contents(zrb), TW * TH * 4);
     render_clouds(d, seq, x, &open, m.color, m.depth, TW, TH, 1, 32, false);
-    readback16(d, seq, m.color, TW, TH, m.px);
+    readback_rgba16(d, seq, m.color, TW, TH, m.px);
     pm_shaders_clouds_release(d);
     render_clouds(d, seq, x, &open, m.color, m.depth, TW, TH, 1, 32, true);
-    readback16(d, seq, m.color, TW, TH, fresh);
+    readback_rgba16(d, seq, m.color, TW, TH, fresh);
     render_base(d, seq, x, &open, &m);
     pm_copy_texture_to_buffer(d, m.depth, 0, 0, 0, 0, TW, TH, zrb, 0, TW * 4);
     submit_and_wait(d, seq);
@@ -695,7 +655,6 @@ static void test_history(PMDevice *d, uint64_t *seq, Ctx *x) {
     free(fresh); free(wallZ); free(openZ);
     img_free(&m);
 }
-
 
 // ---- camera: view bob and MetalFX jitter ------------------------------------------------------------------------------------------------------------------
 // Bob: the projection carries a translation (vanilla's bobbing), in the depth camera and the trace camera alike: the clouds on sky pixels must not move.
@@ -735,11 +694,11 @@ static void test_camera(PMDevice *d, uint64_t *seq, Ctx *x) {
     pm_shaders_clouds_release(d);
     render_clouds(d, seq, x, &f, m.color, m.depth, TW, TH, 8, 0, true);
     float *a = malloc(sizeof(float) * TW * TH * 4);
-    readback16(d, seq, m.color, TW, TH, a);
+    readback_rgba16(d, seq, m.color, TW, TH, a);
     g = f; bob_frame(&g, (simd_float3){ 0.08f, 0.05f, -0.06f });
     pm_shaders_clouds_release(d);
     render_clouds(d, seq, x, &g, m.color, m.depth, TW, TH, 8, 0, true);
-    readback16(d, seq, m.color, TW, TH, m.px);
+    readback_rgba16(d, seq, m.color, TW, TH, m.px);
     double sum = 0; int n = 0;
     for (int y = 2; y < TH / 2; y++) for (int xx = 0; xx < TW; xx++) { int i = y * TW + xx; double b = luma3(a + i * 4); sum += fabs(luma3(m.px + i * 4) - b) / fmax(b, 0.05); n++; }
     printf("  %s view bob (0.1 block): sky with clouds moves by %.5f (relative, mean)\n", tag, sum / n);
@@ -761,7 +720,7 @@ static void test_camera(PMDevice *d, uint64_t *seq, Ctx *x) {
     for (int i = 0; i < 48; i++) {
         g = f; jitter_frame(&g, &base, jit[i & 7][0] * TW / JW, jit[i & 7][1] * TH / JH);
         render_clouds(d, seq, x, &g, jc, jd, JW, JH, 1, i, i == 0);
-        readback16(d, seq, jc, JW, JH, jpx);
+        readback_rgba16(d, seq, jc, JW, JH, jpx);
         pm_copy_texture_to_buffer(d, jd, 0, 0, 0, 0, JW, JH, zrb, 0, JW * 4);
         submit_and_wait(d, seq);
         memcpy(z1, pm_buffer_contents(zrb), JW * JH * 4);
@@ -798,11 +757,11 @@ static void test_halo(PMDevice *d, uint64_t *seq, Ctx *x) {
     pm_shaders_clouds_release(d);
     render_clouds(d, seq, x, &open, m.color, m.depth, TW, TH, 16, 0, true);
     float *openPx = malloc(sizeof(float) * TW * TH * 4);
-    readback16(d, seq, m.color, TW, TH, openPx);
+    readback_rgba16(d, seq, m.color, TW, TH, openPx);
     pm_shaders_clouds_release(d);
     render_base(d, seq, x, &w, &m);
     render_clouds(d, seq, x, &w, m.color, m.depth, TW, TH, 16, 0, true);
-    readback16(d, seq, m.color, TW, TH, m.px);
+    readback_rgba16(d, seq, m.color, TW, TH, m.px);
     // Terrain pixels (base differs from the open base's sky... simpler: depth buffer) stay exactly as without clouds.
     void *rb = pm_buffer_create(d, TW * TH * 4);
     pm_copy_texture_to_buffer(d, m.depth, 0, 0, 0, 0, TW, TH, rb, 0, TW * 4);
@@ -841,7 +800,7 @@ static Stats view_stats(PMDevice *d, uint64_t *seq, Ctx *x, Img *m, const View *
     pm_shaders_clouds_release(d);
     render_base(d, seq, x, &f, m);
     CHECK(render_clouds(d, seq, x, &f, m->color, m->depth, TW, TH, 16, 0, true) == 1, "%s not drawn", v->name);
-    readback16(d, seq, m->color, TW, TH, m->px);
+    readback_rgba16(d, seq, m->color, TW, TH, m->px);
     check_finite(m->px, (size_t)TW * TH, v->name);
     return cloud_stats(m);
 }
@@ -886,7 +845,7 @@ static void shadow_read(PMDevice *d, uint64_t *seq, float *out) {
     pm_copy_texture_to_buffer(d, d->shCloudShadowMap, 0, 0, 0, 0, 256, 256, rb, 0, 256 * 2);
     submit_and_wait(d, seq);
     const uint16_t *p = pm_buffer_contents(rb);
-    for (int i = 0; i < 256 * 256; i++) out[i] = h2f(p[i]);
+    for (int i = 0; i < 256 * 256; i++) out[i] = half_to_float(p[i]);
     pm_release(rb);
 }
 
@@ -934,16 +893,6 @@ static void test_shadow(PMDevice *d, uint64_t *seq, Ctx *x) {
     printf("  %s cloud shadow: mean %.3f (%.3f..%.3f); sub texel camera moves change %.5f, one texel move shifts exactly (%.5f), 0.125 block of wind changes %.4f\n",
            d->m4 ? "Metal 4" : "Metal 3", mean / 65536, mn, mx, worstSub, worstShift, worstWind);
     CHECK(mx - mn > 0.3, "the cloud shadow map is flat");
-    // Noon: the lit fraction of the ground follows the clear sky coverage (about 1 - 0.42), golden hour sees more of the slab along the light.
-    {
-        View vn = { "shadow", NOON, 0.0f, 0.2f, 72.0f, 0 };
-        Frame fn; setup_frame(&vn, TW, TH, view_dir(&vn, &blocks[NOON].sky), &fn);
-        shadow_frame(d, seq, &fn); shadow_read(d, seq, b);
-        double mnoon = 0; int lit = 0;
-        for (int i = 0; i < 65536; i++) { mnoon += b[i] / 65536.0; lit += b[i] > 0.5f; }
-        printf("  %s cloud shadow at noon: mean transmittance %.3f, %.1f %% of the ground lit\n", d->m4 ? "Metal 4" : "Metal 3", mnoon, lit / 655.36);
-        CHECK(mnoon > 0.4 && mnoon < 0.8, "noon cloud shadow coverage off (%.3f)", mnoon);
-    }
     // /time set 10000, clear and rain: what the ground gets (1 - strength x (1 - T)), how patchy it is, and how much of it changes over 9.5 s of wind.
     for (int sc = DAY10000; sc <= RAIN10000; sc++) {
         View vt = { "shadow", sc, 0.0f, 0.2f, 72.0f, 0 };
@@ -982,14 +931,34 @@ static void shadow_ref_read(PMDevice *d, uint64_t *seq, void *pipe, void *tex, c
     pm_copy_texture_to_buffer(d, tex, 0, 0, 0, 0, 256, 256, rb, 0, 256 * 2);
     submit_and_wait(d, seq);
     const uint16_t *p = pm_buffer_contents(rb);
-    for (int i = 0; i < 65536; i++) out[i] = h2f(p[i]);
+    for (int i = 0; i < 65536; i++) out[i] = half_to_float(p[i]);
     pm_release(rb);
 }
 
 static void test_shadow_low_sun(PMDevice *d, uint64_t *seq, Ctx *x) {
-    void *refPipe = pm_retain(pipeline(d, x->lib, @"shadow_ref_fs", MTLPixelFormatR16Float, false));
+    void *refPipe = pm_retain(scene_pipeline(d, x->lib, @"shadow_ref_fs", MTLPixelFormatR16Float, false));
     void *refTex = pm_retain(make_tex(d, MTLPixelFormatR16Float, 256, 256));
     float *a = malloc(65536 * sizeof(float)), *b = malloc(65536 * sizeof(float)), *ref = malloc(65536 * sizeof(float));
+
+    // Compare noon with the dense reference for the same weather and coverage.
+    {
+        View vn = { "shadow", NOON, 0.0f, 0.2f, 72.0f, 0 };
+        Frame fn; setup_frame(&vn, TW, TH, view_dir(&vn, &blocks[NOON].sky), &fn);
+        shadow_frame(d, seq, &fn); shadow_read(d, seq, b);
+        shadow_ref_read(d, seq, refPipe, refTex, &fn.c, ref);
+        double error = 0;
+        int lit = 0, expected = 0;
+        for (int i = 0; i < 65536; i++) {
+            error += fabs(b[i] - ref[i]);
+            lit += b[i] > 0.5f;
+            expected += ref[i] > 0.5f;
+        }
+        error /= 65536;
+        printf("  %s noon shadow mean absolute error %.4f, lit %.1f %% vs %.1f %% reference\n",
+               d->m4 ? "Metal 4" : "Metal 3", error, lit / 655.36, expected / 655.36);
+        CHECK(expected > 6553 && expected < 62259 && error < 0.02 && abs(lit - expected) < 0.03 * 65536,
+              "noon cloud shadow coverage off (error %.4f, lit %d vs %d)", error, lit, expected);
+    }
 
     // Time 11500: sunAngle = (11500 - 6000) / 24000 * 2*pi = 82.5 deg, tilted 30 deg -> elevation 6.49 deg.
     // Scattered cloud region (2048, 7168) in the real weather map so clouds cast long shadows across the map.
@@ -1290,7 +1259,7 @@ static void test_looks(PMDevice *d, uint64_t *seq, Ctx *x, const char *outDir) {
         Frame f;
         setup_frame(v, VW, VH, view_dir(v, &blocks[v->scene].sky), &f);
         CHECK(render_clouds(d, seq, x, &f, color, depth, VW, VH, 48, 0, true) == 1, "%s: clouds not drawn", v->name);
-        readback16(d, seq, color, VW, VH, px);
+        readback_rgba16(d, seq, color, VW, VH, px);
         check_finite(px, (size_t)VW * VH, v->name);
         graded8(d, seq, color, out8, VW, VH, v->scene, ours);
         // vanilla: the same scene and sky, box clouds instead
@@ -1388,8 +1357,8 @@ int main(void) {
             NSString *src = [[scene_source() stringByAppendingString:SHADERS_CLOUD_SHADER] stringByAppendingString:probe_source()];
             x.lib = pm_new_library(d, src, shaders_sun_options(), &err);
             CHECK(x.lib, "scene library: %s", err.localizedDescription.UTF8String);
-            x.scene = pipeline(d, x.lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
-            x.vanilla = pipeline(d, x.lib, @"vanilla_fs", MTLPixelFormatRGBA16Float, false);
+            x.scene = scene_pipeline(d, x.lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
+            x.vanilla = scene_pipeline(d, x.lib, @"vanilla_fs", MTLPixelFormatRGBA16Float, false);
             x.ds = pm_depth_state_create(d, 1, 0, 1);
             wait_noise(d, &seq);
             // Upload the noise: a cloud pass with a staged block uploads it first.
