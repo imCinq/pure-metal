@@ -57,6 +57,7 @@
     "visual.SnowOnLeavesAtlasMixin",
     "visual.IceCeilingMixin",
     "visual.sodium.IceCeilingMixin",
+    "visual.sodium.WaterEdgeMixin",
     "voxel.ClientChunkCacheVoxelMixin",
     "voxel.LevelChunkVoxelMixin"
   ],

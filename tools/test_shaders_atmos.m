@@ -21,6 +21,7 @@
 #include <simd/simd.h>
 #include <stdio.h>
 #include <string.h>
+#include "test_submit.h"
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); exit(1); } } while (0)
 
@@ -30,19 +31,7 @@ typedef struct { PMAtmosParams at; PMSkyParams sky; float grade[12]; } SceneBloc
 static SceneBlock blocks[NSCENES];
 enum { VW = 960, VH = 540 };
 
-static void submit_and_wait(PMDevice *d, uint64_t *seq) {
-    pm_submit(d, ++(*seq));
-    assert(pm_wait(d, *seq, 5000000000LL) && !pm_device_failed(d));
-}
-
-static id<MTLTexture> make_tex(PMDevice *d, MTLPixelFormat fmt, NSUInteger w, NSUInteger h) {
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
-    td.storageMode = MTLStorageModePrivate;
-    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    return [DEV_MTL(d) newTextureWithDescriptor:td];
-}
-
-static float h2f(uint16_t bits) { _Float16 h; memcpy(&h, &bits, 2); return (float)h; }
+#include "shader_scene.h"
 static uint16_t f2h(float f) { _Float16 h = (_Float16)f; uint16_t b; memcpy(&b, &h, 2); return b; }
 
 static void load_blocks(const char *dir) {
@@ -253,29 +242,6 @@ static NSString *scene_source(void) {
 
 typedef struct { simd_float4x4 vp, inv; float cam[4], kind[4], fog[4], fogCol[4], sun[4], misc[4]; } Scn;
 
-static id<MTLRenderPipelineState> pipeline(PMDevice *d, id<MTLLibrary> lib, NSString *fs, MTLPixelFormat fmt, bool depth) {
-    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-    pd.vertexFunction = [lib newFunctionWithName:@"scene_vs"];
-    pd.fragmentFunction = [lib newFunctionWithName:fs];
-    pd.colorAttachments[0].pixelFormat = fmt;
-    if (depth) pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-    NSError *err = nil;
-    id<MTLRenderPipelineState> p = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:pd error:&err];
-    CHECK(p, "pipeline %s: %s", fs.UTF8String, err.localizedDescription.UTF8String);
-    return p;
-}
-
-static void write_png(const char *path, const uint8_t *rgba, int w, int h) {
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = CGBitmapContextCreate((void *)rgba, w, h, 8, (size_t)w * 4, cs, kCGImageAlphaNoneSkipLast | kCGBitmapByteOrderDefault);
-    CGImageRef img = CGBitmapContextCreateImage(ctx);
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
-    CGImageDestinationRef dst = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL);
-    CGImageDestinationAddImage(dst, img, NULL);
-    CHECK(CGImageDestinationFinalize(dst), "png %s", path);
-    CFRelease(dst); CFRelease(url); CGImageRelease(img); CGContextRelease(ctx); CGColorSpaceRelease(cs);
-}
-
 static void draw_full(PMDevice *d, id<MTLRenderPipelineState> pipe, void *depthState, void *color, void *depth, int w, int h, const float clear[4],
                       const void *b0, int n0, const void *b1, int n1, const void *b2, int n2) {
     void *colors[1] = { color };
@@ -380,7 +346,7 @@ static void readback16(PMDevice *d, uint64_t *seq, void *tex, int w, int h, floa
     pm_copy_texture_to_buffer(d, tex, 0, 0, 0, 0, w, h, rb, 0, w * 8);
     submit_and_wait(d, seq);
     const uint16_t *px = pm_buffer_contents(rb);
-    for (int i = 0; i < w * h; i++) for (int j = 0; j < 3; j++) out[i * 3 + j] = h2f(px[i * 4 + j]);
+    for (int i = 0; i < w * h; i++) for (int j = 0; j < 3; j++) out[i * 3 + j] = half_to_float(px[i * 4 + j]);
     pm_release(rb);
 }
 
@@ -921,6 +887,7 @@ static void test_underwater(PMDevice *d, uint64_t *seq, Pipes *P, const char *di
             if (k == 1) { // the first phase 9 look
                 for (int i = 0; i < 3; i++) at.dim[i] = 0.012f * -logf(fminf(fmaxf(at.hazeCol[i], 0.02f), 1.0f)) + 0.004f;
                 at.dim[3] = 0.0f;
+                at.dim2[3] = 0.0f; // The original reference predates underwater sunlight and caustics.
             }
             if (k > 0) r = pm_shaders_atmos(d, T.color, T.depth, &at, (int)sizeof(at));
             CHECK(r != 0, "underwater atmosphere ran");
@@ -1112,6 +1079,159 @@ static void test_underwater_line(PMDevice *d, uint64_t *seq) {
     printf("  %s water line: %d px of edge, %d of the walls in vanilla's fog color (%d with the surface a block low), %d of the surface exchanged twice\n",
            d->m4 ? "Metal 4" : "Metal 3", line, raw[0], raw[1], twice);
     if (!getenv("PM_ATMOS_LINE_REPORT")) CHECK(line > 500 && raw[0] == 0 && raw[1] == 0 && twice * 50 < line, "dashes along the water line");
+    // Two vertical panels with identical depth and color. The left one
+    // appeared in the water pass, the right one was already opaque.
+    // With extinction disabled, shafts add at most as much to a bright
+    // panel as to a dark one. Only the opaque panel can amplify contrast.
+    __fp16 *openRoof = malloc(256 * 256 * 2 * sizeof(*openRoof));
+    for (int i = 0; i < 256 * 256 * 2; i++) openRoof[i] = -2048;
+    CHECK(pm_shaders_underwater(d, openRoof, 1, 3, 5, 0, 0, 62), "open lake");
+    free(openRoof);
+    uw_params(&at, 3, 5, 1);
+    at.dim[0] = at.dim[1] = at.dim[2] = 0;
+    at.fog[0] = at.fog[2] = 100;
+    at.fog[1] = at.fog[3] = 200;
+    for (size_t i = 0; i < n; i++) {
+        z[i] = zo[i];
+        if (i % W < W/2) zo[i] = 0;
+    }
+    PMWaterParams saved = d->shWater;
+    d->shWater.amb[3] = -1;
+    d->shWater.blk[3] = 1;
+    // A sheet transmits the sky nearly straight. Translating along that
+    // sun ray must preserve every wave, even across a block boundary.
+    PMAtmosParams probe = at;
+    probe.sun[0] = 0.8f; probe.sun[1] = 0.6f; probe.sun[2] = 0;
+    probe.haze[3] = 1.0f / probe.sun[1];
+    probe.cam[0] = 71.95f; probe.dim2[0] = -9.0f;
+    float start[14][2], end[14][2];
+    uw_phases(&probe, start);
+    probe.cam[0] += 0.15f; probe.dim2[0] -= 0.15f; probe.haze[0] += 0.20f;
+    uw_phases(&probe, end);
+    float drift = 0;
+    for (int j = 0; j < 14; j++)
+        drift = fmaxf(drift, hypotf(start[j][0]-end[j][0], start[j][1]-end[j][1]));
+    printf("  Wall sun phase drift %.7f\n", drift);
+    CHECK(drift < 0.0001f, "wall beams diverge from transmitted sun");
+    float *dark = malloc(n * 3 * sizeof(float));
+    for (int above = 0; above <= 6; above++) {
+        // Both panels face -X. Illuminate them first, then reverse the sun.
+        at.sun[0] = above == 2 ? 0.8f : -0.8f;
+        at.sun[1] = 0.6f; at.sun[2] = 0;
+        if (above >= 3) { at.sun[0] = 0; at.sun[1] = 1; }
+        if (above >= 4) {
+            // A bank four blocks below the eye in a tall sheet. Vanilla sky light has run out.
+            at.cam[3] = 0;
+            __fp16 *map = malloc(256 * 256 * 2 * sizeof(*map));
+            for (int i = 0; i < 256 * 256 * 2; i++) map[i] = above == 5 ? 90 : above == 6 ? 56 : 70;
+            CHECK(pm_shaders_underwater(d, map, 1, 3, 5, 0, 0, 62), "sheet floor map");
+            free(map);
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                simd_float4 pt = simd_mul(inv, (simd_float4){(x+0.5f)*2/W-1, (y+0.5f)*2/H-1, 0.5f, 1});
+                simd_float3 ray = simd_normalize(pt.xyz / pt.w);
+                float depth = 0;
+                if (ray.y < -0.1f) {
+                    simd_float4 clip = simd_mul(vp, simd_make_float4(ray * (-4 / ray.y), 1));
+                    depth = clip.z / clip.w;
+                }
+                z[y*W+x] = zo[y*W+x] = depth;
+            }
+        }
+        if (above) { at.dim2[0] = -12.0f; at.cam[0] = 74.0f; at.haze[3] = 1.0f / fmaxf(at.sun[1], 0.15f); }
+        if (above == 6) { at.dim2[0] = 2; at.cam[0] = 60; at.haze[3] = 0; }
+        for (int k = 0; k < 2; k++) {
+            for (size_t i = 0; i < 3*n; i++) in[i] = k ? 0.75f : 0.25f;
+            pm_copy_buffer_to_texture(d, db, 0, W * 4, H, T.depth, 0, 0, 0, 0, W, H);
+            pm_copy_buffer_to_texture(d, sb, 0, W * 4, H, d->shWaterSnapD, 0, 0, 0, 0, W, H);
+            upload16(d, seq, T.color, W, H, in);
+            d->shLightFresh = 0; d->shAtSnapFresh = 1;
+            CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, sizeof(at)), "wall lighting");
+            readback16(d, seq, T.color, W, H, k ? out : dark);
+        }
+        int gain[2] = {0};
+        for (size_t i = 0; i < n; i++) if (out[3*i+1] - dark[3*i+1] > 0.57f) gain[i % W >= W/2]++;
+        if (above < 4) printf("  Caustic gain on water %d, on stone %d\n", gain[0], gain[1]);
+        if (above >= 4) {
+            printf("  Floor case %d, caustic gain %d\n", above, gain[0]+gain[1]);
+            CHECK(above != 5 ? gain[0]+gain[1] > 1000 : gain[0]+gain[1] == 0, "sheet floor exposure");
+            continue;
+        }
+        if (above == 2) {
+            CHECK(!gain[0] && !gain[1], "backlit wall receives direct caustics");
+            continue;
+        }
+        CHECK(!gain[0] && gain[1] > 1000, "wall receives caustics or stone lost them");
+        if (above == 1) {
+            int elevated = 0;
+            for (int y = H/2-24; y < H/2+24; y++) for (int x = W/2; x < W; x++) {
+                int i = 3*(y*W+x)+1;
+                if (out[i] - dark[i] > 0.57f) elevated++;
+            }
+            printf("  Caustic gain on elevated stone %d\n", elevated);
+            CHECK(elevated > 100, "no caustics on the submerged bank above the lake");
+            // At the horizon the two adjacent rays hit the same sheet.
+            // Neither ray should lose its entire shaft integral.
+            int row = 0;
+            float best = 1;
+            for (int y = 1; y < H; y++) {
+                simd_float4 pt = simd_mul(inv, (simd_float4){0, (float)y/H*2-1, 0.5f, 1});
+                float dy = fabsf(simd_normalize(pt.xyz / pt.w).y - 0.001f);
+                if (dy < best) { row = y; best = dy; }
+            }
+            double jump = 0;
+            for (int x = 0; x < W/2; x++) {
+                int i = 3*(row*W+x)+1;
+                jump += fabsf(dark[i] - dark[i-3*W]);
+            }
+            printf("  Wall horizon mean jump %.6f\n", jump/(W/2));
+            CHECK(jump/(W/2) < 0.005, "shaft cutoff at eye height");
+        }
+    }
+    // Cross the adjacent lake height without leaving the vertical column.
+    // The top half looks into open water and the bottom half at a fixed floor.
+    float basin = 63.0f - 1.0f/9.0f;
+    __fp16 *floorMap = malloc(256*256*2*sizeof(*floorMap));
+    for (int i = 0; i < 256*256*2; i++) floorMap[i] = 58;
+    CHECK(pm_shaders_underwater(d, floorMap, 1, 3, 5, 0, 0, basin), "crossing map");
+    free(floorMap);
+    at.sun[0] = 0.8f; at.sun[1] = 0.6f; at.sun[2] = 0;
+    at.cam[3] = 1;
+    d->shWater.amb[3] = -2;
+    for (int k = 0; k < 3; k++) {
+        float eye = basin + (k == 1 ? 0.001f : -0.001f);
+        at.cam[0] = eye; at.dim2[0] = basin - eye;
+        at.haze[3] = 1.0f / at.sun[1];
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            size_t i = y*W+x;
+            simd_float4 pt = simd_mul(inv, (simd_float4){(x+0.5f)*2/W-1, (y+0.5f)*2/H-1, 0.5f, 1});
+            simd_float3 ray = simd_normalize(pt.xyz / pt.w);
+            float depth = 0;
+            if (ray.y < -0.1f) {
+                simd_float4 clip = simd_mul(vp, simd_make_float4(ray * ((58-eye)/ray.y), 1));
+                depth = clip.z / clip.w;
+            }
+            z[i] = zo[i] = depth;
+            for (int j = 0; j < 3; j++) in[3*i+j] = 0.4f;
+        }
+        pm_copy_buffer_to_texture(d, db, 0, W*4, H, T.depth, 0, 0, 0, 0, W, H);
+        pm_copy_buffer_to_texture(d, sb, 0, W*4, H, d->shWaterSnapD, 0, 0, 0, 0, W, H);
+        upload16(d, seq, T.color, W, H, in);
+        d->shLightFresh = 0; d->shAtSnapFresh = 1;
+        CHECK(pm_shaders_atmos(d, T.color, T.depth, &at, sizeof(at)), "sheet crossing");
+        readback16(d, seq, T.color, W, H, k == 1 ? out : dark);
+        if (k) {
+            double diff[2] = {0}; int count[2] = {0};
+            for (size_t i = 0; i < n; i++) {
+                int floorHit = z[i] > 0;
+                diff[floorHit] += fabsf(out[3*i+1] - dark[3*i+1]);
+                count[floorHit]++;
+            }
+            printf("  Basin crossing %d: shafts %.6f floor %.6f\n", k, diff[0]/count[0], diff[1]/count[1]);
+            CHECK(diff[0]/count[0] < 0.002 && diff[1]/count[1] < 0.005, "sheet lighting popped");
+        }
+    }
+    free(dark);
+    d->shWater = saved;
     g_uwForward = NULL;
     pm_release(db); pm_release(sb);
     free(in); free(out); free(kind);
@@ -1433,8 +1553,8 @@ int main(void) {
             id<MTLLibrary> lib = pm_new_library(d, scene_source(), shaders_safe_options(), &err);
             CHECK(lib, "scene library: %s", err.localizedDescription.UTF8String);
             Pipes P;
-            P.scene = pipeline(d, lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
-            P.hist = pipeline(d, lib, @"cloudhist_fs", MTLPixelFormatRGBA16Float, false);
+            P.scene = scene_pipeline(d, lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
+            P.hist = scene_pipeline(d, lib, @"cloudhist_fs", MTLPixelFormatRGBA16Float, false);
             P.ds = pm_depth_state_create(d, 1, 0, 1);
             test_underwater_edges(d, &seq, &P);
             test_underwater_line(d, &seq);

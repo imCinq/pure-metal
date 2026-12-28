@@ -8,6 +8,8 @@ Shader cost comparison: python3 -I tools/bench.py shader-compare A.json B.json [
 """
 import json
 import os
+import tempfile
+from pathlib import Path
 import re, signal, statistics, subprocess, sys, time
 
 PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,36 +22,46 @@ def clients_running():
     return subprocess.run(["pgrep", "-f", "KnotClient"], capture_output=True).returncode == 0
 
 
-def set_option(key, value):
-    with open(OPTIONS) as f:
-        text = f.read()
-    text = re.sub(rf'^{key}:.*$', f'{key}:{value}', text, flags=re.M)
-    with open(OPTIONS, "w") as f:
-        f.write(text)
-
-
-def set_api(api):
-    set_option("preferredGraphicsBackend", f'"{api}"')
+def set_options(**updates):
+    path = Path(OPTIONS).resolve()
+    text = path.read_text()
+    for key, value in updates.items():
+        text, count = re.subn(rf'^{key}:.*$', lambda _: f'{key}:{value}', text, flags=re.M)
+        if count != 1:
+            raise ValueError(f"expected exactly one {key} setting")
+    # A signal during the write must leave either the old or the complete new file.
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        tmp = Path(directory) / path.name
+        tmp.write_text(text)
+        tmp.chmod(path.stat().st_mode)
+        tmp.replace(path)
 
 
 def run_client(api, log, extra):
     while clients_running():
         time.sleep(2)
-    set_api(api)
+    set_options(preferredGraphicsBackend=f'"{api}"')
     with open(log, "w") as out:
         sodium = [] if os.environ.get("NO_SODIUM") else ["-Psodium"]
         subprocess.run(["./gradlew", ":runClient", *sodium, "-Pworld=New World", "-Pbench=" + os.environ.get("BENCH_SECONDS", "25"), "-PbenchWarmup=" + os.environ.get("BENCH_WARMUP", "10"), *extra],
-                       cwd=PROJECT, env=ENV, stdout=out, stderr=subprocess.STDOUT)
+                       cwd=PROJECT, env=ENV, stdout=out, stderr=subprocess.STDOUT, check=True)
     with open(log) as f:
         return [l.split("BENCH", 1)[1].strip() for l in f if "BENCH backend" in l or "BENCH encoders" in l]
 
 
-def metrics(lines):
-    for l in lines:
-        found = [p.search(l) for p in METRICS] if l.startswith("backend=") else None
-        if found and all(found):
-            return tuple(float(m.group(1)) for m in found)
-    return None
+def metrics(api, lines):
+    records = [line for line in lines if line.startswith("backend=")]
+    if len(records) != 1:
+        raise ValueError(f"expected one benchmark result, got {len(records)}")
+    line = records[0]
+    actual = line.split(" res=", 1)[0].removeprefix("backend=").lower()
+    expected = "metal" if api == "default" else api
+    if actual != expected:
+        raise ValueError(f"expected {expected}, got {actual}")
+    found = [p.search(line) for p in METRICS]
+    if not all(found):
+        raise ValueError("incomplete benchmark timings")
+    return tuple(float(m.group(1)) for m in found)
 
 
 def shader_trials(path):
@@ -123,25 +135,23 @@ def main():
 
 def run_legacy():
     tag, apis = sys.argv[1], sys.argv[2:]
+    if not apis or set(apis) - {"default", "vulkan", "opengl"}:
+        sys.exit("choose one or more of default, vulkan, opengl")
     extra = os.environ.get("BENCH_ARGS", "").split()
     if os.environ.get("BENCH_WALK"):
         extra.append("-PbenchWalk")
     if os.environ.get("BENCH_COMMAND"):
         extra.append("-PbenchCommand=" + os.environ["BENCH_COMMAND"])
     repeat = int(os.environ.get("BENCH_REPEAT", "1"))
-    with open(OPTIONS) as f:
-        text = f.read()
-    vsync = re.search(r'^enableVsync:(.*)$', text, flags=re.M).group(1)
-    fullscreen = re.search(r'^fullscreen:(.*)$', text, flags=re.M).group(1)
-    pause = re.search(r'^pauseOnLostFocus:(.*)$', text, flags=re.M).group(1)
-    backend = re.search(r'^preferredGraphicsBackend:(.*)$', text, flags=re.M).group(1)
+    if repeat < 1:
+        sys.exit("BENCH_REPEAT must be positive")
+    settings = dict(line.split(":", 1) for line in Path(OPTIONS).read_text().splitlines() if ":" in line)
+    saved = {key: settings[key] for key in ("enableVsync", "fullscreen", "pauseOnLostFocus", "preferredGraphicsBackend")}
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # run the finally block when stopped
-    set_option("enableVsync", "false")  # measure uncapped; the user's own settings are restored below
-    set_option("fullscreen", "true")  # every run at the full display size
-    set_option("pauseOnLostFocus", "false")  # a focus change must not open the pause menu mid-run
     try:
+        set_options(enableVsync="false", fullscreen="true", pauseOnLostFocus="false")
         if os.environ.get("BENCH_PREWARM") == "1":
-            run_client(apis[0], os.path.join(PROJECT, "build", f"bench-{tag}-prewarm.log"), extra)  # result ignored
+            metrics(apis[0], run_client(apis[0], os.path.join(PROJECT, "build", f"bench-{tag}-prewarm.log"), extra))
             print("prewarm done", flush=True)
         # An api may be listed more than once to set a balanced order (e.g. "default vulkan opengl opengl vulkan default").
         # BENCH_COOLDOWN seconds of idle before every run keep heat build-up (fanless Macs) from favouring early runs.
@@ -157,24 +167,19 @@ def run_legacy():
                 name = f"bench-{tag}-{api}-{run}.log" if multi else f"bench-{tag}-{api}.log"
                 log = os.path.join(PROJECT, "build", name)
                 lines = run_client(api, log, extra)
-                print(api, "->", " || ".join(lines) if lines else "NO RESULT (see " + log + ")", flush=True)
-                m = metrics(lines)
-                if m:
-                    results[api].append(m)
+                try:
+                    results[api].append(metrics(api, lines))
+                except ValueError as error:
+                    sys.exit(f"Invalid benchmark in {log}: {error}")
+                print(api, "->", " || ".join(lines), flush=True)
         if multi:
             print("SUMMARY", flush=True)
             for api, runs in results.items():
-                if not runs:
-                    print(api, "-> NO RESULT", flush=True)
-                    continue
                 med = [statistics.median(r[k] for r in runs) for k in range(3)]
                 print(f"{api} median avgFps={med[0]:.2f} p98Ms={med[1]:.2f} p99.5Ms={med[2]:.2f} runs={len(runs)} "
                       f"avgFps per run={', '.join(f'{r[0]:.2f}' for r in runs)}", flush=True)
     finally:
-        set_option("preferredGraphicsBackend", backend)
-        set_option("enableVsync", vsync)
-        set_option("fullscreen", fullscreen)
-        set_option("pauseOnLostFocus", pause)
+        set_options(**saved)
 
 
 if __name__ == "__main__":

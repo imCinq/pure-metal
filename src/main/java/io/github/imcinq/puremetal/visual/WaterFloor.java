@@ -23,7 +23,6 @@ public final class WaterFloor {
     private static final int SLOTS = SIZE / 16;
     /** Chunks around the camera's own; more than the 56 blocks the light reaches plus the slant of the sun. */
     private static final int RADIUS = 5;
-    private static final int DEPTH = 96;
     private static final long FIRST_NS = 3_000_000L;
     private static final long FRAME_NS = 300_000L;
 
@@ -66,19 +65,21 @@ public final class WaterFloor {
     }
 
     /** Fills missing chunks within the time budget ({@code first}: the camera just went under water). True when the data changed. */
-    static boolean update(final ClientLevel level, final int bx, final int bz, final double[] sun, final double surface, final boolean first) {
+    static boolean update(final ClientLevel level, final int bx, final int bz, final double[] sun, final double surface, final double sheetSunScale, final boolean first) {
         int ccx = bx >> 4, ccz = bz >> 4;
         boolean jumped = Math.abs(ccx - lastX) > 2 || Math.abs(ccz - lastZ) > 2;
         lastX = ccx;
         lastZ = ccz;
         // The light in the water, bent towards the vertical (the same slant as in uw_shade).
         double sx = sun[0] / 1.333, sz = sun[2] / 1.333, up = Math.sqrt(Math.max(1.0 - sx * sx - sz * sz, 1.0E-4));
-        sx /= up;
-        sz /= up;
-        if (Math.abs(sx - shadeX) > SLOPE_STEP || Math.abs(sz - shadeZ) > SLOPE_STEP || (float)surface != shadeSurface) {
+        sx = sheetSunScale > 0 ? sun[0] * sheetSunScale : sx / up;
+        sz = sheetSunScale > 0 ? sun[2] * sheetSunScale : sz / up;
+        // A sheet has no lake ceiling to cap the heights of sunward obstacles.
+        float ceiling = sheetSunScale > 0 ? Float.POSITIVE_INFINITY : (float)surface;
+        if (Math.abs(sx - shadeX) > SLOPE_STEP || Math.abs(sz - shadeZ) > SLOPE_STEP || ceiling != shadeSurface) {
             shadeX = sx;
             shadeZ = sz;
-            shadeSurface = (float)surface;
+            shadeSurface = ceiling;
             Arrays.fill(STALE, true);
         }
         // Another level or a teleport: the wrapped map still holds the place before.
@@ -195,7 +196,8 @@ public final class WaterFloor {
 
     private static float top(final LevelChunk chunk, final int x, final int z) {
         int y = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
-        int bottom = Math.max(chunk.getMinY(), y - DEPTH);
+        // The heightmap includes water. A tall waterfall can extend all the way to build height.
+        int bottom = chunk.getMinY();
         for (; y >= bottom; y--) {
             LevelChunkSection section = chunk.getSection(chunk.getSectionIndex(y));
             if (section.hasOnlyAir()) {
@@ -203,10 +205,8 @@ public final class WaterFloor {
                 continue;
             }
             BlockState state = section.getBlockState(x, y & 15, z);
-            if (state.canOcclude()) {
-                break;
-            }
+            if (state.canOcclude()) return y + 1.0F;
         }
-        return y + 1.0F;
+        return UNKNOWN;
     }
 }

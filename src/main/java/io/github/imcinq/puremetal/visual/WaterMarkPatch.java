@@ -11,7 +11,7 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Vertex: three extra outputs (locations 21 to 23): the vertex color before light (the biome water tint), the light coordinate (block, sky as 0..1 of
  * 16) and the camera relative position (the face normal comes from its screen derivatives). Fragment: the same three inputs, the sideband buffer
- * ({@link #MARK_INDEX}, two words per pixel) and the info block ({@link #INFO_INDEX}: the still, flow and overlay atlas rectangles and the buffer size).
+ * ({@link #MARK_INDEX}, three words per pixel, then two more per pixel for the translucent blocks under water) and the info block ({@link #INFO_INDEX}: the still, flow and overlay atlas rectangles and the buffer size).
  * A fragment whose texture coordinate lies in one of the water sprites writes, at its pixel, the atomic max of its depth bits (reverse Z: the nearest
  * water) and, when it holds the max, the packed info word (tint, light, face, flow). With {@code discard} (the OIT stage pipelines) a water fragment is
  * then discarded: the P1.5 pass draws the water before the OIT composite instead.
@@ -78,7 +78,21 @@ public final class WaterMarkPatch {
             }
             return true;
         }
+        // Keeps what a translucent block that is not water drew, two words per pixel after the mark words: its premultiplied color (blended in draw order) and
+        // its nearest depth. P1.5 puts it back where water covers it.
+        static inline void pm_wm_under(device atomic_uint* m, constant PmWaterInfo& w, float4 fc, float4 c) {
+            uint2 q = uint2(max(fc.xy, float2(0.0)));
+            if (!(c.a > 0.5 / 255.0) || q.x >= w.size.x || q.y >= w.size.y) return;
+            uint idx = w.size.x * w.size.y * 3u + (q.y * w.size.x + q.x) * 2u;
+            float a = min(c.a, 1.0);
+            float4 old = unpack_unorm4x8_to_float(atomic_load_explicit(m + idx, memory_order_relaxed));
+            float4 sum = float4(saturate(c.rgb) * a, a) + old * (1.0 - a);
+            atomic_store_explicit(m + idx, pack_float_to_unorm4x8(sum), memory_order_relaxed);
+            atomic_fetch_max_explicit(m + idx + 1u, as_type<uint>(clamp(fc.z, 1e-30, 1.0)), memory_order_relaxed);
+        }
         """;
+
+    private static final Pattern COLOR_OUT = Pattern.compile("\\bfloat4 ([A-Za-z_][A-Za-z0-9_]*) \\[\\[color\\(0\\)\\]\\];");
 
     private WaterMarkPatch() {
     }
@@ -322,9 +336,12 @@ public final class WaterMarkPatch {
         String members = "    float4 pmWaterTint [[user(locn21)]];\n    float2 pmWaterLight [[user(locn22)]];\n    float3 pmWaterPos [[user(locn23)]];\n";
         String prologue = (msl.contains("pmWaterDepthOut") ? "    float pmWaterDepthOut = 0.0;\n" : "")
             + "    float3 pmWaterDx = dfdx(in.pmWaterPos);\n    float3 pmWaterDy = dfdy(in.pmWaterPos);\n";
+        // The classic path blends the other translucent blocks into the scene before P1.5 shades the water over them (the OIT composite draws them itself).
+        Matcher color = COLOR_OUT.matcher(msl.substring(0, fn));
+        String under = color.find() ? "    if (!pmWater) pm_wm_under(pmWaterMark, pmWaterInfo, " + coord + ", out." + color.group(1) + ");\n" : "    (void)pmWater;\n";
         String epilogue = "    bool pmWater = pm_wm_mark(pmWaterMark, pmWaterInfo, " + coord + ", " + uv
             + ", in.pmWaterTint, in.pmWaterLight, in.pmWaterPos, pmWaterDx, pmWaterDy);\n"
-            + (discard ? "    if (pmWater) discard_fragment();\n" : "    (void)pmWater;\n");
+            + (discard ? "    if (pmWater) discard_fragment();\n" : under);
         int bodyStart = open + ")\n{\n".length();
         return msl.substring(0, inEnd) + members + msl.substring(inEnd, fn) + HELPER + "\n" + (earlyTests ? "[[early_fragment_tests]] " : "")
             + msl.substring(fn, open) + extra + ")\n{\n" + prologue

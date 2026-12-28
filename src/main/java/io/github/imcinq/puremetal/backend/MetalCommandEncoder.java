@@ -19,8 +19,6 @@ import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.util.ArrayDeque;
 import java.util.List;
-import java.util.Optional;
-import java.util.OptionalDouble;
 import org.joml.Vector4fc;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
@@ -273,7 +271,7 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
 
     private static int attachmentIndex(final int raw, final int count) {
         int index = raw & 0xFF;
-        return index == (com.mojang.renderpearl.api.pipeline.RenderPassLayout.ATTACHMENT_UNUSED & 0xFF) || raw < 0 && raw == com.mojang.renderpearl.api.pipeline.RenderPassLayout.ATTACHMENT_UNUSED
+        return index == (com.mojang.renderpearl.api.pipeline.RenderPassLayout.ATTACHMENT_UNUSED & 0xFF)
             || index >= count ? -1 : index;
     }
 
@@ -436,8 +434,8 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
             switch (format) {
                 case RGBA8_UNORM -> pixel.put(unorm8(color.x())).put(unorm8(color.y())).put(unorm8(color.z())).put(unorm8(color.w()));
                 case R8_UNORM -> pixel.put(unorm8(color.x()));
-                case RG16_FLOAT -> pixel.putShort(half(color.x())).putShort(half(color.y()));
-                case RGBA16_FLOAT -> pixel.putShort(half(color.x())).putShort(half(color.y())).putShort(half(color.z())).putShort(half(color.w()));
+                case RG16_FLOAT -> pixel.putShort(Float.floatToFloat16(color.x())).putShort(Float.floatToFloat16(color.y()));
+                case RGBA16_FLOAT -> pixel.putShort(Float.floatToFloat16(color.x())).putShort(Float.floatToFloat16(color.y())).putShort(Float.floatToFloat16(color.z())).putShort(Float.floatToFloat16(color.w()));
                 case R32_FLOAT -> pixel.putFloat(color.x());
                 case RGBA32_FLOAT -> pixel.putFloat(color.x()).putFloat(color.y()).putFloat(color.z()).putFloat(color.w());
                 case D32_FLOAT -> pixel.putFloat((float)depth);
@@ -462,10 +460,6 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
 
     private static byte unorm8(final float v) {
         return (byte)Math.round(Math.clamp(v, 0.0F, 1.0F) * 255.0F);
-    }
-
-    private static short half(final float v) {
-        return Float.floatToFloat16(v);
     }
 
     @Override

@@ -727,10 +727,13 @@ int main(void) {
         g_vox = calloc(VOL_BYTES, 1);
         g_coarse = calloc(32 * 32 * 48, 1);
         g_height = calloc(512 * 512, 2);
+        int ran = 0;
         for (int m4 = 0; m4 <= 1; m4++) {
             PMDevice *d = pm_device_create(1, m4);
             if (!d) { printf("SKIP %s (Metal unavailable)\n", m4 ? "Metal 4" : "Metal 3"); continue; }
             if (m4 && !d->m4) { printf("SKIP Metal 4 (%s)\n", d->m4Reason); pm_device_destroy(d); continue; }
+            ran++;
+            int failuresBefore = g_failed;
             uint64_t seq = 0;
             test_moving_ao(d, &seq);
             if (getenv("PM_AO_MOVING_ONLY")) { pm_device_destroy(d); continue; }
@@ -769,10 +772,11 @@ int main(void) {
                     test_perf(d, &seq);
                 }
             }
-            printf("PASS shaders ao (%s), %d checks\n", d->m4 ? "Metal 4" : "Metal 3", g_checks);
+            printf("%s shaders ao (%s), %d checks\n", g_failed == failuresBefore ? "PASS" : "FAILED", mode_name(d), g_checks);
             pm_device_destroy(d);
         }
+        if (!ran) { printf("FAIL no Metal backend ran\n"); return 1; }
     }
-    return 0;
+    return g_failed ? 1 : 0;
 }
 #endif

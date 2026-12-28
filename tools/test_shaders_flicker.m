@@ -264,7 +264,12 @@ static void test_flicker(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, in
 // not count) is known. The voxels stay in the CPU scene, so the measured pixels are the same plants.
 static void plants_unknown(void) {
     for (int cx = -7; cx <= 6; cx++) for (int cz = -8; cz <= -3; cz++) set_column_known(cx, cz, 0);
-    for (int wz = -125; wz < 125; wz++) for (int wx = -125; wx < 125; wx++) g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)((int)hill_h(wx, wz) + 2);
+    for (int wz = -125; wz < 125; wz++) for (int wx = -125; wx < 125; wx++) {
+        // The pillars still block motion beyond the voxel window. Only skip the plants.
+        int h = (int)hill_h(wx, wz);
+        while (get(wx, h + 1, wz) == 1) h++;
+        g_height[(wz & 511) * 512 + (wx & 511)] = (uint16_t)(h + 2);
+    }
 }
 static int g_unknownTag = 0;
 static void test_plants(PMDevice *d, uint64_t *seq, Scene *scene, Frame *fr, int preset) {
@@ -374,7 +379,7 @@ static int vox_behind(const Frame *f, int i) {
     const double *h = f->hit + i * 3, *n = f->nrm + i * 3;
     return get((int)floor(h[0] - n[0] * 0.01) + g_win[0], (int)floor(h[1] - n[1] * 0.01) + g_win[1], (int)floor(h[2] - n[2] * 0.01) + g_win[2]);
 }
-static void test_review(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f, int preset) {
+static void test_review(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f, const Frame *nearby, int preset) {
     const char *pn = preset == 2 ? "High" : "Medium";
     SunCfg c = default_cfg();
     set_light_elevation(&c, 40.0, 60.0);
@@ -383,6 +388,7 @@ static void test_review(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f
     int res = 0;
     c.debug = 1;
     Out ov = run_sun(d, seq, scene, f, &c, NULL, &res, NULL);
+    Out nearVis = run_sun(d, seq, scene, nearby, &c, NULL, &res, NULL);
     c.debug = 2;
     Out on = run_sun(d, seq, scene, f, &c, NULL, &res, NULL);
     g_aoMode = 0;
@@ -399,10 +405,6 @@ static void test_review(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f
         if (f->depth[i] <= 0.0f) continue;
         const double *h = f->hit + i * 3, *n = f->nrm + i * 3;
         double wx = h[0] + g_win[0], wz = h[2] + g_win[2];
-        if (vox_behind(f, i) == 1 && n[1] > 0.5 && wx >= 22.0 && wx < 39.0 && wz >= -60.0 && wz < -49.0 && ref_shadow(h, n, L, f->view[i])) {
-            nE++; badE += ov.rgba[i * 4] > 0.75f; // ground seen through a gap, in the canopy's shadow (the reference counts leaves solid; two leaf layers stay dark)
-            continue;
-        }
         if (vox_behind(f, i) != 2) continue;
         float v = ov.rgba[i * 4];
         if (n[0] > 0.5 && fabs(wx + 19.0) < 1e-6) { nA++; badA += v < 0.85f; if (v < 0.85f && getenv("PM_FLICKER_WHERE")) printf("    wall px %d %d v %.3f w %.2f y %.2f z %.2f\n", i % f->W, i / f->W, v, f->view[i], h[1] + g_win[1], wz); }
@@ -419,6 +421,24 @@ static void test_review(PMDevice *d, uint64_t *seq, Scene *scene, const Frame *f
             badD += !ok;
         }
     }
+    // Check both sides of the leaf shadow fade. The original view is 145 blocks away.
+    for (int near = 0; near <= 1; near++) {
+        const Frame *view = near ? nearby : f;
+        const Out *vis = near ? &nearVis : &ov;
+        long count = 0, lit = 0;
+        for (int i = 0; i < view->W * view->H; i++) {
+            if (view->depth[i] <= 0.0f) continue;
+            const double *h = view->hit + i * 3, *n = view->nrm + i * 3;
+            double wx = h[0] + g_win[0], wz = h[2] + g_win[2];
+            if (wx < 22 || wx >= 39 || wz < -60 || wz >= -49 || n[1] <= 0.5 || vox_behind(view, i) != 1) continue;
+            if (!ref_shadow(h, n, L, view->view[i])) continue;
+            count++;
+            lit += vis->rgba[i * 4] > 0.75f;
+        }
+        if (near) { nE = count; badE = lit; }
+        else CHECK(count > 100 && count - lit <= count / 20, "%s: far canopy shadow did not fade (%ld of %ld lit)", pn, lit, count);
+    }
+    free_out(&nearVis);
     free_out(&ov); free_out(&on);
     printf("  %s %s review cases: wall face near block edges shadowed %ld of %ld; back leaf layer at 190 blocks off the front layer's light (%.3f) %ld of %ld; "
            "lone far leaves not face independent %ld of %ld; far leaves beyond the voxel window not face independent %ld of %ld; shadowed ground in canopy gaps lit %ld of %ld\n", mode_name(d), pn, badA, nA, frontV, badB, nB, badC, nC, badD, nD, badE, nE);
@@ -543,6 +563,7 @@ static void randomize_faces(Frame *dst, const Frame *src, int k) {
     dst->hit = malloc(n * 24); memcpy(dst->hit, src->hit, n * 24);
     dst->nrm = malloc(n * 24); memcpy(dst->nrm, src->nrm, n * 24);
     dst->view = malloc(n * 8); memcpy(dst->view, src->view, n * 8);
+    dst->material = malloc(n); memcpy(dst->material, src->material, n);
     dst->sky = malloc(n); memcpy(dst->sky, src->sky, n);
     dst->blk = malloc(n); memcpy(dst->blk, src->blk, n);
     double o[3] = { src->cam.pos[0] - g_win[0], src->cam.pos[1] - g_win[1], src->cam.pos[2] - g_win[2] };
@@ -705,7 +726,7 @@ int main(void) {
                 for (int j = 0; j < 3; j++) g_rgbP[k][i * 3 + j] = 0.5f * sh;
             }
         }
-        static Frame frJ[NSTEP], frJF[NSTEP];
+        static Frame frJ[NSTEP];
         for (int k = 0; k < NSTEP; k++) {
             Cam c = { { 0.5, 67.6, 6.5 }, 0.0, getenv("PM_PLANT_PITCH") ? atof(getenv("PM_PLANT_PITCH")) : -8.0, fovy };
             make_frame(&frJ[k], FW, FH, &c, halton(k + 1, 2) - 0.5, halton(k + 1, 3) - 0.5);
@@ -716,14 +737,14 @@ int main(void) {
                 for (int j = 0; j < 3; j++) g_rgbJ[k][i * 3 + j] = 0.5f * sh;
             }
         }
-        (void)frJF;
         build_forest();
         int ran = 0;
-        Frame rf;
+        Frame rf, nearby;
         for (int m4 = 0; m4 <= 1; m4++) {
             PMDevice *d = pm_device_create(1, m4);
             if (!d) { printf("SKIP %s (Metal unavailable)\n", m4 ? "Metal 4" : "Metal 3"); continue; }
             if (m4 && !d->m4) { printf("SKIP Metal 4 (%s)\n", d->m4Reason); pm_device_destroy(d); continue; }
+            int failuresBefore = g_failed;
             uint64_t seq = 0;
             Scene scene = upload_scene(d, &seq);
             for (int preset = 1; preset <= 2; preset++) test_flicker(d, &seq, &scene, fr, preset);
@@ -743,32 +764,43 @@ int main(void) {
             free_scene(&scene);
             // A fresh device for the review scene: after this many passes the Metal 4 harness failed its next submit after the scene swap (queue error 1, not
             // seen in engine paths; the committed test with fewer passes before the swap did not show it).
-            int checks = g_checks;
             pm_device_destroy(d);
             d = pm_device_create(1, m4);
-            CHECK(d && (!m4 || d->m4), "%s: the second device could not be created", m4 ? "Metal 4" : "Metal 3");
-            g_checks = checks + 1;
+            if (!d || (m4 && !d->m4)) {
+                printf("FAIL Metal %d: the second device could not be created\n", m4 ? 4 : 3);
+                if (d) pm_device_destroy(d);
+                return 1;
+            }
             seq = 0;
             build_review_scene();
             {
                 double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * FH / 1846.0) * 180.0 / M_PI;
                 Cam c = { { 10.5, 76.6, 90.5 }, -8.0, -3.0, fovy };
                 make_frame(&rf, FW, FH, &c, 0.0, 0.0);
+                c.pos[2] = 16.5;
+                make_frame(&nearby, FW, FH, &c, 0.0, 0.0);
             }
             if (!getenv("PM_FLICKER_KNOWN")) review_unknown();
             scene = upload_scene(d, &seq);
-            for (int preset = 1; preset <= 2; preset++) test_review(d, &seq, &scene, &rf, preset);
+            for (int preset = 1; preset <= 2; preset++) test_review(d, &seq, &scene, &rf, &nearby, preset);
+            free_frame(&nearby);
             free_frame(&rf);
             free_scene(&scene);
             ran++;
             test_leaf_diagonal(d, &seq);
             build_forest();
-            printf("PASS shaders flicker (%s), %d checks\n", d->m4 ? "Metal 4" : "Metal 3", g_checks);
+            printf("%s shaders flicker (%s), %d checks\n", g_failed == failuresBefore ? "PASS" : "FAILED", mode_name(d), g_checks);
             pm_device_destroy(d);
         }
-        for (int k = 0; k < NSTEP; k++) { free_frame(&fr[k]); free(g_rgb[k]); free_frame(&frG[k]); free(g_rgbG[k]); free_frame(&frR[k]); free(g_rgbR[k]); free_frame(&frP[k]); free(g_rgbP[k]); }
+        for (int k = 0; k < NSTEP; k++) {
+            free_frame(&fr[k]); free(g_rgb[k]);
+            free_frame(&frG[k]); free(g_rgbG[k]);
+            free_frame(&frR[k]); free(g_rgbR[k]);
+            free_frame(&frP[k]); free(g_rgbP[k]);
+            free_frame(&frJ[k]); free(g_rgbJ[k]);
+        }
         free(g_skyl);
         if (!ran) { printf("FAIL no Metal backend ran\n"); return 1; }
     }
-    return 0;
+    return g_failed ? 1 : 0;
 }

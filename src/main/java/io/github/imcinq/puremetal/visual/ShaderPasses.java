@@ -425,10 +425,12 @@ public final class ShaderPasses {
             SKY.rainbow = 0.0;
             waterUnder = true;
             net.minecraft.client.multiplayer.ClientLevel waterLevel = net.minecraft.client.Minecraft.getInstance().level;
+            WATER.exitX = WATER.exitY = WATER.exitZ = 0;
             if (waterLevel != null) {
                 net.minecraft.world.level.material.FluidState fluid = waterLevel.getFluidState(net.minecraft.core.BlockPos.containing(camera.pos.x, camera.pos.y, camera.pos.z));
                 WATER.flowing = !fluid.isEmpty() && !fluid.isSource();
                 findSurface(waterLevel, camera);
+                captureWaterExit(waterLevel, camera, fluid);
             }
         }
         // Phase 8: the water needs this frame's sky block (the analytic sky runs: overworld, not in a fluid, no blindness) and the temporal camera rule.
@@ -722,6 +724,22 @@ public final class ShaderPasses {
     private static long openWaterSlot;
     private static boolean surfaceSearched;
 
+    // A clipped face never writes a water mark. Supply only local exits to
+    // air, independently of the basin height used by the lighting pass.
+    private static void captureWaterExit(ClientLevel level, CameraRenderState camera, net.minecraft.world.level.material.FluidState fluid) {
+        if (!fluid.is(net.minecraft.tags.FluidTags.WATER)) return;
+        var pos = net.minecraft.core.BlockPos.containing(camera.pos.x, camera.pos.y, camera.pos.z);
+        double x = camera.pos.x - pos.getX(), z = camera.pos.z - pos.getZ();
+        double top = pos.getY() + fluid.getOwnHeight() - camera.pos.y;
+        if (top >= -0.002 && top < 0.2 && level.getBlockState(pos.above()).isAir()) WATER.exitY = Math.max(0.00001, top);
+        if (x < 0.2 && level.getBlockState(pos.west()).isAir()) WATER.exitX = -Math.max(0.00001, x);
+        if (x > 0.8 && level.getBlockState(pos.east()).isAir()) WATER.exitX = 1 - x;
+        if (z < 0.2 && level.getBlockState(pos.north()).isAir()) WATER.exitZ = -Math.max(0.00001, z);
+        if (z > 0.8 && level.getBlockState(pos.south()).isAir()) WATER.exitZ = 1 - z;
+        if (WATER.exitX != 0 || WATER.exitY != 0 || WATER.exitZ != 0)
+            WATER.exitSky = Math.min(15, 1 + level.getBrightness(net.minecraft.world.level.LightLayer.SKY, pos));
+    }
+
     /** Finds the water surface over the camera ({@link #waterSurfaceY}). The haze and the shaded water both need it, and either can be off. */
     private static void findSurface(final ClientLevel level, final CameraRenderState camera) {
         double y = camera.pos.y;
@@ -733,7 +751,7 @@ public final class ShaderPasses {
             openWaterAt = at;
             openWaterSlot = slot;
             net.minecraft.core.BlockPos.MutableBlockPos pos = new net.minecraft.core.BlockPos.MutableBlockPos();
-            OPEN_WATER.search(new OpenWater.Cells() {
+            OPEN_WATER.searchColumn(new OpenWater.Cells() {
                 @Override
                 public boolean water(final int cx, final int cy, final int cz) {
                     return level.getFluidState(pos.set(cx, cy, cz)).is(net.minecraft.tags.FluidTags.WATER);
@@ -743,10 +761,13 @@ public final class ShaderPasses {
                 public int sky(final int cx, final int cy, final int cz) {
                     return level.getBrightness(net.minecraft.world.level.LightLayer.SKY, pos.set(cx, cy, cz));
                 }
-            }, bx, by, bz);
+            }, bx, by, bz, level.getSeaLevel());
         }
         // Open sky over the water here or close by: that is the surface. Closed in, keep the last one found, or the sea level.
-        if (OPEN_WATER.open > 0.0 && OPEN_WATER.top > by) {
+        if (OPEN_WATER.standaloneWall()) {
+            // With no basin, anchor the wave phase to a fixed world height.
+            waterSurfaceY = level.getSeaLevel() - 1.0 / 9.0;
+        } else if (OPEN_WATER.open > 0.0 && (OPEN_WATER.top > by || OPEN_WATER.insideSheet())) {
             waterSurfaceY = OPEN_WATER.top - 1.0 / 9.0;
         } else if (OPEN_WATER.above > by && level.getBlockState(new net.minecraft.core.BlockPos(bx, OPEN_WATER.above, bz)).isAir()) {
             waterSurfaceY = OPEN_WATER.above - 1.0 / 9.0; // a pool in a cave
@@ -760,15 +781,19 @@ public final class ShaderPasses {
         double x = camera.pos.x, y = camera.pos.y, z = camera.pos.z;
         int bx = (int)Math.floor(x), bz = (int)Math.floor(z);
         findSurface(level, camera);
-        m.surfaceAbove = Math.max(0.05, waterSurfaceY - y);
+        m.surfaceAbove = waterSurfaceY - y;
+        // Crossing the adjacent lake height does not cross an interface
+        // inside a sheet. Keep the beam phase, projection and roof map together.
+        m.sheetSunScale = OPEN_WATER.insideSheet() ? 1.0 / Math.max(0.15, m.sunDir[1]) : 0.0;
         underwaterStaged &= m.underwaterRays == roofStaged; // rays switched on: fill the map at once, like on the first frame
         roofStaged = m.underwaterRays;
         if (!m.underwaterRays) {
             underwaterStaged = true;
             return;
         }
-        roofPending |= WaterFloor.update(level, bx, bz, m.sunDir, waterSurfaceY, !underwaterStaged);
-        roofPending = !MetalVoxels.stageUnderwater(WaterFloor.DATA, roofPending, bx, bz, (float)(x - bx), (float)(z - bz), (float)waterSurfaceY);
+        roofPending |= WaterFloor.update(level, bx, bz, m.sunDir, waterSurfaceY, m.sheetSunScale, !underwaterStaged);
+        // The shader subtracts the signed surface distance to recover camera Y, even inside a wall above the lake.
+        roofPending = !MetalVoxels.stageUnderwater(WaterFloor.DATA, roofPending, bx, bz, (float)(x - bx), (float)(z - bz), (float)(y + m.surfaceAbove));
         underwaterStaged = true;
     }
 
@@ -1066,9 +1091,11 @@ public final class ShaderPasses {
         m.high = Shaders.waterSsr() && !waterUnder;
         m.ssrHalf = Shaders.quality() < 3;
         m.under = waterUnder;
+        m.lakeWall = waterUnder && OPEN_WATER.hasWall();
+        m.insideSheet = waterUnder && OPEN_WATER.insideSheet();
         m.followDay = Shaders.haze();
         double above = waterSurfaceY - m.camY;
-        m.surfaceAbove = above > 0.05 ? above : 0.05; // also before the first search (NaN)
+        m.surfaceAbove = above > 0.05 && !OPEN_WATER.standaloneWall() ? above : 0.05; // also before the first search (NaN)
         int view = ShadersIsolate.waterView();
         m.debugView = view != 0 ? view : DEBUG_WATER ? 1 : 0;
         m.compute();

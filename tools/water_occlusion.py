@@ -46,7 +46,7 @@ def compile_test(side, base=None):
             (native / name).write_bytes(subprocess.check_output(["git", "show", f"{base}:{path}"], cwd=ROOT))
         else:
             shutil.copyfile(ROOT / path, native / name)
-    for name in ["test_water_occlusion.m", "test_shaders_water.m"]:
+    for name in ["test_water_occlusion.m", "test_shaders_water.m", "shader_scene.h", "metal_texture.h"]:
         shutil.copyfile(TOOLS / name, target / "tools" / name)
     frameworks = "Metal MetalFX QuartzCore Foundation AppKit IOSurface CoreGraphics ImageIO".split()
     subprocess.run(["clang", "-fobjc-arc", "-DPM_TEST_SYNC_PIPES", "-O2", "-Wall", "-Werror",

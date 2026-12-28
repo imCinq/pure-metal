@@ -451,37 +451,26 @@ static int test_compile(PMDevice *d, NSString *dir) {
     return files;
 }
 
-// A quad of two triangles with per vertex data for the vanilla vertex layout (Position, Color, UV0, UV2, ChunkPosition, ChunkVisibility); one buffer per attribute.
-typedef struct { float pos[3]; float color[4]; float uv[2]; int32_t light[2]; int32_t chunk[3]; float vis; } VVertex;
-
 static void draw_quad(PMDevice *d, uint64_t *seq, id<MTLRenderPipelineState> pso, void *color, id<MTLTexture> light, id<MTLSamplerState> sampler, bool wave, float uv0[2], float uv1[2], float y0, float y1, float z,
                       uint8_t *pixels) {
-    // The vertex stage's attributes come from the pipeline; we use one buffer per attribute at buffer 16 + i (see make_pipeline), 64 byte stride.
-    float cornersX[2] = { -1.0f, 1.0f };
-    uint8_t *vb[6];
-    for (int a = 0; a < 6; a++) vb[a] = calloc(6, 64);
-    int idx[6][2] = { {0, 1}, {1, 1}, {0, 0}, {1, 1}, {1, 0}, {0, 0} }; // (x index, y index: 1 = bottom)
-    for (int v = 0; v < 6; v++) {
-        float x = cornersX[idx[v][0]], y = idx[v][1] ? y0 : y1;
-        float px[3] = { x, y, z };
-        float col[4] = { 1, 1, 1, 1 };
-        float uv[2] = { idx[v][0] ? uv1[0] : uv0[0], idx[v][1] ? uv1[1] : uv0[1] };
-        int32_t light[2] = { 240, 240 };
-        int32_t chunk[3] = { 0, 0, 0 };
-        float vis = 1.0f;
-        memcpy(vb[0] + 64 * v, px, 12);
-        memcpy(vb[1] + 64 * v, col, 16);
-        memcpy(vb[2] + 64 * v, uv, 8);
-        memcpy(vb[3] + 64 * v, light, 8);
-        memcpy(vb[4] + 64 * v, chunk, 12);
-        memcpy(vb[5] + 64 * v, &vis, 4);
+    // 26.4 vanilla decodes a face record and four baked corners from texture 3.
+    uint32_t data[10][4] = { {0x070707, UINT32_MAX, UINT32_MAX, 0xf0f0f0f0}, {0xf0f0f0f0} };
+    void *bufs[3];
+    for (int a = 0; a < 3; a++) bufs[a] = pm_buffer_create(d, 4 * 64);
+    for (int v = 0; v < 4; v++) {
+        float corner[] = { v & 1 ? 1.0f : -1.0f, v & 2 ? y1 : y0, z, v & 1 ? uv1[0] : uv0[0], v & 2 ? uv0[1] : uv1[1] };
+        memcpy(data + 2 + 2*v, corner, sizeof(corner));
+        memset(pm_buffer_contents(bufs[0]) + 64*v, 0, 12);
+        memcpy(pm_buffer_contents(bufs[1]) + 64*v, &(float){1}, 4);
+        memcpy(pm_buffer_contents(bufs[2]) + 64*v, (int32_t[]){0, 2}, 8);
     }
-    void *bufs[6];
-    for (int a = 0; a < 6; a++) {
-        bufs[a] = pm_buffer_create(d, 6 * 64);
-        memcpy(pm_buffer_contents(bufs[a]), vb[a], 6 * 64);
-        free(vb[a]);
-    }
+    void *storage = pm_buffer_create(d, sizeof(data));
+    memcpy(pm_buffer_contents(storage), data, sizeof(data));
+    id<MTLBuffer> packed = (__bridge id<MTLBuffer>)storage;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint
+        width:10 resourceOptions:packed.resourceOptions usage:MTLTextureUsageShaderRead];
+    id<MTLTexture> terrain = [packed newTextureWithDescriptor:desc offset:0 bytesPerRow:sizeof(data)];
+    CHECK(terrain, "terrain texture buffer");
     // Projection (buffer 1): a symmetric frustum, 90 degrees, near 0.05, far 128 (clip z unused: no depth).
     float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1.0f, -1.0f, 0, 0, -0.1f, 0 };
     float mv[20] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 0, 0 };
@@ -498,21 +487,22 @@ static void draw_quad(PMDevice *d, uint64_t *seq, id<MTLRenderPipelineState> pso
     pm_pass_set_bytes(d, mv, sizeof(mv), 2);
     pm_pass_set_bytes(d, globals, sizeof(globals), 3);
     {
-        void *objs[2] = { (__bridge void *)light, (__bridge void *)sampler };
-        int kinds[2] = { 1, 2 }, indices[2] = { 1, 1 };
-        uint64_t offs[2] = { 0, 0 };
-        pm_pass_bind(d, 2, kinds, indices, objs, offs);
+        void *objs[3] = { (__bridge void *)light, (__bridge void *)sampler, (__bridge void *)terrain };
+        int kinds[3] = { 1, 2, 1 }, indices[3] = { 1, 1, 3 };
+        uint64_t offs[3] = { 0 };
+        pm_pass_bind(d, 3, kinds, indices, objs, offs);
     }
     if (wave) CHECK(pm_pass_bind_wave(d) == 1, "wave binding");
-    for (int a = 0; a < 6; a++) pm_pass_set_vertex_buffer(d, a, bufs[a], 0);
-    pm_pass_draw(d, 0, 6, 1, 0, 0);
+    for (int a = 0; a < 3; a++) pm_pass_set_vertex_buffer(d, a, bufs[a], 0);
+    pm_pass_draw(d, 1, 4, 1, 0, 0);
     pm_pass_end(d);
     void *rb = pm_buffer_create(d, 128 * 128 * 4);
     pm_copy_texture_to_buffer(d, color, 0, 0, 0, 0, 128, 128, rb, 0, 128 * 4);
     submit_and_wait(d, seq);
     memcpy(pixels, pm_buffer_contents(rb), 128 * 128 * 4);
     pm_release(rb);
-    for (int a = 0; a < 6; a++) pm_release(bufs[a]);
+    pm_release(storage);
+    for (int a = 0; a < 3; a++) pm_release(bufs[a]);
 }
 
 static void bbox(const uint8_t *px, int *x0, int *y0, int *x1, int *y1) {
@@ -550,6 +540,7 @@ static void test_draw(PMDevice *d, NSString *dir) {
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
     id<MTLSamplerState> sampler = [dev newSamplerStateWithDescriptor:sd];
 
+    void *colorHandle = pm_retain(color), *lightHandle = pm_retain(light);
     // Without a grid and a frame block the wave variant cannot bind.
     {
         void *colors[1] = { (__bridge void *)color };
@@ -597,7 +588,7 @@ static void test_draw(PMDevice *d, NSString *dir) {
                 if (qi == 0) movedLeaf = shift > movedLeaf ? shift : movedLeaf; else movedPlant = shift > movedPlant ? shift : movedPlant;
                 if (qi == 1) {
                     // the base stays: the bottom edge of the plant quad (the sprite's base is its last row, v1) and its bottom corners
-                    OK(abs(d1 - b1) <= 0 && abs(c0 - a0) >= 0, "the plant base moved by %d rows", abs(d1 - b1));
+                    OK(d1 == b1, "the plant base moved by %d rows", abs(d1 - b1));
                 }
             }
         }
@@ -605,6 +596,8 @@ static void test_draw(PMDevice *d, NSString *dir) {
     OK(movedLeaf > 0 && movedPlant > 0, "no quad ever moved (leaf %d, plant %d)", movedLeaf, movedPlant);
     printf("  %s end to end (pm_pass_bind_wave, the real vanilla vertex stage): leaf quad moved up to %d px (sum of its four bounding box edges, 6 times of day), plant %d, stone bit identical\n",
            d->m4 ? "Metal 4" : "Metal 3", movedLeaf, movedPlant);
+    pm_release(colorHandle);
+    pm_release(lightHandle);
     pm_wave_grid(d, NULL, 0, 0);
 }
 

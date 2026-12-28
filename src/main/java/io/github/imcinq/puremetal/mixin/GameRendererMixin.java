@@ -19,7 +19,6 @@ import net.minecraft.client.renderer.Projection;
 import net.minecraft.client.renderer.ProjectionMatrixBuffer;
 import net.minecraft.client.renderer.state.GameRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
-import org.joml.Matrix4f;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Vector4fc;
 import org.jspecify.annotations.Nullable;

@@ -630,7 +630,11 @@ public final class VoxelFeed {
 
         /** False when the job could not be staged (try again later); true when it was uploaded or rejected. */
         private boolean upload(final Job j) {
-            if (j.failed || j.skipped) {
+            if (j.failed) {
+                this.window.snapshotFailed(j.slot, j.epoch, j.rev, j.cx, j.cz);
+                return true;
+            }
+            if (j.skipped) {
                 return true;
             }
             int sx = j.slot & 15;
@@ -782,8 +786,8 @@ public final class VoxelFeed {
                     continue;
                 }
                 boolean full = this.window.needFull[slot];
-                int dirty = this.window.dirtySections[slot];
-                if (!full && (dirty == 0 || !(this.window.fullInFlight[slot] || this.window.state[slot] == VoxelWindow.FILLED))) {
+                int dirty = this.window.dispatchableSections(slot);
+                if (!full && dirty == 0) {
                     continue;
                 }
                 if (this.inFlight > 0 && System.nanoTime() > snapDeadline) {

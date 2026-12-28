@@ -63,10 +63,6 @@ public final class TestShaderToggles {
 
     static final Shaders.Preset[] PRESETS = Shaders.Preset.values();
 
-    static void setPreset(final Shaders.Preset value) {
-        Shaders.setPreset(value);
-    }
-
     static void allToggles(final boolean on) {
         for (Shaders.Toggle t : Shaders.Toggle.values()) {
             Shaders.setToggle(t, on);
@@ -74,7 +70,7 @@ public final class TestShaderToggles {
     }
 
     static int quality(final Shaders.Preset value) {
-        setPreset(value);
+        Shaders.setPreset(value);
         return Shaders.quality();
     }
 
@@ -115,14 +111,14 @@ public final class TestShaderToggles {
 
         // 1. Each preset sets the toggles.
         for (Shaders.Preset p : new Shaders.Preset[] {Shaders.Preset.OFF, Shaders.Preset.LOW, Shaders.Preset.MEDIUM, Shaders.Preset.HIGH, Shaders.Preset.ULTRA}) {
-            setPreset(p);
+            Shaders.setPreset(p);
             boolean ok = true;
             for (Shaders.Toggle t : Shaders.Toggle.values()) {
                 ok &= Shaders.isOn(t) == Shaders.presetDefault(p, t);
             }
             check("preset " + p + " sets the toggles to its defaults", ok);
         }
-        setPreset(Shaders.Preset.MEDIUM);
+        Shaders.setPreset(Shaders.Preset.MEDIUM);
         check("Medium: Glow defaults off", !Shaders.isOn(Shaders.Toggle.GLOW));
         check("Medium: Shadows, Clouds, Water default on", Shaders.isOn(Shaders.Toggle.SHADOWS) && Shaders.isOn(Shaders.Toggle.CLOUDS)
             && Shaders.isOn(Shaders.Toggle.WATER));
@@ -133,13 +129,13 @@ public final class TestShaderToggles {
         check("High: Glow defaults on", Shaders.presetDefault(Shaders.Preset.HIGH, Shaders.Toggle.GLOW));
         check("Ultra: all default on", Shaders.presetDefault(Shaders.Preset.ULTRA, Shaders.Toggle.GLOW));
 
-        setPreset(Shaders.Preset.HIGH);
-        setPreset(Shaders.Preset.OFF);
+        Shaders.setPreset(Shaders.Preset.HIGH);
+        Shaders.setPreset(Shaders.Preset.OFF);
         check("preset OFF is saved", "off".equals(store.getProperty("shaders")));
 
         // 2. Off and Low ignore the toggles.
         for (Shaders.Preset p : new Shaders.Preset[] {Shaders.Preset.OFF, Shaders.Preset.LOW}) {
-            setPreset(p);
+            Shaders.setPreset(p);
             allToggles(true);
             check(p + ": shadows() false with toggle on", !Shaders.shadows());
             check(p + ": clouds() false with toggle on", !Shaders.clouds());
@@ -150,15 +146,15 @@ public final class TestShaderToggles {
             check(p + ": shafts() false with toggle on", !Shaders.shafts());
             check(p + ": blocked is PRESET", Shaders.blocked(Shaders.Toggle.WATER, p) == Shaders.Blocked.PRESET);
         }
-        setPreset(Shaders.Preset.OFF);
+        Shaders.setPreset(Shaders.Preset.OFF);
         check("Off: ao() false", !Shaders.ao());
-        setPreset(Shaders.Preset.LOW);
+        Shaders.setPreset(Shaders.Preset.LOW);
         check("Low: ao() true regardless of the Shader Shadows toggle", Shaders.ao());
         allToggles(false);
         check("Low: ao() true with the Shader Shadows toggle off", Shaders.ao());
 
         // 3. Medium: each toggle switches off its own effects and only those (where no dev flag forces them).
-        setPreset(Shaders.Preset.MEDIUM);
+        Shaders.setPreset(Shaders.Preset.MEDIUM);
         allToggles(true);
         if (!forcedBy(Shaders.Toggle.SHADOWS)) {
             check("Medium all on: shadows() true", flagFalse("puremetal.shadersShadows") || Shaders.shadows());
@@ -201,7 +197,7 @@ public final class TestShaderToggles {
         }
 
         // 3b. SSR is High only: it follows Water Effects at High.
-        setPreset(Shaders.Preset.HIGH);
+        Shaders.setPreset(Shaders.Preset.HIGH);
         allToggles(true);
         check("High: reflections() follows its toggle (on)", Shaders.reflections() != forcedBy(Shaders.Toggle.REFLECTIVE));
         Shaders.setToggle(Shaders.Toggle.REFLECTIVE, false);
@@ -215,7 +211,7 @@ public final class TestShaderToggles {
         }
 
         // 3c. One Apply: the preset reset runs first, then the explicit toggle edits, whatever the setter order.
-        setPreset(Shaders.Preset.MEDIUM);
+        Shaders.setPreset(Shaders.Preset.MEDIUM);
         allToggles(true);
         Shaders.stageToggle(Shaders.Toggle.CLOUDS, false);
         Shaders.stagePreset(Shaders.Preset.HIGH);
@@ -231,7 +227,7 @@ public final class TestShaderToggles {
         check("toggle save keeps the shaders key", "low".equals(keep.getProperty("shaders")));
 
         // 3e. Ultra: defaults on, the toggles work, quality tiers, High-only gates at High and Ultra.
-        setPreset(Shaders.Preset.ULTRA);
+        Shaders.setPreset(Shaders.Preset.ULTRA);
         check("Ultra defaults: all four toggles on", Shaders.isOn(Shaders.Toggle.SHADOWS) && Shaders.isOn(Shaders.Toggle.CLOUDS)
             && Shaders.isOn(Shaders.Toggle.WATER) && Shaders.isOn(Shaders.Toggle.GLOW));
         check("Ultra saved as ultra", "ultra".equals(store.getProperty("shaders")));
@@ -258,18 +254,18 @@ public final class TestShaderToggles {
         check("quality ULTRA is 3", quality(Shaders.Preset.ULTRA) == 3);
         // High-only gates are on at both High and Ultra.
         if (!flagFalse("puremetal.shadersWater")) {
-            setPreset(Shaders.Preset.HIGH);
+            Shaders.setPreset(Shaders.Preset.HIGH);
             check("High: waterSsr() true", Shaders.waterSsr());
-            setPreset(Shaders.Preset.ULTRA);
+            Shaders.setPreset(Shaders.Preset.ULTRA);
             check("Ultra: waterSsr() true (High-only gate)", Shaders.waterSsr());
-            setPreset(Shaders.Preset.MEDIUM);
+            Shaders.setPreset(Shaders.Preset.MEDIUM);
             check("Medium: waterSsr() false", !Shaders.waterSsr());
         }
         // Persistence: old config values, and the ultra round trip.
         check("old config high parses to High", Shaders.parse("high", "test") == Shaders.Preset.HIGH);
         check("ultra parses to Ultra", Shaders.parse("ultra", "test") == Shaders.Preset.ULTRA);
         check("unknown value falls back to Off", Shaders.parse("bogus", "test") == Shaders.Preset.OFF);
-        setPreset(Shaders.Preset.ULTRA);
+        Shaders.setPreset(Shaders.Preset.ULTRA);
         Shaders.setToggle(Shaders.Toggle.CLOUDS, false);
         int ultraBits = Shaders.bitsFrom(store, Shaders.Preset.ULTRA);
         check("ultra round trip keeps clouds off", !Shaders.onIn(ultraBits, Shaders.Toggle.CLOUDS));
@@ -278,11 +274,11 @@ public final class TestShaderToggles {
         oldHigh.setProperty("shaders", "high");
         check("old high config with no toggle keys: water on", Shaders.onIn(Shaders.bitsFrom(oldHigh, Shaders.Preset.HIGH), Shaders.Toggle.WATER));
         allToggles(true);
-        setPreset(Shaders.Preset.HIGH);
-        setPreset(Shaders.Preset.MEDIUM);
+        Shaders.setPreset(Shaders.Preset.HIGH);
+        Shaders.setPreset(Shaders.Preset.MEDIUM);
 
         // 4. Persistence: the saved text, and a reload from it, keep the toggles.
-        setPreset(Shaders.Preset.HIGH);
+        Shaders.setPreset(Shaders.Preset.HIGH);
         Shaders.setToggle(Shaders.Toggle.CLOUDS, true);
         Shaders.setToggle(Shaders.Toggle.WATER, false);
         Shaders.setToggle(Shaders.Toggle.GLOW, false);
@@ -298,7 +294,7 @@ public final class TestShaderToggles {
         check("missing keys take the preset default", Shaders.onIn(Shaders.bitsFrom(new Properties(), Shaders.Preset.MEDIUM), Shaders.Toggle.WATER));
         check("missing keys on Off are off", !Shaders.onIn(Shaders.bitsFrom(new Properties(), Shaders.Preset.OFF), Shaders.Toggle.WATER));
         // Changing the preset again resets the toggles.
-        setPreset(Shaders.Preset.MEDIUM);
+        Shaders.setPreset(Shaders.Preset.MEDIUM);
         check("preset change resets water to on", Shaders.isOn(Shaders.Toggle.WATER));
         check("Medium change resets glow to off", !Shaders.isOn(Shaders.Toggle.GLOW));
         Properties medium = new Properties();
@@ -312,7 +308,7 @@ public final class TestShaderToggles {
         check("preset change saves the reset water", "on".equals(store.getProperty("shadersWater")));
 
         // 5. Dev flags: a forced flag disables its toggle; otherwise only the upscaler can.
-        setPreset(Shaders.Preset.HIGH);
+        Shaders.setPreset(Shaders.Preset.HIGH);
         for (Shaders.Toggle t : Shaders.Toggle.values()) {
             Shaders.Blocked b = Shaders.blocked(t, Shaders.Preset.HIGH);
             if (forcedBy(t)) {
@@ -369,11 +365,11 @@ public final class TestShaderToggles {
             check("reenabling clears legacy off", !saved.containsKey("shadersWaving") && Shaders.waveStrengthFrom(saved) == 1);
             check("bounds", Shaders.clampWaveStrength(-1) == 0 && Shaders.clampWaveStrength(201) == 200);
             Shaders.setWaveStrengthPercent(100);
-            setPreset(Shaders.Preset.OFF);
+            Shaders.setPreset(Shaders.Preset.OFF);
             check("shaders off suppresses wind", Shaders.waveStrengthScale() == 0 && Shaders.waveStrengthPercent() == 100);
             for (Shaders.Preset p : PRESETS) {
                 if (p == Shaders.Preset.OFF) continue;
-                setPreset(p);
+                Shaders.setPreset(p);
                 check("default sway " + p, Shaders.waveStrengthScale() == (flag ? 0f : 1f));
                 Shaders.setWaveStrengthPercent(0);
                 check("zero disables wind " + p, Shaders.waveStrengthScale() == 0 && Shaders.waveStrengthFrom(store) == 0);
@@ -383,7 +379,7 @@ public final class TestShaderToggles {
             Shaders.stageWaveStrength(0);
             Shaders.stagePreset(Shaders.Preset.HIGH);
             Shaders.commitStaged();
-            setPreset(Shaders.Preset.LOW);
+            Shaders.setPreset(Shaders.Preset.LOW);
             check("preset changes preserve Off", Shaders.waveStrengthPercent() == 0 && Shaders.waveStrengthFrom(store) == 0);
             Shaders.stageWaveStrength(200);
             Shaders.commitStaged();

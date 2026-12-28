@@ -9,7 +9,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -398,10 +397,6 @@ public final class TestCanonicalTerrain {
             }
         }
         return table;
-    }
-
-    private static String short12(final String hash) {
-        return hash == null ? "none" : hash.substring(0, 12);
     }
 
     // ---------------------------------------------------------------- CanonicalSpirv self tests

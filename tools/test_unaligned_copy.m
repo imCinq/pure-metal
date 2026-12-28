@@ -7,11 +7,8 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-
-static void submit_and_wait(PMDevice *d, uint64_t *seq) {
-    pm_submit(d, ++(*seq));
-    assert(pm_wait(d, *seq, 5000000000LL) && !pm_device_failed(d));
-}
+#include "temporal_fixture.h"
+#include "test_submit.h"
 
 static void test_unaligned_copies(PMDevice *d, uint64_t *seq) {
     void *src1 = pm_buffer_create(d, 64);
@@ -199,24 +196,6 @@ static void test_temporal_motion_y(PMDevice *d, uint64_t *seq) {
            d->m4 ? "Metal 4" : "Metal 3", mvx, mvy, dsMvx, dsMvy);
 }
 
-static float halton_seq(int index, int base) {
-    float f = 1.0f, r = 0.0f;
-    while (index > 0) { f /= (float)base; r += f * (float)(index % base); index /= base; }
-    return r;
-}
-
-static simd_float4x4 test_perspective_revz(float fovy, float aspect, float zNear, float zFar) {
-    float f = 1.0f / tanf(fovy * 0.5f);
-    float m22 = zNear / (zFar - zNear);
-    float m32 = (zNear * zFar) / (zFar - zNear);
-    return (simd_float4x4){{
-        { f / aspect, 0, 0, 0 },
-        { 0, f, 0, 0 },
-        { 0, 0, m22, -1 },
-        { 0, 0, m32, 0 }
-    }};
-}
-
 static simd_float4x4 test_translate_local(simd_float4x4 m, float tx, float ty) {
     simd_float4x4 t = matrix_identity_float4x4;
     t.columns[3].x = tx;
@@ -249,7 +228,7 @@ static void measure_temporal_jitter_shimmer(PMDevice *d, uint64_t *seq, id<MTLRe
     void *readback = pm_buffer_create(d, outW * outH * 4);
     assert(colorH && depthH && dstH && readback);
 
-    simd_float4x4 proj = test_perspective_revz(1.2f, 1.0f, 0.05f, 100.0f);
+    simd_float4x4 proj = revz_perspective(1.2f, 1.0f, 0.05f, 100.0f);
     simd_float4x4 invProj = simd_inverse(proj);
     float params[38];
     memset(params, 0, sizeof(params));

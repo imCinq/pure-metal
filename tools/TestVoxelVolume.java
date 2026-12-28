@@ -13,7 +13,6 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.Half;
 import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.level.block.state.properties.StairsShape;
@@ -40,44 +39,40 @@ public final class TestVoxelVolume {
         OUT.println((ok ? "PASS " : "FAIL ") + name);
     }
 
-    static int id(BlockState s) {
-        return VoxelShapes.classify(s);
-    }
-
     static void shapes() {
-        check("air is 0", id(Blocks.AIR.defaultBlockState()) == 0);
-        check("stone is 1", id(Blocks.STONE.defaultBlockState()) == 1);
-        check("dirt, grass block, bedrock are 1", id(Blocks.DIRT.defaultBlockState()) == 1 && id(Blocks.GRASS_BLOCK.defaultBlockState()) == 1 && id(Blocks.BEDROCK.defaultBlockState()) == 1);
-        check("oak leaves are the oak leaf variant 64", id(Blocks.OAK_LEAVES.defaultBlockState()) == 64 && id(Blocks.BIRCH_LEAVES.defaultBlockState()) == 66 && id(Blocks.PALE_OAK_LEAVES.defaultBlockState()) == 74);
-        check("glass is 0 (no sun shadow)", id(Blocks.GLASS.defaultBlockState()) == 0);
-        check("glass pane is 0", id(Blocks.GLASS_PANE.defaultBlockState()) == 0);
-        check("water and lava are 0", id(Blocks.WATER.defaultBlockState()) == 0 && id(Blocks.LAVA.defaultBlockState()) == 0);
-        check("short grass and dandelion are plants (26), leaf litter and pink petals flat cover (27), torch is 0", id(Blocks.SHORT_GRASS.defaultBlockState()) == 26 && id(Blocks.DANDELION.defaultBlockState()) == 26 && id(Blocks.LEAF_LITTER.defaultBlockState()) == 27 && id(Blocks.PINK_PETALS.defaultBlockState()) == 27 && id(Blocks.TORCH.defaultBlockState()) == 0);
-        check("barrier and light are 0 or empty", id(Blocks.LIGHT.defaultBlockState()) == 0);
+        check("air is 0", VoxelShapes.classify(Blocks.AIR.defaultBlockState()) == 0);
+        check("stone is 1", VoxelShapes.classify(Blocks.STONE.defaultBlockState()) == 1);
+        check("dirt, grass block, bedrock are 1", VoxelShapes.classify(Blocks.DIRT.defaultBlockState()) == 1 && VoxelShapes.classify(Blocks.GRASS_BLOCK.defaultBlockState()) == 1 && VoxelShapes.classify(Blocks.BEDROCK.defaultBlockState()) == 1);
+        check("oak leaves are the oak leaf variant 64", VoxelShapes.classify(Blocks.OAK_LEAVES.defaultBlockState()) == 64 && VoxelShapes.classify(Blocks.BIRCH_LEAVES.defaultBlockState()) == 66 && VoxelShapes.classify(Blocks.PALE_OAK_LEAVES.defaultBlockState()) == 74);
+        check("glass is 0 (no sun shadow)", VoxelShapes.classify(Blocks.GLASS.defaultBlockState()) == 0);
+        check("glass pane is 0", VoxelShapes.classify(Blocks.GLASS_PANE.defaultBlockState()) == 0);
+        check("water and lava are 0", VoxelShapes.classify(Blocks.WATER.defaultBlockState()) == 0 && VoxelShapes.classify(Blocks.LAVA.defaultBlockState()) == 0);
+        check("short grass and dandelion are plants (26), leaf litter and pink petals flat cover (27), torch is 0", VoxelShapes.classify(Blocks.SHORT_GRASS.defaultBlockState()) == 26 && VoxelShapes.classify(Blocks.DANDELION.defaultBlockState()) == 26 && VoxelShapes.classify(Blocks.LEAF_LITTER.defaultBlockState()) == 27 && VoxelShapes.classify(Blocks.PINK_PETALS.defaultBlockState()) == 27 && VoxelShapes.classify(Blocks.TORCH.defaultBlockState()) == 0);
+        check("barrier and light are 0 or empty", VoxelShapes.classify(Blocks.LIGHT.defaultBlockState()) == 0);
         BlockState bottom = Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM);
         BlockState top = Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP);
         BlockState dbl = Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.DOUBLE);
-        check("bottom slab is 6 (4 eighths)", id(bottom) == 6);
-        check("top slab is 11", id(top) == 11);
-        check("double slab is 1", id(dbl) == 1);
+        check("bottom slab is 6 (4 eighths)", VoxelShapes.classify(bottom) == 6);
+        check("top slab is 11", VoxelShapes.classify(top) == 11);
+        check("double slab is 1", VoxelShapes.classify(dbl) == 1);
         check("staging preflight counts alignment (12800 free, 3 sections of 4104 do not fit; 2 do; one column fits)",
             !VoxelMath.stagingFits(262144 - 12800, 262144, 256, 4104, 3) && VoxelMath.stagingFits(262144 - 12800, 262144, 256, 4104, 2)
             && VoxelMath.stagingFits(0, 2 * 1024 * 1024, 256, 98304 + 192, 1) && !VoxelMath.stagingFits(0, 4096, 256, 4104, 1) && !VoxelMath.stagingFits(0, 1000, 256, 0, 1));
-        check("carpet rounds up to 3", id(Blocks.MOSS_CARPET.defaultBlockState()) == 3);
+        check("carpet rounds up to 3", VoxelShapes.classify(Blocks.MOSS_CARPET.defaultBlockState()) == 3);
         boolean snowOk = true;
         for (int layers = 1; layers <= 8; layers++) {
-            int v = id(Blocks.SNOW.defaultBlockState().setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, layers));
+            int v = VoxelShapes.classify(Blocks.SNOW.defaultBlockState().setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, layers));
             snowOk &= v == (layers == 8 ? 1 : 2 + layers);
         }
         check("snow layers 1..8 follow the outline height (2 layers = 2/16 -> id 3, 8 layers = full block)", snowOk);
-        check("farmland and dirt path are 9 or 10", id(Blocks.FARMLAND.defaultBlockState()) >= 9 && id(Blocks.DIRT_PATH.defaultBlockState()) >= 9);
+        check("farmland and dirt path are 9 or 10", VoxelShapes.classify(Blocks.FARMLAND.defaultBlockState()) >= 9 && VoxelShapes.classify(Blocks.DIRT_PATH.defaultBlockState()) >= 9);
         boolean stairsOk = true;
         int stairStates = 0;
         for (Direction d : new Direction[] { Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST }) {
             for (Half h : Half.values()) {
                 for (StairsShape sh : StairsShape.values()) {
                     BlockState s = Blocks.OAK_STAIRS.defaultBlockState().setValue(StairBlock.FACING, d).setValue(StairBlock.HALF, h).setValue(StairBlock.SHAPE, sh);
-                    int v = id(s);
+                    int v = VoxelShapes.classify(s);
                     stairStates++;
                     boolean in = h == Half.BOTTOM ? v >= 12 && v <= 25 : v >= 28 && v <= 41;
                     stairsOk &= in;
@@ -85,12 +80,12 @@ public final class TestVoxelVolume {
             }
         }
         check("all " + stairStates + " stair states fall in 12..25 (bottom) and 28..41 (top)", stairsOk);
-        int straight = id(Blocks.OAK_STAIRS.defaultBlockState().setValue(StairBlock.FACING, Direction.EAST).setValue(StairBlock.SHAPE, StairsShape.STRAIGHT));
-        int straightW = id(Blocks.OAK_STAIRS.defaultBlockState().setValue(StairBlock.FACING, Direction.WEST).setValue(StairBlock.SHAPE, StairsShape.STRAIGHT));
+        int straight = VoxelShapes.classify(Blocks.OAK_STAIRS.defaultBlockState().setValue(StairBlock.FACING, Direction.EAST).setValue(StairBlock.SHAPE, StairsShape.STRAIGHT));
+        int straightW = VoxelShapes.classify(Blocks.OAK_STAIRS.defaultBlockState().setValue(StairBlock.FACING, Direction.WEST).setValue(StairBlock.SHAPE, StairsShape.STRAIGHT));
         check("opposite stair facings differ", straight != straightW);
-        int fence = id(Blocks.OAK_FENCE.defaultBlockState());
+        int fence = VoxelShapes.classify(Blocks.OAK_FENCE.defaultBlockState());
         check("fence is a pillar id 42..57", fence >= 42 && fence <= 57);
-        check("chest, door, trapdoor are solid classes", id(Blocks.CHEST.defaultBlockState()) != 0 && id(Blocks.OAK_DOOR.defaultBlockState()) != 0 && id(Blocks.OAK_TRAPDOOR.defaultBlockState()) != 0);
+        check("chest, door, trapdoor are solid classes", VoxelShapes.classify(Blocks.CHEST.defaultBlockState()) != 0 && VoxelShapes.classify(Blocks.OAK_DOOR.defaultBlockState()) != 0 && VoxelShapes.classify(Blocks.OAK_TRAPDOOR.defaultBlockState()) != 0);
         byte[] table = VoxelShapes.boxTable();
         check("box table size", table.length == VoxelShapes.COUNT * VoxelShapes.MAX_BOXES * 6);
         boolean fullOk = table[(1 * 3) * 6 + 3] == 16 && table[(1 * 3) * 6 + 4] == 16 && table[(1 * 3) * 6 + 5] == 16;
@@ -170,7 +165,6 @@ public final class TestVoxelVolume {
         int rev2 = w.takeFull(slot);
         check("stale job after a reload is rejected", !w.acceptColumn(slot, w.epoch(), rev, -3, 5));
         check("the newer job is accepted", w.acceptColumn(slot, w.epoch(), rev2, -3, 5));
-        // block edit
         w.blockChanged(-3, 5, 7);
         int sec = w.sectionRevision(slot, 7);
         check("an edit marks the section dirty", (w.dirtySections[slot] & (1 << 7)) != 0);
@@ -180,7 +174,6 @@ public final class TestVoxelVolume {
         w.blockChanged(-3, 5, 7);
         check("section job rejected after a later edit of that section", !w.acceptSection(slot, w.epoch(), w.rev[slot], -3, 5, 7, sec));
         check("other sections unaffected", w.acceptSection(slot, w.epoch(), w.rev[slot], -3, 5, 8, w.sectionRevision(slot, 8)));
-        // unload
         w.chunkUnloaded(-3, 5);
         check("unload invalidates: stale, zero pending, not loaded", w.state[slot] == VoxelWindow.STALE && w.zeroPending[slot] && !w.loaded[slot] && w.filledCount() == 0);
         check("a result after unload is rejected", !w.acceptColumn(slot, w.epoch(), rev2, -3, 5) && !w.acceptSection(slot, w.epoch(), w.rev[slot], -3, 5, 7, sec));
@@ -215,6 +208,37 @@ public final class TestVoxelVolume {
         int bit = (((-2) & 15) << 4) | (3 & 15);
         check("filledMask has exactly the bit (cz & 15) * 16 + (cx & 15)", (mask8[bit >> 5] & (1 << (bit & 31))) != 0 && Integer.bitCount(mask8[0]) + Integer.bitCount(mask8[1]) + Integer.bitCount(mask8[2]) + Integer.bitCount(mask8[3])
             + Integer.bitCount(mask8[4]) + Integer.bitCount(mask8[5]) + Integer.bitCount(mask8[6]) + Integer.bitCount(mask8[7]) == 1);
+    }
+
+    static void failedSnapshots() {
+        VoxelWindow w = new VoxelWindow();
+        w.moveTo(0, 0, (x, z) -> true);
+        int slot = w.slotOf(0, 0);
+        int epoch = w.epoch();
+        int first = w.takeFull(slot);
+        w.snapshotFailed(slot, epoch, first, 0, 0);
+        check("failed column requests a fresh snapshot", w.needFull[slot] && !w.fullInFlight[slot]);
+        int retry = w.takeFull(slot);
+        w.snapshotFailed(slot, epoch, first, 0, 0);
+        check("late failure cannot cancel the retry", w.fullInFlight[slot] && !w.needFull[slot]);
+        w.snapshotFailed(slot, epoch, retry, 0, 0);
+        check("persistent failure stops retrying", !w.fullInFlight[slot] && !w.needFull[slot]);
+        w.blockChanged(0, 0, 3);
+        check("an edit restarts the column", w.needFull[slot]);
+        int fresh = w.takeFull(slot);
+        w.blockChanged(0, 0, 4);
+        check("edits during recovery survive acceptance", w.acceptColumn(slot, epoch, fresh, 0, 0) && w.takeSections(slot) == (1 << 4));
+        w.snapshotFailed(slot, epoch, fresh, 0, 0);
+        check("failed section gets a full retry", w.needFull[slot] && w.filledCount() == 1);
+        check("old sections cannot overwrite recovery", !w.acceptSection(slot, epoch, fresh, 0, 0, 4, w.sectionRevision(slot, 4)));
+        int next = w.takeFull(slot);
+        w.blockChanged(0, 0, 5);
+        w.snapshotFailed(slot, epoch, next, 0, 0);
+        check("edit during failed retry requests current data", w.needFull[slot]);
+        int last = w.takeFull(slot);
+        w.chunkUnloaded(0, 0);
+        w.snapshotFailed(slot, epoch, last, 0, 0);
+        check("a failure cannot revive an unloaded chunk", !w.needFull[slot] && w.zeroPending[slot]);
     }
 
     static void coarse() {
@@ -349,6 +373,7 @@ public final class TestVoxelVolume {
         shapes();
         toroidal();
         window();
+        failedSnapshots();
         coarse();
         debugParams();
         offLow();

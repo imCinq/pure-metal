@@ -76,6 +76,12 @@ public final class WaterModel {
     public boolean followDay = true;
     /** Under water: the camera is in flowing water (a waterfall, a stream), its sides are always see-through. */
     public boolean flowing;
+    /** A taller column of water joins the local surface. */
+    public boolean lakeWall;
+    public boolean insideSheet;
+    /** Signed offsets to exposed faces within reach of the near plane. Zero means no exit. */
+    public double exitX, exitY, exitZ;
+    public int exitSky;
     /** Under water: the height of the surface over the camera, above 0. */
     public double surfaceAbove = 1.0;
     public boolean high;
@@ -148,8 +154,11 @@ public final class WaterModel {
         vec4(out, o + 48, sunColor[0], sunColor[1], sunColor[2], 0.0); // w: the cloud shadow map, set natively
         vec4(out, o + 64, moonDir[0], moonDir[1], moonDir[2], under ? followDay ? surfaceAbove : -surfaceAbove : moonGlint);
         vec4(out, o + 80, MOON_COLOR[0], MOON_COLOR[1], MOON_COLOR[2], clamp(rain, 0.0, 1.0));
-        vec4(out, o + 96, BODY_SKY[0], BODY_SKY[1], BODY_SKY[2], BODY_SUN);
-        vec4(out, o + 112, BLOCK_LIGHT[0] * BLOCK_LIGHT_LEVEL, BLOCK_LIGHT[1] * BLOCK_LIGHT_LEVEL, BLOCK_LIGHT[2] * BLOCK_LIGHT_LEVEL, under ? flowing ? 1.25 : 1.0 : 0.0);
+        vec4(out, o + 96, BODY_SKY[0], BODY_SKY[1], BODY_SKY[2], under && lakeWall ? (insideSheet ? -2.0 : -1.0) : BODY_SUN);
+        // Block light and the SSR probe are unused by the underwater pipeline.
+        boolean clipped = under && (exitX != 0 || exitY != 0 || exitZ != 0);
+        if (clipped) vec4(out, o + 112, exitX, exitY, exitZ, flowing ? 1.25 : 1.0);
+        else vec4(out, o + 112, BLOCK_LIGHT[0] * BLOCK_LIGHT_LEVEL, BLOCK_LIGHT[1] * BLOCK_LIGHT_LEVEL, BLOCK_LIGHT[2] * BLOCK_LIGHT_LEVEL, under ? flowing ? 1.25 : 1.0 : 0.0);
         vec4(out, o + 128, STILL_AMPLITUDE, FLOW_AMPLITUDE, RIPPLE_AMPLITUDE, RAIN_BOOST);
         for (int i = 0; i < 3; i++) {
             vec4(out, o + 144 + i * 16, offsets[4 * i], offsets[4 * i + 1], offsets[4 * i + 2], offsets[4 * i + 3]);
@@ -158,7 +167,7 @@ public final class WaterModel {
         double floor = under ? 1.0 : night;
         vec4(out, o + 192, vanillaSky[0] * FLOOR * floor, vanillaSky[1] * FLOOR * floor, vanillaSky[2] * FLOOR * floor, FLOOR_SEABED * floor);
         vec4(out, o + 208, ABSORPTION, TURBIDITY, SCATTER, REFRACTION);
-        vec4(out, o + 224, debugView, REACTIVE_CAP, ssrProbe, high ? (ssrHalf ? -SSR_DISTANCE : SSR_DISTANCE) : 0.0); // the sign: negative marches in 2 x 2 pixel cells
+        vec4(out, o + 224, debugView, REACTIVE_CAP, clipped ? -1 - exitSky : ssrProbe, high ? (ssrHalf ? -SSR_DISTANCE : SSR_DISTANCE) : 0.0); // the sign: negative marches in 2 x 2 pixel cells
         vec4(out, o + 240, fog[0], fog[1], fog[2], fog[3]);
         vec4(out, o + 256, fogColor[0], fogColor[1], fogColor[2], fogColor[3]);
         vec4(out, o + 272, still[0], still[1], still[2], still[3]);

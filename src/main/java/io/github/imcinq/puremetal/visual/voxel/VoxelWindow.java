@@ -28,6 +28,7 @@ public final class VoxelWindow {
     public final boolean[] needFull = new boolean[VoxelMath.SLOTS];
     /** A full column job is in flight (taken, result not yet accepted or rejected). */
     public final boolean[] fullInFlight = new boolean[VoxelMath.SLOTS];
+    private final boolean[] retrying = new boolean[VoxelMath.SLOTS];
     /** Bit s: section s was edited and a section snapshot is wanted. */
     public final int[] dirtySections = new int[VoxelMath.SLOTS];
     /** The texture slot must be zeroed (state STALE). */
@@ -75,6 +76,7 @@ public final class VoxelWindow {
         Arrays.fill(this.loaded, false);
         Arrays.fill(this.needFull, false);
         Arrays.fill(this.fullInFlight, false);
+        Arrays.fill(this.retrying, false);
         Arrays.fill(this.dirtySections, 0);
         Arrays.fill(this.ownerX, Integer.MIN_VALUE);
         Arrays.fill(this.ownerZ, Integer.MIN_VALUE);
@@ -124,6 +126,7 @@ public final class VoxelWindow {
         this.invalidate(slot);
         this.loaded[slot] = isLoaded;
         this.needFull[slot] = isLoaded;
+        this.retrying[slot] = false;
         this.fullInFlight[slot] = false;
         this.dirtySections[slot] = 0;
     }
@@ -147,6 +150,7 @@ public final class VoxelWindow {
         }
         this.rev[slot]++;
         this.loaded[slot] = true;
+        this.retrying[slot] = false;
         this.needFull[slot] = true;
         this.fullInFlight[slot] = false;
         this.dirtySections[slot] = 0;
@@ -174,6 +178,9 @@ public final class VoxelWindow {
             return;
         }
         this.secRev[slot * VoxelMath.SECTIONS + sectionIndex]++;
+        if (this.retrying[slot] && !this.fullInFlight[slot]) {
+            this.needFull[slot] = true;
+        }
         if (!this.needFull[slot]) {
             // A pending full snapshot will include the change; otherwise (filled or a full job in flight, which is older) the section is redone.
             this.dirtySections[slot] |= 1 << sectionIndex;
@@ -200,6 +207,11 @@ public final class VoxelWindow {
         return this.rev[slot];
     }
 
+    /** Keep edits pending during a retry so a failed retry can see that the chunk changed. */
+    int dispatchableSections(final int slot) {
+        return !this.retrying[slot] && (this.fullInFlight[slot] || this.state[slot] == FILLED) ? this.dirtySections[slot] : 0;
+    }
+
     /** Takes the dirty section bits of {@code slot}; the job carries {@link #sectionRevision} per section. */
     public int takeSections(final int slot) {
         int mask = this.dirtySections[slot];
@@ -211,11 +223,28 @@ public final class VoxelWindow {
         return this.secRev[slot * VoxelMath.SECTIONS + sectionIndex];
     }
 
+    private boolean current(int slot, int jobEpoch, int jobRev, int cx, int cz) {
+        return jobEpoch == this.epoch && this.ownerX[slot] == cx && this.ownerZ[slot] == cz && this.rev[slot] == jobRev;
+    }
+
+    /** Supersede queued results with one fresh column. A persistent failure waits for an edit or reload. */
+    public void snapshotFailed(int slot, int jobEpoch, int jobRev, int cx, int cz) {
+        if (!this.current(slot, jobEpoch, jobRev, cx, cz) || !this.loaded[slot]) {
+            return;
+        }
+        this.rev[slot]++;
+        this.fullInFlight[slot] = false;
+        this.needFull[slot] = !this.retrying[slot] || this.dirtySections[slot] != 0;
+        this.retrying[slot] = true;
+        this.dirtySections[slot] = 0;
+    }
+
     /** True when the full column result taken with {@code jobRev} at {@code jobEpoch} for chunk (cx, cz) may still be uploaded. Marks the slot filled. */
     public boolean acceptColumn(final int slot, final int jobEpoch, final int jobRev, final int cx, final int cz) {
-        if (jobEpoch != this.epoch || this.ownerX[slot] != cx || this.ownerZ[slot] != cz || this.rev[slot] != jobRev) {
+        if (!this.current(slot, jobEpoch, jobRev, cx, cz)) {
             return false;
         }
+        this.retrying[slot] = false;
         this.fullInFlight[slot] = false;
         if (this.state[slot] != FILLED) {
             this.filled++;
@@ -228,7 +257,7 @@ public final class VoxelWindow {
 
     /** True when the section result may still be uploaded (the slot was filled, nothing structural changed, no later edit of that section). */
     public boolean acceptSection(final int slot, final int jobEpoch, final int jobRev, final int cx, final int cz, final int sectionIndex, final int jobSecRev) {
-        return jobEpoch == this.epoch && this.ownerX[slot] == cx && this.ownerZ[slot] == cz && this.rev[slot] == jobRev
+        return this.current(slot, jobEpoch, jobRev, cx, cz)
             && this.state[slot] == FILLED && !this.zeroPending[slot] && this.secRev[slot * VoxelMath.SECTIONS + sectionIndex] == jobSecRev;
     }
 

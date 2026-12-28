@@ -19,20 +19,10 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "metal_texture.h"
+#include "test_submit.h"
 
 enum { W = 96, H = 80, GRID = 64 };
-
-static void submit_and_wait(PMDevice *d, uint64_t *seq) {
-    pm_submit(d, ++(*seq));
-    assert(pm_wait(d, *seq, 5000000000LL) && !pm_device_failed(d));
-}
-
-static id<MTLTexture> make_private_tex(PMDevice *d, MTLPixelFormat fmt, NSUInteger w, NSUInteger h, MTLTextureUsage usage) {
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
-    td.storageMode = MTLStorageModePrivate;
-    td.usage = usage;
-    return [DEV_MTL(d) newTextureWithDescriptor:td];
-}
 
 static NSString *read_helper(void) {
     NSError *err = nil;
@@ -128,12 +118,6 @@ static void render_scene(PMDevice *d, id<MTLRenderPipelineState> pipe, void *dep
     pm_pass_set_viewport(d, 0, 0, W, H);
     pm_pass_draw(d, 0, 3, 1, 0, 0);
     pm_pass_end(d);
-}
-
-static float half_to_float(uint16_t bits) {
-    _Float16 h;
-    memcpy(&h, &bits, sizeof(h));
-    return (float)h;
 }
 
 static void run_one(PMDevice *d, uint64_t *seq, MTLPixelFormat format, int debug, int runPass, const char *what) {

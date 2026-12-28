@@ -13,7 +13,12 @@ trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/base/src/main/native" "$T/base/tools"
 git show "$BASE:src/main/native/puremetal.m" > "$T/base/src/main/native/puremetal.m"
 git show "$BASE:src/main/native/present_credits.h" > "$T/base/src/main/native/present_credits.h"
-cp tools/test_shaders_sun.m "$T/base/tools/"
+for inc in static_models.inc static_draw.inc; do
+    if git cat-file -e "$BASE:src/main/native/$inc" 2>/dev/null; then
+        git show "$BASE:src/main/native/$inc" > "$T/base/src/main/native/$inc"
+    fi
+done
+cp tools/test_shaders_sun.m tools/metal_texture.h tools/voxel_reference.h "$T/base/tools/"
 FLAGS="-fobjc-arc -O2 -mmacosx-version-min=14.0 -Wall -Werror -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface"
 clang $FLAGS "$T/base/tools/test_shaders_sun.m" -o "$T/sun-base"
 clang $FLAGS tools/test_shaders_sun.m -o "$T/sun-new"

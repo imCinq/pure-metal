@@ -5,7 +5,6 @@
 //
 // Reproduce geometry and vanilla/Sodium Fabric transformation checks:
 //   python3 -I tools/test_terrain_lod.py
-import com.mojang.blaze3d.vertex.QuadInstance;
 import io.github.imcinq.puremetal.lod.CoarseMesher;
 import io.github.imcinq.puremetal.lod.TerrainLod;
 import io.github.imcinq.puremetal.lod.VanillaEmitter;

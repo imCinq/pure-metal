@@ -1,7 +1,7 @@
 #!/bin/bash
 # Blocks a push when a pushed commit contains this machine's user name, the words of the account's
 # full name, a term from ~/.config/pure-metal/private-terms (one per line) or a personal home path.
-# It checks tracked files and file names at the pushed commit, plus commit messages and author and
+# It checks tracked files and file names at every pushed commit, plus commit messages and author and
 # committer fields. Terms are read here at push time and only locations are printed, never a match.
 # Enable with: git config core.hooksPath .githooks
 set -u
@@ -18,24 +18,26 @@ report() { printf 'pre-push privacy check: %s\n' "$1" >&2; found=1; }
 while read -r _local_ref local_sha _remote_ref remote_sha; do
   [[ $local_sha =~ ^0+$ ]] && continue
   if [[ $remote_sha =~ ^0+$ ]] || ! git cat-file -e "$remote_sha" 2>/dev/null; then
-    commits=$(git rev-list "$local_sha" --not --remotes)
+    commits=$(git rev-list "$local_sha" --not --remotes="${1:-origin}") || exit 1
   else
-    commits=$(git rev-list "$remote_sha..$local_sha")
+    commits=$(git rev-list "$remote_sha..$local_sha") || exit 1
   fi
-  files=$(git grep -I -l -E -e "$home_paths" "$local_sha" -- 2>/dev/null)
-  if [ -s "$terms" ]; then
-    named=$(git grep -I -l -i -w -F -f "$terms" "$local_sha" -- 2>/dev/null)
-    files=$(printf '%s\n%s\n' "$files" "$named")
-    names=$(git ls-tree -r --name-only "$local_sha" | grep -i -w -F -f "$terms")
-    if [ -n "$names" ]; then
-      while IFS= read -r path; do report "file name $path"; done <<< "$names"
+  # Check the tip even when it is already reachable from a remote ref.
+  for commit in ${commits:-$local_sha}; do
+    files=$(git grep -I -l -E -e "$home_paths" "$commit" --) || [[ $? == 1 ]] || exit 1
+    if [ -s "$terms" ]; then
+      named=$(git grep -I -l -i -w -F -f "$terms" "$commit" --) || [[ $? == 1 ]] || exit 1
+      files=$(printf '%s\n%s\n' "$files" "$named")
+      paths=$(git ls-tree -r --name-only "$commit") || exit 1
+      names=$(grep -i -w -F -f "$terms" <<< "$paths") || [[ $? == 1 ]] || exit 1
+      if [ -n "$names" ]; then
+        while IFS= read -r path; do report "${commit:0:7} file name $path"; done <<< "$names"
+      fi
     fi
-  fi
-  while IFS= read -r hit; do
-    if [ -n "$hit" ]; then report "file ${hit#*:}"; fi
-  done <<< "$files"
-  for commit in $commits; do
-    meta=$(git log -1 --format='%an%n%ae%n%cn%n%ce%n%B' "$commit")
+    while IFS= read -r hit; do
+      if [ -n "$hit" ]; then report "${commit:0:7} file ${hit#*:}"; fi
+    done <<< "$files"
+    meta=$(git log -1 --format='%an%n%ae%n%cn%n%ce%n%B' "$commit") || exit 1
     if grep -q -E -e "$home_paths" <<< "$meta" || { [ -s "$terms" ] && grep -q -i -w -F -f "$terms" <<< "$meta"; }; then
       report "commit ${commit:0:7} message or identity"
     fi

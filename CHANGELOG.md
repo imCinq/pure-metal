@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.4.2
+
+**Shaders**
+- Looking up from underwater, the edges of the sky shimmer less as you move.
+- Waterfalls look brighter against the daytime sky and keep their reflections.
+- Reduced flicker in light shafts and caustics when swimming up or down through a waterfall at lake level.
+- Caustics now fall on submerged floors and walls at the base of waterfalls and stay out of shadowed areas.
+- Waterfalls blend more smoothly into lakes, with fewer bright or dark patches on their undersides.
+- Cloud shadows show fewer stripes when the sun is low.
+- Shadows and torchlight on nearby ground keep their contrast at low render scales.
+
+**Distant Horizons**
+- Added 3.5.0 to the tested versions and fixed distant water detection when LOD transparency is off.
+
+**Settings**
+- The Wind Strength tooltip now makes it clearer that 0% turns off both wind and plant bending.
+
+**Fixes**
+- Fixed bright streaks on signs when moving the camera.
+- Fixed a second outline around blocks viewed from underwater near the surface.
+- Fixed ice, stained glass and other see-through blocks disappearing underwater when viewed from above with Improved Transparency off ([#40](https://github.com/imCinq/pure-metal/issues/40)).
+- Fixed a hard line across shaded shulker boxes and chests ([#41](https://github.com/imCinq/pure-metal/issues/41)).
+- Fixed water looking too dark over deep lakebeds.
+- Fixed bloom dimming haze and light shafts in the Overworld and underwater.
+- Fixed shadows sometimes failing to update after a block changed.
+
+**Miscellaneous**
+- Removed unused code and simplified parts of the renderer.
+- Improved automated testing for shaders and rendering.
+
 ## 1.4.1
 
 **Shaders**

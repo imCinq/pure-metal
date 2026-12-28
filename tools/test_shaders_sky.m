@@ -20,6 +20,7 @@
 #include <simd/simd.h>
 #include <stdio.h>
 #include <string.h>
+#include "test_submit.h"
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); exit(1); } } while (0)
 
@@ -28,19 +29,7 @@ static const char *SCENES[NSCENES] = { "noon", "golden", "sunset", "night", "rai
 typedef struct { PMSkyParams sky; float grade[12]; } SceneBlock;
 static SceneBlock blocks[NSCENES];
 
-static void submit_and_wait(PMDevice *d, uint64_t *seq) {
-    pm_submit(d, ++(*seq));
-    assert(pm_wait(d, *seq, 5000000000LL) && !pm_device_failed(d));
-}
-
-static id<MTLTexture> make_tex(PMDevice *d, MTLPixelFormat fmt, NSUInteger w, NSUInteger h) {
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
-    td.storageMode = MTLStorageModePrivate;
-    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    return [DEV_MTL(d) newTextureWithDescriptor:td];
-}
-
-static float h2f(uint16_t bits) { _Float16 h; memcpy(&h, &bits, 2); return (float)h; }
+#include "shader_scene.h"
 static uint16_t f2h(float f) { _Float16 h = (_Float16)f; uint16_t b; memcpy(&b, &h, 2); return b; }
 
 static void load_blocks(const char *dir) {
@@ -124,29 +113,6 @@ static NSString *scene_source(void) {
 
 typedef struct { simd_float4x4 vp; float a[4]; float b[4]; } Cam;
 
-static id<MTLRenderPipelineState> pipeline(PMDevice *d, id<MTLLibrary> lib, NSString *fs, MTLPixelFormat fmt, bool depth) {
-    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-    pd.vertexFunction = [lib newFunctionWithName:@"scene_vs"];
-    pd.fragmentFunction = [lib newFunctionWithName:fs];
-    pd.colorAttachments[0].pixelFormat = fmt;
-    if (depth) pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-    NSError *err = nil;
-    id<MTLRenderPipelineState> p = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:pd error:&err];
-    CHECK(p, "pipeline %s: %s", fs.UTF8String, err.localizedDescription.UTF8String);
-    return p;
-}
-
-static void write_png(const char *path, const uint8_t *rgba, int w, int h) {
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = CGBitmapContextCreate((void *)rgba, w, h, 8, (size_t)w * 4, cs, kCGImageAlphaNoneSkipLast | kCGBitmapByteOrderDefault);
-    CGImageRef img = CGBitmapContextCreateImage(ctx);
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
-    CGImageDestinationRef dst = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL);
-    CGImageDestinationAddImage(dst, img, NULL);
-    CHECK(CGImageDestinationFinalize(dst), "png %s", path);
-    CFRelease(dst); CFRelease(url); CGImageRelease(img); CGContextRelease(ctx); CGColorSpaceRelease(cs);
-}
-
 static void draw_full(PMDevice *d, id<MTLRenderPipelineState> pipe, void *depthState, void *color, void *depth, int w, int h, const float clear[4],
                       const void *b0, int n0, const void *b1, int n1) {
     void *colors[1] = { color };
@@ -166,7 +132,7 @@ static float sat3(const float *c) { float mx = fmaxf(c[0], fmaxf(c[1], c[2])), m
 // ---- 1 + 5: panorama ----------------------------------------------------------------------------------------------------------------------------------
 static void test_panorama(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, int scene, const char *dir) {
     enum { PW = 1440, PH = 400 };
-    id<MTLRenderPipelineState> pipe = pipeline(d, lib, @"pano_fs", MTLPixelFormatRGBA16Float, false);
+    id<MTLRenderPipelineState> pipe = scene_pipeline(d, lib, @"pano_fs", MTLPixelFormatRGBA16Float, false);
     void *tex = pm_retain(make_tex(d, MTLPixelFormatRGBA16Float, PW, PH));
     void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, PW, PH));
     void *rb = pm_buffer_create(d, (size_t)PW * PH * 8), *rb8 = pm_buffer_create(d, (size_t)PW * PH * 4);
@@ -181,7 +147,7 @@ static void test_panorama(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, int sc
     const uint16_t *px = pm_buffer_contents(rb);
     float *c = malloc(sizeof(float) * PW * PH * 3);
     for (int i = 0; i < PW * PH; i++) for (int j = 0; j < 3; j++) {
-        c[i * 3 + j] = h2f(px[i * 4 + j]);
+        c[i * 3 + j] = half_to_float(px[i * 4 + j]);
         CHECK(isfinite(c[i * 3 + j]) && c[i * 3 + j] >= 0.0f, "%s: non-finite or negative sky at %d", SCENES[scene], i);
     }
     // Continuity: no step between neighbours beyond what a smooth sky gives at 0.25 degrees. Within 16 degrees of the sun the halo is steep by design (a
@@ -266,7 +232,7 @@ static void scene_camera(int scene, float w, float h, Cam *cam, PMSkyParams *k) 
 
 static void test_view(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, int scene, const char *dir) {
     enum { VW = 960, VH = 540 };
-    id<MTLRenderPipelineState> pipe = pipeline(d, lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
+    id<MTLRenderPipelineState> pipe = scene_pipeline(d, lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
     void *ds = pm_depth_state_create(d, 1, 0, 1); // always, write
     void *color = pm_retain(make_tex(d, MTLPixelFormatRGBA16Float, VW, VH));
     void *bare = pm_retain(make_tex(d, MTLPixelFormatRGBA16Float, VW, VH));
@@ -316,8 +282,8 @@ static void test_view(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, int scene,
             skyPx++;
             CHECK(after[i * 4 + 3] == before[i * 4 + 3], "sky alpha kept");
             for (int j = 0; j < 3; j++) {
-                float want = fmaxf(h2f(bareP[i * 4 + j]) + (h2f(before[i * 4 + j]) - k.fog[j]), 0.0f);
-                float got = h2f(after[i * 4 + j]);
+                float want = fmaxf(half_to_float(bareP[i * 4 + j]) + (half_to_float(before[i * 4 + j]) - k.fog[j]), 0.0f);
+                float got = half_to_float(after[i * 4 + j]);
                 float e = fabsf(got - want) / fmaxf(1.0f, want);
                 worst = fmaxf(worst, e);
                 CHECK(e < 4e-3f, "%s: sky pixel %zu channel %d: %f, expected sky + residual %f", SCENES[scene], i, j, got, want);
@@ -351,7 +317,7 @@ static void rainbow_ray(const PMSkyParams *k, float x, float y, int w, int h, si
 
 static void test_rainbow(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, const char *dir) {
     enum { VW = 960, VH = 540 };
-    id<MTLRenderPipelineState> pipe = pipeline(d, lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
+    id<MTLRenderPipelineState> pipe = scene_pipeline(d, lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
     void *ds = pm_depth_state_create(d, 1, 0, 1);
     void *color = pm_retain(make_tex(d, MTLPixelFormatRGBA16Float, VW, VH));
     void *depth = pm_retain(make_tex(d, MTLPixelFormatDepth32Float, VW, VH));
@@ -401,8 +367,8 @@ static void test_rainbow(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, const c
             float ang = acosf(fminf(fmaxf(-simd_dot(dv, sun), -1.0f), 1.0f)) * 57.29578f;
             float df[3], ds2[3];
             for (int j = 0; j < 3; j++) {
-                df[j] = h2f(p[1][i * 4 + j]) - h2f(p[0][i * 4 + j]);
-                ds2[j] = h2f(p[3][i * 4 + j]) - h2f(p[2][i * 4 + j]);
+                df[j] = half_to_float(p[1][i * 4 + j]) - half_to_float(p[0][i * 4 + j]);
+                ds2[j] = half_to_float(p[3][i * 4 + j]) - half_to_float(p[2][i * 4 + j]);
                 CHECK(isfinite(df[j]) && isfinite(ds2[j]), "rainbow: non-finite at %zu", i);
                 worstPath = fmaxf(worstPath, fabsf(df[j] - ds2[j]));
             }
@@ -526,7 +492,7 @@ static void test_grading(PMDevice *d, uint64_t *seq) {
         for (int f = 0; f < 4; f++) {
             resolve_buffer(d, seq, src, a, neutral, dith ? 1.0f / 255.0f : 0.0f, 33 + f);
             for (int x = 0; x < GW; x++) {
-                float exact = h2f(src[(size_t)x * 4]) * 255.0f;
+                float exact = half_to_float(src[(size_t)x * 4]) * 255.0f;
                 for (int y = 0; y < GH; y++) {
                     float o = a[((size_t)y * GW + x) * 4 + 1];
                     mean[x] += o / (4.0 * GH);
@@ -535,7 +501,7 @@ static void test_grading(PMDevice *d, uint64_t *seq) {
             }
         }
         for (int x = 0; x < GW; x++) {
-            colErr[dith] = fmaxf(colErr[dith], (float)fabs(mean[x] - h2f(src[(size_t)x * 4]) * 255.0f));
+            colErr[dith] = fmaxf(colErr[dith], (float)fabs(mean[x] - half_to_float(src[(size_t)x * 4]) * 255.0f));
             if (dith && x > 0) colStep = fmaxf(colStep, (float)fabs(mean[x] - mean[x - 1]));
         }
     }
@@ -659,7 +625,7 @@ static double take_span(PMDevice *d, const char *name, char *buf) {
 static void bench(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib) {
     enum { BW = 2940, BH = 1846, N = 30 };
     if (!pm_pass_timing_enable(d)) { printf("  %s GPU pass counters unavailable\n", d->m4 ? "Metal 4" : "Metal 3"); return; }
-    id<MTLRenderPipelineState> pipe = pipeline(d, lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
+    id<MTLRenderPipelineState> pipe = scene_pipeline(d, lib, @"scene_fs", MTLPixelFormatRGBA16Float, true);
     void *ds = pm_depth_state_create(d, 1, 0, 1);
     void *color = pm_retain(make_tex(d, MTLPixelFormatRGBA16Float, BW, BH));
     void *depth = pm_retain(make_tex(d, MTLPixelFormatDepth32Float, BW, BH));

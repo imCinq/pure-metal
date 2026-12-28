@@ -679,8 +679,8 @@ typedef struct PMDevice {
     // The speed round specializes the filter and the relight with function constants: entry [which * 16 + spec] (ensure_sun_pipeline).
     void *shPrewarm; // dispatch_group_t of the background shader builds (pm_shaders_prewarm)
     _Atomic int shPrewarmStop;
-    void *shSunLibrary, *shSunPipe[160], *shSunT0, *shSunT1, *shSunD, *shSunD1, *shSunHmap4, *shSunTileH, *shSunTileV, *shSunTileDil, *shSunTileDil2, *shRain, *shSunHalf, *shSunHalfTint, *shSunHalfStencil, *shSunDsPlain, *shSunDsRest;
-    int shSunLibraryFailed, shSunFailed[160];
+    void *shSunLibrary, *shSunLuma, *shSunPipe[176], *shSunT0, *shSunT1, *shSunD, *shSunD1, *shSunHmap4, *shSunTileH, *shSunTileV, *shSunTileDil, *shSunTileDil2, *shRain, *shSunHalf, *shSunHalfTint, *shSunHalfStencil, *shSunDsPlain, *shSunDsRest;
+    int shSunLibraryFailed, shSunFailed[176];
     void *shAoZ, *shAoF, *shAoA, *shAoB;
     NSUInteger shAoW, shAoH, shAoFailW, shAoFailH;
     MTLPixelFormat shAoFailFormat;
@@ -4881,7 +4881,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         for (int f = 0; f < 2; f++) { pm_release(d->shVoxPipeline[f]); d->shVoxPipeline[f] = NULL; }
         pm_release(d->shVoxLibrary);
         d->shVoxLibrary = NULL;
-        for (int f = 0; f < 160; f++) { pm_release(d->shSunPipe[f]); d->shSunPipe[f] = NULL; }
+        for (int f = 0; f < 176; f++) { pm_release(d->shSunPipe[f]); d->shSunPipe[f] = NULL; }
         for (int f = 0; f < d->shSunCacheCount; f++) {
             pm_release(d->shSunCache[f].pipe);
             d->shSunCache[f].pipe = NULL;
@@ -10204,25 +10204,17 @@ bool sun_sways(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb) {
 }
 // Face 2 for flat cover, 6 for upright blades away from adjoining solid planes,
 // 7 when the normal surface classification should decide.
-uint sun_plant_face_relight(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float w, bool bladeDetail) {
+uint sun_plant_face_relight(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float w) {
     if (!sun_plant_c && !sun_cover_c) return 7u;
     float ry = round(vb.y);
     float3 frA = abs(vb - float3(round(vb.x), ry, round(vb.z)));
-    float eps = 0.02 + 0.0008 * w;
     float3 fr = vb - floor(vb);
-    // At distance the widening seam drops blade roots into the neighbouring
-    // shadow lookup. Keep only the plane tolerance on the lower half of a tuft.
-    // The voxel check below still requires an upright plant, not flat cover.
-    if (w >= 24.0 && fr.y < 0.5) eps = 0.002;
+    // A widening margin around voxel planes turns blade tips and edges
+    // into solid faces as the camera moves. Match the exact face check.
+    const float eps = 0.0005;
     float tol = 0.004 + min(0.008, 0.0001 * w);
     bool mayCover = sun_cover_c && (abs(fr.y - 0.015625) < tol || (frA.y < tol && frA.y < min(frA.x, frA.z)));
-    bool mayPlant = false;
-    if (sun_plant_c) {
-        float side = bladeDetail && frA.y > eps ? 0.012 : eps;
-        if (bladeDetail && frA.y > eps && max(frA.x, frA.z) > eps) side = 0.002;
-        if (!(fr.x < side || fr.x > 1.0 - side || fr.z < side || fr.z > 1.0 - side))
-            mayPlant = (fr.y > min(eps, 0.04) && fr.y < max(1.0 - eps, 0.96)) || sun_tall_c;
-    }
+    bool mayPlant = sun_plant_c && min(frA.x, frA.z) >= eps && (frA.y > eps || sun_tall_c);
     if (!mayCover && !mayPlant) return 7u;
     uint id = sun_probe(p, vol, vb);
     if (id == 255u) return 7u;
@@ -10242,8 +10234,8 @@ uint sun_plant_face_relight(constant VoxP &p, texture3d<uint, access::read> vol,
 // the light of whatever lay behind it and flashed as the camera moved. Anything else is returned as it is.
 float3 sun_blade_cell(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float w) {
     if (!sun_plant_c) return vb;
-    float eps = 0.02 + 0.0008 * w;
     float3 fr = vb - floor(vb);
+    float eps = 0.02 + 0.0008 * w;
     // At a block top or bottom only the seam between the halves of a tall plant counts: the tuft must go on across it.
     bool seam = fr.y < eps || fr.y > 1.0 - eps;
     float over = fr.y < 0.5 ? -eps - 0.01 : eps + 0.01;
@@ -10278,7 +10270,7 @@ float3 sun_blade_cell(constant VoxP &p, texture3d<uint, access::read> vol, float
     }
     return seam && sun_probe(p, vol, to + float3(0.0, over, 0.0)) != 26u ? vb : to;
 }
-uint sun_plant_face(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float w, bool bladeDetail, thread uint &idOut) {
+uint sun_plant_face(constant VoxP &p, texture3d<uint, access::read> vol, float3 vb, float w, thread uint &idOut) {
     float tol = 0.004 + min(0.008, 0.0001 * w);
     uint id = sun_probe(p, vol, vb);
     idOut = id;
@@ -10290,11 +10282,9 @@ uint sun_plant_face(constant VoxP &p, texture3d<uint, access::read> vol, float3 
         if (aboveId == 27u) return 2u;
     }
     if (id != 26u) return 7u;
-    float eps = 0.02 + 0.0008 * w;
     float3 fr = vb - floor(vb);
-    float side = bladeDetail && frA.y > eps ? 0.012 : eps;
-    if (bladeDetail && frA.y > eps && max(frA.x, frA.z) > eps) side = 0.002;
-    if (fr.x < side || fr.x > 1.0 - side || fr.z < side || fr.z > 1.0 - side) return 7u;
+    const float eps = 0.0005;
+    if (min(frA.x, frA.z) < eps) return 7u;
     if (fr.y > 1.0 - eps && sun_probe(p, vol, vb + float3(0.0, 0.04, 0.0)) != 26u) return 7u;
     return (fr.y > eps || sun_probe(p, vol, vb - float3(0.0, 0.04, 0.0)) == 26u) ? 6u : 7u;
 }
@@ -10304,7 +10294,7 @@ SunCls sun_classify_normal(constant VoxP &p, constant SunP &s, texture2d<float, 
     SunCls r;
     r.leaf = false;
     uint sid = 0u;
-    uint plantFace = has ? sun_plant_face(p, vol, vb, c0.w, false, sid) : 7u;
+    uint plantFace = has ? sun_plant_face(p, vol, vb, c0.w, sid) : 7u;
     if (plantFace != 7u) { r.n = float3(0.0, 1.0, 0.0); r.face = plantFace; return r; }
     bool partialShape = has && sid >= 3u && sid <= 63u && sid != 26u && sid != 27u && sid != 63u;
     float3 axisN;
@@ -10631,7 +10621,7 @@ SunHit sun_leaf_trace(constant VoxP &p, constant SunP &s, texture3d<uint, access
     float2 camV = float2(p.camBlock.xz - p.winMin.xz) + p.camFrac.xz;
     uint4 strip = (uint4(as_type<uint>(p.winMin.w)) >> uint4(0u, 1u, 2u, 3u)) & 1u;
     float3 bMin = float3(max(float(strip.x) * 16.0, camV.x - 110.5), 0.0, max(float(strip.z) * 16.0, camV.y - 110.5));
-    float maxY = wind.cam.w > 0.0 ? min(384.0, wind.cam.w) : 0.0;
+    float maxY = wind.player.z > 0.0 ? min(384.0, wind.player.z) : 0.0;
     float3 bMax = float3(min(256.0 - 16.0 * float(strip.y), camV.x + 110.5), maxY, min(256.0 - 16.0 * float(strip.w), camV.y + 110.5));
     float3 ta = (bMin - o) * inv;
     float3 tb = (bMax - o) * inv;
@@ -11932,7 +11922,9 @@ float sun_sky_estimate(constant VoxP &p, constant SunP &s, texture2d<uint, acces
     if (s.hMin.y == 0 || ix < 0 || ix >= 512 || iz < 0 || iz >= 512) return -1.0;
     uint raw = hmap.read(uint2(as_type<uint>(bx) & 511u, as_type<uint>(bz) & 511u)).x & 0x7fffu;
     if (raw == 0u) return -1.0;
-    return vb.y + 0.25 >= float(raw) - 1.0 ? 1.0 : 0.0;
+    // raw - 1 is the top face of the column's highest block. Block entities (shulker boxes, chests) are that block, so take its whole height: a smaller margin
+    // relights only the top of the model and leaves a hard band across its sides.
+    return vb.y + 1.002 >= float(raw) - 1.0 ? 1.0 : 0.0;
 }
 // Local block light. XY slices are stacked vertically, one per world Z.
 // Sample half a block outside the receiving face. Interpolate within the
@@ -12000,10 +11992,16 @@ float3 sun_colored_light(texture2d<float> grid, constant int4 &origin, float3 q,
 
 // A canopy's cover fades out before the window edge (see sun_vox_trace).
 float sun_leaf_near(int2 q, float2 camV) { float2 away = abs(float2(q) + 0.5 - camV); return 1.0 - smoothstep(80.0, 110.0, max(away.x, away.y)); }
+// With low-angle light and a coarse shadow grid, a short shadow ray can
+// stop just before the blocker. Fade in a fixed reach as the footprint grows.
+float sun_coarse_reach_weight(constant SunP &s) {
+    return s.res.x == 4.0
+        ? (1.0 - smoothstep(0.22, 0.35, s.light.y)) * (1.0 - smoothstep(110.0, 155.0, s.pen.y)) : 0.0;
+}
 // A narrow tread and its riser can share a shadow texel. Check the actual pixel's ray up to the
 // local blocker range. Keep the filtered result for other geometry, missing data, entity contacts and distant blockers.
-float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture2d<uint, access::read> hmap, texture2d<float, access::read> depth,
-                      texture2d<uint, access::read> pk, int2 f, Surf c0, float3 vb, float3 n, float vis) {
+float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture2d<uint, access::read> hmap, texture2d<uint, access::read> hmap4, texture2d<float, access::read> depth,
+                      texture2d<uint, access::read> pk, int2 f, Surf c0, float3 vb, float3 n, float vis, texture3d<uint, access::read> coarse, constant SunWind &wind) {
     // Only pixels on the block plane itself: a wider tolerance let pixels at block corners retrace from the neighbouring face
     // and drew thin lit lines along the edges of shaded faces.
     float plane = dot(round(vb) - vb, n);
@@ -12036,7 +12034,9 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     uint4 uz = uint4(u0.z, u1.z, u2.z, u3.z);
     // Far leaf shadows take part: there the leaf cover is an average over many leaves, the same for a texel and a pixel, and the blocky edge of a canopy's shadow
     // on the coarse grid jumped with the camera. Nearer their texels (bit 7) keep the soft filtered edge.
-    bool farOk = c0.w >= 26.0; // swaying leaf shadows have nearly come to rest there (sun_shadow)
+    float reachWeight = sun_coarse_reach_weight(s);
+    bool lowSun = reachWeight > 0.0 && !any(uz >= 128u);
+    bool farOk = lowSun || c0.w >= 26.0; // swaying leaf shadows have nearly come to rest there (sun_shadow)
     bool4 leafS = farOk && uz >= 128u;
     if (farOk) uz &= 127u;
     bool4 plantT = uz == 102u; // a grass tuft texel: skipped, not cancelling
@@ -12044,18 +12044,27 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     // Like the release: any leaf (moving) or other non solid texel cancels the retrace. Skipping it instead left only the
     // blockerless back facing samples of a shaded corner, and the short retrace relit the crease (thin lit lines on block edges).
     // Far away a block is as small as a texel, so what the texels around a pixel hit changes with every step of the camera. There the pixel's own ray decides alone.
-    float own = !farOk ? 0.0 : smoothstep(26.0, 34.0, c0.w);
+    float own = max(lowSun ? reachWeight : 0.0, smoothstep(26.0, 34.0, c0.w));
     bool mixed = any(uz >= 128u) || !all(solidT || plantT);
     if (mixed && own <= 0.0) return vis;
     uint4 uw = uint4(u0.w, u1.w, u2.w, u3.w);
     float4 bw = float4((1.0 - fr.x) * (1.0 - fr.y), fr.x * (1.0 - fr.y), (1.0 - fr.x) * fr.y, fr.x * fr.y);
+    // At distance the jittered grid can alternate between zero and several
+    // plant taps. Both cases must trace far enough to see the same blocker.
+    float fullRay = s.res.x == 4.0 ? (any(plantT) ? 1.0 : max(own, reachWeight)) : 0.0;
+    if (fullRay > 0.0 && !any(uw >= 16u)) {
+        float3 glass = 1.0;
+        bool sawGlass = false;
+        float value = sun_shadow(p, s, vol, coarse, hmap, hmap4, vb + n * plane, n, s.light.xyz, c0.w, false, false, wind, glass, sawGlass).x;
+        return mix(vis, value, fullRay);
+    }
     float4 plantW = select(float4(0.0), bw, plantT);
     float nonPlant = 1.0 - (plantW.x + plantW.y + plantW.z + plantW.w);
     if (nonPlant <= 1.0e-3 && own <= 0.0) return vis;
     float4 occW = 1.0 - saturate(float4(uw >> 4) * (1.0 / 3.0));
     float4 okW = select(float4(0.0), bw * occW, solidT);
     float gateW = mixed || nonPlant <= 1.0e-3 ? 0.0 : saturate((okW.x + okW.y + okW.z + okW.w) / nonPlant);
-    gateW = mix(gateW, 1.0, own);
+    gateW = lowSun && any(uw >= 16u) ? gateW : mix(gateW, 1.0, own);
     if (gateW <= 0.001) return vis;
     uint4 uy = select(uint4(0u), uint4(u0.y, u1.y, u2.y, u3.y), solidT);
     // Far away: what the texels know about the shadows of distant hills, which the short retrace below cannot see. Texels facing away from the sun store it (see
@@ -12107,6 +12116,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     // shadow grid gets coarser (a thin receiver can lose its blocker estimate altogether).
     float limit = max(sun_refine_reach(c0.w), 2.0 + float(bMax) * (16.0 / 255.0));
     limit = max(limit, leafReach);
+    if (lowSun) limit = mix(limit, max(limit, 18.0), reachWeight);
     float trans = 1.0;
     float leafFp = c0.w / max(s.pen.y, 1.0e-3);
     float2 camV = float2(p.camBlock.xz - p.winMin.xz) + p.camFrac.xz;
@@ -12124,6 +12134,10 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
             blend *= baseW;
             // Even the brightest tap can be on the wrong side of an edge, so use the clear ray itself.
             if (any(leafS) || trans < 1.0) blend *= smoothstep(26.0, 34.0, c0.w);
+            // A thin riser can share all four taps with the terrace behind it.
+            // Recover distant shadowing along the riser's own ray.
+            if (lowSun && n.y == 0.0 && c0.w < 26.0 && s.hMin.y != 0)
+                farLit = mix(farLit, sun_far_light(p, s, hmap, hmap4, origin, ray, c0.w), 0.65 * reachWeight * (1.0 - smoothstep(18.0, 26.0, c0.w)));
             return mix(vis, farLit * mix(s.shape.z, 1.0, trans), blend);
         }
         uint axis = next.x < min(next.y, next.z) ? 0u : (next.y < next.z ? 1u : 2u);
@@ -12173,56 +12187,21 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     return vis;
 }
 
-// The light of a tuft whose blades no shadow texel met: the trace's own two rays (from the block's base, see sun_trace_core), walked through the nearby voxels and
-// then over the heightmap: a low sun's shadow comes from a hill much farther away than those, and a flower in it must not light up.
-// The generic search gave such a tuft the light of whatever lay beside it, so whole tufts blinked as the camera moved. Returns -1 where the voxels end.
-__attribute__((noinline)) float sun_tuft_vis(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol, texture2d<uint, access::read> hmap,
-                                                 texture2d<uint, access::read> hmap4, float3 home, float dist) {
+// A blade between trace samples must see the same distant casters, leaf
+// coverage and voxel window as a sampled blade, even when only one pixel survives.
+__attribute__((noinline)) float sun_tuft_vis(constant VoxP &p, constant SunP &s, texture3d<uint, access::read> vol,
+        texture3d<uint, access::read> coarse, texture2d<uint, access::read> hmap, texture2d<uint, access::read> hmap4,
+        float3 home, float dist, constant SunWind &wind) {
     float3 L = s.light.xyz;
-    float3 o = float3(floor(home.x) + 0.5, floor(home.y) + 0.095, floor(home.z) + 0.5);
-    float3 o2 = o + float3(L.x, 0.0, L.z) * (0.5 / max(length(L.xz), 0.3));
-    int rays = sun_probe(p, vol, o2) != 1u ? 2 : 1;
-    float3 st = sign(L), dt = 1.0 / max(abs(L), 1.0e-6);
-    float fp = dist / max(s.pen.y, 1.0e-3);
-    float2 camV = float2(p.camBlock.xz - p.winMin.xz) + p.camFrac.xz;
+    float3 o = floor(home) + float3(0.5, 0.08, 0.5);
+    float3 step = float3(L.x, 0.0, L.z) * (0.5 / max(length(L.xz), 0.3));
+    int rays = sun_probe(p, vol, o + step) == 1u ? 1 : 2;
     float sum = 0.0;
-    for (int j = 0; j < rays; j++) {
-        float3 a = j == 0 ? o : o2;
-        float3 next = (0.5 + st * (0.5 - fract(a))) * dt;
-        int3 q = int3(floor(a));
-        float lit = 1.0;
-        bool solid = false;
-        uint idIn = 0u;
-        float tFrom = 0.0; // how far the voxels were walked
-        for (int k = 0; k < 56; k++) {
-            float t = min(next.x, min(next.y, next.z));
-            tFrom = min(t, 32.0);
-            if (t >= 32.0) break;
-            uint axis = next.x < min(next.y, next.z) ? 0u : (next.y < next.z ? 1u : 2u);
-            if (idIn != 0u) lit *= 1.0 - sun_leaf_near(q.xz, camV) * sun_leaf_cov(s, idIn, a + L * t - float3(q), axis, fp);
-            idIn = 0u;
-            q[axis] += int(st[axis]);
-            next[axis] += dt[axis];
-            if (uint(q.x) >= 256u || uint(q.z) >= 256u) return -1.0;
-            if (uint(q.y) >= 384u) break;
-            uint id = sun_probe(p, vol, float3(q) + 0.5);
-            if (id == 1u) { solid = true; break; }
-            if (sun_is_leaf(id)) {
-                lit *= 1.0 - sun_leaf_near(q.xz, camV) * sun_leaf_cov(s, id, a + L * t - float3(q), axis, fp);
-                idIn = id;
-            }
-            else if (id >= 3u && id < 64u && id != 26u && id != 27u) {
-                // A slab, stair, fence or snow layer: its exact boxes, like the trace.
-                float th; float3 nh;
-                if (vox_box_hit(p, id, a - float3(q), 1.0 / select(L, float3(1.0e-6), abs(L) < 1.0e-6), L, t, 0.0, float3(0.0), th, nh)) { solid = true; break; }
-            }
-        }
-        float far = 1.0;
-        if (!solid && s.hMin.y != 0 && a.y < max(s.res.z, float(s.hMin.w))) {
-            float hT = -1.0;
-            sun_height(p, s, hmap, hmap4, a, L, tFrom, min(4096.0, (max(s.res.z, float(s.hMin.w)) - a.y) / max(L.y, 1.0e-3)), hT, far);
-        }
-        sum += solid ? 0.0 : mix(s.shape.z, 1.0, lit) * far; // leaf shadows keep a little light, like the trace's
+    for (int j = 0; j < rays; ++j) {
+        float3 glass = 1.0;
+        bool sawGlass = false;
+        sum += sun_shadow(p, s, vol, coarse, hmap, hmap4, o, float3(0,1,0), L, dist, false, true, wind, glass, sawGlass).x;
+        o += step;
     }
     return sum / float(rays);
 }
@@ -12304,34 +12283,6 @@ float3 sun_blade_home(constant VoxP &p, texture3d<uint, access::read> vol, const
     return sun_probe(p, vol, rest) == 26u ? rest : vb;
 }
 
-// A blade thinner than the trace grid may have no sample at all. Walk nearby
-// columns once in XZ. At each step compare the solid top with the heights
-// of the two tuft anchors at that boundary. Leave distant shadows and
-// non-cube casters to the normal reconstruction.
-float sun_blade_step(constant VoxP &p, texture3d<uint, access::read> vol, float3 home, float3 L) {
-    float2 inv = 1.0 / max(abs(L.xz), 1.0e-6);
-    float2 next = 0.5 * inv;
-    float3 cell = floor(home) + 0.5;
-    float shift = 0.5 / max(length(L.xz), 0.3);
-    float result = -1.0;
-    for (int i = 0; i < 8; ++i) {
-        float t = min(next.x, next.y);
-        float2 step = float2(next <= t);
-        cell.xz += sign(L.xz) * step;
-        next += inv * step;
-        float y = floor(home.y) + 0.095 + max(t - shift, 0.0) * L.y;
-        cell.y = floor(y) + 0.5;
-        uint id = sun_probe(p, vol, cell);
-        if (id == 1u) {
-            float centreY = floor(home.y) + 0.095 + t * L.y;
-            if (sun_probe(p, vol, float3(cell.x, centreY, cell.z)) == 1u) return 0.0;
-            if (t <= shift) return -1.0; // offset origin inside a wall: trace uses the centre only
-            result = 128.0 / 255.0;
-        } else if (id != 0u && id != 26u && id != 27u) break;
-    }
-    return result;
-}
-
 constant uint sun_fc_half [[function_constant(32)]];
 constant uint sun_half_c = is_function_constant_defined(sun_fc_half) ? sun_fc_half : 0u;
 // What the first half of the relight hands to the second: the visibility, the surface (face, leaf, flags) and behind stained glass the tint.
@@ -12342,7 +12293,7 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
                                      texture2d<uint, access::read> light, texture2d<uint, access::read> pk,
                                      texture2d<float, access::read> td, texture3d<uint, access::read> vol, texture2d<uint, access::read> hmap,
                                      texture2d<float> aoZt, texture2d<uint> aoT, texture2d<float> cloudSh, texture2d<float> rainMap,
-                                     texture2d<float> blockGrid, texture2d<uint, access::read> hmap4, constant int4 &blockOrigin, constant SunWind &wind,
+                                     texture2d<float> blockGrid, texture2d<uint, access::read> hmap4, texture3d<uint, access::read> coarse, constant int4 &blockOrigin, constant SunWind &wind,
                                      constant VoxP &p, constant SunP &s, constant AoP &a, constant CloudShP &csp, thread SunHalf &g) {
     int2 f = int2(in.pos.xy);
     Surf c0 = sun_surf(s, depth, f);
@@ -12479,10 +12430,10 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
         // instead of borrowing ground/wall visibility).
         float3 home = vb;
         bool bladeUltra = s.pen.w > 14.0; // Ultra (16 taps); the glass constant is now dropped when no glass is in view
-        if (sun_wind_c && sun_plant_c && has && bladeUltra && wind.cfg.x > 0.0 && sphD < 72.0) home = sun_blade_home(p, vol, wind, vb, sphD);
+        if (sun_wind_c && sun_plant_c && has && (bladeUltra || s.res.x == 4.0) && wind.cfg.x > 0.0 && sphD < 72.0) home = sun_blade_home(p, vol, wind, vb, sphD);
         if (has) home = sun_blade_cell(p, vol, home, c0.w);
         float pid = sun_pid(home);
-        uint plantFace = lf == 11u ? 6u : (has ? sun_plant_face_relight(p, vol, home, c0.w, bladeUltra || c0.w >= 24.0) : 7u);
+        uint plantFace = lf == 11u ? 6u : (has ? sun_plant_face_relight(p, vol, home, c0.w) : 7u);
         bool plantPix = plantFace == 6u;
         bool wallPix = false;
         if (!plantPix && ((u0.z & 79u) == 70u || (u1.z & 79u) == 70u || (u2.z & 79u) == 70u || (u3.z & 79u) == 70u)) { // plant texels (far leaf texels are 6 + leaf)
@@ -12536,13 +12487,9 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
                 }
             }
             if (pw > 0.0) { plantFast = true; plantVis = pv / pw; }
-            else if ((flags & 1u) != 0u && ld.x > 4u && c0.w >= 24.0) {
-                float tv = sun_tuft_vis(p, s, vol, hmap, hmap4, home, c0.w);
-                if (tv >= 0.0) { plantFast = true; plantVis = tv; }
-            }
-            else if (bladeUltra && (flags & 1u) != 0u && ld.x > 4u) {
-                float stepVis = sun_blade_step(p, vol, home, s.light.xyz);
-                if (stepVis >= 0.0) { plantFast = true; plantVis = stepVis; }
+            else if ((flags & 1u) != 0u && ld.x > 4u) {
+                plantVis = sun_tuft_vis(p, s, vol, coarse, hmap, hmap4, home, c0.w, wind);
+                plantFast = true;
             }
         }
         float fpd = 1.0e9; // how far this pixel lies off the plane of the texel that gives its face
@@ -12655,6 +12602,8 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
     // off). So the pixel takes that face when it lies off the texel face's block planes or nearer another block plane; a partial height top face lies on the
     // 1/16 grid instead, so it only flips when its own coordinate is off that grid. Thin partial faces a coarse texel misses take the nearest grid plane.
     if (has && !plantPix && face < 6u) {
+        uint originalFace = face;
+        bool originalLeaf = leafPix;
         float3 frF = abs(vb - round(vb));
         float frMin = min(frF.x, min(frF.y, frF.z));
         float tightF = 0.004 + 0.0005 * c0.w;
@@ -12705,6 +12654,14 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
                     leafPix = false;
                 }
             }
+        }
+        // Signs have no collision voxel. Their boards cross the grid throughout
+        // a single face, so only accept a grid correction supported by depth.
+        // Probe just inside the proposed face so a solid edge rounded into air keeps its correction.
+        if (face != originalFace && !originalLeaf && sun_probe(p, vol, vb - sun_face_n(face) * tightF) == 0u) {
+            float3 unused;
+            float3 raw = sun_normal_raw(s, depth, f, c0, unused, false);
+            if (dot(raw, sun_face_n(originalFace)) > dot(raw, sun_face_n(face))) face = originalFace;
         }
     }
     if (plantFace != 7u) {
@@ -12763,13 +12720,23 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
         }
         return dst;
     }
+    // Check both relight paths after the fast and general surface lookups rejoin.
+    if (has && !leafPix && (s.res.x == 4.0 || any(s.jit.xy != 0.0)) && face <= 6u) {
+        float3 err = abs(vb - round(vb));
+        uint ax = err.x <= err.y && err.x <= err.z ? 0u : (err.y <= err.z ? 1u : 2u);
+        uint exactFace = ax * 2u + uint(c0.p[ax] >= 0.0);
+        if (err[ax] < 0.0005 && face != exactFace && sun_probe(p, vol, vb - sun_face_n(exactFace) * 0.002) == 1u) {
+            face = exactFace;
+            refineCand = true;
+        }
+    }
     if (!aoCave && has && !leafPix && face < 6u && (flags & 1u) != 0u && ld.x > 4u) {
         float3 n = sun_face_n(face);
         if (dot(n, s.light.xyz) <= 0.0) vis = 0.0;
         // Equal partial values can still be in a penumbra. Farther away, even four black samples can
         // all miss a narrow sunlit face, and four lit ones a whole group of small shadows. Skip the interiors of nearby solid shadows and nearby open ground.
-        else if (refineCand || (sun_half_c == 0u && c0.w >= 26.0)) {
-            vis = sun_refine_edge(p, s, vol, hmap, depth, pk, f, c0, vb, n, vis);
+        else if (sun_coarse_reach_weight(s) > 0.0 || refineCand || (sun_half_c == 0u && c0.w >= 26.0)) {
+            vis = sun_refine_edge(p, s, vol, hmap, hmap4, depth, pk, f, c0, vb, n, vis, coarse, wind);
         }
     }
     // Far ground (cube faces of blocks that are not foliage): once a block spans only a few pixels, which face a pixel lands on (a top, or the thin side of a
@@ -12778,7 +12745,17 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
     // Only while looking down onto the ground (the case where tops and thin step sides alternate): seen from eye height, far flat ground is all tops and keeps
     // its own per face light (the averaged cube response would make a far plain change brightness with the view direction). Only pixels with light data.
     float3 viewDir = c0.p * (1.0 / max(sphD, 1.0e-12));
-    float gFar = (has && !leafPix && face < 6u && tFar <= 0.0) ? smoothstep(1.0, 3.0, c0.w * 16.0 / max(s.pen.y * s.res.x, 1.0e-3)) * smoothstep(0.25, 0.5, -viewDir.y) : 0.0;
+    // Temporal needs the footprint blend even on nearby steps at low input resolutions.
+    // Without jitter, delay it to preserve directional light and torch contrast.
+    // A subpixel blade and the ground in its cutout holes alternate as the
+    // camera moves. Fade the blade's wrapped backlight to the same diffuse
+    // response as the supporting top face, keeping its own shadow and albedo.
+    float bladeFade = has && !leafPix && face == 6u
+        ? smoothstep(0.25, 0.65, c0.w * 16.0 / max(s.pen.y * s.res.x, 1.0e-3)) : 0.0;
+    float gFar = (has && !leafPix && (face < 6u || bladeFade > 0.0) && tFar <= 0.0)
+        ? smoothstep(1.0, 3.0, c0.w * 16.0 / max(s.pen.y * s.res.x, 1.0e-3))
+            * (any(s.jit.xy != 0.0) ? 1.0 : smoothstep(32.0, 64.0, c0.w)) * smoothstep(0.25, 0.5, -viewDir.y)
+        : 0.0;
     float aoFar = face == 6u ? sun_far_t(s, c0.w) : max(tFar, gFar);
     float3 dummyN = float3(0.0);
     float3 N = face == 7u ? sun_normal_raw(s, depth, f, c0, dummyN, false) : sun_face_n(face);
@@ -12885,12 +12862,13 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
         float ledge = day * side * (1.0 - vis) * (face < 6u && !leafPix ? 1.0 : 0.0);
         amb *= 1.0 + ledge * (float3(0.25, 0.19, 0.11) * openSky - 0.06);
         float3 sunR = sun_term(s, N, v, vis, foliage, leafPix, tFar, eW);
+        if (bladeFade > 0.0) sunR = mix(sunR, s.lightColor.xyz * (max(L.y, 0.0) * mix(s.lightColor.w, 1.0, vis)), bladeFade);
         if (gFar > 0.0) sunR = mix(sunR, s.lightColor.xyz * (eG * mix(s.lightColor.w, 1.0, vis)), gFar);
         sunR /= lold;
         if (sun_glass_c && any(transmission < 1.0)) sunR *= transmission;
         if (sun_cloud_c) sunR *= sun_cloud_shadow(csp, cloudSh, c0.p);
         // Warm exposed slopes and foliage before the highlight knee.
-        float accent = max(side, foliage ? 0.8 : 0.0);
+        float accent = max(side, foliage ? 0.8 * (1.0 - bladeFade) : 0.0);
         sunR *= 1.0 + day * mix(float3(0.06, 0.046, 0.03), float3(0.36, 0.29, 0.19), accent);
         // Let illuminated outer leaves stand out from the shaded interior.
         if (leafPix) sunR *= 1.0 + day * openSky * vis * float3(0.16, 0.19, 0.10);
@@ -12983,10 +12961,10 @@ fragment float4 pm_sh_sun_relight_fs(SunRelightV in [[stage_in]], float4 dst [[c
                                      texture2d<uint, access::read> light [[texture(1)]], texture2d<uint, access::read> pk [[texture(2)]],
                                      texture2d<float, access::read> td [[texture(3)]], texture3d<uint, access::read> vol [[texture(5)]], texture2d<uint, access::read> hmap [[texture(6)]],
                                      texture2d<float> aoZt [[texture(7)]], texture2d<uint> aoT [[texture(8)]], texture2d<float> cloudSh [[texture(9)]], texture2d<float> rainMap [[texture(4)]],
-                                     texture2d<float> blockGrid [[texture(10)]], texture2d<uint, access::read> hmap4 [[texture(11)]], constant int4 &blockOrigin [[buffer(4)]], constant SunWind &wind [[buffer(5)]],
+                                     texture2d<float> blockGrid [[texture(10)]], texture2d<uint, access::read> hmap4 [[texture(11)]], texture3d<uint, access::read> coarse [[texture(12)]], constant int4 &blockOrigin [[buffer(4)]], constant SunWind &wind [[buffer(5)]],
                                      constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]], constant AoP &a [[buffer(2)]], constant CloudShP &csp [[buffer(3)]]) {
     SunHalf g; g.a = uint2(0u);
-    return sun_relight(in, dst, depth, light, pk, td, vol, hmap, aoZt, aoT, cloudSh, rainMap, blockGrid, hmap4, blockOrigin, wind, p, s, a, csp, g);
+    return sun_relight(in, dst, depth, light, pk, td, vol, hmap, aoZt, aoT, cloudSh, rainMap, blockGrid, hmap4, coarse, blockOrigin, wind, p, s, a, csp, g);
 }
 // The first half for the plain pixels, most of a frame: full blocks, leaf faces and plants with shadow texels of their own. It leaves every other pixel (thin plants, partial
 // blocks, edges, entities, glass) to the complete first half, which the stencil then runs for those alone. Same result, far less work.
@@ -13091,7 +13069,7 @@ fragment SunHalf pm_sh_sun_relight_q_fs(SunRelightV in [[stage_in]], texture2d<f
             // A plant well inside its own cell: the texel of the same tuft, the nearest one if it fits, else those around the pixel (as in the complete version).
             float2 q = vb.xz + float2(p.winMin.xz - p.camBlock.xz) - p.camFrac.xz + wind.cam.xz;
             float2 delta = (q - wind.cam.xz) - wind.player.xy;
-            bool swung = sun_wind_c && s.pen.w > 14.0 && wind.cfg.x > 0.0 && sphD2 < 5184.0
+            bool swung = sun_wind_c && (s.pen.w > 14.0 || s.res.x == 4.0) && wind.cfg.x > 0.0 && sphD2 < 5184.0
                 && min(off.x, off.z) <= (wind.cam.w > 0.0 && dot(delta, delta) < 3.61 ? 0.25 : 0.13) * wind.cfg.x; // (see sun_blade_home)
             uint id = swung ? 0u : sun_probe(p, vol, vb);
             if (id == 26u || (id == 255u && c0.w >= 48.0 && sun_far_tuft(p, s, vol, hmap, vb, c0.w))) {
@@ -13117,6 +13095,10 @@ fragment SunHalf pm_sh_sun_relight_q_fs(SunRelightV in [[stage_in]], texture2d<f
             }
         }
         float tight = 0.002 + 0.00025 * c0.w;
+        // Let the detailed path resolve blades that only look coplanar.
+        if (sun_plant_c && sum == 0.0 && own > 0.0005 && own <= tight && sun_probe(p, vol, vb) == 26u) {
+            discard_fragment(); return g;
+        }
         if (sum == 0.0 && own <= tight && !(sun_cover_c && face == 3u)) {
             // A full block: the weights of the complete version, which for texels of one plane are the bilinear ones.
             int hits = 0;
@@ -13174,21 +13156,54 @@ fragment SunHalf pm_sh_sun_relight_a_fs(SunRelightV in [[stage_in]], texture2d<f
                                      texture2d<uint, access::read> light [[texture(1)]], texture2d<uint, access::read> pk [[texture(2)]],
                                      texture2d<float, access::read> td [[texture(3)]], texture3d<uint, access::read> vol [[texture(5)]], texture2d<uint, access::read> hmap [[texture(6)]],
                                      texture2d<float> aoZt [[texture(7)]], texture2d<uint> aoT [[texture(8)]], texture2d<float> cloudSh [[texture(9)]], texture2d<float> rainMap [[texture(4)]],
-                                     texture2d<float> blockGrid [[texture(10)]], texture2d<uint, access::read> hmap4 [[texture(11)]], constant int4 &blockOrigin [[buffer(4)]], constant SunWind &wind [[buffer(5)]],
+                                     texture2d<float> blockGrid [[texture(10)]], texture2d<uint, access::read> hmap4 [[texture(11)]], texture3d<uint, access::read> coarse [[texture(12)]], constant int4 &blockOrigin [[buffer(4)]], constant SunWind &wind [[buffer(5)]],
                                      constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]], constant AoP &a [[buffer(2)]], constant CloudShP &csp [[buffer(3)]]) {
     SunHalf g; g.a = uint2(0u); if (sun_glass_c) g.b = uint2(0u);
     float4 dst = float4(0.0);
-    sun_relight(in, dst, depth, light, pk, td, vol, hmap, aoZt, aoT, cloudSh, rainMap, blockGrid, hmap4, blockOrigin, wind, p, s, a, csp, g);
+    sun_relight(in, dst, depth, light, pk, td, vol, hmap, aoZt, aoT, cloudSh, rainMap, blockGrid, hmap4, coarse, blockOrigin, wind, p, s, a, csp, g);
     return g;
 }
 fragment float4 pm_sh_sun_relight_b_fs(SunRelightV in [[stage_in]], float4 dst [[color(0)]], texture2d<float, access::read> depth [[texture(0)]],
                                      texture2d<uint, access::read> light [[texture(1)]], texture2d<uint, access::read> pk [[texture(2)]],
                                      texture2d<float, access::read> td [[texture(3)]], texture3d<uint, access::read> vol [[texture(5)]], texture2d<uint, access::read> hmap [[texture(6)]],
                                      texture2d<float> aoZt [[texture(7)]], texture2d<uint> aoT [[texture(8)]], texture2d<float> cloudSh [[texture(9)]], texture2d<float> rainMap [[texture(4)]],
-                                     texture2d<float> blockGrid [[texture(10)]], texture2d<uint, access::read> hmap4 [[texture(11)]], constant int4 &blockOrigin [[buffer(4)]], constant SunWind &wind [[buffer(5)]],
+                                     texture2d<float> blockGrid [[texture(10)]], texture2d<uint, access::read> hmap4 [[texture(11)]], texture3d<uint, access::read> coarse [[texture(12)]], constant int4 &blockOrigin [[buffer(4)]], constant SunWind &wind [[buffer(5)]],
                                      constant VoxP &p [[buffer(0)]], constant SunP &s [[buffer(1)]], constant AoP &a [[buffer(2)]], constant CloudShP &csp [[buffer(3)]], SunHalf g) {
-    return sun_relight(in, dst, depth, light, pk, td, vol, hmap, aoZt, aoT, cloudSh, rainMap, blockGrid, hmap4, blockOrigin, wind, p, s, a, csp, g);
+    return sun_relight(in, dst, depth, light, pk, td, vol, hmap, aoZt, aoT, cloudSh, rainMap, blockGrid, hmap4, coarse, blockOrigin, wind, p, s, a, csp, g);
 }
+constant half3 sun_luma = half3(0.2126h, 0.7152h, 0.0722h);
+fragment half pm_sun_luma_fs(SunV in [[stage_in]], texture2d<half, access::read> src [[texture(0)]]) {
+    return dot(src.read(uint2(in.pos.xy)).rgb, sun_luma);
+}
+// Suppress isolated glints on distant terrain. A continuous bright edge or
+// line has support on opposite sides, even if the other samples are dark.
+fragment half4 pm_sun_peaks_fs(SunV in [[stage_in]], half4 dst [[color(0)]],
+        texture2d<float, access::read> depth [[texture(0)]], texture2d<uint, access::read> light [[texture(1)]],
+        texture2d<half, access::read> scene [[texture(2)]], constant SunP &s [[buffer(1)]], constant half4 &weights [[buffer(0)]], constant float4 &camFrac [[buffer(2)]]) {
+    int2 f = int2(in.pos.xy);
+    Surf hit = sun_surf(s, depth, f);
+    if (!hit.ok || hit.w <= 24.0 || any(f < 1) || any(f + 1 >= int2(s.dims.xy))) return dst;
+    // Keep block faces out of the neighbourhood filter. Their edges must
+    // retain the world-locked shadow even when a neighbour changes depth.
+    float3 plane = abs(hit.p + camFrac.xyz - round(hit.p + camFrac.xyz));
+    if (min(plane.x, min(plane.y, plane.z)) < 0.0005) return dst;
+    uint2 ld = light.read(uint2(f)).xy;
+    if (ld.x > 15u || ld.x < 5u || ld.y >= 10u) return dst;
+    half y = dot(dst.rgb, sun_luma);
+    if (y < 0.08h || y > 1.0h) return dst;
+    half support = 0.0h, total = 0.0h;
+    for (int i = 0; i < 4; ++i) {
+        int2 d = i == 0 ? int2(1,0) : int2(i-2,1);
+        half a = dot(scene.read(uint2(f+d)).rgb, weights.xyz);
+        half b = dot(scene.read(uint2(f-d)).rgb, weights.xyz);
+        total += a + b;
+        support = max(support, min(a,b));
+    }
+    half limit = max(support, total * 0.125h) * 1.12h + 0.025h;
+    half amount = half(smoothstep(24.0, 52.0, hit.w));
+    return half4(dst.rgb * mix(1.0h, min(1.0h, limit / y), amount), dst.a);
+}
+
 );
 
 #define PM_SUN_SPEC_REPORT 1 // PMDevice.shSunSpecUsed exists (the image compare builds this test against older sources too)
@@ -13286,6 +13301,7 @@ static void ao_release_textures(PMDevice *d) {
 }
 
 static void sun_release_textures(PMDevice *d) {
+    pm_release(d->shSunLuma); d->shSunLuma = NULL;
     pm_release(d->shRain); d->shRain = NULL;
     pm_release(d->shSunHalf); pm_release(d->shSunHalfTint); pm_release(d->shSunHalfStencil);
     d->shSunHalf = d->shSunHalfTint = d->shSunHalfStencil = NULL;
@@ -13484,6 +13500,10 @@ static id<MTLRenderPipelineState> ensure_sun_pipeline(PMDevice *d, int which, in
         p.fragmentFunction = sun_function(lib, @"pm_sh_ao_down_fs", which, spec, &error);
         p.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
         p.colorAttachments[1].pixelFormat = MTLPixelFormatR8Uint;
+    } else if (which == 10) {
+        p.label = spec ? @"Pure Metal terrain highlights" : @"Pure Metal terrain luminance";
+        p.fragmentFunction = [lib newFunctionWithName:spec ? @"pm_sun_peaks_fs" : @"pm_sun_luma_fs"];
+        p.colorAttachments[0].pixelFormat = spec == 0 ? MTLPixelFormatR8Unorm : (spec == 3 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm);
     } else if (which == 9) {
         if (spec == 0) {
             p.label = @"Pure Metal sun hmap4";
@@ -13881,6 +13901,41 @@ static void sun_close_pass(PMDevice *d, id<MTLRenderCommandEncoder> e) {
     [e endEncoding];
 }
 
+// The fused water snapshot already holds the relit scene. Otherwise keep
+// just one byte per pixel so neighbouring reads never alias the destination.
+static void sun_limit_peaks(PMDevice *d, id<MTLCommandBuffer> cb, id<MTLTexture> color, id<MTLTexture> depth,
+                            id<MTLTexture> light, id<MTLTexture> scene, const PMSunParams *sp, const PMVoxDebugParams *vox) {
+    id<MTLRenderPipelineState> peaks = ensure_sun_pipeline(d, 10, color.pixelFormat == MTLPixelFormatRGBA16Float ? 3 : 2);
+    if (!peaks) return;
+    _Float16 weights[4] = { 0.2126f, 0.7152f, 0.0722f, 0 };
+    if (!scene) {
+        if (!(color.usage & MTLTextureUsageShaderRead)) return;
+        id<MTLRenderPipelineState> luma = ensure_sun_pipeline(d, 10, 0);
+        if (!luma) return;
+        scene = PM_OBJ(id<MTLTexture>, d->shSunLuma);
+        if (!scene || scene.width != color.width || scene.height != color.height) {
+            scene = sun_target(d, MTLPixelFormatR8Unorm, color.width, color.height, @"Pure Metal terrain luminance");
+            if (!scene) return;
+            pm_release(d->shSunLuma);
+            d->shSunLuma = pm_retain(scene);
+        }
+        id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, scene, nil, false, "Pure Metal terrain luminance", luma);
+        if (!e) return;
+        bind_texture(d, e, PM_STAGE_FRAGMENT, color, 0);
+        sun_close_pass(d, e);
+        weights[0] = 1; weights[1] = weights[2] = 0;
+    }
+    id<MTLRenderCommandEncoder> e = sun_open_pass(d, cb, color, nil, true, "Pure Metal terrain highlights", peaks);
+    if (!e) return;
+    bind_texture(d, e, PM_STAGE_FRAGMENT, depth, 0);
+    bind_texture(d, e, PM_STAGE_FRAGMENT, light, 1);
+    bind_texture(d, e, PM_STAGE_FRAGMENT, scene, 2);
+    bind_bytes(d, e, PM_STAGE_FRAGMENT, weights, sizeof(weights), 0);
+    bind_bytes(d, e, PM_STAGE_FRAGMENT, vox->camFrac, sizeof(vox->camFrac), 2);
+    bind_bytes(d, e, PM_STAGE_FRAGMENT, sp, sizeof(*sp), 1);
+    sun_close_pass(d, e);
+}
+
 // Phase 7: the cloud shadow lookup block of the relight (CloudShP in the sun shader): origin xy = the map's minimum corner (camera relative x, z), z = 1 / its extent,
 // w = strength; dir xyz = the direction to the light the map was traced along, w = the cloud base height relative to the camera.
 typedef struct { float origin[4]; float dir[4]; } PMCloudShadowLookup;
@@ -13924,7 +13979,7 @@ static int32_t sun_loading_strips(const PMVoxDebugParams *v) {
 // composite as further draws of its relight pass, in the same order; the two calls then only do their bookkeeping. Whatever is not ready (a pipeline still
 // building, another format) takes the separate passes, whose output is the same.
 PM_EXPORT void pm_shaders_p1_plan(PMDevice *d, int flags) { if (d) d->shP1Plan = flags & 3; }
-static int p1_snap_ready(PMDevice *d, id<MTLTexture> color, id<MTLTexture> depth);
+static int p1_snap_ready(PMDevice *d, id<MTLTexture> color);
 static int p1_clouds_trace(PMDevice *d, id<MTLTexture> color, id<MTLTexture> depth);
 static void p1_clouds_bind(PMDevice *d, id<MTLRenderCommandEncoder> e, id<MTLTexture> depth);
 static id<MTLRenderPipelineState> ensure_p1_pipeline(PMDevice *d, int kind, bool snap, bool glass, int depthMode);
@@ -14163,7 +14218,7 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
             // the toggle or a failed atlas reload, so never rely on them alone.
             float windBlk[16] = { 0 };
             if (waving) memcpy(windBlk, d->waveParams, sizeof(d->waveParams));
-            windBlk[11] = (float)volMaxLeafY;
+            windBlk[14] = (float)volMaxLeafY;
             bind_bytes(d, e, PM_STAGE_FRAGMENT, windBlk, sizeof(windBlk), 2);
             if (glassBuf) bind_buffer(d, e, PM_STAGE_FRAGMENT, glassBuf, glassOff, 3, false);
             sun_close_pass(d, e);
@@ -14315,7 +14370,7 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
             bool plainOn = gameCfg && depthMode == 1 && ensure_sun_half_states(d);
             if (wantSnap || wantClouds) {
                 // A staged snapshot that cannot join keeps the clouds out too: it must not hold them.
-                int snapKind = wantSnap ? p1_snap_ready(d, color, depth) : 0;
+                int snapKind = wantSnap ? p1_snap_ready(d, color) : 0;
                 if (gameCfg && relightIdx == 3 && (!wantSnap || snapKind) && ensure_p1_state(d) && ensure_sun_half_targets(d, color.width, color.height, glass)) {
                     int hs = wantSnap ? 4 : 0;
                     rPipe = ensure_sun_relight_pipeline(d, relightIdx, rSpec, depthMode, rainOn, localOn, noJit, volHasCover, volHasPlant, volHasTall, waving, 1 | hs);
@@ -14357,6 +14412,7 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
                 relightWind[12] = d->wavePlayer[0];
                 relightWind[13] = d->wavePlayer[1];
             }
+            relightWind[14] = (float)volMaxLeafY;
             bind_bytes(d, e, PM_STAGE_FRAGMENT, relightWind, sizeof(relightWind), 5);
             bind_texture(d, e, PM_STAGE_FRAGMENT, rainMap ?: tp, 4);
             bind_texture(d, e, PM_STAGE_FRAGMENT, aoOn ? aoZ : depth, 7);
@@ -14374,6 +14430,7 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
             bind_texture(d, e, PM_STAGE_FRAGMENT, tp, 3);
             bind_texture(d, e, PM_STAGE_FRAGMENT, hgt, 6);
             bind_texture(d, e, PM_STAGE_FRAGMENT, h4, 11);
+            bind_texture(d, e, PM_STAGE_FRAGMENT, crs, 12);
             bind_bytes(d, e, PM_STAGE_FRAGMENT, voxParams, sizeof(PMVoxDebugParams), 0);
             bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, sunParams, sizeof(PMSunParams), 1);
             if (rPipe2) {
@@ -14417,6 +14474,8 @@ PM_EXPORT int pm_shaders_sun_pass_lit(PMDevice *d, void *colorView, void *depthV
                 d->shP1Clouds = 2;
             }
             sun_close_pass(d, e);
+            if (gameCfg && sp->light[3] > 0.0f)
+                sun_limit_peaks(d, cb, color, depth, light, snapPipe ? PM_OBJ(id<MTLTexture>, d->shWaterSnapC) : nil, sp, voxParams);
         }
         // Debug mode only (device labels on): one line per second, never per frame.
         if (d->debugLabels) {
@@ -14933,7 +14992,10 @@ fragment float pm_cl_shadow_filter_fs(ClV in [[stage_in]], texture2d<float> odTe
         float tr = exp(-od);
         return cl_fin(tr) ? tr : 1.0;
     }
-    float spanTex = min(hSpan / texel, 31.0) * wSpan;
+    // At grazing angles a single interval leaves stripes from the staggered samples.
+    // Widen continuously within the existing 16-texel guard band, keeping the same tap count.
+    float span = hSpan / texel;
+    float spanTex = min(span * (1.0 + 0.15 * smoothstep(5.0, 10.0, span)), 31.0) * wSpan;
     float2 dirUV = (L.xz / max(hLen, 1e-6)) * (spanTex * (1.0 / 288.0));
     float acc = 0.0;
     for (int k = 0; k < 16; k++) {
@@ -16199,6 +16261,9 @@ fragment WaPrepOut pm_wa_prep_fs(ClV in [[stage_in]], texture2d<half, access::re
         mark[i] = 0u;
         mark[i + 1u] = 0u;
         mark[i + 2u] = 0u;
+        uint g = sz.x * sz.y * 3u + (px.y * sz.x + px.x) * 2u;
+        mark[g] = 0u;
+        mark[g + 1u] = 0u;
     }
     return o;
 }
@@ -16227,6 +16292,9 @@ fragment WaSnapOut pm_wa_snap_fs(ClV in [[stage_in]], half4 world [[color(0)]], 
         mark[i] = 0u;
         mark[i + 1u] = 0u;
         mark[i + 2u] = 0u;
+        uint g = sz.x * sz.y * 3u + (px.y * sz.x + px.x) * 2u;
+        mark[g] = 0u;
+        mark[g + 1u] = 0u;
     }
     return o;
 }
@@ -16510,15 +16578,41 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     mark[idx] = 0u;
     mark[idx + 1u] = 0u;
     mark[idx + 2u] = 0u;
+    // Ice, stained glass and other translucent blocks the classic path drew (WaterMarkPatch): premultiplied color and nearest depth.
+    uint gi = uint(w.size.x) * uint(w.size.y) * 3u + (px.y * uint(w.size.x) + px.x) * 2u;
+    uint gc = mark[gi];
+    float zG = as_type<float>(mark[gi + 1u]);
+    mark[gi] = 0u;
+    mark[gi + 1u] = 0u;
     uint dbg = wa_dbg0_c ? 0u : uint(w.misc.x + 0.5);
     float zW = as_type<float>(key);
     // (something nearer than the water, glass, a boat, an entity, terrain hiding this water, fails the pass's depth test against the water depth)
+    if (wa_under_c && key == 0u && w.misc.z < 0.0 && snapD.read(px).x == 0.0 && gc == 0u) {
+        // Only repair a missing sky-backed mark. Solve the first local air
+        // boundary between the eye and the actual jittered near plane.
+        float4 nearH = w.invVP * float4((float2(px) + 0.5) * w.size.zw * 2.0 - 1.0, 1, 1);
+        float3 end = nearH.xyz / nearH.w;
+        float first = 2.0;
+        uint face = 0u;
+        for (int i = 0; i < 3; i++) {
+            float edge = w.blk[i];
+            if (edge == 0.0 || (end[i] - edge) * sign(edge) < 0.0) continue;
+            float t = (edge - camCIn[i]) / (end[i] - camCIn[i]);
+            if (t >= 0.0 && t <= 1.0 && t < first) {
+                first = t;
+                face = i == 1 ? 1u : (i == 0 ? 2u : 4u) + uint(edge > 0.0);
+            }
+        }
+        if (face == 0u) return o;
+        info = (face << 27) | (uint(-w.misc.z - 1.0) << 19);
+        npack = 0u;
+        zW = 1.0;
+    }
     if (!(zW > 0.0) || zW > 1.0) return o;
     if (wa_under_c) {
         // Unified water-to-air underwater shading for all faces 1..6 (flat ceiling, sloped flowing water, and vertical waterfall sides):
         // uses the exact packed geometric normal from WaterMarkPatch, triplanar 2D ripples, unified Snell/Fresnel optics, and refracted snapC/snapD lookup.
         uint face = (info >> 27) & 7u;
-        if (face == 0u && w.blk.w <= 1.5) return o;
         float2 ndc = (floor(fpos) + 0.5) * w.size.zw * 2.0 - 1.0;
         float4 c2 = w.invVP[2];
         float4 h = w.invVP * float4(ndc, zW, 1.0);
@@ -16544,7 +16638,27 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             float3 Ng = npack != 0u ? wa_unpack_oct(npack) : (face == 1u ? float3(0.0, -1.0, 0.0) : face == 2u ? float3(1.0, 0.0, 0.0)
                 : face == 3u ? float3(-1.0, 0.0, 0.0) : face == 4u ? float3(0.0, 0.0, 1.0) : face == 5u ? float3(0.0, 0.0, -1.0) : float3(0.0, -1.0, 0.0));
             if (dot(Ng, V) > 0.0) Ng = -Ng;
-            ceilU = Ng.y < -0.5;
+            // Where a falling sheet meets the lake, its first row and the
+            // sloped connecting triangles share the lake's optical surface.
+            // Retain the actual geometry for occlusion and depth testing.
+            float lake = abs(w.moon.w);
+            // A hanging block ends on the block grid (with a small mesh
+            // inset). Its bottom is part of the sheet, whereas a lake top
+            // lies below the grid. Test the original hit before basin fitting.
+            float worldY = w.cam.y + P.y;
+            bool sheetBottom = w.amb.w < 0.0 && face == 1u && key != 0u
+                            && abs(worldY - round(worldY)) < 0.015
+                            && (w.amb.w < -1.5 || abs(P.y - lake) > 0.04);
+            // Inside the rising column the camera sees the outside wall.
+            // Projecting that wall onto the basin created a moving zigzag band.
+            float join = w.amb.w == -1.0 && !sheetBottom ? smoothstep(0.05, 0.55, lake) * smoothstep(0.44, 0.63, V.y) * smoothstep(-0.15, 0.0, P.y - lake)
+                       * (1.0 - smoothstep(0.2, 1.25, P.y - lake)) : 0.0;
+            if (join > 0.0) {
+                Ng = normalize(mix(Ng, float3(0.0, -1.0, 0.0), join));
+                dist = mix(dist, max(0.001, (lake - C.y) / V.y), join);
+                P = C + V * dist;
+            }
+            ceilU = !sheetBottom && Ng.y < -0.5;
             float fpu = dist * w.cam.w;
             float invFpu = 1.0 / max(fpu, 1e-6);
             const float lmin2 = 1024.0 / 125.0 / 12.0;
@@ -16552,7 +16666,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             float f2 = saturate((lmin2 * invFpu - 3.0) * (1.0 / 3.0));
             float f3 = saturate((lmin3 * invFpu - 3.0) * (1.0 / 3.0));
             // Same calm ripple amplitude across still/flow transitions for seamless continuity.
-            float ampU = 0.32 * (1.0 + w.wave.w * w.moonCol.w);
+            float ampU = (w.wave.x == 0.0 && w.wave.y == 0.0 ? 0.0 : 0.32) * (1.0 + w.wave.w * w.moonCol.w);
             float3 G = float3(0.0);
             if (f2 > 0.0 || f3 > 0.0) {
                 // Local plane ray-intersection derivatives for exact 3D footprint gradients on any face orientation.
@@ -16588,6 +16702,9 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                 }
                 G -= Ng * dot(G, Ng);
             }
+            // Only the underside has a critical angle. Damping a sheet here
+            // erased its ripple texture as the camera turned past a corner.
+            if (ceilU) G *= mix(0.18, 1.0, smoothstep(0.10, 0.24, abs(dot(Ng, V) + 0.661)));
             float3 Nd = normalize(Ng + G);
             float ci = -dot(Nd, V);
             if (ci < 0.02) {
@@ -16603,36 +16720,55 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             // visible entrance. The sides of a waterfall stay clear: they get more daylight than open water has at that depth (one level less per block). In stepped
             // flowing water that depth jumps as the camera moves, so it alone must not decide: next to open air (14 and up), and with the camera in flowing water
             // (blk.w + 0.25), sides are always clear.
-            float clearU = 1.0, depthU = abs(w.moon.w) - P.y, sideU = saturate(1.5 - 2.0 * abs(Ng.y));
+            float clearU = 1.0, depthU = abs(w.moon.w) - P.y, sideU = sheetBottom ? 1.0 : saturate(1.5 - 2.0 * abs(Ng.y));
             uint dayU15 = (info >> 19) & 15u;
-            if (!ceilU && depthU > 0.05 && dayU15 < 14u && fract(w.blk.w) < 0.1) clearU = smoothstep(1.0, 2.5, float(dayU15) - max(15.0 - depthU, 0.0));
-            if (kk > 0.0 && clearU > 0.0) {
-                float ct = sqrt(kk);
-                float3 Tr = normalize(eta * V + (eta * ci - ct) * Nd);
-                // Exact unpolarized Fresnel (water -> air): reaches 1.0 continuously at the critical angle.
-                float rs = (eta * ci - ct) / max(eta * ci + ct, 1e-5);
-                float rp = (ci - eta * ct) / max(ci + eta * ct, 1e-5);
-                F = clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
-                // Ease transmission just inside the critical angle to soften the moving rim.
-                // The sides of a waterfall take much longer: there the critical angle is in the middle of the view and drew a hard, hump shaped edge.
-                F = mix(1.0, F, smoothstep(0.0, mix(0.025, 0.45, sideU), kk));
-                // Falling water is full of bubbles: a part of its own color at every angle.
-                F = mix(F, 1.0, 0.30 * sideU);
+            if (w.amb.w >= 0.0 && !ceilU && dayU15 < 14u && fract(w.blk.w) < 0.1) {
+                float exposed = smoothstep(1.0, 2.5, float(dayU15) - max(15.0 - depthU, 0.0));
+                clearU = mix(1.0, exposed, smoothstep(0.0, 0.5, depthU));
+            }
+            // On a stepped sheet, adjacent X and Z faces alternate between
+            // transmission and total reflection. Approximate the thin sheet
+            // with a straight sightline and a small ripple displacement.
+            // A basin can leave the search radius while the same face is
+            // still visible. Use its exposure for transmission, not the basin flag.
+            bool wallView = !ceilU;
+            if (clearU > 0.0 && (wallView || kk > 0.0)) {
+                float ct = wallView ? 1.0 : sqrt(max(kk, 0.0));
+                float3 Tr = wallView ? normalize(V + 0.12 * G) : normalize(eta * V + (eta * ci - ct) * Nd);
+                if (wallView) {
+                    F = 0.30;
+                } else {
+                    // Exact unpolarized Fresnel (water -> air): reaches 1.0 continuously at the critical angle.
+                    float rs = (eta * ci - ct) / max(eta * ci + ct, 1e-5);
+                    float rp = (ci - eta * ct) / max(ci + eta * ct, 1e-5);
+                    F = clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
+                    // Ease transmission just inside the critical angle to soften the moving rim.
+                    // The sides of a waterfall take much longer: there the critical angle is in the middle of the view and drew a hard, hump shaped edge.
+                    F = mix(1.0, F, smoothstep(0.0, mix(0.085, 0.45, sideU), kk));
+                    // Falling water is full of bubbles: a part of its own color at every angle.
+                    F = mix(F, 1.0, 0.30 * sideU);
+                }
                 // Sky/sun fallback along refracted ray Tr.
                 float sky = float((info >> 19) & 15u) * (1.0 / 15.0);
-                float skyVis = smoothstep(0.30, 1.0, sky);
+                // A waterfall casts a one-level skylight step onto the lake.
+                // Keep the open sky continuous across that block boundary.
+                float skyVis = smoothstep(0.30, ceilU ? 14.0 / 15.0 : 1.0, sky);
+                skyVis = mix(skyVis, 1.0, join * smoothstep(0.5, 0.8, sky));
                 float sv2 = skyVis * skyVis;
                 float3 skyCol;
-                if (Tr.y >= -0.02) {
+                if (Tr.y >= (wallView ? -0.08 : -0.02)) {
                     float3 TrUp = Tr.y < 0.0 ? normalize(float3(Tr.x, 0.0, Tr.z)) : Tr;
                     skyCol = max(float3(hemi.sample(wa_lin, wa_hemi_uv(TrUp)).rgb), 0.0) * (1.32 * skyVis);
                     float tws = 1.5 * w.cam.w * (1.0 + 1.0 / max(ct, 0.15));
                     float lk = 1.0 / (1.0 / 6500.0 + 0.5 * tws * tws);
-                    skyCol += w.sunCol.rgb * (1.6 * w.sun.w * (lk * (1.0 / 6500.0)) * exp2(-(1.0 - dot(TrUp, w.sun.xyz)) * lk * 1.44269504f) * sv2);
+                    // A wall has a straight transmitted sun. Ripple the sky
+                    // around it without splitting the disc across stepped faces.
+                    float sunCos = saturate(dot(wallView ? V : TrUp, w.sun.xyz));
+                    skyCol += w.sunCol.rgb * (1.6 * w.sun.w * (lk * (1.0 / 6500.0)) * exp2(-(1.0 - sunCos) * lk * 1.44269504f) * sv2);
                     // A broad skirt of scattered light around the refracted sun.
-                    float sunCos = saturate(dot(TrUp, w.sun.xyz));
                     skyCol += w.sunCol.rgb * (0.045 * w.sun.w * sv2 * exp2(56.0 * (sunCos - 1.0)));
                     skyCol *= clamp(1.0 + 0.45 * dot(G.xz, w.sun.xz * rsqrt(max(dot(w.sun.xz, w.sun.xz), 1e-4))), 0.85, 1.20);
+                    if (wallView) skyCol = mix(aquaU * 0.85, skyCol, smoothstep(-0.08, 0.04, Tr.y));
                 } else {
                     skyCol = aquaU * 0.85;
                 }
@@ -16646,27 +16782,44 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                 float3 Ts = ks > 0.0 ? normalize(eta * V + (eta * cs - sqrt(ks)) * Ns) : Tr;
                 // Keep more of the projected scene in bounds at grazing angles on horizontal surfaces.
                 // Through a side the scenery is close to where it is: fully bent it was stretched into long smears.
-                float3 sceneRay = mix(Ts, V, max(0.36 * saturate(-Ng.y), 0.75 * sideU));
-                const float steps[8] = { 0.35, 0.9, 2.0, 4.0, 8.0, 16.0, 36.0, 80.0 };
-                bool blocked = false; // the bent ray passes behind something in front of the water: the edge of an opening
-                float3 hid[8]; // looking up: the points of the ray (uv, depth) behind something that stands under water
-                int hidN = 0;
-                for (int si = 0; si < 8; si++) {
-                    float4 cp = w.vp * float4(P + sceneRay * steps[si], 1.0);
+                float3 sceneRay = wallView ? Tr : mix(Ts, V, max(0.36 * saturate(-Ng.y), 0.75 * sideU));
+                // One bounded projection avoids copying the bank into horizontal bands.
+                bool blocked = false;
+                do {
+                    float4 cp = w.vp * float4(P + sceneRay * (2.0 * dist), 1.0);
                     if (cp.w <= 1e-4) break;
                     float2 suv = cp.xy / cp.w * 0.5 + 0.5;
+                    // Bound the bend near the critical angle so the shore cannot stretch across the sky.
+                    {
+                        float2 center = (float2(px) + 0.5) * w.size.zw;
+                        float2 bend = (suv - center) * w.size.xy;
+                        float limit = (ceilU ? 0.025 : 0.006) * w.size.y;
+                        suv = center + bend * (limit * rsqrt(limit * limit + dot(bend, bend))) * w.size.zw;
+                    }
                     if (any(suv < 0.0) || any(suv > 1.0)) break;
                     float zs = snapD.read(uint2(clamp(suv * w.size.xy, float2(0.0), w.size.xy - 1.0))).x;
-                    blocked = blocked || zs >= zW;
+                    blocked = zs >= zW;
                     // Looking up, what stands below the surface (plants, the shore) is not seen through it: it only hides what is behind it.
                     bool wet = zs >= zW;
-                    if (ceilU && zs > 0.0 && !wet) {
+                    if (zs > 0.0 && !wet) {
                         float4 wq = w.invVP * float4(suv * 2.0 - 1.0, zs, 1.0);
-                        wet = dot(wq.xyz / wq.w - P, Ng) > 0.03;
+                        // The fixed projection assumes distant scenery. At the waterline
+                        // it can project the exposed lip of a block a second time across
+                        // clear sky. Resolve that contact directly, including the 1/9
+                        // block above still water and the depth sample's pixel footprint.
+                        float clearance = dot(P - wq.xyz / wq.w, Ng);
+                        wet = clearance < (ceilU ? 1.0 / 9.0 + fpu : -0.03);
                     }
-                    if (ceilU && wet) hid[hidN++] = float3(suv, cp.z / cp.w);
-                    if (zs > 0.0 && !wet && cp.z / cp.w <= zs) {
-                        float hi = steps[si];
+                    if (wet) {
+                        // The bent ray landed on submerged terrain. Expanding rings
+                        // copied the bank in bands. Use the clear line through this pixel.
+                        suv = (float2(px) + 0.5) * w.size.zw;
+                        zs = snapD.read(px).x;
+                        float4 q = w.invVP * float4(ndc, zs, 1.0);
+                        wet = zs >= zW || (zs > 0.0 && dot(q.xyz / q.w - P, Ng) > 0.03);
+                    }
+                    if (zs > 0.0 && !wet) {
+                        float hi = 2.0 * dist;
                         float2 ef = min(suv, 1.0 - suv);
                         hitW = saturate(min(ef.x, ef.y) * 16.0);
                         float2 br = w.size.zw * clamp(hi * 0.12, 0.6, 2.0);
@@ -16676,7 +16829,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                             float2 bp = clamp((suv + br * float2(bi & 1 ? -1.0 : 1.0, bi & 2 ? -1.0 : 1.0)) * w.size.xy, float2(0.0), w.size.xy - 1.0);
                             float zt = snapD.read(uint2(bp)).x;
                             // (within a tenth of the hit's distance: not the plant in front of it)
-                            if (zt > 0.0 && (!ceilU || abs(zt - zs) < 0.1 * zs)) acc += float4(snapC.read(uint2(bp)).rgb, 1.0);
+                            if (zt > 0.0 && abs(zt - zs) < 0.1 * zs) acc += float4(snapC.read(uint2(bp)).rgb, 1.0);
                         }
                         hitCol = acc.rgb / acc.w;
                         hitCol = max(hitCol, 0.0);
@@ -16689,43 +16842,15 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                         hitCol = max(hitCol - fcU * fh, 0.0) / max(1.0 - fh, 0.2);
                         // Fade the hit's weight, so what is left is exactly the sky around it (mixing the sky in here drew pale outlines).
                         hitW *= 1.0 - smoothstep(0.60, 0.95, fh);
-                        break;
                     }
-                }
-                // The screen has no color for what a plant or the shore hides: take the nearest ring around that point that sees past it, and test the ray against
-                // the scenery there. With the sky instead, the world above was cut into strips the shape of the plants.
-                for (int hi = 0; hi < hidN && hitW <= 0.0; hi++) {
-                    const float2 dirs[8] = { float2(1.0, 0.0), float2(0.707, 0.707), float2(0.0, 1.0), float2(-0.707, 0.707),
-                                             float2(-1.0, 0.0), float2(-0.707, -0.707), float2(0.0, -1.0), float2(0.707, -0.707) };
-                    float rad = 0.008 * w.size.y;
-                    float seen = 0.0;
-                    for (int ri = 0; ri < 4 && seen <= 0.0; ri++, rad *= 2.0) {
-                        float4 acc = float4(0.0);
-                        for (int di = 0; di < 8; di++) {
-                            float2 q = hid[hi].xy * w.size.xy + dirs[di] * rad;
-                            if (any(q < 0.0) || any(q >= w.size.xy)) continue;
-                            float zt = snapD.read(uint2(q)).x;
-                            if (zt >= zW) continue;
-                            if (!(zt > 0.0)) { seen += 1.0; continue; }
-                            float4 wq = w.invVP * float4(q * w.size.zw * 2.0 - 1.0, zt, 1.0);
-                            float3 hp3 = wq.xyz / wq.w;
-                            if (dot(hp3 - P, Ng) > 0.03) continue;
-                            seen += 1.0;
-                            if (hid[hi].z > zt) continue; // the ray is still in front of it
-                            float fh = saturate(max(wa_linfog(length(hp3), w.fog.x, w.fog.y), wa_linfog(max(length(hp3.xz), abs(hp3.y)), w.fog.z, w.fog.w)) * w.fogCol.a);
-                            float keep = 1.0 - smoothstep(0.60, 0.95, fh);
-                            acc += float4(max(float3(snapC.read(uint2(q)).rgb) - fcU * fh, 0.0) / max(1.0 - fh, 0.2), 1.0) * keep;
-                        }
-                        if (acc.w > 0.0) { hitCol = acc.rgb / acc.w; hitW = acc.w / seen; }
-                    }
-                }
+                } while (false);
                 // Filter skylight along the submerged segment. Opaque hits already carry scene lighting.
-                skyCol *= exp(-dist * float3(0.010, 0.004, 0.002)) * (1.0 - 0.40 * sideU); // the horizon glared through the sides
-                float rim = 1.0 - smoothstep(0.0, 0.085, kk);
+                skyCol *= exp(-dist * float3(0.010, 0.004, 0.002)) * (1.0 - sideU * mix(0.68, 0.36, smoothstep(0.15, 0.95, Tr.y)));
+                float rim = wallView ? 0.0 : 1.0 - smoothstep(0.0, 0.085, kk);
                 skyCol += float3(0.04, 0.12, 0.15) * (rim * sv2 * w.sun.w);
                 // A water side whose bent ray found nothing: what is straight behind it, not the sky or the water's color (they drew bright strips along the
                 // edges of a tunnel's entrance). Open sky stays sky.
-                if (hitW < 1.0 && abs(Ng.y) < 0.5) {
+                if (hitW < 1.0 && wallView) {
                     float zb = snapD.read(px).x;
                     if (zb > 0.0 && zb < zW) {
                         float4 bq = w.invVP * float4(ndc, zb, 1.0);
@@ -16741,28 +16866,43 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             // Unified liquid-water TIR reflection on every face.
             float rip = clamp(dot(G, float3(2.4, 2.0, 2.2)), -0.32, 0.45);
             // Reflections looking down sample darker water than those grazing the surface.
-            float3 reflected = reflect(V, Nd);
+            // Keep the side's body gradient across the bottom edge.
+            float3 reflected = sheetBottom ? V : reflect(V, Nd);
             // The same curve and horizon brightness as the open water behind it (S in uw_shade: 1 + AtmosModel.UNDERWATER_SCATTER).
             float3 body = mix(float3(0.48, 0.62, 0.74), float3(1.35), smoothstep(-0.95, 0.05, reflected.y));
             float crest = max(rip, 0.0);
             float detail = (0.16 * rip + 0.40 * crest * crest) * (1.0 - smoothstep(4.0, 24.0, dist));
             float3 Lwater = aquaU * (body + detail);
             F = mix(1.0, F, clearU);
+            // Modulate transmitted light too: at night the reflection alone
+            // contributes almost no visible detail against lit terrain.
+            if (wallView) Lair *= 1.0 + 0.50 * rip;
             rgb = Lair * (1.0 - F) + Lwater * F;
+            // Add diffuse daylight on sky-backed sides. A per-channel floor erased
+            // the reflected gradient. Fade the fill out over bright highlights.
+            if (sideU > 0.0 && dayU15 >= 14u && snapD.read(px).x == 0.0) {
+                float3 tint = float3(float(info & 63u) / 63.0, float((info >> 6) & 127u) / 127.0, float((info >> 13) & 63u) / 63.0);
+                float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+                float fill = 0.34 * sideU * smoothstep(0.0, 0.65, w.sun.y) * (1.0 - smoothstep(0.45, 0.8, luma));
+                rgb += tint * w.offs[3].rgb * fill;
+            }
             if (!wa_dbg0_c) {
                 if (dbg == 2u) rgb = Nd * 0.5 + 0.5;
-                if (dbg == 3u) rgb = float3(kk > 0.0 ? 1.0 : 0.0, 1.0, 0.0);
+                if (dbg == 3u) rgb = float3(wallView || kk > 0.0 ? 1.0 : 0.0, 1.0, 0.0);
             }
         } else {
-            // face == 0 on OIT path (top seen from above while head is under water): vanilla fallback
-            float3 tint = float3(float(info & 63u) * (1.0 / 63.0), float((info >> 6) & 127u) * (1.0 / 127.0), float((info >> 13) & 63u) * (1.0 / 63.0));
-            float sky = float((info >> 19) & 15u) * (1.0 / 15.0);
-            rgb = tint * w.offs[3].rgb * (sky * sky) + max(dst.rgb, 0.0) * w.offs[3].w;
+            // Looking down into water across a submerged air pocket. The opaque
+            // snapshot retains the sign and terrain without the vanilla blue overlay.
+            float fp = dist * w.cam.w / max(abs(V.y), 0.1);
+            float2 slope = wa_swells(w, tile, P.xz + w.cam.xz, float2(fp, 0), float2(0, fp), fp, w.wave.x);
+            float grazing = 1.0 - saturate(dot(-V, normalize(float3(-slope.x, 1, -slope.y))));
+            float3 behind = snapD.read(px).x > 0.0 ? float3(snapC.read(px).rgb) : aquaU;
+            rgb = mix(behind, aquaU, 0.18 + 0.55 * grazing * grazing);
         }
         float fogu = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
         // Fade to what the terrain around fades to. The haze (uw_shade) leaves the surface (atSurf there, the same test) as it is, so that gets the body color here;
         // water sides at an air pocket below it get vanilla's fog like the terrain, which the haze exchanges for the body color.
-        bool surfU = w.moon.w > 0.0 && (P.y > w.moon.w + 0.05 || (ceilU && P.y > w.moon.w - 0.25));
+        bool surfU = w.moon.w > 0.0 && (w.amb.w < 0.0 || P.y > w.moon.w + 0.05 || (ceilU && P.y > w.moon.w - 0.25));
         rgb = mix(rgb, surfU ? aquaU * 1.35 : fcU, saturate(fogu));
         if (!wa_dbg0_c && dbg == 1u) {
             float3 tint = float3(float(info & 63u) * (1.0 / 63.0), float((info >> 6) & 127u) * (1.0 / 127.0), float((info >> 13) & 63u) * (1.0 / 63.0));
@@ -16827,8 +16967,13 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         WaWave wv = wa_waves(w, tile, P.xz + w.cam.xz, gx, gy, fp, amp, ripple);
         lost = wv.lost;
         drawn = wv.drawn;
-        slope = wv.slope;
-        N = normalize(float3(-wv.slope.x, 1.0, -wv.slope.y));
+        // The footprint collapses as the eye crosses the surface. Transfer
+        // unresolved slope into roughness instead of magnifying it in refraction.
+        float resolved = smoothstep(0.0, 0.32, abs(hgt));
+        lost += drawn * (1.0 - resolved * resolved);
+        drawn *= resolved * resolved;
+        slope = wv.slope * resolved;
+        N = normalize(float3(-slope.x, 1.0, -slope.y));
     } else if (side) {
         // Falling water / waterfall side faces: downward-scrolling ripples so waterfalls match realistic water.
         float horiz = (face <= 3u ? P.z + w.cam.z : P.x + w.cam.x);
@@ -16946,6 +17091,13 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     bool samePx = false;
     if (!(zS < zW)) { pq = px; zS = zS0; sp = floor(fpos) + 0.5; samePx = true; }
     float3 S = max(snapC.sample(wa_lin, sp * w.size.zw).rgb, 0.0);
+    // A translucent block between this water and the solid scene: the snapshot was taken before it was drawn, so put it back over what is behind it.
+    float4 under = !side && gc != 0u && zG < zW && zG > zS0 ? unpack_unorm4x8_to_float(gc) : float4(0.0);
+    if (under.a > 0.0) {
+        S = under.rgb + S * (1.0 - under.a);
+        pq = px;
+        zS = zG;
+    }
     float thick = 64.0, below = 16.0;
     float3 Pb = P;
     if (zS > 0.0 && zS <= 1.0) {
@@ -16971,17 +17123,20 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     // softened tint: clean teal-blue depth gradient (BSL-style); low sun warms the water subtly at sunset
     float lowSun = smoothstep(-0.02, 0.04, w.sun.y) * (1.0 - smoothstep(0.08, 0.35, w.sun.y));
     float3 scatter = pow(tint, float3(0.80, 0.48, 0.45)) * w.absorb.z * light + sqrt(tint) * w.sunCol.rgb * (0.22 * lowSun * sky);
-    float3 body = S * Tv * Td + scatter * (1.0 - Tv);
+    // The light reaching the bed and returning to the eye is attenuated on both
+    // legs. Use the same path for in-scatter so the two weights sum to one.
+    float3 body = mix(scatter, S, Tv * Td);
     // Soft shoreline contact foam / edge brightening where shallow water meets terrain
     float shore = flat && zS > 0.0 && zS <= 1.0 ? (1.0 - smoothstep(0.02, 0.32, thick)) * saturate(thick * 10.0) * sky : 0.0;
     body = mix(body, max(body, light * 0.85), shore * 0.16);
     // the body never darker than vanilla's water under the same sky light: vanilla's translucent texture over the seabed (offs[3].rgb: vanilla's lightmap at
     // full sky light times the texture's average and alpha, w: 1 - alpha, the share of the seabed vanilla lets through at any depth)
-    float3 snapC0 = max(snapC.read(px).rgb, 0.0);
+    float3 snapC0 = under.rgb + max(snapC.read(px).rgb, 0.0) * (1.0 - under.a);
     body = max(body, tint * w.offs[3].rgb * (sky * sky) + snapC0 * w.offs[3].w);
     // Upward faces reflect at full Fresnel; waterfall side faces reflect softly so falling water looks glossy and realistic too.
     // Seen from above, a side mirrors what lies below it, not the sky: the map's horizon there drew bright (at sunset orange) strips down every step.
-    float Fr = flat ? F : (side ? F * 0.65 * smoothstep(0.0, 0.25, R.y) : 0.0);
+    float Fr = flat ? F : (side ? F * 0.50 * smoothstep(0.0, 0.25, R.y) : 0.0);
+    if (flow && flat) Fr *= 1.0 - 0.45 * smoothstep(0.55, 0.95, F);
     float3 rgb = mix(body, refl, Fr) + glint;
     // vanilla's fog over the water (the same distances as the terrain shader: spherical and cylindrical, camera relative)
     float fogv = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
@@ -16998,7 +17153,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         else if (dbg == 5u) rgb = glint; // the glint alone
         else if (dbg == 6u) rgb = tint; // the biome water color of the vertex (F3 + K "view water tint")
         else if (dbg == 7u) rgb = Tv; // the seabed's share through the water (F3 + K "view water absorption": black deep, bright shallow)
-        else if (dbg == 8u) rgb = light; // the sky, sun and block light on the water body (F3 + K "view water light")
+        else if (dbg == 8u || dbg == 10u) rgb = light; // the sky, sun and block light on the water body (F3 + K "view water light")
         else if (dbg == 13u) rgb = float3(0.5); // tests only: a constant (the water pixels of a frame)
         else if (dbg == 14u) rgb = float3(0.0);
     }
@@ -17099,7 +17254,7 @@ vertex WaV pm_wa_vs(uint vid [[vertex_id]], texture2d<float> hemi [[texture(3)]]
     }
     skyUp = max(skyUp, 0.0);
     skySun = max(skySun, 0.0);
-    if (!wa_dbg0_c && uint(w.misc.x + 0.5) == 9u) {
+    if (!wa_dbg0_c && (uint(w.misc.x + 0.5) == 9u || uint(w.misc.x + 0.5) == 10u)) {
         // A/B (F3 + K "water body: clear sky light"): the body's sky light from the analytic clear sky, no hemisphere map and no clouds in it
         skyUp = max(pm_sky_color(float3(0.0, 1.0, 0.0), k), 0.0);
         skySun = max(pm_sky_color(normalize(float3(sh.x * 0.96, 0.27, sh.y * 0.96)), k), 0.0);
@@ -17123,7 +17278,11 @@ fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], devi
     if (px.x >= W || px.y >= uint(w.size.y)) discard_fragment();
     uint idx = (px.y * W + px.x) * 3u;
     uint key = mark[idx];
-    if (key == 0u) discard_fragment();
+    if (key == 0u && !(wa_under_c && w.misc.z < 0.0)) {
+        uint gi = (W * uint(w.size.y)) * 3u + (px.y * W + px.x) * 2u;
+        if (mark[gi] != 0u) { mark[gi] = 0u; mark[gi + 1u] = 0u; }
+        discard_fragment();
+    }
     // SSR only when this frame's Hi-Z was built (the gate's indirect block drew 3 vertices); otherwise the sky reflection alone, never an older pyramid (the
     // first frame as water comes back into view after the gate closed).
     uint levels = wa_ssr_c && gate[0] == 0u ? 0u : lv.x;
@@ -17414,7 +17573,7 @@ static int ensure_water_targets(PMDevice *d, NSUInteger w, NSUInteger h, bool ss
     if (d->shWaterFailW == w && d->shWaterFailH == h) return 0;
     if (!(d->shWaterMark && d->shWaterW == w && d->shWaterH == h)) {
         water_release_targets(d);
-        id<MTLBuffer> mark = [DEV_MTL(d) newBufferWithLength:(NSUInteger)w * h * 12 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> mark = [DEV_MTL(d) newBufferWithLength:(NSUInteger)w * h * 20 options:MTLResourceStorageModePrivate];
         id<MTLTexture> sc = sun_target(d, MTLPixelFormatRGBA16Float, w, h, @"Pure Metal water snapshot");
         id<MTLTexture> sd = sun_target(d, MTLPixelFormatR32Float, w, h, @"Pure Metal water snapshot depth");
         id<MTLTexture> hm = sun_target(d, MTLPixelFormatRGBA16Float, PM_WATER_HEMI, PM_WATER_HEMI, @"Pure Metal water sky");
@@ -17550,7 +17709,7 @@ PM_EXPORT int pm_shaders_water_features(PMDevice *d, void *colorView, void *dept
     }
 }
 // Before the relight pass that takes the snapshot: the checks, uploads and targets of pm_shaders_water_prep. 0: not in that pass, 1: snapshot, 2: snapshot and mark clear.
-static int p1_snap_ready(PMDevice *d, id<MTLTexture> color, id<MTLTexture> depth) {
+static int p1_snap_ready(PMDevice *d, id<MTLTexture> color) {
     if (!d->shWaterValid || color.pixelFormat != MTLPixelFormatRGBA16Float || !(color.usage & MTLTextureUsageShaderRead)) return 0;
     if (d->shWater.size[0] != (float)color.width || d->shWater.size[1] != (float)color.height) return 0;
     if (d->shWaterPrepared) d->shWaterDirty = 1; // as in pm_shaders_water_prep: the last prep was never consumed
@@ -17986,7 +18145,7 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         if (!shade || !water_depth_state(d)) return 0;
         // Prep cleared abandoned marks. No variant bound since then means no
         // writer. Report success after validation to keep the next OIT frame armed.
-        if (empty) {
+        if (empty && !(under && d->shWater.misc[2] < 0.0f)) {
             d->shWaterDirty = 0;
             return 1;
         }
@@ -18872,19 +19031,28 @@ float uw_caustic(float2 q, float t) {
     return ra * ra * ra + 0.6 * rb * rb * rb - 0.22;
 }
 float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, float skyLight, constant AtP &p, float2 fogInv,
-                texture2d<float> roof, constant int4 &hb, constant float4 &hf, constant float2 *ph0, bool blockUnder, bool solid, bool layered) {
-    float surf = max(p.dim2.x, 0.05);
+                texture2d<float> roof, constant int4 &hb, constant float4 &hf, constant float2 *ph0, bool blockUnder, bool solid, uint layers) {
+    // The lake plane can be below the eye inside a waterfall.
+    float surf = p.dim2.x;
     // The surface itself, seen from below. Walls that end just under it are not part of it: they kept vanilla's raw fog there, a purple edge.
     // Neither is the underside of a block on the water (ice): vanilla's fog left it purple.
     // Neither is anything nothing translucent was drawn over (solid): where a wall or the far ground meets the surface the slope is taken across both, and single
     // pixels of it counted as surface, dark blue dashes along the water line. There a pixel of the surface itself is known by its exact height instead.
-    bool atSurf = !sky && !solid && !blockUnder && ((N.y < -0.5 && P.y > surf - 0.25) || P.y > surf + 0.05 || (layered && abs(P.y - surf) < 0.003));
+    // Inside a tall sheet the exit can be below the local lake plane.
+    // Its color already includes water shading. Only the opaque scene
+    // should receive the floor pattern, even when looking straight down.
+    bool atSurf = !sky && !solid && !blockUnder && (layers == 2u || (N.y < -0.5 && P.y > surf - 0.25)
+        || P.y > surf + 0.05 || (layers != 0u && abs(P.y - surf) < 0.003));
     // The body: darker looking down into it.
     float3 S = p.hazeCol.rgb * ((1.0 + p.dim.w) * mix(0.48, 1.0, smoothstep(-0.95, 0.05, dir.y)));
     float sun = p.dim2.w;
     float2 sxz = p.sun.xz * (1.0 / 1.333);
     float3 axis = float3(sxz.x, sqrt(max(1.0 - dot(sxz, sxz), 0.0)), sxz.y);
-    float2 slope = axis.xz / axis.y;
+    bool sheet = p.haze.w > 0.0;
+    float2 slope = sheet ? p.sun.xz * p.haze.w : axis.xz / axis.y;
+    if (sheet) axis = p.sun.xyz;
+    // Keep the sheet pattern fixed even if the basin search changes height.
+    float reference = sheet ? 63.0 - p.cam.x : surf;
     float t = p.mode.w * (6.2831853 / 4096.0);
     if (sky) {
         c = S;
@@ -18897,20 +19065,36 @@ float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, 
         // Vanilla fogs with its raw, very saturated water color: exchange that share for the body color (the surface shader did it for its own pixels).
         if (!atSurf) {
             c = max(c + (S - p.glow.rgb) * at_vfog_pre(P, dist, p, fogInv), 0.0);
-            float below = surf - P.y;
+            // The lake is a phase reference, not a ceiling inside a sheet.
+            // Water above a submerged bank can receive light through the side.
+            float phaseDepth = surf - P.y;
+            float below = layers == 2u ? max(phaseDepth, 2.0) : max(phaseDepth, 0.0);
+            // Skylight enters a sheet laterally. Keep the actual light and
+            // roof tests, easing out the open-lake depth comparison near its bank.
+            float sideLight = layers == 2u ? 1.0 - smoothstep(0.0, 4.0, phaseDepth) : 0.0;
             float fine = 1.0 - smoothstep(0.10, 0.45, dist * p.cam.z * 3.0);
             float vf = at_vfog_pre(P, dist, p, fogInv);
             c *= 1.0 + 0.12 * (1.0 - vf);
             if (sun > 0.0) {
-                float2 q = P.xz + slope * below;
-                // The pattern runs down at a slant also under a high sun: straight down it would smear into vertical stripes on walls. One slant for all faces,
-                // so it continues around the block edges.
-                // Across noon the slant turns around slowly, or the pattern would jump by blocks.
-                float2 slopeC = slope + float2(0.62 * clamp(slope.x * 4.0, -1.0, 1.0), slope.y < 0.0 ? -0.44 : 0.44);
+                float2 q = P.xz + slope * (reference - P.y);
                 // Water takes one light level per block: compare with what open water has at this depth, or everything deep would count as a cave.
                 // Walls get about half of what the ground gets (the waves bend the light well off the sun's direction), undersides none; nothing in the fog.
-                float face = max(saturate(dot(N, axis)), 0.5 * saturate(1.0 + 2.0 * N.y));
-                float lit = face * (1.0 - vf) * (1.0 - vf) * smoothstep(-6.0, -2.0, skyLight - max(15.0 - below, 0.0)) * smoothstep(0.0, 1.0, skyLight + max(below - 13.0, 0.0))
+                float incidence = dot(N, axis);
+                float scatter = 0.5 * saturate(1.0 + 2.0 * N.y);
+                if (sheet) scatter *= smoothstep(-0.75, -0.05, incidence);
+                float face = max(saturate(incidence), scatter);
+                // Sky light can reach zero long before the bottom of a falling sheet.
+                // Only replace it on mapped, exposed opaque ground. The shade map
+                // includes both the local roof and intervening sun blockers.
+                if (layers == 2u && solid && hb.w != 0 && N.y > 0.9 && skyLight < 15.0) {
+                    int2 cell = (hb.xy + int2(floor(hf.xy + P.xz))) & 255;
+                    float2 heights = roof.read(uint2(cell)).xy;
+                    float ground = P.y + hf.z - surf;
+                    if (abs(heights.y - ground) < 0.02 && ground >= heights.x - 0.02)
+                        skyLight = max(skyLight, max(8.0, 15.0 - below));
+                }
+                float exposure = mix(smoothstep(-6.0, -2.0, skyLight - max(15.0 - below, 0.0)), smoothstep(0.0, 8.0, skyLight), sideLight);
+                float lit = face * (1.0 - vf) * (1.0 - vf) * exposure * smoothstep(0.0, 1.0, skyLight + max(below - 13.0, 0.0))
                     * exp(-0.035 * below) * smoothstep(0.1, 1.2, below);
                 if (lit > 0.01) lit *= uw_sun_soft(P, N, surf, roof, hb, hf);
                 if (lit > 0.01 && abs(N.y) < 0.5) lit *= uw_wall_open(P, N, surf, roof, hb, hf);
@@ -18923,7 +19107,10 @@ float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, 
                         L += k.w * cos(dot(k.xy, a) + k.z * t + float(i * i) * 1.7);
                     }
                     float patch = 0.24 * exp(-0.018 * below) * L / sqrt(4.0 + L * L);
-                    float lines = fine > 0.0 ? 0.80 * fine * (0.18 + uw_caustic(P.xz + p.haze.xy + slopeC * below, t)) : 0.0;
+                    // A vertical projection collapses to stripes on a wall at noon.
+                    float2 uv = q + p.haze.xy;
+                    if (abs(N.y) < 0.5) uv = float2(dot(P.xz + p.haze.xy, abs(N.zx)), P.y + p.cam.x);
+                    float lines = fine > 0.0 ? 0.80 * fine * (0.18 + uw_caustic(uv, t)) : 0.0;
                     c *= max(1.0 + sun * lit * (patch + lines), 0.6);
                 }
             }
@@ -18933,10 +19120,15 @@ float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, 
     }
     if (sun > 0.0) {
         float tm = min(dist, 56.0);
-        if (dir.y > 1e-3) tm = min(tm, surf / dir.y);
+        // The depth buffer already ends the ray at the wall or the ground.
+        // Clipping at a lake below the eye zeroed every upward ray.
+        // Near-plane clipping can leave only sky as the eye breaks the
+        // surface. Never integrate a full column through that opening.
+        if (!sheet && (layers != 2u || sky) && dir.y > 0.0) tm = min(tm, max(surf, 0.0) / dir.y);
+        if (tm < 0.001) return c;
         // Falloff along the ray: what the water takes on the way to the eye, plus the sun's own way down changing with the height of the sample.
         const float down = 0.040;
-        float sg = max(0.075 - down * dir.y / axis.y, 0.030);
+        float sg = sheet ? 0.075 : max(0.075 - down * dir.y / axis.y, 0.030);
         float eT = exp(-sg * tm);
         float I0 = (1.0 - eT) / sg;
         // How much of the ray is in the sun, in equal shares of the light that arrives. Where it enters or leaves the shade the crossing itself is searched:
@@ -18976,11 +19168,15 @@ float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, 
         float deep = max(surf - dir.y * I0, 0.0);
         float beams = exp(0.90 * asinh(1.7 * rel) * exp(-0.018 * deep) - 0.26);
         float mu = dot(dir, axis);
+        // Parallel sightlines integrate a single crest for the entire ray.
+        // Soften the resulting starburst around the disc, especially in sheets.
+        beams = mix(beams, 1.0, smoothstep(0.84, 0.998, mu));
+        if (sheet) beams = mix(1.0, min(beams, 2.5), 0.45);
         float ph = 0.24 + 0.42 * at_lobe(mu, 0.45) + 0.55 * at_lobe(mu, 0.75);
         // Against the bright sky in the window a beam barely shows.
         float veil = 1.0 / (1.0 + 2.2 * dot(max(c, 0.0), float3(0.2126, 0.7152, 0.0722)));
         // haze.z: how low the sun stands, the beams turn golden with it.
-        c += float3(0.017, 0.038, 0.046) * mix(float3(1.0), float3(2.30, 1.10, 0.62), p.haze.z) * (veil * sun * I0 * exp(-down * surf / axis.y) * beams * ph * open);
+        c += float3(0.017, 0.038, 0.046) * mix(float3(1.0), float3(2.30, 1.10, 0.62), p.haze.z) * (veil * sun * I0 * (sheet ? 0.55 : exp(-down * max(surf, 0.0) / axis.y)) * beams * ph * open);
     }
     return c;
 }
@@ -19036,7 +19232,8 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
         }
         if (fc_at_bloom) {
             half3 B = bloomT.sample(at_lin, in.pos.xy * ex.uvScale.xy).rgb;
-            c = mix(c, B, half(p.bloom.x));
+            // Bloom samples the scene before haze and shafts. Preserve their contributions.
+            c = max(c + (B - dst.rgb) * half(p.bloom.x), half3(0.0h));
         }
         if (!at_fin3h(c)) c = dst.rgb;
         return half4(c, dst.a);
@@ -19079,7 +19276,7 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
         if (max(an.x, max(an.y, an.z)) > 0.9) N = sign(N) * float3(an > 0.9);
         float sl = 15.0 * p.cam.w;
         if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) sl = float(ld.x); }
-        c = uw_shade(c, sky, dir, P, N, dist, sl, p, ex.fogInv.xy, roof, hb, hf, ph0, blockUnder, solid, cfg.w != 0u);
+        c = uw_shade(c, sky, dir, P, N, dist, sl, p, ex.fogInv.xy, roof, hb, hf, ph0, blockUnder, solid, cfg.w);
     } else if ((fl & 1u) != 0u && !sky) {
         {
             float od = ex.fogInv.z > 0.0 ? at_od_pre(ex.fogInv.z, p.haze.y, P.y, dist) : 0.0;
@@ -19126,7 +19323,9 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
     }
     if ((fl & 4u) != 0u) {
         float3 B = float3(bloomT.sample(at_lin, in.pos.xy * ex.uvScale.xy).rgb);
-        c = dbg == 1u ? B : mix(c, B, p.bloom.x);
+        if (dbg == 1u) c = B;
+        else if (mode == 0u || mode == 3u) c = max(c + (B - float3(dst.rgb)) * p.bloom.x, 0.0);
+        else c = mix(c, B, p.bloom.x);
     }
     if (dbg == 2u) c = float3(sh);
     if (!at_fin3(c)) c = float3(dst.rgb);
@@ -19167,7 +19366,13 @@ static void uw_phases(const PMAtmosParams *p, float out[14][2]) {
         { 27, 44, 342 }, { -56, 24, -446 }, { 48, -61, 494 }, { 85, 15, -578 }, { -34, -92, 622 }, { 105, 58, 706 }, { -97, 87, -802 },
         { 20, 146, 866 }, { 156, -54, -934 }, { -133, -119, 1018 }, { 75, 189, -1114 }, { 211, 78, 1202 }, { -180, 173, 1306 }, { 119, -245, -1418 }
     };
-    double sx = p->sun[0] / 1.333, sz = p->sun[2] / 1.333, up = sqrt(fmax(1.0 - sx * sx - sz * sz, 1e-6)), surf = fmax(p->dim2[0], 0.05);
+    double sx = p->sun[0] / 1.333, sz = p->sun[2] / 1.333, up = sqrt(fmax(1.0 - sx * sx - sz * sz, 1e-6)), surf = p->dim2[0];
+    if (p->haze[3] > 0.0f) {
+        sx = p->sun[0] * p->haze[3];
+        sz = p->sun[2] * p->haze[3];
+        up = 1.0;
+        surf = 63.0 - p->cam[0];
+    }
     double ax = (sx / up * surf + p->haze[0]) * (2.0 * M_PI / 256.0), az = (sz / up * surf + p->haze[1]) * (2.0 * M_PI / 256.0), t = p->mode[3] * (2.0 * M_PI / 4096.0);
     for (int i = 0; i < 14; i++) {
         double ph = waves[i][0] * ax + waves[i][1] * az + waves[i][2] * t + i * i * 1.7;
@@ -19456,7 +19661,8 @@ PM_EXPORT int pm_shaders_atmos(PMDevice *d, void *colorView, void *depthView, co
         if (!cb) return 0;
         id<MTLTexture> dummyF = PM_OBJ(id<MTLTexture>, d->shAtDummyF), dummyU = PM_OBJ(id<MTLTexture>, d->shAtDummyU);
         id<MTLTexture> lightT = lightOk ? PM_OBJ(id<MTLTexture>, d->shLight) : dummyU;
-        uint32_t cfg[4] = { (uint32_t)flags, lightOk ? 1u : 0u, cloudOk ? 1u : 0u, snapOk ? 1u : 0u };
+        bool lakeWall = mode == 3 && (p.haze[3] > 0.0f || (d->shWater.blk[3] > 0.5f && d->shWater.amb[3] < 0.0f));
+        uint32_t cfg[4] = { (uint32_t)flags, lightOk ? 1u : 0u, cloudOk ? 1u : 0u, snapOk ? (lakeWall ? 2u : 1u) : 0u };
         id<MTLTexture> bloomOut = dummyF;
         if (bloom) {
             int L = d->shAtLevels;
@@ -19990,6 +20196,7 @@ PM_EXPORT int pm_shaders_prewarm(PMDevice *d, int quality, int flags) {
         add(5, 0, 0); add(6, 2, 0); add(7, 0, 0); add(8, 0, 0);
         int libs = n;
         if (sun) {
+            add(0, 10, 0); add(0, 10, 3);
             // What pm_shaders_sun_pass_lit picks for the preset: without and with cloud shadows; Ultra also has its stained glass versions.
             for (int glass = 0; glass <= (quality == 3 ? 8 : 0); glass += 8) {
                 int relight = ao ? (quality >= 2 ? 3 : 2) : 1;

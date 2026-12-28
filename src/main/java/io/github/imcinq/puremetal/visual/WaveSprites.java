@@ -181,8 +181,8 @@ public final class WaveSprites {
             for (Map.Entry<TextureAtlasSprite, Integer> e : kinds.entrySet()) {
                 TextureAtlasSprite s = e.getKey();
                 int kind = e.getValue();
-                int lo = kind == 2 ? 0 : kind == 3 ? 32 : 0;
-                int hi = kind == 2 ? 31 : kind == 3 ? 63 : 63;
+                int lo = kind == 3 ? 32 : 0;
+                int hi = kind == 2 ? 31 : 63;
                 WavePatch.paintRect(grid, width, height, s.getU0(), s.getV0(), s.getU1(), s.getV1(), kind == 0, lo, hi);
                 if (kind == 0) {
                     leaves++;

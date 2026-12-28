@@ -12,13 +12,9 @@
 #include PM_SOURCE
 #include <assert.h>
 #include <stdio.h>
+#include "test_submit.h"
 
 enum { W = 320, H = 180, SW = 640, SH = 360 };
-
-static void submit_and_wait(PMDevice *d, uint64_t *seq) {
-    pm_submit(d, ++(*seq));
-    assert(pm_wait(d, *seq, 5000000000LL) && !pm_device_failed(d));
-}
 
 static id<MTLTexture> tex(PMDevice *d, MTLPixelFormat f, int w, int h) {
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];

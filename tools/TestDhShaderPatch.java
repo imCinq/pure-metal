@@ -40,24 +40,33 @@ public final class TestDhShaderPatch {
             }));
         Path out = Path.of(args[0]);
         Files.createDirectories(out);
-        String vsh, fsh;
+        String vsh, fsh, decode;
         try (var zip = new ZipFile(args[1])) {
+            var include = zip.getEntry("assets/distanthorizons/shaders/include/terrain_decode.glsl");
+            decode = include == null ? null : new String(zip.getInputStream(include).readAllBytes(), StandardCharsets.UTF_8);
             vsh = new String(zip.getInputStream(zip.getEntry("assets/distanthorizons/shaders/terrain/blaze/vert.vsh")).readAllBytes(), StandardCharsets.UTF_8);
             fsh = new String(zip.getInputStream(zip.getEntry("assets/distanthorizons/shaders/terrain/blaze/frag.fsh")).readAllBytes(), StandardCharsets.UTF_8);
         }
+        ShaderDefines defines = decode == null ? ShaderDefines.EMPTY : ShaderDefines.builder().define("DH_COMPILED_WITH_SHADERC").build();
         ShaderSource source = new ShaderSource() {
+            private CachedIncludeSource cached;
             public String getShader(Identifier id, ShaderType type) { return type == ShaderType.VERTEX ? vsh : fsh; }
-            public CachedIncludeSource getInclude(Identifier id) { return CachedIncludeSource.createError("Missing " + id); }
-            public void close() {}
+            public CachedIncludeSource getInclude(Identifier id) {
+                if (decode == null || !id.toString().equals("distanthorizons:terrain_decode.glsl"))
+                    throw new AssertionError("Unexpected include " + id);
+                if (cached == null) cached = CachedIncludeSource.create(id, decode);
+                return cached;
+            }
+            public void close() { if (cached != null) cached.close(); }
         };
         var bindings = new MetalPipeline.Bindings(new UniformType[0], new int[0], new int[0], new int[0], new int[0], new boolean[0]);
         String name = "distanthorizons:terrain/blaze";
         String vertex, fragment;
-        try (var compiler = new GlslCompiler()) {
-            try (var m = spv(compiler, name, vsh, ShaderType.VERTEX, ShaderDefines.EMPTY, source)) {
+        try (source; var compiler = new GlslCompiler()) {
+            try (var m = spv(compiler, name, vsh, ShaderType.VERTEX, defines, source)) {
                 vertex = MetalShaderTranslator.translate(m, bindings, false).source();
             }
-            try (var m = spv(compiler, name, fsh, ShaderType.FRAGMENT, ShaderDefines.EMPTY, source)) {
+            try (var m = spv(compiler, name, fsh, ShaderType.FRAGMENT, defines, source)) {
                 fragment = MetalShaderTranslator.translate(m, bindings, false).source();
             }
         }
@@ -66,15 +75,16 @@ public final class TestDhShaderPatch {
         String patchedVertex = DhShaderPatch.vertex(vertex);
         String patchedFragment = DhShaderPatch.fragment(fragment, true);
         String legacyFragment = DhShaderPatch.fragment(fragment, false);
-        check(patchedVertex != null, "vertex patch must fit DH 3.4.1");
-        check(patchedFragment != null, "fragment patch (water material) must fit DH 3.4.1");
-        check(legacyFragment != null, "fragment patch (no material) must fit DH 3.4.1");
+        check(patchedVertex != null, "vertex patch must fit " + args[1]);
+        check(patchedVertex.contains(decode == null ? "in.materialNormalTile.x == 12u" : ".material == 12u"), "wrong water source");
+        check(patchedFragment != null, "fragment patch (water material) must fit " + args[1]);
+        check(legacyFragment != null, "fragment patch (no material) must fit " + args[1]);
         check(DhShaderPatch.vertex(patchedVertex) == null, "vertex patch must refuse already patched text");
         check(!legacyFragment.contains("pmDhWater"), "fragment without material must not decode the water bit");
         Files.writeString(out.resolve("dh-vertex-patched.metal"), patchedVertex);
         Files.writeString(out.resolve("dh-fragment-patched.metal"), patchedFragment);
         Files.writeString(out.resolve("dh-fragment-legacy.metal"), legacyFragment);
-        System.out.println("PASS DH shader patch fits DH 3.4.1 (vertex water bit, fragment with and without it)");
+        System.out.println("PASS DH shader patch fits " + Path.of(args[1]).getFileName());
     }
 
     static void check(boolean ok, String why) {

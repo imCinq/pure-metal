@@ -128,9 +128,10 @@ public final class DhShaderPatch {
     private DhShaderPatch() {
     }
 
-    /** DH's EDhApiBlockMaterial.WATER index, carried in materialNormalTile.x. */
+    /** DH 3.4 passes the material as an attribute. 3.5 decodes it from the quad record. */
     private static final int DH_WATER_MATERIAL = 12;
-    private static final Pattern NORMAL_ASSIGN = Pattern.compile("(\\bout\\.vNormalIndex\\s*=\\s*)(in\\.materialNormalTile\\.y)(\\s*;)");
+    private static final Pattern NORMAL_ASSIGN = Pattern.compile(
+        "(\\bout\\.vNormalIndex\\s*=\\s*)(in\\.materialNormalTile\\.y|(vertex\\d*)\\.normalIndex)(\\s*;)");
 
     /**
      * Patches DH's terrain vertex MSL so the flat normal index also carries "this face is water" (bit 3, from DH's block material), or returns null when the
@@ -145,7 +146,12 @@ public final class DhShaderPatch {
             return null;
         }
         int start = m.start(), end = m.end();
-        String replaced = m.group(1) + "(" + m.group(2) + " | (in.materialNormalTile.x == " + DH_WATER_MATERIAL + "u ? 8u : 0u))" + m.group(3) + " // pmDhWater";
+        String decoded = m.group(3);
+        if (decoded != null && !msl.contains("DhVertex " + decoded + " = dh_decodeVertex(")) {
+            return null;
+        }
+        String material = decoded == null ? "in.materialNormalTile.x" : decoded + ".material";
+        String replaced = m.group(1) + "(" + m.group(2) + " | (" + material + " == " + DH_WATER_MATERIAL + "u ? 8u : 0u))" + m.group(4) + " // pmDhWater";
         if (m.find()) {
             return null;
         }

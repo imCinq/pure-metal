@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "metal_texture.h"
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); exit(1); } } while (0)
 
@@ -28,15 +29,6 @@ static void submit_and_wait(PMDevice *d, uint64_t *seq) {
     if (!ok) { char msg[512] = ""; pm_device_last_error(d, msg, sizeof(msg)); fprintf(stderr, "submit failed: %s\n", msg); }
     assert(ok);
 }
-
-static id<MTLTexture> make_tex(PMDevice *d, MTLPixelFormat fmt, NSUInteger w, NSUInteger h) {
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
-    td.storageMode = MTLStorageModePrivate;
-    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    return [DEV_MTL(d) newTextureWithDescriptor:td];
-}
-
-static float h2f(uint16_t bits) { _Float16 h; memcpy(&h, &bits, 2); return (float)h; }
 
 static simd_float4x4 camera_vp_far(simd_float3 fwd, float fovY, float aspect, float fa) {
     fwd = simd_normalize(fwd);
@@ -257,7 +249,7 @@ static void check_or_dump_hdr_r16(const char *dir, int isRef, const char *name, 
         fclose(f);
         double sumAbs = 0.0, maxAbs = 0.0;
         for (size_t i = 0; i < count; i++) {
-            float a = h2f(ref[i]), b = h2f(data[i]);
+            float a = half_to_float(ref[i]), b = half_to_float(data[i]);
             CHECK(isfinite(b), "NaN/Inf in %s at %zu", name, i);
             double e = fabs((double)a - (double)b);
             sumAbs += e; if (e > maxAbs) maxAbs = e;
@@ -301,7 +293,7 @@ static void check_or_dump_frame(const char *dir, int isRef, const char *name, co
             int pMax = 0;
             for (int c = 0; c < 4; c++) {
                 size_t idx = p * 4 + (size_t)c;
-                float a = h2f(rh[idx]), b = h2f(hdr16[idx]);
+                float a = half_to_float(rh[idx]), b = half_to_float(hdr16[idx]);
                 CHECK(isfinite(b), "NaN/Inf in %s at (%zu,%zu) ch %d", name, p % (size_t)w, p / (size_t)w, c);
                 double e = fabs((double)a - (double)b);
                 sumHdr += e;
@@ -414,7 +406,7 @@ static void run_far_depth_test(PMDevice *d, BenchCtx *ctx, uint64_t *seq, const 
     int cy = FH / 2;
     for (int b = 0; b < 4; b++) {
         int cx = b * (FW / 5) + (FW / 10);
-        float gotR = h2f(h16[((size_t)cy * FW + (size_t)cx) * 4]);
+        float gotR = half_to_float(h16[((size_t)cy * FW + (size_t)cx) * 4]);
         float gotA = (gotR - 0.05f) / 0.95f;
         float gotD = -logf(fmaxf(1.0f - gotA, 1e-6f)) / 2.0e-5f;
         float errD = fabsf(gotD - expectedD[b]);

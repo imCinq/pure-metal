@@ -116,6 +116,8 @@ public final class AtmosModel {
     public double rain;
     public double thunder;
     public boolean underwaterRays;
+    /** Horizontal displacement per vertical block uses sunDir.xz times this factor. Zero selects lake refraction. */
+    public double sheetSunScale;
     /** Water Effects are off: the pass has to fit vanilla's own water surface to the color of the water. */
     public boolean plainWater;
     public double seconds;
@@ -279,7 +281,7 @@ public final class AtmosModel {
         double mist = mist();
         if (mode == MODE_UNDERWATER) {
             // Camera x and z, wrapped to the period of the light pattern.
-            o = vec4(out, o, camX - Math.floor(camX / 256.0) * 256.0, camZ - Math.floor(camZ / 256.0) * 256.0, waterLowSun(sunDir[1]), 0.0);
+            o = vec4(out, o, camX - Math.floor(camX / 256.0) * 256.0, camZ - Math.floor(camZ / 256.0) * 256.0, waterLowSun(sunDir[1]), sheetSunScale);
         } else {
             o = vec4(out, o, density, invHeight, mode == MODE_NETHER ? mistDensity : MIST_DENSITY * mist, mistInvHeight);
         }

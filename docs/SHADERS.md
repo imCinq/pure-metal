@@ -323,8 +323,15 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
   sky; no shoulder. Under a canopy the sky ambient is lifted by (old luma)^-0.4. Foliage and plants: ambient x 1.25, wrap (n.l + 0.5) / 1.5, a yellow green backlit
   scatter and at least 15 % of the wrap term when shadowed (translucency). Sky light 0 returns the input untouched (sealed rooms get no sun, tested); the fog part of the
   color is kept (tested to 0.0002).
-- Plants (cross models, face 6) take one visibility per block, traced from the block's base centre: all their pixels agree (no per pixel smudges or shimmer), they are
-  excluded from the contact march as receiver and as caster (only entities cast contact shadows). Contact shadows: 0.5 block long, strength 0.5, stored per texel and
+- Without jitter, ground lighting keeps the face direction through 32 blocks of view depth and gradually blends from 32 to 64.
+  MetalFX Temporal uses the pixel footprint at all distances to stabilize step edges at low render scales.
+  At low sun and low input resolution, Medium checks nearby blockers out to 18 blocks even without projection jitter. Narrow vertical
+  faces use their own shadow ray at low sun. Medium also checks the ground between plant samples. Moving blades use the same
+  shadow trace as their sampled neighbors, including blockers beyond 32 blocks.
+  The moving and jittered grass cases in `PM_SUN_JFLICKER_ONLY` measure both individual luminance changes and the worst matching 4×4 patch.
+- Plants (cross models, face 6) take one visibility per block, traced from the block's base centre: both shadow passes use the same
+  0.0005 block plane tolerance to distinguish blades from solid faces. The moving camera test counts brightness jumps on matching
+  blade pixels separately with wind disabled. Plants are excluded from the contact march as receiver and as caster (only entities cast contact shadows). Contact shadows: 0.5 block long, strength 0.5, stored per texel and
   multiplied in by the relight AFTER the filter (never in the filtered visibility, which doubled the edge). A relight pixel whose nearest shadow texel is a plant on the same
   depth uses that texel directly.
 - Leaf stability: leaf coverage is a texture texel close up and the average of an aligned 2x2 or 4x4 block of texels when the footprint of a shadow texel plus the
@@ -542,6 +549,14 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
 
 ### Far plants (Medium and High)
 
+- After daylight relighting, isolated bright terrain pixels fade toward the local brightness limit between 24 and 52 blocks of view depth.
+  Opposite neighbours preserve lines. Block planes, sky, unmarked pixels and block light 10 or higher bypass the filter. It reads the fused water snapshot
+  when available, otherwise a temporary R8 luminance target. This costs one extra fullscreen draw, or two without the snapshot.
+
+- As a 16-texel blade texture drops from four to about 1.5 pixels per texel, upright plants fade from wrapped sunlight to the ground's diffuse response.
+  This keeps the original texture and shadow visibility while reducing contrast when a pixel alternates between a blade and the ground.
+  The moving-camera test counts these switches separately because matching only the same surface skips them.
+
 - Known upright plants (26) now keep both base rays at a fixed bias. Increasing the bias with view depth let one ray clear a terrace or start inside its wall.
   In the offline dead bush test at 72 and 48 blocks, mean luminance changed from 0.354 and 0.204 to 0.204 at both distances. The two rays still give one
   shared shadow per plant. Near contact AO can still darken the base slightly. Flat cover (27) follows the ground.
@@ -650,15 +665,15 @@ Tests: tools/test_shaders_ao.m (Metal 3 and 4, debug layer, includes the sun tes
   texels per wavelength), and the lost slope variance widens the glint (Toksvig style) instead of sparkling; the two finest layers of the first build ((680,420),
   (-1300,1330)) are not drawn, only counted as lost variance (a calmer, readable mirror). Still 0.32, flowing 0.7, the finest drawn layer 0.35, rain adds 0.45.
   Waves only on upward faces (face up or sloped). The flow direction is not used (the mark has no direction): flowing water only gets rougher.
-- Light: Fresnel 0.02 + 0.98 (1 - cos)^4 (exponent 4: mid angles reflect more, straight down stays see-through); reflection = hemisphere map times sky
+- Light: Fresnel 0.05 + 0.95 (1 - cos)^3.3 for the water surface; reflection = hemisphere map times sky
   visibility from the sky light (no bright sky in caves), blurred by four extra taps in rain (overcast sheen, no cloud blotches); High mixes in Hi-Z SSR (96
   steps, thickness 0.6 + 0.03 per block, 5 bisection steps, edge and length fades, rays back toward the camera fade out, 96 blocks). GGX glint (a = 0.06
   widening at grazing angles) from the sun color at the ground (orange at sunset), zero below the horizon, in rain and under the cloud shadow map (else the
   hemisphere's cloud transmittance); the glint sees the resolved waves at 0.3 of their slope and the rest of their variance as roughness, and the macro surface
-  for its light angle (a continuous soft sun column); moon 0.30 by phase, zero at new moon. Body: Beer-Lambert with sigma = 0.22 * -ln(biome tint) + 0.03 per
-  block over the snapshot depth, refraction 0.35 blocks per unit slope (bilinear), scatter 1.0 of the light through a softened tint (tint^(0.75, 0.5, 0.5));
-  the light is the zenith (its color mostly neutralized) plus the sky toward the sun low over the horizon, plus 0.3 of the sun color when the sun is low (the
-  near water warms at sunset). Deep noon ocean at 30 degrees down: sRGB (39, 92, 176) on the test scene (target about 40, 95, 165). Floor at night and in rain:
+  for its light angle (a continuous soft sun column); moon 0.30 by phase, zero at new moon.
+  The water body uses Beer-Lambert attenuation with sigma = 0.11 * -ln(biome tint) + 0.012. The seabed weight is the
+  product of view transmission and downward transmission (0.28 times vertical depth). Scattered light gets the remaining
+  weight. The golden-hour lake test checks the composite over camera heights of 60 to 230 blocks and the isolated light separately. Floor at night and in rain:
   the body never darker than vanilla's water (0.66 of vanilla's lightmap at full sky light per tint, plus 0.27 of the seabed, the share vanilla's alpha lets
   through); test night water mean sRGB (19, 28, 56) vs vanilla (19, 28, 55). Vanilla fog on top, then the clouds are recomposited over the water. MetalFX reactive alpha = max(alpha, min(1, 1.5 F + 0.25 glint) * 0.6), classic path only (OIT keeps the mask zero); the weight is decided at P1.5,
   after this frame's alpha clear (it was read at frame start before, when the clear had not run yet, so it was always zero). Only the up facing surface
@@ -717,9 +732,14 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
 - **Body**: vanilla's raw water fog is exchanged for the body color, darker looking down and after sunset (30 %; the surface shader uses the same curve).
 - **At the surface**: a pixel whose depth is still the one from before the translucent draws is never the surface (dark dashes along the water line; test: `test_underwater_line`). Of the rest only faces looking down count as the surface; walls ending under it get the body color like any other (they showed a purple edge). Shafts
   weaken in front of a bright sky.
+- **Water walls**: inside a tall column the search follows connected water up to eight levels down and twelve blocks sideways.
+  Two open cells at the same level identify the lake for haze and rays. The base of a nearby wall blends into that surface when viewed from below.
+  At lake level the wall keeps its vertical normal and uses a single bounded projection of the shore.
+  Near the wall, the atmosphere pass compares depth before and after translucent draws so caustics land on opaque terrain.
+  The water still scatters light along the path to the eye.
 - **Air pockets**: water at a pocket or tunnel below the surface shows the water's own look and is not see-through; the sides of a waterfall, which get more daylight, stay clear.
 - **Through the surface**: scenery is looked up along a calmer normal (30 % of the ripple) and vanilla's water fog is taken out of it. What stands under water
-  (plants, the shore) never counts as scenery; where it hides the scenery, the nearest ring of pixels that sees past it is used. Test: `PM_WATER_ONLY=under`.
+  (plants, the shore) never counts as scenery; where it hides the scenery, the shader checks the unbent view instead. The underside uses a single projection limited to 2.5% of screen height. Test: `PM_WATER_ONLY=under`.
 - **Edges**: next to something nearer (a fish) the composite takes the slope from the neighbors on the same surface, or the surface's fog was exchanged twice.
 - **Ice**: a flat underside at a whole world height is a block, not the surface. The water's underside right under ice is left out of the chunk meshes while Water
   Effects are on (`IceCeiling`; chunks are built again when that changes).
@@ -759,7 +779,7 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
   Horizons: if DH terrain leaves the MC depth at 0 (not verified; phase 6 needs depth > 0 there), it counts as sky in the mask and gets no haze. DH coverage
   is not available without DH internals (like the DH water of phase 8), so this is a limit, not handled.
 - Bloom: 6 levels; half resolution prefilter = 13 taps with the Karis weight per 2x2 group (no fireflies) plus a capped boost of emissive blocks (block light
-  15, and 14 where the pixel is not on a block boundary: a torch, not the ground beside a fire; `at_emits`; x7) and HDR values above 1 (x2); 13-tap downsamples, tent upsamples mixed at 0.62; composite mix(color, bloom, 0.06). Only the unboosted filter
+  15, and 14 where the pixel is not on a block boundary: a torch, not the ground beside a fire; `at_emits`; x7) and HDR values above 1 (x2); 13-tap downsamples, tent upsamples mixed at 0.62; in the Overworld and underwater the composite adds 0.06 times the difference between bloom and the original scene, preserving haze and shafts. Only the unboosted filter
   conserves energy (test: mean within 0.3 %, a lone HDR pixel's halo energy within 0.3 % over 32 positions with its centroid within 0.2 px, NaN and
   infinity do not spread); the boosts add light on purpose (test: a flat HDR 3 image gains x1.12, a flat emissive image x1.42).
 - Nether: denser uniform haze (1/90) toward the biome fog color tinted warm (1.25, 1, 0.8), lava glow rising toward y 31, tapered by vanilla fog. End: a
@@ -769,21 +789,15 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
   1.8 (in-scatter gain 0.8: same tint, lighter far water); no shafts. The first build (0.012, 0.004, gain 0) read too dark in game (navy, far seabed near
   black); now +26 % luminance at 8..24 blocks on the test seabed (test bound +22..38 %). Lava and powder snow keep vanilla (bloom only); blindness and
   darkness skip the pass.
-- Water underside (slim water pass, Medium and High, camera in water in the overworld, MetalFX Temporal as for phase 8): the sky model is computed without
-  drawing the sky (the sky stays vanilla in fluids; its fog color, vanilla's being the water's there, is the sky color x 1.25), the phase 8 marking runs, no
-  snapshot (when the mark buffer needs its clear a blit fills it with zeros, no prep pass), no SSR, no clouds in the hemisphere map. WaterModel.under sets blk.w; P1.5
-  then uses the under water pipelines (function constant 23, [21..24]; the above water pipelines compile with it false, so the above water output is bit
-  identical: raw looks of the HEAD and the new build compared classic and OIT, Metal 3 and 4). The underside (face 1, the marked surface seen from below):
-  Snell's window, the hemisphere sky refracted inside the critical angle (48.6 degrees), Fresnel on the air side, its rim softened over kk 0..0.25 (about 41
-  to 48.6 degrees, a rough surface's blur; without it a half pixel move changed 8x8 blocks by 9 %, now 0.2 %); outside it total internal reflection, the
-  water fog color x 1.8; normals from the two swell layers at half slope with the footprint fade; vanilla's water fog over it. Other faces under water:
-  classic keeps vanilla's pixel, OIT (water discarded there, flag 4 when armed) gets vanilla's look from the floor term,
-  which under water is never faded by day (WaterModel: the floor weight is 1 under water, `night` above). Cost (test stand-in, looking up,
-  surface over 60 % of the view, 2940x1846): underside 0.67 ms, marking 0.45 ms, about 1.1 ms total, over the 0.35..0.5 ms target (no waves: underside
-  0.29 ms; all four layers: 0.83 ms). Tests: test_under and bench_under in tools/test_shaders_water.m (the window edge within half a degree of the
-  critical angle, Snell's discriminant sign (debug view 3) crossing zero within 0.5 degrees of it, an OIT side face by day with the production flags
-  drawn back near vanilla's luminance at the water's depth, finite on classic and OIT, a half pixel move 0.3 % max; TestWaterModel writes water-under.bin). Not verified without the game: the real underside's face code, the
-  look and the cost in game.
+- Looking up through the surface uses one refracted projection so gaps in leaves cannot repeat at each ray step.
+  Waterfall sides keep the depth march. Classic and OIT add diffuse daylight to
+  sky-backed waterfall sides. The fill fades at low sun angles and over highlights to preserve the reflected gradient.
+  Snell's window refracts the sky and scene inside the critical angle (48.6 degrees). Outside the window, total internal reflection
+  shows water that darkens toward the bottom. Two ripple layers fade with pixel footprint. Near the critical angle the underside uses
+  a gentler slope and eases transmission over a discriminant range of 0 to 0.085 to limit shimmer as the camera moves.
+  Classic and OIT use the same optics for the underside and waterfall sides. The side transition is broader.
+  The offline water suite checks the critical angle, fog, refracted scenery, side color and depth agreement, half-pixel camera motion
+  and twelve wave phases. In-game appearance and timing require a separate check.
 - Flags: -Dpuremetal.shadersHaze=false, -Dpuremetal.shadersShafts=false, -Dpuremetal.shadersBloom=false; F3+K (isolate) modes 16..19 "haze off",
   "shafts off", "bloom off", "view bloom"; -Dpuremetal.shadersDebug=shafts shows the shaft visibility. PASS-TIMING: "Pure Metal haze" (the composite),
   "Pure Metal shafts", "Pure Metal bloom".
@@ -1152,8 +1166,7 @@ the renderer skips wind setup and uses the stock terrain pipelines.
   needs the camera position mod 256 (double precision on the CPU, exact at any distance from the origin). Mostly downwind (25 degrees), a little crosswind
   flutter. Peak sway at rest: leaves 0.045 blocks (plus 0.012 vertical), plant tips 0.09 plus a 0.25 lean (so up to 0.11), weight (height)^2 for plants. Rain
   and thunder scale only the amplitude: x(1 + 0.45 rain + 0.35 thunder), 1.8 at most; never a frequency or a phase, so weather never retimes the sway.
-  The sway fades out between 40 and 72 blocks (sub-pixel there, and it hides the coarse LOD meshes: the mod's own LOD terrain and Distant Horizons terrain stay
-  static).
+  Plant and leaf sway fades from 40 to 72 blocks. LOD meshes stay static.
 - **Time**: the real time clock wrapped to 4096 s, every frequency a whole number of cycles per 4096 s, phases computed in double precision on the CPU, so the wrap
   is seamless (0.0025 blocks of change in 0.02 s at the seam, the same as anywhere) and the game time (paused, frozen, /time set) never matters.
 - **Rigid blocks**: the offset is a continuous function of world position, so two vertices at the same point always move together: no gap opens between faces or

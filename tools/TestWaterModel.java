@@ -137,6 +137,14 @@ public final class TestWaterModel {
         ud.under = true;
         ByteBuffer ub = ByteBuffer.allocate(WaterModel.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
         check(ud.fill(ub) && ub.getFloat(332) > 0.2F && ub.getFloat(320) > 0.3F && ub.getFloat(252) == 1.0F, "under water floor by day");
+        ud.lakeWall = ud.insideSheet = true;
+        ud.exitX = -0.02;
+        ud.exitY = 0.01;
+        ud.exitSky = 15;
+        check(ud.fill(ub) && ub.getFloat(236) == -2.0F && ub.getFloat(240) == -0.02F && ub.getFloat(244) == 0.01F
+            && ub.getFloat(360) == -16.0F, "local underwater exits");
+        ud.exitX = ud.exitY = 0;
+        check(ud.fill(ub) && ub.getFloat(360) == WaterModel.ssrProbe, "left the water edge");
         WaterModel ad = model(SCENES[0]);
         ByteBuffer ab = ByteBuffer.allocate(WaterModel.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
         check(ad.fill(ab) && ab.getFloat(332) == 0.0F && ab.getFloat(252) == 0.0F, "above water no floor by day");
