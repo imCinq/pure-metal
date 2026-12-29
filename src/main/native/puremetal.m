@@ -575,6 +575,18 @@ typedef struct {
 _Static_assert(sizeof(PMWaterParams) == 120 * 4, "PMWaterParams layout (WaterModel.PARAM_BYTES)");
 #define PM_HAS_WATER 1 // phase 8
 
+// The array texture that small textures of one format and size are being cut from (texture_pack_slice).
+#define PM_TEXTURE_PACKS 64
+#define PM_TEXTURE_PACK_SIDE 64          // largest width and height that is packed
+#define PM_TEXTURE_PACK_MIN 4            // textures of a size made on their own before the first array
+#define PM_TEXTURE_PACK_TEXELS 262144    // most texels in one array: 1 MB of RGBA8
+typedef struct PMTexturePack {
+    void *array;             // NULL until the next one is needed
+    MTLPixelFormat format;
+    NSUInteger width, height, mips, used, made;
+    uint64_t lastUse;
+} PMTexturePack;
+
 typedef struct PMDevice {
     void *device;            // id<MTLDevice>
     void *queue;             // id<MTLCommandQueue>
@@ -588,6 +600,10 @@ typedef struct PMDevice {
     void *passColors[PM_MAX_COLOR], *parkedColors[PM_MAX_COLOR];
     void *passDepth, *parkedDepth;
     bool passDepthless;      // current logical pass asked for depth=NULL, merged into a parked D32 encoder
+    bool packTextures;       // small sampled textures share array textures (texture_pack_slice); PUREMETAL_PACK_TEXTURES=0|1 overrides
+    pthread_mutex_t packLock;
+    PMTexturePack packs[PM_TEXTURE_PACKS];
+    uint64_t packClock;
     bool mergeDepthless;     // on by default; PUREMETAL_MERGE_DEPTHLESS=0 disables merging depthless passes into D32
     void *passOrigPipeline;  // pre-D32-variant pipeline for passDepthless, used if we must un-merge on depth texture sample
     void *noDepthState;      // lazy MTLDepthStencilState (compare Always, write NO) for merged depthless passes
@@ -3651,6 +3667,7 @@ PM_EXPORT PMDevice *pm_device_create(int debugLabels, int metal4) {
         if (!queue) { free(d); return NULL; }
         d->device = pm_retain(device);
         d->queue = pm_retain(queue);
+        pthread_mutex_init(&d->packLock, NULL);
         d->debugLabels = debugLabels;
         pthread_mutex_init(&d->lock, NULL);
         pthread_mutex_init(&d->passLock, NULL);
@@ -3669,6 +3686,9 @@ PM_EXPORT PMDevice *pm_device_create(int debugLabels, int metal4) {
             }
             if (!d->m4) snprintf(d->m4Reason, sizeof(d->m4Reason), "%s", why ? why.UTF8String : "setup failed");
         }
+        // Only for drivers outside the Metal 3 family: Apple's have no such limit. Metal 4 tracks hazards per root texture, so not there.
+        const char *pack = getenv("PUREMETAL_PACK_TEXTURES");
+        d->packTextures = !d->m4 && (pack ? strcmp(pack, "0") != 0 : ![device supportsFamily:MTLGPUFamilyMetal3]);
         return d;
     }
 }
@@ -5021,9 +5041,11 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
             pm_release(d->probeSlots[i].samples);
         }
         PM_IF_M4(d) m4_teardown(d);
+        for (int i = 0; i < PM_TEXTURE_PACKS; i++) pm_release(d->packs[i].array);
         pm_release(d->queue);
         pm_release(d->device);
         pthread_mutex_destroy(&d->lock);
+        pthread_mutex_destroy(&d->packLock);
         free(d->shaderBenchRows);
         pthread_mutex_destroy(&d->passLock);
         pthread_mutex_destroy(&d->compilerLock);
@@ -5051,6 +5073,54 @@ PM_EXPORT void *pm_buffer_contents(void *buffer) {
 // Bytes the device currently holds for every resource it has allocated (MTLDevice.currentAllocatedSize).
 PM_EXPORT uint64_t pm_device_allocated_size(PMDevice *d) { return (uint64_t)DEV_MTL(d).currentAllocatedSize; }
 
+// A driver can have a fixed number of GPU allocations for the whole system, however small each one is (Project Malum's for the
+// Raspberry Pi 5). Minecraft makes one texture per sprite while it fills its atlases, all alive at once, so a few large mods use
+// them all up and the next command buffer fails. So small textures of the same format and size become slices of a shared array
+// texture, which is one allocation. A slice is never handed out twice: each view retains its array, so the array goes away with
+// the last command buffer or texture that uses it. Returns nil when the texture should get its own allocation.
+static id<MTLTexture> texture_pack_slice(PMDevice *d, MTLTextureDescriptor *desc) {
+    pthread_mutex_lock(&d->packLock);
+    PMTexturePack *p = NULL, *oldest = &d->packs[0];
+    for (int i = 0; i < PM_TEXTURE_PACKS && !p; i++) {
+        PMTexturePack *c = &d->packs[i];
+        if (c->made && c->format == desc.pixelFormat && c->width == desc.width && c->height == desc.height
+                && c->mips == desc.mipmapLevelCount) p = c;
+        else if (c->lastUse < oldest->lastUse) oldest = c;
+    }
+    if (!p) {
+        pm_release(oldest->array);
+        p = oldest;
+        *p = (PMTexturePack){ .format = desc.pixelFormat, .width = desc.width, .height = desc.height, .mips = desc.mipmapLevelCount };
+    }
+    p->lastUse = ++d->packClock;
+    id<MTLTexture> slice = nil;
+    // The first few of a size stay separate, and arrays grow with the number made, so a rare size never reserves much.
+    if (p->made >= PM_TEXTURE_PACK_MIN) {
+        if (!p->array) {
+            NSUInteger most = MAX((NSUInteger)8, PM_TEXTURE_PACK_TEXELS / (desc.width * desc.height));
+            MTLTextureDescriptor *ad = [desc copy];
+            ad.textureType = MTLTextureType2DArray;
+            ad.arrayLength = MIN(MAX((NSUInteger)8, p->made), MIN(most, (NSUInteger)1024));
+            id<MTLTexture> array = [DEV_MTL(d) newTextureWithDescriptor:ad];
+            array.label = @"Pure Metal small textures";
+            p->array = pm_retain(array);
+            p->used = 0;
+        }
+        if (p->array) {
+            id<MTLTexture> array = PM_OBJ(id<MTLTexture>, p->array);
+            slice = [array newTextureViewWithPixelFormat:desc.pixelFormat textureType:MTLTextureType2D
+                                                  levels:NSMakeRange(0, desc.mipmapLevelCount) slices:NSMakeRange(p->used, 1)];
+            if (slice && ++p->used == array.arrayLength) {
+                pm_release(p->array);
+                p->array = NULL;
+            }
+        }
+    }
+    p->made++;
+    pthread_mutex_unlock(&d->packLock);
+    return slice;
+}
+
 // usage bits: 1 copy dst, 2 copy src, 4 sampled, 8 render target, 16 cubemap.
 PM_EXPORT void *pm_texture_create(PMDevice *d, int format, int width, int height, int layers, int mips, int usage) {
     @autoreleasepool {
@@ -5075,6 +5145,11 @@ PM_EXPORT void *pm_texture_create(PMDevice *d, int format, int width, int height
         MTLTextureUsage u = MTLTextureUsageShaderRead;
         if (usage & 8) u |= MTLTextureUsageRenderTarget;
         desc.usage = u;
+        // Render targets stay separate: clears and pass merging are tracked per root texture.
+        if (d->packTextures && desc.textureType == MTLTextureType2D && !(usage & 8) && width <= PM_TEXTURE_PACK_SIDE && height <= PM_TEXTURE_PACK_SIDE) {
+            id<MTLTexture> slice = texture_pack_slice(d, desc);
+            if (slice) return pm_retain(slice);
+        }
         return pm_retain([DEV_MTL(d) newTextureWithDescriptor:desc]);
     }
 }

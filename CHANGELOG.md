@@ -5,6 +5,7 @@
 **Compatibility**
 - Pure Metal no longer requires an M-series GPU: it starts on any ARM64 Mac whose GPU runs Metal 3 shaders, such as a Raspberry Pi 5 with Project Malum. Metal 4 still needs an M-series GPU.
 - The largest texture size now comes from the GPU instead of always being 16384.
+- Fixed a "has no GPU memory" crash while loading large modpacks on a Raspberry Pi 5: small textures now share GPU allocations, which its driver has a fixed number of.
 
 ## 1.4.2
 

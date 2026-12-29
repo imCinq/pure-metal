@@ -25,6 +25,9 @@ Pure Metal is a third backend modelled on the vanilla Vulkan one:
   Metal enums are mapped by name in C, never by hard-coded numbers in Java.
 - **Memory:** Apple Silicon has unified memory, so every buffer is `MTLStorageModeShared`. Transient allocations
   use Mojang's `TransientBlockAllocator`, rotated per submit with 2 submits in flight (same as Vulkan).
+- **Small textures:** a driver outside the Metal 3 family can have a fixed number of GPU allocations (Project Malum's for the
+  Raspberry Pi 5), and Minecraft makes one texture per sprite while it fills its atlases. There, sampled textures up to 64 x 64
+  are slices of shared array textures. `PUREMETAL_PACK_TEXTURES=0|1` overrides it; Metal 4 encoding never uses it.
 - **Ordering:** all copies/clears are encoded into the command buffer in call order (blit encoders), so a write
   issued between two draws is seen only by the later draw, matching Vulkan semantics.
 
