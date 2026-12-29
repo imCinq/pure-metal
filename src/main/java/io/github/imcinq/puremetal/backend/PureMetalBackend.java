@@ -115,7 +115,7 @@ public final class PureMetalBackend implements GpuBackend {
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 ByteBuffer name = stack.calloc(256);
                 if (MetalNative.deviceCheck(MemoryUtil.memAddress(name), name.capacity()) == 0) {
-                    return "the GPU (" + MemoryUtil.memUTF8(MemoryUtil.memAddress(name)) + ") isn't Apple7 (M1) or newer";
+                    return "the GPU (" + MemoryUtil.memUTF8(MemoryUtil.memAddress(name)) + ") can't run Metal 3 shaders";
                 }
             }
         } catch (Throwable t) {

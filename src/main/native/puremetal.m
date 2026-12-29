@@ -3586,13 +3586,45 @@ PM_EXPORT int pm_set_thread_qos(int level) {
     return pthread_set_qos_class_self_np(qos, 0);
 }
 
+// Whether the device runs what Pure Metal is built on: MSL 3.0 render and compute pipelines. Asked of the compiler and driver
+// themselves, because a third-party driver can run Metal 3 shaders without reporting any GPU family for it (Project Malum's
+// VideoCore VII driver for the Raspberry Pi 5 reports only Common1).
+static bool pm_runs_metal3(id<MTLDevice> device) {
+    if ([device supportsFamily:MTLGPUFamilyMetal3]) return true;
+    static NSString *const source =
+        @"#include <metal_stdlib>\n"
+         "using namespace metal;\n"
+         "struct V { float4 pos [[position, invariant]]; };\n"
+         "vertex V pm_check_vs(uint vid [[vertex_id]]) {\n"
+         "  V o; o.pos = float4(float2((vid << 1) & 2, vid & 2) * 2.0 - 1.0, 0.0, 1.0); return o;\n"
+         "}\n"
+         "fragment float4 pm_check_fs(V in [[stage_in]]) { return float4(in.pos.xy, 0.0, 1.0); }\n"
+         "kernel void pm_check_cs(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = i; }\n";
+    MTLCompileOptions *opts = [MTLCompileOptions new];
+    opts.languageVersion = MTLLanguageVersion3_0;
+    opts.preserveInvariance = YES;
+    NSError *error = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:source options:opts error:&error];
+    if (lib) {
+        MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+        p.vertexFunction = [lib newFunctionWithName:@"pm_check_vs"];
+        p.fragmentFunction = [lib newFunctionWithName:@"pm_check_fs"];
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        if ([device newRenderPipelineStateWithDescriptor:p error:&error]
+            && [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"pm_check_cs"] error:&error]) return true;
+    }
+    NSLog(@"Pure Metal: %@ failed the Metal 3 check (%@)", device.name, error.localizedDescription);
+    return false;
+}
+
+// 1: usable, 0: no Metal 3 device (nameOut names it).
 PM_EXPORT int pm_device_check(char *nameOut, int cap) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) { pm_copy_string(@"no Metal device", nameOut, cap); return 0; }
         pm_copy_string(device.name, nameOut, cap);
-        if (![device supportsFamily:MTLGPUFamilyApple7]) return 0;
-        return 1;
+        return pm_runs_metal3(device) ? 1 : 0;
     }
 }
 
@@ -3698,6 +3730,25 @@ PM_EXPORT void pm_device_name(PMDevice *d, char *out, int cap) {
     }
 }
 PM_EXPORT uint64_t pm_device_max_buffer_length(PMDevice *d) { return DEV_MTL(d).maxBufferLength; }
+// The largest 2D texture side. Every GPU that reports the Metal 3 family takes 16384. Metal has no query for it, so any other
+// driver is asked by allocating one-pixel-high textures (the Raspberry Pi 5's VideoCore VII stops at 7680).
+PM_EXPORT int pm_device_max_texture_size(PMDevice *d) {
+    @autoreleasepool {
+        id<MTLDevice> device = DEV_MTL(d);
+        if ([device supportsFamily:MTLGPUFamilyMetal3]) return 16384;
+        int good = 4096, bad = 16385;
+        while (bad - good > 1) {
+            int side = bad == 16385 && good == 4096 ? 16384 : (good + bad) / 2;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                          width:(NSUInteger)side height:1 mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            if ([device newTextureWithDescriptor:td]) good = side;
+            else bad = side;
+        }
+        return good;
+    }
+}
 PM_EXPORT uint64_t pm_device_working_set(PMDevice *d) { return DEV_MTL(d).recommendedMaxWorkingSetSize; }
 PM_EXPORT void pm_device_last_error(PMDevice *d, char *out, int cap) {
     if (!out || cap <= 0) return;

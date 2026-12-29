@@ -191,6 +191,7 @@ final class MetalDevice implements GpuDeviceBackend {
         }
         this.gpuName = name;
         long maxBuffer = MetalNative.deviceMaxBufferLength(handle);
+        int maxTexture = MetalNative.deviceMaxTextureSize(handle);
         this.deviceInfo = new DeviceInfo(
             name,
             "Apple",
@@ -198,7 +199,7 @@ final class MetalDevice implements GpuDeviceBackend {
             true,
             "Metal",
             1.0F,
-            new DeviceLimits(16, 256, 16384, maxBuffer, Integer.MAX_VALUE, 8, Integer.MAX_VALUE),
+            new DeviceLimits(16, 256, maxTexture, maxBuffer, Integer.MAX_VALUE, 8, Integer.MAX_VALUE),
             // dxgiSurface, wireframe, shaderDrawParameters, multiDrawDirectInterleaved, multiDrawDirectSeparate,
             // multiDrawIndirect, drawIndirect, nonZeroFirstInstance, persistentMapping
             new DeviceFeatures(false, true, true, true, true, true, true, true, true),
@@ -208,7 +209,7 @@ final class MetalDevice implements GpuDeviceBackend {
             DeviceType.INTEGRATED
         );
         this.commandEncoder = new MetalCommandEncoder(this);
-        LOGGER.info("Pure Metal: running on {} (max buffer {} MB, working set {} MB)", name, maxBuffer >> 20,
+        LOGGER.info("Pure Metal: running on {} (max buffer {} MB, max texture {}, working set {} MB)", name, maxBuffer >> 20, maxTexture,
             MetalNative.deviceWorkingSet(handle) >> 20);
         current = this;
         this.configureMetal4();

@@ -53,7 +53,7 @@ Pure Metal is a third backend modelled on the vanilla Vulkan one:
 | 3-component texture formats (RGB8, RGB16, RGB32) | – | No Metal pixel format; reported clearly if a mod asks for one. Vertex formats are fine. |
 | Timestamp queries / F3 profiler | Metallum F3+1 crash | `MetalQueryPool` and GPU timestamp calibration report frame-level GPU timing on Metal 3 and Metal 4. |
 | Device loss / GPU error | – | Command buffer errors are captured and surfaced as `GpuDeviceLossException`, not a JVM crash. |
-| Intel Macs / old macOS | – | Requires Apple Silicon (Apple7+ GPU family) and macOS 14; otherwise Pure Metal stays off. |
+| Intel Macs / old macOS | – | Requires an ARM64 Mac on macOS 14 whose GPU reports the Metal 3 family or builds MSL 3.0 render and compute pipelines; otherwise Pure Metal stays off. |
 
 ## Privacy and safety
 

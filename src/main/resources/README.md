@@ -72,7 +72,7 @@ If distant terrain flickers, turn off Anti-Aliasing in Distant Horizons' setting
 
 ## Requirements
 
-*   Apple Silicon Mac (M1 or newer), macOS 14 or newer
+*   ARM64 Mac whose GPU runs Metal 3 (M1 or newer, or a hackintosh with a Metal 3 driver), macOS 14 or newer
 *   Minecraft 26.4 or 26.4.1 with Fabric, or NeoForge 26.4.0.2-beta or newer
 *   Java 25 (ARM64, not Intel/Rosetta)
 *   Optional: Sodium (recommended) and Sodium Extra
