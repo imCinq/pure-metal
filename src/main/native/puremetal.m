@@ -17092,8 +17092,10 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float3 R = reflect(V, N);
     if (flat && R.y < 0.01) { R.y = 0.01; R = normalize(R); }
     float th0 = 64.0;
+    float3 S0 = float3(0.0);
     if (zS0 > 0.0 && zS0 <= 1.0) {
-        th0 = length(wa_unproject(w, ndc, zS0) - P);
+        S0 = wa_unproject(w, ndc, zS0);
+        th0 = length(S0 - P);
     }
     float contact = 0.0;
     float4 ss = float4(0.0);
@@ -17236,17 +17238,26 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float line = shore;
     // A bank that faces the camera goes on under clear water and in its mirror image, so the line alone looked painted on the block. The first bit of water in front of
     // it takes the water's color at the brightness that is already there: the water visibly starts at the line. th0: the way through the water, without refraction.
+    // Only on the bank's own wall: the point behind the water lies on the side of a block, less than a block down. Plants and shallow beds keep their color.
+    const float3 LW = float3(0.2126, 0.7152, 0.0722);
+    float lit = max(dot(light, LW), 1e-4); // what is bright already (sand in the sun) is hardly brightened, or it turns white
+    float edge = 0.0, share = dot(rgb, LW) / lit;
     if (flat && th0 < 1.6) {
-        float3 hue = pow(max(tint, float3(0.02)), float3(0.45));
-        float edge = (1.0 - smoothstep(0.0, 1.6, th0)) * (1.0 - smoothstep(24.0, 44.0, dist)) * (flow ? 0.6 : 1.0);
-        rgb = mix(rgb, hue * (dot(rgb, float3(0.2126, 0.7152, 0.0722)) / max(dot(hue, float3(0.2126, 0.7152, 0.0722)), 0.05)) * 1.35, 0.65 * edge);
+        float down = P.y - S0.y, tol = 0.006 + 0.0004 * dist;
+        float2 sw = S0.xz + w.cam.xz, side2 = abs(sw - round(sw));
+        if (min(side2.x, side2.y) < tol && down < 0.88) {
+            float3 hue = pow(max(tint, float3(0.02)), float3(0.45));
+            float l = dot(rgb, LW);
+            edge = (1.0 - smoothstep(0.0, 1.6, th0)) * (1.0 - smoothstep(0.55, 0.88, down)) * (1.0 - smoothstep(24.0, 44.0, dist)) * (flow ? 0.6 : 1.0);
+            rgb = mix(rgb, hue * (l / max(dot(hue, LW), 0.05)) * mix(1.35, 0.95, smoothstep(0.12, 0.45, l / lit)), 0.65 * edge);
+        }
     }
     if (shore > 0.0) {
         // Patchy and drifting, or it looks like an outline; mostly a share of what is already there, so it stays dim in the shade, and without the sky's blue.
         float2 g = tile.sample(wa_tile_s, (P.xz + w.cam.xz) * (57.0 / 1024.0) + w.offs[1].xy, level(clamp(log2(max(fp * 14.0, 1.0)), 0.0, 6.0))).xy;
         shore *= clamp(0.62 + 0.42 * g.x, 0.15, 1.0);
-        float l = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-        rgb += (mix(rgb, float3(l), 0.6) * 0.7 + 0.08 * dot(light, float3(0.2126, 0.7152, 0.0722))) * shore;
+        float l = dot(rgb, LW);
+        rgb += (mix(rgb, float3(l), 0.6) * 0.7 + 0.08 * lit) * shore * mix(1.0, 0.35, smoothstep(0.12, 0.45, l / lit));
     }
     rgb += glint;
     // vanilla's fog over the water (the same distances as the terrain shader: spherical and cylindrical, camera relative)
@@ -17268,6 +17279,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         else if (dbg == 13u) rgb = float3(0.5); // tests only: a constant (the water pixels of a frame)
         else if (dbg == 14u) rgb = float3(0.0);
         else if (dbg == 15u) rgb = flat ? float3(line, 0.25, 0.5) : float3(0.0); // tests only: the shoreline
+        else if (dbg == 16u) rgb = flat ? float3(edge, share, 0.5) : float3(0.0); // tests only: the water's color in front of a bank
     }
 
     if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;

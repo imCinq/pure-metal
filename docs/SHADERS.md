@@ -721,7 +721,7 @@ agree, and the scene there has to lie on a face or the top of the block. Falling
 brightness already there, so it stays dim in the shade. Where a bank faces the camera, the first 1.6 blocks of
 the way through the water also take the water's color (`edge` in `wa_shade`): the block goes on under clear water and in its mirror image, and the line alone looked
 painted on it. It is half as strong on flowing water
-and fades out below a pixel's width and between 24 and 44 blocks. Test: `PM_WATER_ONLY=shoreline`.
+and fades out below a pixel's width and between 24 and 44 blocks. Test: `PM_WATER_ONLY=shoreline`. Only the bank's own wall gets it (the point behind the water lies on the side of a block, less than a block down): on seagrass and shallow sand it looked bleached. Both the color and the line brighten a sunlit block less, so sand does not turn white.
 
 **Reflections beside a stepped bank** (`wa_ssr`): a ray running along a wall can use up its 48 steps before it meets the next one, and showed the sky: ragged pale lines.
 Such a ray now looks on in up to 20 growing steps, then the usual refinement and checks decide. Test: `PM_WATER_ONLY=ragged`.

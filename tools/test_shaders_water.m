@@ -264,7 +264,7 @@ static NSString *scene_source(void) {
      "  if (c.x < 3.0 && c.y < 6.0 - c.x * 2.0) return 63.0;\n"
      "  if (c.x + c.y >= 37.0) return min(63.0 + (c.x + c.y - 37.0), 66.0);\n" // terraces in a diagonal staircase
      "  if (all(c == float2(9.0, 9.0)) || all(c == float2(10.0, 10.0))) return 63.0;\n"
-     "  if (all(c == float2(14.0, 8.0))) return 62.0;\n"
+     "  if (all(c == float2(14.0, 8.0)) || (c.x < 5.0 && c.y < 3.0)) return 62.0;\n" // a sunken block, a sand ledge a block down
      "  return 59.0; }\n"
      "bool blk_fall(float2 c) { return c.y == 23.0 && c.x >= 11.0 && c.x < 13.0; }\n"
      "float4 blk_trace(float3 o, float3 dir, float rd) {\n" // t, then the color
@@ -306,7 +306,10 @@ static NSString *scene_source(void) {
      "  }\n"
      "  if (s.g.w == 9.0) {\n"
      "    float4 h = blk_trace(s.c.xyz, dir, rd); tt = h.x; col = h.yzw; float3 q = s.c.xyz + dir * tt;\n"
-     "    if (q.x < 3.5 && q.z < 6.5) col = float3(0.62, 0.55, 0.36) * (0.4 + 0.6 * step(62.99, q.y)) * (0.9 + 0.1 * fract(dot(floor(q * 16.0 + 0.01), float3(0.37, 0.71, 0.53)))); else if (fract(q.x * 0.25) < 0.5) col *= 0.22;\n"
+     "    if ((q.x < 3.5 && q.z < 6.5) || (q.x < 5.01 && q.z < 3.01)) col = float3(0.62, 0.55, 0.36) * (q.y > 62.99 || abs(q.y - 62.0) < 0.001 || abs(q.x - round(q.x)) < 0.001 ? 1.0 : 0.4) * (0.9 + 0.1 * fract(dot(floor(q * 16.0 + 0.01), float3(0.37, 0.71, 0.53)))); else if (fract(q.x * 0.25) < 0.5) col *= 0.22;\n"
+     // seagrass up to the surface: two crossed planes in the cell (4, 4)
+     "    for (int i = 0; i < 2; i++) { float2 n = float2(1.0, i == 0 ? -1.0 : 1.0); float g = dot(float2(4.5) - s.c.xz, n) / dot(dir.xz, n); float3 h = s.c.xyz + dir * g;\n"
+     "      if (g > 0.0 && g < tt && abs(h.x - 4.5) < 0.45 && h.y < 62.88 && h.y > 59.0 && fract(floor(h.x * 16.0) * 0.5) < 0.25) { tt = g; col = float3(0.12, 0.30, 0.05); } }\n"
      "    float2 b = box_hit(dir, float3(5.6, 62.7, 13.7) - s.c.xyz, float3(7.1, 63.3, 14.8) - s.c.xyz);\n"
      "    if (s.f.y < 0.0 && b.x > 0.0 && b.x < b.y && b.x < tt) { tt = b.x; col = float3(0.30, 0.20, 0.10); }\n"
      "  }\n"
@@ -2011,7 +2014,7 @@ static float shore_top(int x, int z) {
     if (x < 3 && z < 6 - x * 2) return 63.0f;
     if (x + z >= 37) return fminf(63.0f + (float)(x + z - 37), 66.0f);
     if ((x == 9 && z == 9) || (x == 10 && z == 10)) return 63.0f;
-    return x == 14 && z == 8 ? 62.0f : 59.0f;
+    return (x == 14 && z == 8) || (x < 5 && z < 3) ? 62.0f : 59.0f;
 }
 static bool shore_fall(int x, int z) { return z == 23 && (x == 11 || x == 12); }
 static void raw_dump(PMDevice *d, const float *px, size_t n);
@@ -2090,6 +2093,71 @@ static void test_shoreline(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) 
     free(row);
     pm_release(out8);
     img_free(&a); img_free(&b);
+}
+
+// ---- 10b2: the water's color in front of a bank ------------------------------------------------------------------------------------------------------------------
+// It belongs on the wall of the bank only. On plants and shallow beds it washed them out. The same block map tells what is behind every water pixel.
+// PM_WATER_OUT writes strip-<n>.png.
+static void test_strip(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
+    const int W = 960, H = 540;
+    static const float VIEW[4][6] = { { 7.4f, 64.6f, 3.4f, 2.0f, 62.6f, 2.6f }, { 1.7f, 64.4f, 4.4f, 4.6f, 62.7f, 4.4f }, { 5.6f, 64.9f, 6.6f, 2.6f, 62.7f, 1.2f }, { 6.3f, 65.6f, 4.2f, 10.0f, 62.5f, 11.0f } };
+    Img a;
+    img_init(d, &a, W, H);
+    void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+    uint8_t *row = malloc((size_t)W * H * 4);
+    long n[3] = { 0, 0, 0 }, on[3] = { 0, 0, 0 }; // the bank's wall, a bed, a plant
+    float most = 0.0f;
+    for (int v = 0; v < 4; v++) {
+        Look L = BASE;
+        L.scene = NOON; L.glass = 0; L.floater = 0; L.pillar = 0; L.clouds = 1; L.high = 1; L.flowing = 0;
+        const float *V = VIEW[v];
+        simd_float3 e = { V[0], V[1], V[2] }, f3 = simd_normalize((simd_float3){ V[3], V[4], V[5] } - e);
+        L.height = e.y - 62.0f - 8.0f / 9.0f;
+        L.pitch = asinf(f3.y);
+        L.yaw = atan2f(f3.z, f3.x) - atan2f(sb[L.scene].sky.sun[2], sb[L.scene].sky.sun[0]);
+        Frame f;
+        setup(&L, W, H, 0, 0, 1234.5, &f);
+        f.s.g[3] = 9.0f; f.s.f[1] = 0.0f;
+        for (int k = 0; k < 3; k++) { f.s.c[k] = e[k]; f.w.cam[k] = e[k]; }
+        f.w.cam[0] += 1.0f; f.w.cam[2] += 1024.0f - 32.0f;
+        simd_float4x4 inv; memcpy(&inv, f.w.invViewProj, 64);
+        if (out) {
+            frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 2, 0, NULL, NULL, false, false);
+            graded8(d, seq, a.color, out8, W, H, L.scene, row);
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/strip-%d.png", out, v);
+            write_png(path, row, W, H);
+        }
+        frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 2, 16, NULL, NULL, false, false);
+        img_read(d, seq, &a);
+        check_finite(a.px, (size_t)W * H, "strip");
+        for (int y = 0; y < H; y++) for (int px = 0; px < W; px++) {
+            const float *c = a.px + ((size_t)y * W + px) * 4;
+            if (c[2] != 0.5f) continue; // the flat water
+            simd_float4 h = simd_mul(inv, (simd_float4){ (px + 0.5f) / W * 2 - 1, (y + 0.5f) / H * 2 - 1, 0.5f, 1 });
+            simd_float3 dir = simd_normalize(h.xyz / h.w), q = e + dir * ((62.0f + 8.0f / 9.0f - e.y) / dir.y);
+            int kind = -1;
+            for (float t = 0.0f; t < 1.5f && kind < 0; t += 0.004f) {
+                simd_float3 p = q + dir * t;
+                float top = shore_top((int)floorf(p.x), (int)floorf(p.z));
+                if (fabsf(p.x - 4.5f) < 0.44f && (fabsf(p.x - p.z) < 0.004f || fabsf(p.x + p.z - 9.0f) < 0.004f) && ((int)floorf(p.x * 16.0f) & 1) == 0) kind = 2;
+                else if (top > 62.9f) kind = t < 0.5f ? 0 : 3;
+                else if (p.y < top) kind = 1;
+            }
+            if (kind < 0 || kind > 2) continue;
+            n[kind]++; on[kind] += c[0] > 0.02f;
+            if (kind == 0) most = fmaxf(most, c[1]);
+        }
+    }
+    printf("  %s water color at a bank: on %.2f %% of %ld wall pixels, %.2f %% of %ld bed, %.2f %% of %ld plant; wall brightness up to %.2f of the light\n", d->m4 ? "Metal 4" : "Metal 3",
+           100.0 * on[0] / n[0], n[0], 100.0 * on[1] / n[1], n[1], 100.0 * on[2] / n[2], n[2], most);
+    CHECK(n[0] > 1000 && on[0] > 0.97 * n[0], "a bank without the water's color (%ld of %ld)", n[0] - on[0], n[0]);
+    CHECK(n[1] > 1000 && on[1] < 0.02 * n[1], "the bank's water color on a shallow bed (%ld of %ld)", on[1], n[1]);
+    CHECK(n[2] > 200 && on[2] < 0.05 * n[2], "the bank's water color on a plant (%ld of %ld)", on[2], n[2]);
+    checks += 3;
+    free(row);
+    pm_release(out8);
+    img_free(&a);
 }
 
 // ---- 10c: holes in the reflection of a terraced bank -------------------------------------------------------------------------------------------------------------
@@ -2472,6 +2540,7 @@ int main(void) {
             if (!only || strstr(only, "contact")) test_contact(d, &seq, &x);
             if (!only || strstr(only, "step")) test_step(d, &seq, &x);
             if (!only || strstr(only, "shoreline")) test_shoreline(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
+            if (!only || strstr(only, "strip")) test_strip(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             if (!only || strstr(only, "ragged")) test_ragged(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             if (!only || strstr(only, "ssr")) test_ssr(d, &seq, &x);
             if (!only || strstr(only, "gate")) test_gate(d, &seq, &x);
