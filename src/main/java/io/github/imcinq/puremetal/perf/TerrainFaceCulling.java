@@ -3,6 +3,7 @@ package io.github.imcinq.puremetal.perf;
 import java.util.List;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.client.renderer.DynamicGpuData;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
@@ -197,8 +198,8 @@ public final class TerrainFaceCulling {
             this(counts, maxDownY, maxNorthZ, maxWestX, minEastX, minSouthZ, minUpY, bounds, null);
         }
 
-        public boolean layerVisible(Frustum frustum, BlockPos origin) {
-            return layerBounds == null || layerBounds.visible(frustum, origin);
+        public boolean layerVisible(Frustum frustum, BlockPos origin, Vec3 cam, double sway) {
+            return layerBounds == null || layerBounds.visible(frustum, origin, cam, sway);
         }
 
         public Buckets(

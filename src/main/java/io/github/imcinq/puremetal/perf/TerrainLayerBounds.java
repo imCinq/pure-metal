@@ -5,6 +5,7 @@ import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 
 /** Built with a section's solid or cutout mesh, then read only for that mesh's lifetime. */
@@ -67,11 +68,20 @@ public final class TerrainLayerBounds {
         maxZ = Math.max(maxZ, z + shape.maxZ);
     }
 
-    public boolean visible(Frustum frustum, BlockPos origin) {
+    /** sway: see {@link CullSway}; it widens the guard with the distance of the farthest corner. */
+    public boolean visible(Frustum frustum, BlockPos origin, Vec3 cam, double sway) {
+        if (sway < 0.0) return true;
         if (!Float.isFinite(minX + minY + minZ + maxX + maxY + maxZ)) return true;
         double x = origin.getX(), y = origin.getY(), z = origin.getZ();
+        double guard = GUARD;
+        if (sway > 0.0) {
+            double dx = Math.max(Math.abs(x + minX - cam.x), Math.abs(x + maxX - cam.x));
+            double dy = Math.max(Math.abs(y + minY - cam.y), Math.abs(y + maxY - cam.y));
+            double dz = Math.max(Math.abs(z + minZ - cam.z), Math.abs(z + maxZ - cam.z));
+            guard += sway * Math.sqrt(dx * dx + dy * dy + dz * dz);
+        }
         return frustum.isVisible(new AABB(
-            x + minX - GUARD, y + minY - GUARD, z + minZ - GUARD,
-            x + maxX + GUARD, y + maxY + GUARD, z + maxZ + GUARD));
+            x + minX - guard, y + minY - guard, z + minZ - guard,
+            x + maxX + guard, y + maxY + guard, z + maxZ + guard));
     }
 }
