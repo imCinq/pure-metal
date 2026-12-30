@@ -257,6 +257,26 @@ static NSString *scene_source(void) {
      "  return float2(tn, tf);\n"
      "}\n"
      "float hash2(float2 b) { return fract(sin(dot(b, float2(12.9898, 78.233))) * 43758.5453); }\n"
+     // s.g.w == 9: a lake in a world of whole blocks (s.c.xyz: the camera in it), the water a ninth of a block under y = 63: banks one block and one sixteenth
+     // lower, a cliff with a waterfall one block in front of it, an island, a sunken block and a boat.
+     "float blk_top(float2 c) {\n"
+     "  if (c.x < 0.0 || c.x > 23.0 || c.y > 23.0 || c.y < 0.0) return c.y > 23.0 ? 68.0 : c.x < 0.0 && c.y > 12.0 ? 62.9375 : 63.0;\n"
+     "  if (c.x < 3.0 && c.y < 6.0 - c.x * 2.0) return 63.0;\n"
+     "  if (all(c == float2(9.0, 9.0)) || all(c == float2(10.0, 10.0))) return 63.0;\n"
+     "  if (all(c == float2(14.0, 8.0))) return 62.0;\n"
+     "  return 59.0; }\n"
+     "bool blk_fall(float2 c) { return c.y == 23.0 && c.x >= 11.0 && c.x < 13.0; }\n"
+     "float4 blk_trace(float3 o, float3 dir, float rd) {\n" // t, then the color
+     "  float3 inv = 1.0 / select(dir, float3(1e-6), abs(dir) < 1e-6); float2 c = floor(o.xz); float t = 0.0;\n"
+     "  for (int i = 0; i < 400 && t < rd; i++) {\n"
+     "    float2 n = (c + step(0.0, dir.xz) - o.xz) * inv.xz; float t1 = min(n.x, n.y), top = blk_top(c), y0 = o.y + dir.y * t;\n"
+     "    bool wall = y0 <= top; float th = wall ? t : (top - o.y) * inv.y;\n"
+     "    if (wall || (th >= t && th < t1)) { float3 q = floor((o + dir * th - float3(0.0, 0.001, 0.0)) * 16.0); float k = 0.75 + 0.35 * fract(sin(dot(q, float3(12.99, 78.23, 37.7))) * 43758.5);\n"
+     "      return float4(th, (top < 62.5 ? float3(0.40, 0.37, 0.27) : wall && y0 < top - 0.19 ? float3(0.24, 0.16, 0.10) : float3(0.17, 0.27, 0.08)) * k * (wall ? 0.6 : 1.0)); }\n"
+     "    if (n.x < n.y) c.x += sign(dir.x); else c.y += sign(dir.z);\n"
+     "    t = t1;\n"
+     "  }\n"
+     "  return float4(1e9, 0.0, 0.0, 0.0); }\n"
      "fragment SO opaque_fs(V in [[stage_in]], constant PMSky &k [[buffer(0)]], constant Scn &s [[buffer(1)]]) {\n"
      "  float3 dir = pm_sky_view_dir(in.pos.xy, k);\n"
      "  float rd = s.d.w;\n"
@@ -282,6 +302,11 @@ static NSString *scene_source(void) {
      "  if (s.b.w > 0.0) {\n"
      "    float2 h = box_hit(dir, float3(s.b.x - s.b.z, s.a.x - 30.0, s.b.y - s.b.z), float3(s.b.x + s.b.z, s.b.w, s.b.y + s.b.z));\n"
      "    if (h.x > 0.0 && h.x < h.y && h.x < tt) { tt = h.x; float3 q = dir * tt; col = float3(0.55, 0.53, 0.50) * (0.85 + 0.15 * step(0.5, fract(q.y * 0.5))); }\n"
+     "  }\n"
+     "  if (s.g.w == 9.0) {\n"
+     "    float4 h = blk_trace(s.c.xyz, dir, rd); tt = h.x; col = h.yzw;\n"
+     "    float2 b = box_hit(dir, float3(5.6, 62.7, 13.7) - s.c.xyz, float3(7.1, 63.3, 14.8) - s.c.xyz);\n"
+     "    if (s.f.y < 0.0 && b.x > 0.0 && b.x < b.y && b.x < tt) { tt = b.x; col = float3(0.30, 0.20, 0.10); }\n"
      "  }\n"
      "  if (s.c.w > 0.0) {\n"
      "    float2 h = box_hit(dir, s.c.xyz - s.c.w, s.c.xyz + s.c.w);\n"
@@ -312,10 +337,15 @@ static NSString *scene_source(void) {
      "  float3 dir = pm_sky_view_dir(fpos, k);\n"
      "  WO o; o.color = dst; o.depth = 0.0;\n"
      "  bool up = s.a.x > 0.0;\n" // phase 9: the camera under the surface (the surface above, seen from below)
-     "  bool stepW = s.g.w > 0.5;\n"
+     "  bool stepW = s.g.w > 0.5, blockW = s.g.w == 9.0;\n"
      "  float tw = 1e9; float3 pw = float3(0.0);\n"
      "  if (!stepW) {\n"
      "    tw = up ? (dir.y > 1e-6 ? s.a.x / dir.y : 1e9) : (dir.y < -1e-6 && s.a.x < 0.0 ? s.a.x / dir.y : 1e9);\n"
+     "    pw = dir * tw;\n"
+     "  } else if (blockW) {\n"
+     "    float3 o3 = s.c.xyz; float t = (62.0 + 8.0 / 9.0 - o3.y) / dir.y; float2 q = floor(o3.xz + dir.xz * t);\n"
+     "    if (dir.y < -1e-6 && blk_top(q) < 62.5 && !blk_fall(q)) tw = t;\n"
+     "    float2 b = box_hit(dir, float3(11.0, 62.0 + 8.0 / 9.0, 23.0) - o3, float3(13.0, 68.0, 24.0) - o3); if (b.x > 0.0 && b.x < b.y && b.x < tw) tw = b.x;\n"
      "    pw = dir * tw;\n"
      "  } else {\n"
      // A terraced waterfall: each step has a horizontal water top and a vertical falling water face at its wall.
@@ -1970,6 +2000,86 @@ static void test_step(PMDevice *d, uint64_t *seq, Ctx *x) {
     img_free(&a);
 }
 
+// ---- 10b: the shoreline in a world of blocks ---------------------------------------------------------------------------------------------------------------------
+// The line has to be there at every kind of bank, from both sides, and nowhere else: not in open water, over a sunken block, at a waterfall or around a boat, and a
+// camera move must not change where it is. The block map gives
+// every water pixel its distance to the next bank. PM_WATER_OUT writes shoreline-<n>.png.
+static float shore_top(int x, int z) {
+    if (x < 0 || x > 23 || z > 23 || z < 0) return z > 23 ? 68.0f : x < 0 && z > 12 ? 62.9375f : 63.0f;
+    if (x < 3 && z < 6 - x * 2) return 63.0f;
+    if ((x == 9 && z == 9) || (x == 10 && z == 10)) return 63.0f;
+    return x == 14 && z == 8 ? 62.0f : 59.0f;
+}
+static bool shore_fall(int x, int z) { return z == 23 && (x == 11 || x == 12); }
+static void graded8(PMDevice *d, uint64_t *seq, void *tex, void *out8, int w, int h, int scene, uint8_t *out);
+static void test_shoreline(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
+    const int W = 960, H = 540;
+    static const struct { float eye[3], at[3]; } VIEW[] = {
+        { { 6.3f, 65.6f, 4.2f }, { 10.0f, 62.5f, 11.0f } }, { { -2.4f, 64.7f, 17.3f }, { 4.0f, 62.4f, 14.0f } },
+        { { 12.2f, 65.2f, 15.4f }, { 12.0f, 63.2f, 23.5f } }, { { 11.6f, 69.7f, 26.2f }, { 11.0f, 62.0f, 20.0f } },
+        { { 20.2f, 64.6f, -1.7f }, { 9.0f, 62.7f, 12.0f } },
+    };
+    Img a, b;
+    img_init(d, &a, W, H); img_init(d, &b, W, H);
+    void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+    uint8_t *row = malloc((size_t)W * H * 4);
+    long banks = 0, drawn = 0, wrong = 0, open = 0;
+    for (int n = 0; n < 15; n++) { // every view also with the camera turned by a third and two thirds of a pixel
+        int v = n % 5;
+        Look L = BASE;
+        L.scene = NOON; L.glass = 0; L.floater = 0; L.pillar = 0; L.clouds = 1; L.high = 1; L.flowing = 0;
+        simd_float3 e = { VIEW[v].eye[0], VIEW[v].eye[1], VIEW[v].eye[2] }, t = { VIEW[v].at[0], VIEW[v].at[1], VIEW[v].at[2] }, f3 = simd_normalize(t - e);
+        L.height = e.y - 62.0f - 8.0f / 9.0f;
+        L.pitch = asinf(f3.y);
+        L.yaw = atan2f(f3.z, f3.x) - atan2f(sb[L.scene].sky.sun[2], sb[L.scene].sky.sun[0]);
+        L.yaw += (float)(n / 5) / 3.0f * FOV / H;
+        L.pitch += (float)(n / 5) / 3.0f * FOV / H;
+        Frame f;
+        setup(&L, W, H, 0, 0, 1234.5, &f);
+        f.s.g[3] = 9.0f; f.s.f[1] = -1.0f;
+        for (int k = 0; k < 3; k++) { f.s.c[k] = e[k]; f.w.cam[k] = e[k]; }
+        f.w.cam[0] += 1.0f; f.w.cam[2] += 1024.0f - 32.0f; // the wrapped camera keeps the block grid
+        simd_float4x4 inv; memcpy(&inv, f.w.invViewProj, 64);
+        frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 2, 0, NULL, NULL, false, false);
+        img_read(d, seq, &a);
+        check_finite(a.px, (size_t)W * H, "shoreline");
+        if (out && n < 5) {
+            graded8(d, seq, a.color, out8, W, H, L.scene, row);
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/shoreline-%d.png", out, v);
+            write_png(path, row, W, H);
+        }
+        // 15: tests only, the line alone
+        frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, 2, 15, NULL, NULL, false, false);
+        img_read(d, seq, &b);
+        for (int y = 0; y < H; y++) for (int px = 0; px < W; px++) {
+            const float *c = b.px + ((size_t)y * W + px) * 4;
+            if (!(c[2] == 0.5f && c[1] == 0.25f)) continue; // the flat water
+            simd_float4 h = simd_mul(inv, (simd_float4){ (px + 0.5f) / W * 2 - 1, (y + 0.5f) / H * 2 - 1, 0.5f, 1 });
+            simd_float3 dir = simd_normalize(h.xyz / h.w);
+            float tt = (62.0f + 8.0f / 9.0f - e.y) / dir.y;
+            if (tt > 20.0f || -dir.y < 0.15f) continue;
+            float wx = e.x + dir.x * tt, wz = e.z + dir.z * tt, best = 9.0f;
+            int cx = (int)floorf(wx), cz = (int)floorf(wz);
+            for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) if (shore_top(cx + i, cz + j) > 62.9f && !shore_fall(cx + i, cz + j)) {
+                float ddx = fmaxf(fmaxf(cx + i - wx, wx - cx - i - 1), 0), ddz = fmaxf(fmaxf(cz + j - wz, wz - cz - j - 1), 0);
+                best = fminf(best, hypotf(ddx, ddz));
+            }
+            bool rim = px < 40 || y < 40 || px >= W - 40 || y >= H - 40;
+            bool seen = tt * f.w.cam[3] / -dir.y < 0.06f; // under a pixel wide the line fades out
+            if (best < 0.05f && !rim && seen) { banks++; drawn += c[0] > 0.3f; }
+            if (best > 0.40f) { open++; wrong += c[0] > 0.02f; }
+        }
+    }
+    printf("  %s shoreline: drawn on %.2f %% of %ld bank pixels, %ld of %ld open water pixels wrong\n", d->m4 ? "Metal 4" : "Metal 3", 100.0 * drawn / banks, banks, wrong, open);
+    CHECK(banks > 500 && drawn > 0.97 * banks, "the shoreline has gaps (%ld of %ld)", banks - drawn, banks);
+    CHECK(open > 100000 && wrong * 5000 < open, "a shoreline in open water (%ld px)", wrong);
+    checks += 2;
+    free(row);
+    pm_release(out8);
+    img_free(&a); img_free(&b);
+}
+
 // ---- 11: looks ----------------------------------------------------------------------------------------------------------------------------------------------
 static void graded8(PMDevice *d, uint64_t *seq, void *tex, void *out8, int w, int h, int scene, uint8_t *out) {
     void *rb = pm_buffer_create(d, (size_t)w * h * 4);
@@ -2285,6 +2395,7 @@ int main(void) {
             if (!only || strstr(only, "stab")) test_stability(d, &seq, &x);
             if (!only || strstr(only, "contact")) test_contact(d, &seq, &x);
             if (!only || strstr(only, "step")) test_step(d, &seq, &x);
+            if (!only || strstr(only, "shoreline")) test_shoreline(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             if (!only || strstr(only, "ssr")) test_ssr(d, &seq, &x);
             if (!only || strstr(only, "gate")) test_gate(d, &seq, &x);
             if (!only || strstr(only, "fresnel")) test_fresnel(d, &seq, &x);

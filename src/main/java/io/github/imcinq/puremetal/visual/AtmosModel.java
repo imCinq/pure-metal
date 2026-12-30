@@ -72,8 +72,8 @@ public final class AtmosModel {
     /** End: a light violet haze toward the horizon color of the End sky (see PM_ATMOS_FN). */
     public static final double END_DENSITY = 1.0 / 260.0;
     /** Underwater: extinction per block = UNDERWATER_SIGMA x -ln(fog color) + UNDERWATER_BASE (reds die first). */
-    public static final double UNDERWATER_SIGMA = 0.0038;
-    public static final double UNDERWATER_BASE = 0.0014;
+    public static final double UNDERWATER_SIGMA = 0.0062;
+    public static final double UNDERWATER_BASE = 0.0022;
     /** Underwater: the in-scatter is the fog color x (1 + this): biome-tinted blue haze. */
     public static final double UNDERWATER_SCATTER = 0.35;
     private static final double[] WATER_NIGHT = {0.24, 0.27, 0.33};

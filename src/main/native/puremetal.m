@@ -16568,6 +16568,64 @@ float2 wa_under_plane_sl(constant WaterP &w, texture2d<float> tile, float2 pos, 
     }
     return sl;
 }
+// Whether a bank fills the block cell next to this water (q: a point just inside that cell, y0: the block level of the water, both in world space). The opaque
+// scene in front of q has to lie on a face or the top of that very cell, so falling water (not opaque), open water, boats and swimmers do not count.
+// 0: open, 1: a bank, 2: something else is in front or it is off the screen.
+int wa_bank(constant WaterP &w, texture2d<float, access::read> snapD, float2 q, float y0, float tol) {
+    float3 Q = float3(q.x - w.cam.x, y0 + 0.93 - w.cam.y, q.y - w.cam.z);
+    float4 h = w.vp * float4(Q, 1.0);
+    if (!(h.w > 0.05)) return 2;
+    float2 uv = h.xy / h.w * 0.5 + 0.5;
+    if (any(uv < 0.0) || any(uv >= 1.0)) return 2;
+    uint2 at = uint2(uv * w.size.xy);
+    float z = snapD.read(at).x;
+    if (!(z > 0.0) || z > 1.0) return 0;
+    float3 S = wa_unproject(w, (float2(at) + 0.5) * w.size.zw * 2.0 - 1.0, z);
+    if (length(S) > length(Q) + 0.02 + tol) return 0;
+    float2 c = S.xz + w.cam.xz - floor(q);
+    float y = S.y + w.cam.y - y0;
+    if (any(c < -tol) || any(c > 1.0 + tol) || y < 0.55 || y > 3.2) return 2;
+    float2 e = min(abs(c), abs(c - 1.0));
+    float t = abs(y - round(y));
+    // whole blocks, and farmland and paths a sixteenth lower
+    return min(e.x, e.y) < tol || t < tol || abs(t - 0.0625) < tol ? 1 : 2;
+}
+// Two looks into the same cell: one has to find the bank and the other must not find it open.
+bool wa_bank2(constant WaterP &w, texture2d<float, access::read> snapD, float2 qa, float2 qb, float y0, float tol) {
+    int a = wa_bank(w, snapD, qa, y0, tol);
+    if (a == 0) return false;
+    int b = wa_bank(w, snapD, qb, y0, tol);
+    return b != 0 && (a == 1 || b == 1);
+}
+// The soft line where still or flowing water meets a bank, 0..1. foot: the pixel's size along x and z on the water. The distance to the block edge is exact, only the
+// question whether there is a bank comes from the screen: the line keeps its width and place from every side and does not move with the camera.
+float wa_shoreline(constant WaterP &w, texture2d<float, access::read> snapD, float3 P, float3 V, float2 foot, float2 slope, float dist) {
+    float fade = (1.0 - smoothstep(24.0, 44.0, dist)) * smoothstep(0.075, 0.14, -V.y);
+    if (fade <= 0.0) return 0.0;
+    float2 x = P.xz + w.cam.xz, c = floor(x), f = x - c;
+    float2 e = min(f, 1.0 - f), sgn = select(float2(-1.0), float2(1.0), f > 0.5);
+    float wd = 0.15 * (1.0 + clamp((slope.x + slope.y) * 5.0, -0.35, 0.35));
+    float2 wide = wd + min(foot, 0.40);
+    // How strong the line would be here: only where it shows is the screen looked at.
+    float2 thin = wd / wide;
+    thin *= thin; // under a pixel wide it fades out instead of breaking into dashes
+    float2 l = saturate((1.0 - smoothstep(float2(0.0), wide, e)) * thin * fade * 1.08 - 0.08);
+    bool2 close = l > 0.0;
+    if (!any(close)) return 0.0;
+    float2 q = c + select(float2(0.0), float2(1.0), f > 0.5) + sgn * 0.05;
+    float y0 = floor(P.y + w.cam.y + 0.01), tol = 0.006 + 0.0004 * dist;
+    float2 in2 = x - sgn * 0.27; // a second look along the edge, past a plant or an animal in front of the first
+    float2 k = float2(0.0);
+    if (close.x && wa_bank2(w, snapD, float2(q.x, x.y), float2(q.x, in2.y), y0, tol)) k.x = 1.0;
+    if (close.y && wa_bank2(w, snapD, float2(x.x, q.y), float2(in2.x, q.y), y0, tol)) k.y = 1.0;
+    float line = max(l.x * k.x, l.y * k.y);
+    if (all(close) && k.x + k.y == 0.0) {
+        // the outer corner of a bank: around the corner point
+        float ew = max(wide.x, wide.y), r = length(e);
+        if (r < ew && wa_bank2(w, snapD, q, q + sgn * 0.2, y0, tol)) line = saturate((1.0 - smoothstep(0.0, ew, r)) * min(thin.x, thin.y) * fade * 1.08 - 0.08);
+    }
+    return line;
+}
 struct WaShade { float4 color; float depth; bool keep; };
 // Shades one pixel: keep = false leaves it as it was (no water, or something in front of the water).
 WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst, device uint *mark, uint idx, uint key, bool rejectHidden,
@@ -16953,7 +17011,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float ripple = w.wave.z * (wa_rain_c ? (1.0 + 2.0 * w.wave.w * rain) : 1.0) * (flow ? 1.4 : 1.0);
     float3 N = Ng;
     float lost = 0.0, drawn = 0.0;
-    float2 slope = float2(0.0);
+    float2 slope = float2(0.0), foot = float2(0.0);
     float fp = dist * w.cam.w;
     if (flat && -V.y > 0.0) {
         // Linear ray derivatives on the horizontal water plane (eliminates 4 full 4x4 matrix multiplies per water pixel).
@@ -16970,6 +17028,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             float glen = max(length(gx), length(gy));
             if (glen > 64.0 * fp) { float sc = 64.0 * fp / glen; gx *= sc; gy *= sc; }
         }
+        foot = abs(gx) + abs(gy);
         WaWave wv = wa_waves(w, tile, P.xz + w.cam.xz, gx, gy, fp, amp, ripple);
         lost = wv.lost;
         drawn = wv.drawn;
@@ -17132,9 +17191,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     // The light reaching the bed and returning to the eye is attenuated on both
     // legs. Use the same path for in-scatter so the two weights sum to one.
     float3 body = mix(scatter, S, Tv * Td);
-    // Soft shoreline contact foam / edge brightening where shallow water meets terrain
-    float shore = flat && zS > 0.0 && zS <= 1.0 ? (1.0 - smoothstep(0.02, 0.32, thick)) * saturate(thick * 10.0) * sky : 0.0;
-    body = mix(body, max(body, light * 0.85), shore * 0.16);
+    // A thin soft line where the water meets a bank; fainter on flowing water, where every step has edges.
+    float shore = flat ? wa_shoreline(w, snapD, P, V, foot, slope, dist) * (flow ? 0.5 : 1.0) : 0.0;
     // the body never darker than vanilla's water under the same sky light: vanilla's translucent texture over the seabed (offs[3].rgb: vanilla's lightmap at
     // full sky light times the texture's average and alpha, w: 1 - alpha, the share of the seabed vanilla lets through at any depth)
     float3 snapC0 = under.rgb + max(snapC.read(px).rgb, 0.0) * (1.0 - under.a);
@@ -17143,7 +17201,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     // Seen from above, a side mirrors what lies below it, not the sky: the map's horizon there drew bright (at sunset orange) strips down every step.
     float Fr = flat ? F : (side ? F * 0.50 * smoothstep(0.0, 0.25, R.y) : 0.0);
     if (flow && flat) Fr *= 1.0 - 0.45 * smoothstep(0.55, 0.95, F);
-    float3 rgb = mix(body, refl, Fr) + glint;
+    float3 rgb = mix(body, refl, Fr);
+    rgb = mix(rgb, max(rgb, light * 1.5), shore * 0.55) + glint;
     // vanilla's fog over the water (the same distances as the terrain shader: spherical and cylindrical, camera relative)
     float fogv = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
     rgb = mix(rgb, w.fogCol.rgb, saturate(fogv));
@@ -17162,6 +17221,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         else if (dbg == 8u || dbg == 10u) rgb = light; // the sky, sun and block light on the water body (F3 + K "view water light")
         else if (dbg == 13u) rgb = float3(0.5); // tests only: a constant (the water pixels of a frame)
         else if (dbg == 14u) rgb = float3(0.0);
+        else if (dbg == 15u) rgb = flat ? float3(shore, 0.25, 0.5) : float3(0.0); // tests only: the shoreline
     }
 
     if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
@@ -19036,7 +19096,7 @@ float uw_caustic(float2 q, float t) {
     float ra = saturate(1.0 - abs(u) * 0.95), rb = saturate(1.0 - abs(v) * 0.95);
     return ra * ra * ra + 0.6 * rb * rb * rb - 0.22;
 }
-float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, float skyLight, constant AtP &p, float2 fogInv,
+float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, float skyLight, float blockLight, constant AtP &p, float2 fogInv,
                 texture2d<float> roof, constant int4 &hb, constant float4 &hf, constant float2 *ph0, bool blockUnder, bool solid, uint layers) {
     // The lake plane can be below the eye inside a waterfall.
     float surf = p.dim2.x;
@@ -19080,7 +19140,11 @@ float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, 
             float sideLight = layers == 2u ? 1.0 - smoothstep(0.0, 4.0, phaseDepth) : 0.0;
             float fine = 1.0 - smoothstep(0.10, 0.45, dist * p.cam.z * 3.0);
             float vf = at_vfog_pre(P, dist, p, fogInv);
-            c *= 1.0 + 0.12 * (1.0 - vf);
+            // Daylight fades on its way down, red first, and comes from above: walls and undersides are darker than the ground. Lamps keep their own light.
+            float down = min(max(phaseDepth, 0.0), 24.0);
+            float3 fall = exp(-float3(0.030, 0.012, 0.007) * down) * mix(0.68, 1.0, saturate(0.5 + 0.5 * N.y));
+            fall = mix(float3(1.0), fall, smoothstep(0.0, 1.5, down) * (1.0 - 0.8 * smoothstep(3.0, 13.0, blockLight)));
+            c *= mix(1.12 * fall, float3(1.0), vf);
             if (sun > 0.0) {
                 float2 q = P.xz + slope * (reference - P.y);
                 // Water takes one light level per block: compare with what open water has at this depth, or everything deep would count as a cave.
@@ -19280,9 +19344,9 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
         // Block faces are axis aligned: snapping keeps depth edges and plants from sparkling.
         float3 an = abs(N);
         if (max(an.x, max(an.y, an.z)) > 0.9) N = sign(N) * float3(an > 0.9);
-        float sl = 15.0 * p.cam.w;
-        if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) sl = float(ld.x); }
-        c = uw_shade(c, sky, dir, P, N, dist, sl, p, ex.fogInv.xy, roof, hb, hf, ph0, blockUnder, solid, cfg.w);
+        float sl = 15.0 * p.cam.w, bl = 0.0;
+        if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) { sl = float(ld.x); bl = float(ld.y); } }
+        c = uw_shade(c, sky, dir, P, N, dist, sl, bl, p, ex.fogInv.xy, roof, hb, hf, ph0, blockUnder, solid, cfg.w);
     } else if ((fl & 1u) != 0u && !sky) {
         {
             float od = ex.fogInv.z > 0.0 ? at_od_pre(ex.fogInv.z, p.haze.y, P.y, dist) : 0.0;

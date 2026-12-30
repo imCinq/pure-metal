@@ -713,6 +713,13 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
 - **Debug**: `-Dpuremetal.shadersDebug=materials` (levels), `=reflections` (the reflection alone); `-Dpuremetal.shadersReflective=false` forces it off.
 - **Test**: `tools/test_shaders_reflect.m` (Metal 3 and 4, debug layer).
 
+## Shoreline (water pass, from above)
+
+`wa_shoreline` draws a thin soft line where water meets a bank. The distance to the block edge is exact (world grid), so the line has the same width on near and far
+banks and does not move with the camera. Only the question whether the next cell is a bank comes from the opaque depth (`wa_bank`): two looks into that cell have to
+agree, and the scene there has to lie on a face or the top of the block. Falling water is not opaque, so waterfalls get no line. It is half as strong on flowing water
+and fades out below a pixel's width and between 24 and 44 blocks. Test: `PM_WATER_ONLY=shoreline`.
+
 ## Underwater light (P2a composite, mode 3)
 
 - **Shafts** (`uw_shade`): sunlight is a pattern over the point where it enters the surface, a sum of 14 moving waves. A sample is lit by the entry point found by
@@ -720,6 +727,8 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
   form: no steps, no noise. It ends at the surface and at the first solid pixel; land over the entry point blocks it (the `WaterFloor` roof map, see Shade).
 - **Caustics**: on what the light falls on, by sky light and depth, fading with distance and fog; walls get about half of what the ground gets, undersides none.
   The pattern runs down at a slant under any sun, so it continues around block edges and does not smear into stripes.
+- **Daylight with depth** (`uw_shade`, `fall`): what the terrain shows gets darker with its depth, red first, and walls and undersides are darker than the ground, since the
+  light comes from above. It starts at the surface, stops growing at 24 blocks, and block light takes most of it back, so lamps keep their look.
 - **Settings**: haze and water color follow Glow and Light Shafts. Sun shafts, caustics and landing beams need Water Effects too (they belong to the waves of the shaded surface); with it off, `dim2.y` = 1 fits vanilla's purple surface to the water's color.
 - **Shade edge**: `uw_sun_soft` blends caustics and landing beams out over about 3 to 4 blocks (cubic weights over 4 x 4 columns); picture: `underwater_shade.png` of `tools/test_shaders_atmos.m`.
 - **Landing beams**: `uw_shade` evaluates the beam waves again where the light hits, for a faint bright patch (up to 24 %) on ground and walls; about 0.1 ms at 2940x1846.
