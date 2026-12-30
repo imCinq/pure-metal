@@ -328,6 +328,15 @@ static MTLPrimitiveTopologyClass topology_class(int c) {
 #define PM_DONE_RING 64
 #define PM_M4_CHUNKS 64
 #define PM_M4_CHUNK_BYTES (1u << 20)
+// Seconds without growth before a frame slot gives back memory that only a heavy frame needed.
+#define PM_M4_TRIM_SECONDS 5.0
+typedef struct {
+    uint64_t size, needed; // largest size seen since the allocator was created, and what the one before it settled at
+    double grown, next;    // when it last grew, and the earliest time of the next replacement
+    double wait;
+    uint32_t uses;
+    bool fresh;            // replaced, not settled yet
+} PMM4Trim;
 #define PM_M4_SIGNALS 8
 #define PM_M4_HAZARDS 64
 // Barrier tracking (frame command buffer): resources with a recorded access since the last epoch. A new epoch starts when the
@@ -869,6 +878,7 @@ typedef struct PMDevice {
     // previous frame has finished; the early-upload command buffer has its own because both are recorded at once.
     void *m4Alloc[PM_M4_FRAMES], *m4UploadAlloc[PM_M4_FRAMES];
     void *m4Cb[PM_M4_FRAMES], *m4UploadCb[PM_M4_FRAMES];
+    PMM4Trim m4AllocTrim[PM_M4_FRAMES], m4UploadTrim[PM_M4_FRAMES]; // when to replace an allocator that a heavy frame left large
     void *m4PresentAlloc[PM_PRESENT_SLOTS], *m4PresentCb[PM_PRESENT_SLOTS]; // per present slot, reset when the slot is reused
     void *m4PresentConst[PM_PRESENT_SLOTS];                                  // id<MTLBuffer>, the present pass's constant
     void *m4Scratch;         // id<MTLBuffer>, target of the fence encoder's fill
@@ -881,6 +891,8 @@ typedef struct PMDevice {
     // Inline constants (setBytes has no Metal 4 counterpart): bump-allocated from shared chunks, per frame slot.
     void *m4Chunks[PM_M4_FRAMES][PM_M4_CHUNKS];
     int m4ChunkCount[PM_M4_FRAMES], m4ChunkCur;
+    int m4ChunkPeak[PM_M4_FRAMES];       // most chunks one frame of the slot used since m4ChunkSince
+    double m4ChunkSince[PM_M4_FRAMES];
     uint32_t m4ChunkUsed;
     uint64_t m4ChunkSeq;
     // The active shared chunk stays mapped. Each nonempty allocation is immutable until its frame slot is recycled.
@@ -1529,6 +1541,39 @@ static bool m4_slot_ready(PMDevice *d) {
     return false;
 }
 
+// A command allocator keeps the memory of the heaviest frame it ever recorded: reset only makes it reusable. After a world load or a chunk
+// rebuild that is many times what a normal frame needs, so once an allocator has stopped growing it is replaced by a new one (about 0.02 ms).
+// The caller has made sure the GPU is done with it. If the new one settles at a similar size, the next attempt waits twice as long.
+API_AVAILABLE(macos(26.0))
+static void m4_trim_allocator(PMDevice *d, void **slot, PMM4Trim *t) {
+    if (++t->uses & 31) return;
+    uint64_t size = [PM_OBJ(id<MTL4CommandAllocator>, *slot) allocatedSize];
+    double now = CACurrentMediaTime();
+    if (size > t->size) {
+        t->size = size;
+        t->grown = now;
+        return;
+    }
+    if (now - t->grown < PM_M4_TRIM_SECONDS) return;
+    if (t->fresh) {
+        t->fresh = false;
+        bool helped = size < t->needed / 2;
+        t->needed = size;
+        t->wait = helped ? 30.0 : fmin(fmax(t->wait, 30.0) * 2.0, 960.0);
+        t->next = now + t->wait;
+        return;
+    }
+    if (size <= 1u << 20 || (now < t->next && size <= t->needed * 2 + (1u << 20))) return;
+    id<MTL4CommandAllocator> alloc = [DEV_MTL(d) newCommandAllocator];
+    if (!alloc) return;
+    pm_release(*slot);
+    *slot = pm_retain(alloc);
+    t->needed = size;
+    t->size = 0;
+    t->grown = now;
+    t->fresh = true;
+}
+
 // Begins the frame's command buffer (or the early-upload one) on this frame slot's allocator, reset once per frame.
 API_AVAILABLE(macos(26.0))
 static id<MTL4CommandBuffer> m4_begin_cb(PMDevice *d, bool upload) {
@@ -1536,7 +1581,9 @@ static id<MTL4CommandBuffer> m4_begin_cb(PMDevice *d, bool upload) {
     int slot = (int)(d->m4Seq % PM_M4_FRAMES);
     if (!upload) d->m4Track.started = false; // the frame's first encoder prepares the tracker
     uint64_t *armed = upload ? &d->m4UploadArmed : &d->m4Armed;
-    id<MTL4CommandAllocator> alloc = PM_OBJ(id<MTL4CommandAllocator>, upload ? d->m4UploadAlloc[slot] : d->m4Alloc[slot]);
+    void **allocSlot = upload ? &d->m4UploadAlloc[slot] : &d->m4Alloc[slot];
+    if (*armed != d->m4Seq) m4_trim_allocator(d, allocSlot, upload ? &d->m4UploadTrim[slot] : &d->m4AllocTrim[slot]);
+    id<MTL4CommandAllocator> alloc = PM_OBJ(id<MTL4CommandAllocator>, *allocSlot);
     if (*armed != d->m4Seq) {
         [alloc reset];
         *armed = d->m4Seq;
@@ -2586,6 +2633,18 @@ static MTLGPUAddress m4_inline(PMDevice *d, const void *data, NSUInteger length,
     if (length > PM_M4_CHUNK_BYTES) { set_error(d, @"inline constant is larger than an inline constant buffer"); return 0; }
     int slot = (int)(d->m4Seq % PM_M4_FRAMES);
     if (d->m4ChunkSeq != d->m4Seq) {
+        // The slot's previous frame has finished: give back the chunks no frame of the last seconds reached.
+        double now = CACurrentMediaTime();
+        if (now - d->m4ChunkSince[slot] >= PM_M4_TRIM_SECONDS) {
+            int keep = d->m4ChunkPeak[slot] > 1 ? d->m4ChunkPeak[slot] : 1;
+            while (d->m4ChunkCount[slot] > keep) {
+                int last = --d->m4ChunkCount[slot];
+                pm_release(d->m4Chunks[slot][last]);
+                d->m4Chunks[slot][last] = NULL;
+            }
+            d->m4ChunkPeak[slot] = 0;
+            d->m4ChunkSince[slot] = now;
+        }
         d->m4ChunkSeq = d->m4Seq;
         d->m4ChunkCur = -1;
         d->m4ChunkUsed = 0;
@@ -2602,6 +2661,7 @@ static MTLGPUAddress m4_inline(PMDevice *d, const void *data, NSUInteger length,
             d->m4ChunkCount[slot] = next + 1;
         }
         d->m4ChunkCur = next;
+        if (next + 1 > d->m4ChunkPeak[slot]) d->m4ChunkPeak[slot] = next + 1;
         offset = 0;
     }
     if (!d->m4SingleCopy || !offset) {

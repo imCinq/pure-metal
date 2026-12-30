@@ -35,6 +35,7 @@
     "perf.TerrainGenerationMixin",
     "perf.SoundEngineExecutorMixin",
     "perf.SectionRenderDispatcherPacerMixin",
+    "perf.UberGpuBufferSizeMixin",
     "perf.LevelRendererEarlyUploadMixin",
     "perf.LevelExtractorEarlyUploadMixin",
     "perf.ByteBufferBuilderAccessor",

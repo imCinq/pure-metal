@@ -17,6 +17,10 @@ final class MetalTexture extends BaseGpuTexture {
     /** The native texture is being (or was) read by a present slot without a copy; see {@link #beforeWrite}. */
     private boolean presented;
     private final java.util.ArrayList<Long> spares = new java.util.ArrayList<Long>();
+    /** Fewest spares left free by any rotation since {@link #spareWindowStart}: more than one were never needed. */
+    private int spareSurplus = Integer.MAX_VALUE;
+    private long spareWindowStart = System.nanoTime();
+    private static final long SPARE_WINDOW_NS = 3_000_000_000L;
 
     MetalTexture(
         final MetalDevice device,
@@ -117,12 +121,17 @@ final class MetalTexture extends BaseGpuTexture {
 
     private boolean rotate(final long surface) {
         long next = 0L;
+        int free = 0;
         for (int i = 0; i < this.spares.size(); i++) {
             if (!MetalNative.surfaceTextureBusy(surface, this.spares.get(i))) {
-                next = this.spares.remove(i);
-                break;
+                if (next == 0L) {
+                    next = this.spares.remove(i--);
+                } else {
+                    free++;
+                }
             }
         }
+        this.spareSurplus = Math.min(this.spareSurplus, free);
         if (next == 0L) {
             if (this.spares.size() >= MAX_SPARES) {
                 return false;
@@ -137,7 +146,26 @@ final class MetalTexture extends BaseGpuTexture {
         this.spares.add(this.handle);
         this.handle = next;
         this.generation++;
+        this.releaseSurplusSpare(surface);
         return true;
+    }
+
+    /** A stall can use up every spare, normal play needs two or three: releases one that no frame of the last seconds came close to needing. */
+    private void releaseSurplusSpare(final long surface) {
+        long now = System.nanoTime();
+        if (now - this.spareWindowStart < SPARE_WINDOW_NS) {
+            return;
+        }
+        if (this.spareSurplus > 1 && !EncodeProfile.metal4Active()) {
+            for (int i = 0; i < this.spares.size(); i++) {
+                if (!MetalNative.surfaceTextureBusy(surface, this.spares.get(i))) {
+                    MetalNative.release(this.spares.remove(i));
+                    break;
+                }
+            }
+        }
+        this.spareSurplus = Integer.MAX_VALUE;
+        this.spareWindowStart = now;
     }
 
     @Override

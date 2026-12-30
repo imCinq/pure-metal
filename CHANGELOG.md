@@ -9,6 +9,8 @@
 **Performance**
 - Improved FPS by about 2% to 6% with Shaders off when looking at the horizon during the day with Vignette on.
 - Reduced the CPU work needed to draw terrain with Metal 4.
+- Reduced memory use by about 170 MB at 12 chunks with Metal 3.
+- Metal 4 now frees extra memory after heavy scenes and after turning Shaders off.
 
 **Fixes**
 - Fixed jagged pale lines in water reflections near stepped banks on High and Ultra.
