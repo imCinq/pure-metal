@@ -6837,13 +6837,19 @@ PM_EXPORT void pm_pass_draw_indexed_indirect(PMDevice *d, int prim, void *args, 
         PM_ENC_COUNT(PM_ENC_DRAWS, drawCount);
         // The draw arguments are fetched for the draw as a whole, not by a shader stage: keep both stages.
         PM_IF_M4(d) m4_read(d, e, args, MTLStageVertex | MTLStageFragment);
-        for (int i = 0; i < drawCount; i++) {
-            PM_IF_M4(d) {
-                [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:p indexType:d->indexType indexBuffer:d->indexAddress
-                                                     indexBufferLength:d->indexLength
-                                                        indirectBuffer:b.gpuAddress + offset + (uint64_t)i * 20];
-                continue;
+        PM_IF_M4(d) {
+            // The entire batch uses the same buffers and index format.
+            MTLIndexType type = d->indexType;
+            MTLGPUAddress commands = b.gpuAddress + offset;
+            MTLGPUAddress indices = d->indexAddress;
+            NSUInteger length = d->indexLength;
+            for (int i = 0; i < drawCount; i++) {
+                [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:p indexType:type indexBuffer:indices
+                                                     indexBufferLength:length indirectBuffer:commands + (uint64_t)i * 20];
             }
+            return;
+        }
+        for (int i = 0; i < drawCount; i++) {
             [e drawIndexedPrimitives:p indexType:d->indexType indexBuffer:PM_OBJ(id<MTLBuffer>, d->indexBuffer) indexBufferOffset:0
                       indirectBuffer:b indirectBufferOffset:(NSUInteger)(offset + (uint64_t)i * 20)];
         }
