@@ -26,6 +26,36 @@ final class MetalShaderTranslator {
     private MetalShaderTranslator() {
     }
 
+    // Match only the known SPIRV-Cross output. Changed shader shapes keep their original code.
+    private static final String LOD_SAMPLE = "float4 pmSampleLod(texture2d<float> atlas, sampler atlasSmplr, "
+        + "thread const float2& uv, thread const float2& pixelSize, thread const bool& rgss, "
+        + "thread const float3& localPos, thread const uint& repeatFace)\n{";
+    private static final String UNPACK_COLOR = "float4(float(_packed & 255u), float((_packed >> 8u) & 255u), "
+        + "float((_packed >> 16u) & 255u), float((_packed >> 24u) & 255u))";
+    private static final String UNPACK_POSITION = "float3(float((_packed & 255) - 7), "
+        + "float(((_packed >> 8) & 255) - 7), float(((_packed >> 16) & 255) - 7))";
+
+    static Result optimizeTerrain(Result stage, boolean fragment) {
+        String source = stage.source();
+        if (fragment) {
+            // The repeat marker is flat across each primitive. Ordinary faces can bypass the
+            // local-position derivatives and projection while keeping the same atlas filtering.
+            if (!source.contains(LOD_SAMPLE) || !source.contains("repeatFace == 0u")
+                || !source.contains("pmSampleRGSS(atlas, atlasSmplr,")
+                || !source.contains("sampleNearest(atlas, atlasSmplr,")) return stage;
+            source = source.replace(LOD_SAMPLE, LOD_SAMPLE
+                + "\n if (repeatFace == 0u) { if (rgss) return pmSampleRGSS(atlas, atlasSmplr, uv, pixelSize);"
+                + " return sampleNearest(atlas, atlasSmplr, uv, pixelSize); }\n");
+        } else {
+            // Apple GPUs read the low byte first. Convert before subtracting the signed position bias.
+            if (!source.contains("VertexData decodeVertex(") || !source.contains(UNPACK_COLOR)
+                || !source.contains(UNPACK_POSITION)) return stage;
+            source = source.replace(UNPACK_COLOR, "float4(as_type<uchar4>(_packed))")
+                .replace(UNPACK_POSITION, "(float3(as_type<uchar4>(_packed).xyz)-7.0f)");
+        }
+        return new Result(source, stage.entryPoint());
+    }
+
     static Result translate(final SpvModule shader, final MetalPipeline.Bindings bindings, final boolean points) {
         int model = shader.type() == ShaderType.VERTEX ? EXECUTION_MODEL_VERTEX : EXECUTION_MODEL_FRAGMENT;
         IntBuffer spirv = shader.spv().asIntBuffer();

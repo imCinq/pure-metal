@@ -5,6 +5,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import io.github.imcinq.puremetal.perf.TerrainFaceCulling;
 import io.github.imcinq.puremetal.perf.TerrainRangeBounds;
+import io.github.imcinq.puremetal.perf.TerrainShaderProof;
 import io.github.imcinq.puremetal.visual.Shaders;
 import java.util.List;
 import net.minecraft.client.renderer.DynamicGpuData;
@@ -56,7 +57,13 @@ public abstract class LevelRendererFaceCullingMixin {
         float relX = (float) (cam.x - renderOrigin.getX());
         float relY = (float) (cam.y - renderOrigin.getY());
         float relZ = (float) (cam.z - renderOrigin.getZ());
-        return buckets.visibleMask(relX, relY, relZ) == 0 ? null : draw;
+        if (buckets.visibleMask(relX, relY, relZ) == 0) return null;
+        var camera = this.levelRenderState.cameraRenderState;
+        if (!camera.isFrustumCaptured && camera.cullFrustum != null && TerrainShaderProof.stockTerrain()
+            && Shaders.preset() == Shaders.Preset.OFF && !buckets.layerVisible(camera.cullFrustum, renderOrigin)) {
+            return null;
+        }
+        return draw;
     }
 
     @WrapOperation(

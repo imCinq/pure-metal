@@ -360,6 +360,9 @@ final class MetalPipeline implements BackendRenderPipeline {
                 if (msl.source().contains("function_constant(" + io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID + ")")) {
                     packList.add(new StageSource(msl, label, io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID, fragment));
                 }
+                if (terrain && relaxedBase && "minecraft:core/terrain".equals(String.valueOf(shader.name()))) {
+                    msl = MetalShaderTranslator.optimizeTerrain(msl, fragment);
+                }
                 long function = constant >= 0
                     ? device.compileFunction(msl, label, constant, 1, relaxedBase)
                     : device.compileFunction(msl, label, -1, 0, relaxedBase);

@@ -145,10 +145,21 @@ public final class TerrainFaceCulling {
             return false;
         }
         try {
-            for (int i = 0; i < faceCount; i++) {
-                int bucket = faceBuckets[i];
-                int dstIndex = writePos[bucket]++;
-                MemoryUtil.memCopy(baseAddress + (long) i * faceSize, scratch + (long) dstIndex * faceSize, faceSize);
+            if (faceSize == 32) {
+                // Vanilla face records are four words. Avoid a variable-size native copy per face.
+                for (int i = 0; i < faceCount; i++) {
+                    long src = baseAddress + i * 32L;
+                    long dst = scratch + writePos[faceBuckets[i]]++ * 32L;
+                    MemoryUtil.memPutLong(dst, MemoryUtil.memGetLong(src));
+                    MemoryUtil.memPutLong(dst + 8, MemoryUtil.memGetLong(src + 8));
+                    MemoryUtil.memPutLong(dst + 16, MemoryUtil.memGetLong(src + 16));
+                    MemoryUtil.memPutLong(dst + 24, MemoryUtil.memGetLong(src + 24));
+                }
+            } else {
+                for (int i = 0; i < faceCount; i++) {
+                    int dstIndex = writePos[faceBuckets[i]]++;
+                    MemoryUtil.memCopy(baseAddress + (long) i * faceSize, scratch + (long) dstIndex * faceSize, faceSize);
+                }
             }
             MemoryUtil.memCopy(scratch, baseAddress, totalBytes);
             return true;
@@ -168,6 +179,7 @@ public final class TerrainFaceCulling {
         }
 
         private final @Nullable TerrainRangeBounds bounds;
+        private final @Nullable TerrainLayerBounds layerBounds;
         private final int c0, c1, c2, c3, c4, c5, c6;
         private final int nonEmptyMask;
         private final float maxDownY;
@@ -182,6 +194,20 @@ public final class TerrainFaceCulling {
             final float maxDownY, final float maxNorthZ, final float maxWestX,
             final float minEastX, final float minSouthZ, final float minUpY, @Nullable TerrainRangeBounds bounds
         ) {
+            this(counts, maxDownY, maxNorthZ, maxWestX, minEastX, minSouthZ, minUpY, bounds, null);
+        }
+
+        public boolean layerVisible(Frustum frustum, BlockPos origin) {
+            return layerBounds == null || layerBounds.visible(frustum, origin);
+        }
+
+        public Buckets(
+            final int[] counts,
+            final float maxDownY, final float maxNorthZ, final float maxWestX,
+            final float minEastX, final float minSouthZ, final float minUpY, @Nullable TerrainRangeBounds bounds,
+            @Nullable TerrainLayerBounds layerBounds
+        ) {
+            this.layerBounds = layerBounds;
             this.bounds = bounds;
             this.c0 = counts[0];
             this.c1 = counts[1];
