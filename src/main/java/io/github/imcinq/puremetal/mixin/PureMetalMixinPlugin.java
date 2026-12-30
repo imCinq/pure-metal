@@ -125,7 +125,8 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         // Terrain LOD hooks the mesher that is actually in use: Sodium's when it is installed, vanilla's otherwise.
         if (mixinClassName.endsWith(".lod.LodTextureShaderMixin")) {
             return Boolean.parseBoolean(System.getProperty("puremetal.experimentalLodTextures", "true"))
-                || Boolean.parseBoolean(System.getProperty("puremetal.rgssEarlyOut", "true"));
+                || Boolean.parseBoolean(System.getProperty("puremetal.rgssEarlyOut", "true"))
+                || Boolean.parseBoolean(System.getProperty("puremetal.skyClip", "true"));
         }
         if (mixinClassName.contains(".lod.sodium.DefaultFluidRenderer")) {
             // Water tops are only merged when a hook is there to skip them. Sodium 0.9.2 tests the top face with

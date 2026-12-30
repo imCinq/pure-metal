@@ -22,6 +22,9 @@ public final class LodTextureRepeat {
     /** Shaders phase 2: the P0 light packing patch of the opaque terrain programs (LightPackShaderPatch); -Dpuremetal.shadersLight=false removes it. It does nothing until a pipeline state sets PM_LIGHT_PACK. */
     public static final boolean LIGHT_PACK = Boolean.parseBoolean(System.getProperty("puremetal.shadersLight", "true"));
     private static final String VANILLA_SAMPLING_INCLUDE = "ffd52a2ed71dc43f83295c71ba7648e20b5b81d3ae43b8d64b027b1881c55c7b";
+    /** The sky occluder's fully transparent part above the horizon is clipped before shading (same pixels); -Dpuremetal.skyClip=false removes it. */
+    public static final boolean SKY_CLIP = Boolean.parseBoolean(System.getProperty("puremetal.skyClip", "true"));
+    private static final Identifier SKY_OCCLUDER = Identifier.fromNamespaceAndPath("minecraft", "core/sky_occluder");
     public static final int SODIUM_FLAG = 128; // Sodium's shaders never read the material byte (checked by SodiumLodShape); its Java side uses bits 0..2.
     private static final Identifier VANILLA = Identifier.fromNamespaceAndPath("minecraft", "core/terrain");
     private static final Identifier SODIUM = Identifier.fromNamespaceAndPath("sodium", "blocks/block_layer_opaque");
@@ -33,7 +36,7 @@ public final class LodTextureRepeat {
     private LodTextureRepeat() {}
 
     public static synchronized ShaderSource wrap(ShaderSource original) {
-        if (!ENABLED && !EARLY_OUT && !LIGHT_PACK) return original;
+        if (!ENABLED && !EARLY_OUT && !LIGHT_PACK && !SKY_CLIP) return original;
         Source old = current;
         if (old != null && old.original == original) return old;
         Source next = new Source(original);
@@ -148,7 +151,7 @@ public final class LodTextureRepeat {
     private static final class Source implements ShaderSource {
         final ShaderSource original;
         final boolean vanilla, vanillaLight, vanillaEarlyOut, blockStock;
-        private Boolean sodiumStock, sodiumLightInclude;
+        private Boolean sodiumStock, sodiumLightInclude, skyOccluderStock;
         private int[] sodiumLodLocs;
         /** Per shader id: chosen varying location for light packing, or -1 when light packing cannot apply (decided once for both stages). */
         private final java.util.Map<Identifier, Integer> lightLocations = new java.util.HashMap<>();
@@ -211,6 +214,14 @@ public final class LodTextureRepeat {
             }
             return known;
         }
+        /** The clip is only right while the fragment stage is the stock one (alpha 0 above the start angle). */
+        private synchronized boolean skyOccluder() {
+            if (skyOccluderStock == null) {
+                skyOccluderStock = stock(original.getShader(SKY_OCCLUDER, ShaderType.VERTEX), "0bd4cdfd32cc04117d6f979e7aaf903fa4e146699ad23cc636a465322ce736d5")
+                    && stock(original.getShader(SKY_OCCLUDER, ShaderType.FRAGMENT), "e1d70b4694a62cbee3acc5d49668397c21bb1334cf1b3a1974c30a411724ecf1");
+            }
+            return skyOccluderStock;
+        }
         /** Lazy: vanilla's early preload source cannot see Sodium's shader resources yet. */
         synchronized boolean sodium() {
             if (sodiumStock == null) {
@@ -264,6 +275,7 @@ public final class LodTextureRepeat {
                         + "    if (isGround && dhVertexWorldPos.y > uMaxLevelHeight) { fragColor = vec4(combinedMcDhColor.rgb, pmPackedA); return; }\n"
                         + "    if (dhVertexWorldPos.y > uMaxLevelHeight)");
             }
+            if (SKY_CLIP && type == ShaderType.VERTEX && id.equals(SKY_OCCLUDER) && skyOccluder()) return SkyOccluderClip.patch(source);
             boolean isVanilla = id.equals(VANILLA), isSodium = id.equals(SODIUM), isBlock = id.equals(BLOCK);
             if (!isVanilla && !isSodium && !isBlock) return source;
             String patched = source;
