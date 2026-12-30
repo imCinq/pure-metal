@@ -9,11 +9,11 @@
 **Performance**
 - Improved FPS by about 2% to 6% with Shaders off when looking at the horizon during the day with Vignette on.
 - Reduced the CPU work needed to draw terrain with Metal 4.
-- Reduced memory use by about 170 MB at 12 chunks with Metal 3.
-- Metal 4 now frees extra memory after heavy scenes and after turning Shaders off.
+- The game now uses about 170 MB less memory at a render distance of 12 chunks without Sodium or Metal 4, leaving more free for other apps on Macs with 8 GB. Higher render distances save less.
 
 **Fixes**
 - Fixed jagged pale lines in water reflections near stepped banks on High and Ultra.
+- Fixed about 90 MB of memory staying in use after turning off High shaders with Metal 4.
 
 **Miscellaneous**
 - Added more automated tests for water, sky and terrain.
