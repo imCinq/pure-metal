@@ -3,18 +3,18 @@
 ## Unreleased
 
 **Shaders**
-- Added a soft shoreline where water meets land (needs Water Effects).
-- Deep water is darker when you're underwater. Torches still light it up.
+- Added a soft, slightly moving shoreline where water meets land.
+- Water now gets darker the deeper you look while underwater.
 
 **Performance**
-- About 2% to 6% more FPS with Shaders off when looking at the horizon during the day with Vignette on.
-- Slightly less work when drawing terrain and building chunks.
+- Improved FPS by about 2% to 6% with Shaders off when looking at the horizon during the day with Vignette on.
+- Reduced the work needed to draw terrain and build chunks.
 
 **Fixes**
 - Fixed jagged pale lines in water reflections near stepped banks on High and Ultra.
 
 **Miscellaneous**
-- More automated tests for water, sky and terrain.
+- Added more automated tests for water, sky and terrain.
 
 ## 1.4.2
 
