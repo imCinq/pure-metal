@@ -16626,7 +16626,7 @@ float wa_bank_line(constant WaterP &w, texture2d<float, access::read> snapD, flo
 float wa_shoreline(constant WaterP &w, texture2d<float, access::read> snapD, float3 P, float3 V, float2 foot, float2 slope, float dist) {
     float fade = (1.0 - smoothstep(24.0, 44.0, dist)) * smoothstep(0.075, 0.14, -V.y);
     if (fade <= 0.0) return 0.0;
-    float wd = 0.10 * (1.0 + clamp((slope.x + slope.y) * 5.0, -0.35, 0.35));
+    float wd = 0.10 * (1.0 + clamp((slope.x + slope.y) * 8.0, -0.55, 0.55));
     float2 wide = wd + min(foot, 0.40), x = P.xz + w.cam.xz;
     float wy = P.y + w.cam.y, y0 = floor(wy + 0.01), tol = 0.006 + 0.0004 * dist;
     float2 back = V.xz * ((y0 + 1.0 - wy) / -V.y);
@@ -17222,12 +17222,19 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     if (flow && flat) Fr *= 1.0 - 0.45 * smoothstep(0.55, 0.95, F);
     float3 rgb = mix(body, refl, Fr);
     float line = shore;
+    // A bank that faces the camera goes on under clear water and in its mirror image, so the line alone looked painted on the block. The first bit of water in front of
+    // it takes the water's color at the brightness that is already there: the water visibly starts at the line. th0: the way through the water, without refraction.
+    if (flat && th0 < 1.6) {
+        float3 hue = pow(max(tint, float3(0.02)), float3(0.45));
+        float edge = (1.0 - smoothstep(0.0, 1.6, th0)) * (1.0 - smoothstep(24.0, 44.0, dist)) * (flow ? 0.6 : 1.0);
+        rgb = mix(rgb, hue * (dot(rgb, float3(0.2126, 0.7152, 0.0722)) / max(dot(hue, float3(0.2126, 0.7152, 0.0722)), 0.05)) * 1.35, 0.65 * edge);
+    }
     if (shore > 0.0) {
         // Patchy and drifting, or it looks like an outline; mostly a share of what is already there, so it stays dim in the shade, and without the sky's blue.
         float2 g = tile.sample(wa_tile_s, (P.xz + w.cam.xz) * (57.0 / 1024.0) + w.offs[1].xy, level(clamp(log2(max(fp * 14.0, 1.0)), 0.0, 6.0))).xy;
         shore *= clamp(0.62 + 0.42 * g.x, 0.15, 1.0);
         float l = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-        rgb += (mix(rgb, float3(l), 0.6) * 1.0 + 0.10 * dot(light, float3(0.2126, 0.7152, 0.0722))) * shore;
+        rgb += (mix(rgb, float3(l), 0.6) * 0.7 + 0.08 * dot(light, float3(0.2126, 0.7152, 0.0722))) * shore;
     }
     rgb += glint;
     // vanilla's fog over the water (the same distances as the terrain shader: spherical and cylindrical, camera relative)

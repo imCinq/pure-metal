@@ -718,7 +718,9 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
 `wa_shoreline` draws a thin soft line where water meets a bank. The distance to the block edge is exact (world grid), so the line has the same width on every
 bank. A bank on the camera's side stands a ninth of a block over the water and hides where they meet; there the line follows its top edge. Only the question whether the next cell is a bank comes from the opaque depth (`wa_bank`): two looks into that cell have to
 agree, and the scene there has to lie on a face or the top of the block. Falling water is not opaque, so waterfalls get no line. It is patchy (a drifting pattern), neutral in color and mostly a share of the
-brightness already there, so it stays dim in the shade. It is half as strong on flowing water
+brightness already there, so it stays dim in the shade. Where a bank faces the camera, the first 1.6 blocks of
+the way through the water also take the water's color (`edge` in `wa_shade`): the block goes on under clear water and in its mirror image, and the line alone looked
+painted on it. It is half as strong on flowing water
 and fades out below a pixel's width and between 24 and 44 blocks. Test: `PM_WATER_ONLY=shoreline`.
 
 ## Underwater light (P2a composite, mode 3)
