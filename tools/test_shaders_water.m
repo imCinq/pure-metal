@@ -304,7 +304,7 @@ static NSString *scene_source(void) {
      "    if (h.x > 0.0 && h.x < h.y && h.x < tt) { tt = h.x; float3 q = dir * tt; col = float3(0.55, 0.53, 0.50) * (0.85 + 0.15 * step(0.5, fract(q.y * 0.5))); }\n"
      "  }\n"
      "  if (s.g.w == 9.0) {\n"
-     "    float4 h = blk_trace(s.c.xyz, dir, rd); tt = h.x; col = h.yzw;\n"
+     "    float4 h = blk_trace(s.c.xyz, dir, rd); tt = h.x; col = h.yzw; if (fract((s.c.x + dir.x * tt) * 0.25) < 0.5) col *= 0.22;\n"
      "    float2 b = box_hit(dir, float3(5.6, 62.7, 13.7) - s.c.xyz, float3(7.1, 63.3, 14.8) - s.c.xyz);\n"
      "    if (s.f.y < 0.0 && b.x > 0.0 && b.x < b.y && b.x < tt) { tt = b.x; col = float3(0.30, 0.20, 0.10); }\n"
      "  }\n"
@@ -2017,23 +2017,23 @@ static void test_shoreline(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) 
     static const struct { float eye[3], at[3]; } VIEW[] = {
         { { 6.3f, 65.6f, 4.2f }, { 10.0f, 62.5f, 11.0f } }, { { -2.4f, 64.7f, 17.3f }, { 4.0f, 62.4f, 14.0f } },
         { { 12.2f, 65.2f, 15.4f }, { 12.0f, 63.2f, 23.5f } }, { { 11.6f, 69.7f, 26.2f }, { 11.0f, 62.0f, 20.0f } },
-        { { 20.2f, 64.6f, -1.7f }, { 9.0f, 62.7f, 12.0f } },
+        { { 20.2f, 64.6f, -1.7f }, { 9.0f, 62.7f, 12.0f } }, { { 1.7f, 64.3f, 2.9f }, { 1.9f, 62.9f, 4.6f } }, { { 10.3f, 64.6f, -0.9f }, { 10.6f, 62.9f, 0.9f } },
     };
     Img a, b;
     img_init(d, &a, W, H); img_init(d, &b, W, H);
     void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
     uint8_t *row = malloc((size_t)W * H * 4);
     long banks = 0, drawn = 0, wrong = 0, open = 0;
-    for (int n = 0; n < 15; n++) { // every view also with the camera turned by a third and two thirds of a pixel
-        int v = n % 5;
+    for (int n = 0; n < 21; n++) { // every view also with the camera turned by a third and two thirds of a pixel
+        int v = n % 7;
         Look L = BASE;
         L.scene = NOON; L.glass = 0; L.floater = 0; L.pillar = 0; L.clouds = 1; L.high = 1; L.flowing = 0;
         simd_float3 e = { VIEW[v].eye[0], VIEW[v].eye[1], VIEW[v].eye[2] }, t = { VIEW[v].at[0], VIEW[v].at[1], VIEW[v].at[2] }, f3 = simd_normalize(t - e);
         L.height = e.y - 62.0f - 8.0f / 9.0f;
         L.pitch = asinf(f3.y);
         L.yaw = atan2f(f3.z, f3.x) - atan2f(sb[L.scene].sky.sun[2], sb[L.scene].sky.sun[0]);
-        L.yaw += (float)(n / 5) / 3.0f * FOV / H;
-        L.pitch += (float)(n / 5) / 3.0f * FOV / H;
+        L.yaw += (float)(n / 7) / 3.0f * FOV / H;
+        L.pitch += (float)(n / 7) / 3.0f * FOV / H;
         Frame f;
         setup(&L, W, H, 0, 0, 1234.5, &f);
         f.s.g[3] = 9.0f; f.s.f[1] = -1.0f;
@@ -2043,10 +2043,14 @@ static void test_shoreline(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) 
         frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 2, 0, NULL, NULL, false, false);
         img_read(d, seq, &a);
         check_finite(a.px, (size_t)W * H, "shoreline");
-        if (out && n < 5) {
+        if (out && n < 7) {
             graded8(d, seq, a.color, out8, W, H, L.scene, row);
             char path[1024];
             snprintf(path, sizeof(path), "%s/shoreline-%d.png", out, v);
+            write_png(path, row, W, H);
+            frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, 2, 15, NULL, NULL, false, false);
+            graded8(d, seq, b.color, out8, W, H, L.scene, row);
+            snprintf(path, sizeof(path), "%s/shoreline-%d-line.png", out, v);
             write_png(path, row, W, H);
         }
         // 15: tests only, the line alone
@@ -2064,10 +2068,14 @@ static void test_shoreline(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) 
             for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) if (shore_top(cx + i, cz + j) > 62.9f && !shore_fall(cx + i, cz + j)) {
                 float ddx = fmaxf(fmaxf(cx + i - wx, wx - cx - i - 1), 0), ddz = fmaxf(fmaxf(cz + j - wz, wz - cz - j - 1), 0);
                 best = fminf(best, hypotf(ddx, ddz));
+                // a bank on the camera's side is seen by its top edge
+                float up = 1.0f / 9.0f / -dir.y, tx = wx - dir.x * up, tz = wz - dir.z * up;
+                ddx = fmaxf(fmaxf(cx + i - tx, tx - cx - i - 1), 0); ddz = fmaxf(fmaxf(cz + j - tz, tz - cz - j - 1), 0);
+                if (up < 0.4f && shore_top(cx + i, cz + j) == 63.0f) best = fminf(best, hypotf(ddx, ddz));
             }
             bool rim = px < 40 || y < 40 || px >= W - 40 || y >= H - 40;
             bool seen = tt * f.w.cam[3] / -dir.y < 0.06f; // under a pixel wide the line fades out
-            if (best < 0.05f && !rim && seen) { banks++; drawn += c[0] > 0.3f; }
+            if (best < 0.03f && !rim && seen) { banks++; drawn += c[0] > 0.3f; }
             if (best > 0.40f) { open++; wrong += c[0] > 0.02f; }
         }
     }

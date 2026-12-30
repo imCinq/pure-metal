@@ -16579,7 +16579,8 @@ int wa_bank(constant WaterP &w, texture2d<float, access::read> snapD, float2 q, 
     if (any(uv < 0.0) || any(uv >= 1.0)) return 2;
     uint2 at = uint2(uv * w.size.xy);
     float z = snapD.read(at).x;
-    if (!(z > 0.0) || z > 1.0) return 0;
+    // Open water ends here, on one read: the scene is behind q (reverse Z, w is the distance along the view).
+    if (!(z * (h.w + 0.06) > h.z) || z > 1.0) return 0;
     float3 S = wa_unproject(w, (float2(at) + 0.5) * w.size.zw * 2.0 - 1.0, z);
     if (length(S) > length(Q) + 0.02 + tol) return 0;
     float2 c = S.xz + w.cam.xz - floor(q);
@@ -16597,34 +16598,52 @@ bool wa_bank2(constant WaterP &w, texture2d<float, access::read> snapD, float2 q
     int b = wa_bank(w, snapD, qb, y0, tol);
     return b != 0 && (a == 1 || b == 1);
 }
-// The soft line where still or flowing water meets a bank, 0..1. foot: the pixel's size along x and z on the water. The distance to the block edge is exact, only the
-// question whether there is a bank comes from the screen: the line keeps its width and place from every side and does not move with the camera.
-float wa_shoreline(constant WaterP &w, texture2d<float, access::read> snapD, float3 P, float3 V, float2 foot, float2 slope, float dist) {
-    float fade = (1.0 - smoothstep(24.0, 44.0, dist)) * smoothstep(0.075, 0.14, -V.y);
-    if (fade <= 0.0) return 0.0;
-    float2 x = P.xz + w.cam.xz, c = floor(x), f = x - c;
-    float2 e = min(f, 1.0 - f), sgn = select(float2(-1.0), float2(1.0), f > 0.5);
-    float wd = 0.15 * (1.0 + clamp((slope.x + slope.y) * 5.0, -0.35, 0.35));
-    float2 wide = wd + min(foot, 0.40);
-    // How strong the line would be here: only where it shows is the screen looked at.
+// One pass of the line at x (world): only sides where want is true. wd: the width, wide: with the pixel's size.
+float wa_bank_line(constant WaterP &w, texture2d<float, access::read> snapD, float2 x, bool2 want, bool corner, float y0, float wd, float2 wide, float fade, float tol) {
+    float2 c = floor(x), f = x - c, e = min(f, 1.0 - f), sgn = select(float2(-1.0), float2(1.0), f > 0.5);
     float2 thin = wd / wide;
     thin *= thin; // under a pixel wide it fades out instead of breaking into dashes
+    // How strong the line would be here: only where it shows is the screen looked at.
     float2 l = saturate((1.0 - smoothstep(float2(0.0), wide, e)) * thin * fade * 1.08 - 0.08);
     bool2 close = l > 0.0;
     if (!any(close)) return 0.0;
     float2 q = c + select(float2(0.0), float2(1.0), f > 0.5) + sgn * 0.05;
-    float y0 = floor(P.y + w.cam.y + 0.01), tol = 0.006 + 0.0004 * dist;
     float2 in2 = x - sgn * 0.27; // a second look along the edge, past a plant or an animal in front of the first
     float2 k = float2(0.0);
-    if (close.x && wa_bank2(w, snapD, float2(q.x, x.y), float2(q.x, in2.y), y0, tol)) k.x = 1.0;
-    if (close.y && wa_bank2(w, snapD, float2(x.x, q.y), float2(in2.x, q.y), y0, tol)) k.y = 1.0;
+    if (close.x && want.x && wa_bank2(w, snapD, float2(q.x, x.y), float2(q.x, in2.y), y0, tol)) k.x = 1.0;
+    if (close.y && want.y && wa_bank2(w, snapD, float2(x.x, q.y), float2(in2.x, q.y), y0, tol)) k.y = 1.0;
     float line = max(l.x * k.x, l.y * k.y);
-    if (all(close) && k.x + k.y == 0.0) {
+    if (corner && all(close) && line == 0.0) {
         // the outer corner of a bank: around the corner point
-        float ew = max(wide.x, wide.y), r = length(e);
-        if (r < ew && wa_bank2(w, snapD, q, q + sgn * 0.2, y0, tol)) line = saturate((1.0 - smoothstep(0.0, ew, r)) * min(thin.x, thin.y) * fade * 1.08 - 0.08);
+        float ew = max(wide.x, wide.y), d = length(e);
+        if (d < ew && wa_bank2(w, snapD, q, q + sgn * 0.2, y0, tol)) line = saturate((1.0 - smoothstep(0.0, ew, d)) * min(thin.x, thin.y) * fade * 1.08 - 0.08);
     }
     return line;
+}
+// The soft line where still or flowing water meets a bank, 0..1. foot: the pixel's size along x and z on the water. The distance to the block edge is exact, only the
+// question whether there is a bank comes from the screen. A bank on the far side meets the water at the water's height. One on the camera's side stands over the water
+// and hides the place where they meet: there the line follows its top edge, so x is taken where the view ray passes the top of the block.
+float wa_shoreline(constant WaterP &w, texture2d<float, access::read> snapD, float3 P, float3 V, float2 foot, float2 slope, float dist) {
+    float fade = (1.0 - smoothstep(24.0, 44.0, dist)) * smoothstep(0.075, 0.14, -V.y);
+    if (fade <= 0.0) return 0.0;
+    float wd = 0.10 * (1.0 + clamp((slope.x + slope.y) * 5.0, -0.35, 0.35));
+    float2 wide = wd + min(foot, 0.40), x = P.xz + w.cam.xz;
+    float wy = P.y + w.cam.y, y0 = floor(wy + 0.01), tol = 0.006 + 0.0004 * dist;
+    float2 back = V.xz * ((y0 + 1.0 - wy) / -V.y);
+    float2 top = x - back;
+    float nearFade = fade * (1.0 - smoothstep(0.45, 0.80, length(back)));
+    float2 cell = floor(top);
+    // Farmland and paths are a sixteenth lower: right at their edge the ray is inside the bank's cell at full height already.
+    if (nearFade > 0.0 && any(cell != floor(x))) {
+        float2 q = clamp(top, cell + 0.05, cell + 0.95);
+        if (wa_bank2(w, snapD, q, mix(q, cell + 0.5, 0.5), y0, tol)) {
+            float2 thin = wd / wide;
+            return saturate(min(thin.x, thin.y) * min(thin.x, thin.y) * nearFade * 1.08 - 0.08);
+        }
+    }
+    bool2 nearX = (fract(top) > 0.5) == (V.xz < 0.0), farX = (fract(x) > 0.5) == (V.xz >= 0.0);
+    float line = nearFade > 0.0 ? wa_bank_line(w, snapD, top, nearX, any(nearX), y0, wd, wide, nearFade, tol) : 0.0;
+    return max(line, wa_bank_line(w, snapD, x, farX, all(farX), y0, wd, wide, fade, tol));
 }
 struct WaShade { float4 color; float depth; bool keep; };
 // Shades one pixel: keep = false leaves it as it was (no water, or something in front of the water).
@@ -17202,7 +17221,15 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float Fr = flat ? F : (side ? F * 0.50 * smoothstep(0.0, 0.25, R.y) : 0.0);
     if (flow && flat) Fr *= 1.0 - 0.45 * smoothstep(0.55, 0.95, F);
     float3 rgb = mix(body, refl, Fr);
-    rgb = mix(rgb, max(rgb, light * 1.5), shore * 0.55) + glint;
+    float line = shore;
+    if (shore > 0.0) {
+        // Patchy and drifting, or it looks like an outline; mostly a share of what is already there, so it stays dim in the shade, and without the sky's blue.
+        float2 g = tile.sample(wa_tile_s, (P.xz + w.cam.xz) * (57.0 / 1024.0) + w.offs[1].xy, level(clamp(log2(max(fp * 14.0, 1.0)), 0.0, 6.0))).xy;
+        shore *= clamp(0.62 + 0.42 * g.x, 0.15, 1.0);
+        float l = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+        rgb += (mix(rgb, float3(l), 0.6) * 1.0 + 0.10 * dot(light, float3(0.2126, 0.7152, 0.0722))) * shore;
+    }
+    rgb += glint;
     // vanilla's fog over the water (the same distances as the terrain shader: spherical and cylindrical, camera relative)
     float fogv = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
     rgb = mix(rgb, w.fogCol.rgb, saturate(fogv));
@@ -17221,7 +17248,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         else if (dbg == 8u || dbg == 10u) rgb = light; // the sky, sun and block light on the water body (F3 + K "view water light")
         else if (dbg == 13u) rgb = float3(0.5); // tests only: a constant (the water pixels of a frame)
         else if (dbg == 14u) rgb = float3(0.0);
-        else if (dbg == 15u) rgb = flat ? float3(shore, 0.25, 0.5) : float3(0.0); // tests only: the shoreline
+        else if (dbg == 15u) rgb = flat ? float3(line, 0.25, 0.5) : float3(0.0); // tests only: the shoreline
     }
 
     if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
