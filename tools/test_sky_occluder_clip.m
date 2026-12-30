@@ -78,6 +78,78 @@ static int compareDouble(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
+/** The same draw through Metal 4 (compiler, argument tables, its own command queue); returns NO where Metal 4 is missing. */
+static BOOL drawMetal4(NSString *dir, NSString *vertexName, id<MTLTexture> target, const void *projection, const float *info,
+                       const Transforms *t) {
+    if (@available(macOS 26.0, *)) {
+        if (![device supportsFamily:MTLGPUFamilyMetal4]) return NO;
+        NSError *error = nil;
+        MTL4LibraryFunctionDescriptor *stage[2];
+        NSArray<NSString *> *names = @[ vertexName, @"fsh-stock.metal" ];
+        for (int i = 0; i < 2; i++) {
+            stage[i] = [MTL4LibraryFunctionDescriptor new];
+            stage[i].library = library([NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:names[i]] encoding:NSUTF8StringEncoding error:nil]);
+            stage[i].name = @"main0";
+        }
+        MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
+        d.vertexFunctionDescriptor = stage[0];
+        d.fragmentFunctionDescriptor = stage[1];
+        MTL4RenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[0];
+        c.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        c.blendingState = MTL4BlendStateEnabled;
+        c.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+        id<MTLRenderPipelineState> state = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&error];
+        if (!state) { NSLog(@"%@", error); exit(1); }
+
+        id<MTLResidencySet> resident = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+        [resident addAllocation:target];
+        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
+        ad.maxBufferBindCount = 4;
+        id<MTL4ArgumentTable> tables[2];
+        NSMutableArray *buffers = [NSMutableArray new];
+        const void *data[3] = { projection, info, t };
+        size_t sizes[3] = { sizeof(simd_float4x4), 2 * sizeof(float), sizeof(Transforms) };
+        NSArray<NSString *> *blocks = @[ @"Projection", @"SkyOccluderInfo", @"DynamicTransforms" ];
+        for (int i = 0; i < 2; i++) {
+            tables[i] = [device newArgumentTableWithDescriptor:ad error:&error];
+            for (int b = 0; b < 3; b++) {
+                int index = bufferIndex(dir, names[i], blocks[b]);
+                if (index < 0) continue;
+                id<MTLBuffer> buffer = [device newBufferWithBytes:data[b] length:sizes[b] options:MTLResourceStorageModeShared];
+                [buffers addObject:buffer];
+                [resident addAllocation:buffer];
+                [tables[i] setAddress:buffer.gpuAddress atIndex:index];
+            }
+        }
+        [resident commit];
+        id<MTL4CommandQueue> q = [device newMTL4CommandQueue];
+        [q addResidencySet:resident];
+        id<MTL4CommandBuffer> cb = [device newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[device newCommandAllocator]];
+        MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTL4RenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
+        [e setRenderPipelineState:state];
+        [e setArgumentTable:tables[0] atStages:MTLRenderStageVertex];
+        [e setArgumentTable:tables[1] atStages:MTLRenderStageFragment];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+        [cb endCommandBuffer];
+        [q commit:&cb count:1];
+        id<MTLSharedEvent> done = [device newSharedEvent];
+        [q signalEvent:done value:1];
+        if (![done waitUntilSignaledValue:1 timeoutMS:5000]) { NSLog(@"Metal 4 timeout"); exit(1); }
+        return YES;
+    }
+    return NO;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) return 2;
@@ -111,7 +183,7 @@ int main(int argc, char **argv) {
         float pitches[] = { -90, -40, -10, 0, 10, 40, 90 };
         float angles[][2] = { { -1, -8 }, { 15, 10 }, { 40, 20 } };
         double gpu[2] = { 0, 0 };
-        int failed = 0;
+        int failed = 0, m4Views = 0, m4Worst = 0;
         for (int a = 0; a < 3; a++) {
             for (int p = 0; p < 7; p++) {
                 for (int r = 0; r < 3; r++) {
@@ -152,6 +224,21 @@ int main(int argc, char **argv) {
                     if (max > 1) failed++;
                     if (diffs || r == 0) printf("angles %g/%g pitch %g roll %.1f: max diff %d, differing bytes %zu, bytes the stock draw changes %.1f%%\n",
                         info[0], info[1], pitches[p], roll, max, diffs, 100.0 * changed / bytes);
+                    if (p % 3 == 0 || p == 4) {
+                        int ran = 1;
+                        for (int i = 0; i < 2 && ran; i++) {
+                            [target replaceRegion:all mipmapLevel:0 withBytes:noise bytesPerRow:W * 4];
+                            ran = drawMetal4(dir, vertex[i], target, &projection, info, &t);
+                            if (ran) [target getBytes:out[i] bytesPerRow:W * 4 fromRegion:all mipmapLevel:0];
+                        }
+                        if (ran) {
+                            int m4max = 0;
+                            for (size_t k = 0; k < bytes; k++) { int d = abs(out[0][k] - out[1][k]); if (d > m4max) m4max = d; }
+                            if (m4max > 1) failed++;
+                            if (m4max > m4Worst) m4Worst = m4max;
+                            m4Views++;
+                        }
+                    }
                     // Time the default angles at the usual views, stock and clipped interleaved.
                     if (a == 0 && r == 0 && (p == 2 || p == 3 || p == 4 || p == 0)) {
                         double times[2][40];
@@ -179,6 +266,8 @@ int main(int argc, char **argv) {
                 }
             }
         }
+
+        printf("Metal 4: %d views, max diff %d\n", m4Views, m4Worst);
 
         // Vignette: the pass around it stays (the rest of the GUI draws there), so time the pass with one small draw, with and without it.
         id<MTLLibrary> lib = library(@"#include <metal_stdlib>\nusing namespace metal;\n"
