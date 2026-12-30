@@ -723,6 +723,9 @@ the way through the water also take the water's color (`edge` in `wa_shade`): th
 painted on it. It is half as strong on flowing water
 and fades out below a pixel's width and between 24 and 44 blocks. Test: `PM_WATER_ONLY=shoreline`.
 
+**Reflections beside a stepped bank** (`wa_ssr`): a ray running along a wall can use up its 48 steps before it meets the next one, and showed the sky: ragged pale lines.
+Such a ray now looks on in up to 20 growing steps, then the usual refinement and checks decide. Test: `PM_WATER_ONLY=ragged`.
+
 ## Underwater light (P2a composite, mode 3)
 
 - **Shafts** (`uw_shade`): sunlight is a pattern over the point where it enters the surface, a sum of 14 moving waves. A sample is lit by the entry point found by

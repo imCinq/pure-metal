@@ -262,6 +262,7 @@ static NSString *scene_source(void) {
      "float blk_top(float2 c) {\n"
      "  if (c.x < 0.0 || c.x > 23.0 || c.y > 23.0 || c.y < 0.0) return c.y > 23.0 ? 68.0 : c.x < 0.0 && c.y > 12.0 ? 62.9375 : 63.0;\n"
      "  if (c.x < 3.0 && c.y < 6.0 - c.x * 2.0) return 63.0;\n"
+     "  if (c.x + c.y >= 37.0) return min(63.0 + (c.x + c.y - 37.0), 66.0);\n" // terraces in a diagonal staircase
      "  if (all(c == float2(9.0, 9.0)) || all(c == float2(10.0, 10.0))) return 63.0;\n"
      "  if (all(c == float2(14.0, 8.0))) return 62.0;\n"
      "  return 59.0; }\n"
@@ -2008,10 +2009,12 @@ static void test_step(PMDevice *d, uint64_t *seq, Ctx *x) {
 static float shore_top(int x, int z) {
     if (x < 0 || x > 23 || z > 23 || z < 0) return z > 23 ? 68.0f : x < 0 && z > 12 ? 62.9375f : 63.0f;
     if (x < 3 && z < 6 - x * 2) return 63.0f;
+    if (x + z >= 37) return fminf(63.0f + (float)(x + z - 37), 66.0f);
     if ((x == 9 && z == 9) || (x == 10 && z == 10)) return 63.0f;
     return x == 14 && z == 8 ? 62.0f : 59.0f;
 }
 static bool shore_fall(int x, int z) { return z == 23 && (x == 11 || x == 12); }
+static void raw_dump(PMDevice *d, const float *px, size_t n);
 static void graded8(PMDevice *d, uint64_t *seq, void *tex, void *out8, int w, int h, int scene, uint8_t *out);
 static void test_shoreline(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
     const int W = 960, H = 540;
@@ -2087,6 +2090,70 @@ static void test_shoreline(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) 
     free(row);
     pm_release(out8);
     img_free(&a); img_free(&b);
+}
+
+// ---- 10c: holes in the reflection of a terraced bank -------------------------------------------------------------------------------------------------------------
+// A reflected ray that finds nothing shows the sky; between two steps of a bank that was a ragged pale line. Counts pale pixels with the dark bank within 6 pixels on
+// both sides, in the reflection alone. PM_WATER_OUT writes ragged-<n>.png (the frame) and ragged-<n>-refl.png.
+static void test_ragged(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
+    const int W = 1470, H = 923;
+    static const float VIEW[3][6] = { { 14.0f, 65.0f, 10.0f, 18.5f, 63.0f, 18.0f }, { 17.3f, 64.6f, 13.1f, 19.6f, 62.8f, 17.2f }, { 10.4f, 66.4f, 14.6f, 17.0f, 63.0f, 19.0f } };
+    Img a;
+    img_init(d, &a, W, H);
+    void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+    uint8_t *row = malloc((size_t)W * H * 4);
+    long holes = 0, bank = 0;
+    for (int hi = 1; hi <= 2; hi++) for (int v = 0; v < 3; v++) {
+        Look L = BASE;
+        L.scene = NOON; L.glass = 0; L.floater = 0; L.pillar = 0; L.clouds = 1; L.high = hi; L.flowing = 0;
+        const float *V = VIEW[v];
+        simd_float3 e = { V[0], V[1], V[2] }, f3 = simd_normalize((simd_float3){ V[3], V[4], V[5] } - e);
+        L.height = e.y - 62.0f - 8.0f / 9.0f;
+        L.pitch = asinf(f3.y);
+        L.yaw = atan2f(f3.z, f3.x) - atan2f(sb[L.scene].sky.sun[2], sb[L.scene].sky.sun[0]);
+        Frame f;
+        setup(&L, W, H, 0, 0, 1234.5, &f);
+        f.s.g[3] = 9.0f; f.s.f[1] = 0.0f;
+        for (int k = 0; k < 3; k++) { f.s.c[k] = e[k]; f.w.cam[k] = e[k]; }
+        f.w.cam[0] += 1.0f; f.w.cam[2] += 1024.0f - 32.0f;
+        if (getenv("PM_WATER_SSR_PROBE")) f.w.misc[2] = (float)atof(getenv("PM_WATER_SSR_PROBE"));
+        if (out) {
+            frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 3, 0, NULL, NULL, false, false);
+            graded8(d, seq, a.color, out8, W, H, L.scene, row);
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/ragged-%d-%d.png", out, hi, v);
+            write_png(path, row, W, H);
+        }
+        frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 3, 3, NULL, NULL, false, false);
+        img_read(d, seq, &a);
+        check_finite(a.px, (size_t)W * H, "ragged");
+        if (getenv("PM_WATER_RAW_OUT")) raw_dump(d, a.px, (size_t)W * H * 4);
+        if (out) {
+            graded8(d, seq, a.color, out8, W, H, L.scene, row);
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/ragged-%d-%d-refl.png", out, hi, v);
+            write_png(path, row, W, H);
+        }
+        // the sky is far bluer than anything in this scene
+        #define SKY(i) (a.px[(i) * 4 + 2] > 0.30f && a.px[(i) * 4 + 2] > a.px[(i) * 4])
+        long h0 = holes, b0 = bank;
+        for (int y = 6; y < H - 6; y++) for (int px = 6; px < W - 6; px++) {
+            size_t i = (size_t)y * W + px;
+            if (!SKY(i)) { bank++; continue; }
+            bool l = false, r = false, u = false, b = false;
+            for (int k = 1; k <= 6; k++) { l |= !SKY(i - k); r |= !SKY(i + k); u |= !SKY(i - (size_t)k * W); b |= !SKY(i + (size_t)k * W); }
+            holes += (l && r) || (u && b);
+        }
+        #undef SKY
+        printf("    %s view %d: %ld pale pixels in %ld of the bank\n", hi == 1 ? "Ultra" : "High", v, holes - h0, bank - b0);
+    }
+    printf("  %s reflection holes: %ld\n", d->m4 ? "Metal 4" : "Metal 3", holes);
+    // about 5900 are real sky between the waves (the same with twice the ray steps); the ragged lines made it 8600
+    CHECK(holes < 6500, "ragged pale lines in the reflection of a bank (%ld px)", holes);
+    checks++;
+    free(row);
+    pm_release(out8);
+    img_free(&a);
 }
 
 // ---- 11: looks ----------------------------------------------------------------------------------------------------------------------------------------------
@@ -2405,6 +2472,7 @@ int main(void) {
             if (!only || strstr(only, "contact")) test_contact(d, &seq, &x);
             if (!only || strstr(only, "step")) test_step(d, &seq, &x);
             if (!only || strstr(only, "shoreline")) test_shoreline(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
+            if (!only || strstr(only, "ragged")) test_ragged(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             if (!only || strstr(only, "ssr")) test_ssr(d, &seq, &x);
             if (!only || strstr(only, "gate")) test_gate(d, &seq, &x);
             if (!only || strstr(only, "fresnel")) test_fresnel(d, &seq, &x);

@@ -16473,7 +16473,7 @@ float4 wa_ssr(constant WaterP &w, uint levels, texture2d<float, access::read> sn
     float t = 1.5, tPrev = 0.0;
     // Starting three levels up skips the empty space over the water in a few steps (a fifth to a quarter off the whole water pass, about 0.1 % of the pixels differ).
     int level = min(minLevel + 3, maxLevel);
-    bool hit = false;
+    bool hit = false, ahead = false;
     float hitT = 0.0;
     for (int it = 0; it < maxIt && t < nLoop; it++) {
         float3 p = s0 + st * t;
@@ -16508,10 +16508,22 @@ float4 wa_ssr(constant WaterP &w, uint levels, texture2d<float, access::read> sn
     // At a wall step the nearer face can keep every parent cell occupied. The march then
     // runs out of steps beside the wall. Bracket a local crossing for the same refinement.
     if (!hit) {
-        if (contact <= 0.0 || t >= nLoop) return float4(0.0);
+        if (t >= nLoop) return float4(0.0);
         float3 end = s0 + st * t;
         if (any(end.xy < 0.0) || any(end.xy >= w.size.xy)) return float4(0.0);
-        hitT = min(n, t + 0.35 * w.size.y);
+        // The sky here drew ragged pale lines between the steps of a bank. Only for these few rays: look on along the ray in growing steps for the wall they
+        // were about to meet; the refinement and the checks below decide.
+        float a = t, free = tPrev, stepT = max(2.0, w.size.y * (1.0 / 400.0));
+        for (int i = 0; i < 20 && !ahead && a < nLoop; i++) {
+            a = min(a + stepT, nLoop);
+            stepT *= 1.18;
+            float3 p = s0 + st * a;
+            ahead = p.z < snapD.read(uint2(clamp(p.xy, float2(0.0), w.size.xy - 1.0))).x;
+            if (!ahead) free = a;
+        }
+        if (!ahead && contact <= 0.0) return float4(0.0);
+        hitT = ahead ? a : min(n, t + 0.35 * w.size.y);
+        if (ahead) tPrev = free;
     }
     // bisection between the last free sample and the hit
     float lo = tPrev, hi = hitT;
@@ -16529,7 +16541,7 @@ float4 wa_ssr(constant WaterP &w, uint levels, texture2d<float, access::read> sn
         if (!(ph.z < zs)) return float4(0.0);
         float2 ndc = ph.xy * w.size.zw * 2.0 - 1.0;
         float3 wall = wa_unproject(w, ndc, zs);
-        if (wall.y < P.y || length(wall - P) > 3.0 || length(wa_unproject(w, ndc, ph.z)) - length(wall) > 0.6 + 0.03 * length(wall)) return float4(0.0);
+        if (wall.y < P.y || (!ahead && length(wall - P) > 3.0) || length(wa_unproject(w, ndc, ph.z)) - length(wall) > 0.6 + 0.03 * length(wall)) return float4(0.0);
     }
     uint2 q = uint2(clamp(ph.xy, float2(0.0), w.size.xy - 1.0));
     float4 col = float4(snapC.read(q));
