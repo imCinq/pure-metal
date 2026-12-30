@@ -8,7 +8,6 @@
 
 **Performance**
 - Improved FPS by about 2% to 6% with Shaders off when looking at the horizon during the day with Vignette on.
-- Reduced the work needed to draw terrain and build chunks.
 
 **Fixes**
 - Fixed jagged pale lines in water reflections near stepped banks on High and Ultra.
