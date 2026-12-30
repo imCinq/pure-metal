@@ -94,7 +94,7 @@ public abstract class LevelRendererFaceCullingMixin {
         float relZ = (float) (cam.z - renderOrigin.getZ());
         var camera = this.levelRenderState.cameraRenderState;
         boolean trim = TerrainRangeBounds.active()
-            && !camera.isFrustumCaptured && Shaders.preset() == Shaders.Preset.OFF;
+            && !camera.isFrustumCaptured && TerrainShaderProof.stockTerrain() && Shaders.preset() == Shaders.Preset.OFF;
         buckets.emitDraws(draws, relX, relY, relZ, ((DynamicGpuData.IndexedDraw) element).baseInstance(),
             trim ? camera.cullFrustum : null, renderOrigin);
         return true;
