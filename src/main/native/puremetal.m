@@ -7017,6 +7017,7 @@ typedef struct PMSurface {
     // [8] shown frames compared (both need the refresh rate from pm_surface_set_pacing).
     atomic_uint_fast64_t stats[9];
     atomic_int statsEnabled;
+    atomic_uint_fast64_t shownTotal; // frames that reached the screen since creation, never reset (F3 line)
     // Protected by cfgLock so the present thread snapshots a coherent (enabled, refreshNs, pacingIntervalNs,
     // expectedIntervalNs, gen) state and presented handlers only compare timestamps from the active generation.
     PMPacingState pacingState;
@@ -21738,6 +21739,7 @@ static void draw_and_present(PMSurface *s, int slot, PMPresentLease lease) {
                 } else {
                     pacing_record_skipped(s, pacingGen, presentSeq);
                 }
+                if (done.presentedTime > 0) atomic_fetch_add(&s->shownTotal, 1);
                 if (done.presentedTime > 0 && atomic_load(&s->statsEnabled)) {
                     atomic_fetch_add(&s->stats[3], 1);
                     atomic_fetch_add(&s->stats[4], (uint64_t)((done.presentedTime - submitted) * 1e6));
@@ -21921,6 +21923,11 @@ PM_EXPORT int pm_surface_blit(PMDevice *d, PMSurface *s, void *texture, char *er
         }];
         return 1;
     }
+}
+
+// Frames that reached the screen since the surface was created. Does not touch the dev stats.
+PM_EXPORT int64_t pm_surface_shown_total(PMSurface *s) {
+    return (int64_t)atomic_load(&s->shownTotal);
 }
 
 // Copies and resets the seven counters (out[0] to out[6]) described on PMSurface.stats.

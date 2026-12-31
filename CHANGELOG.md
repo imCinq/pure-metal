@@ -28,6 +28,7 @@
 - Fixed about 90 MB of memory staying in use after turning off High shaders with Metal 4.
 
 **Miscellaneous**
+- F3 now shows how many frames per second your Mac renders and how many reach the screen.
 - Added more automated tests for water, sky, terrain and Sodium.
 
 ## 1.4.2
