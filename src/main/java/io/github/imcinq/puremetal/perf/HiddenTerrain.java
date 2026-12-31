@@ -33,7 +33,7 @@ public final class HiddenTerrain {
     public static volatile boolean active = true;
 
     private static final Logger LOGGER = LoggerFactory.getLogger("puremetal");
-    private static final double MIN_MARGIN = 0.5, MAX_MARGIN = 2.0;
+    private static final double MIN_MARGIN = 0.5, MAX_MARGIN = 4.0;
     /** View bobbing moves the eye a little without moving the camera position. */
     private static final double BOB = 0.15;
     private static final int CELL = 2, LEVELS = 192, WORDS = 3, MAX_SECTIONS = 24;
@@ -192,20 +192,23 @@ public final class HiddenTerrain {
             oldAt = time;
         }
         int added = w.added.get(), removed = w.removed.get();
-        // Aim ahead: an answer is used from when it is ready until the next one is.
         double took = slowWorkNs * 1e-9, speed = Math.sqrt(speedX * speedX + speedY * speedY + speedZ * speedZ);
-        double lead = speed > 100.0 ? 0.0 : 1.5 * took; // teleports
-        double aimX = cam.x + speedX * lead, aimY = cam.y + speedY * lead, aimZ = cam.z + speedZ * lead;
-        double margin = Math.min(MAX_MARGIN, MIN_MARGIN + Math.min(speed, 100.0) * (0.6 * took + 0.02));
-        double dx = aimX - askedX, dy = aimY - askedY, dz = aimZ - askedZ;
-        // Moved, or came to rest and the finer answer is worth having.
-        boolean moved = dx * dx + dy * dy + dz * dz > 0.04 || margin < askedMargin - 0.2;
-        if (askedAt == 0L || moved || removed != askedRemoved || added != askedAdded && time - askedAt > 250_000_000L) {
+        if (speed > 100.0) speed = 0.0; // a teleport, not a flight
+        // An answer has to last several times as long as it takes to find, so that a busy processor gets fewer of them. It is used from when it is ready
+        // until the next one is: aim at the middle of that stretch and make it hold for all of it.
+        double period = Math.max(0.08, 4.0 * took);
+        double margin = Math.min(MAX_MARGIN, MIN_MARGIN + speed * (0.5 * period + 0.3 * took + 0.02));
+        double lead = speed == 0.0 ? 0.0 : Math.min(took + 0.5 * period, took + (margin - MIN_MARGIN) / speed);
+        // Ask again just before the camera leaves the last one, or for a finer one after coming to rest.
+        double soon = speed == 0.0 ? 0.0 : 1.3 * took + 0.02;
+        boolean moved = distance(cam, askedX - speedX * soon, askedY - speedY * soon, askedZ - speedZ * soon) > askedMargin - BOB - 0.1
+            || speed < 0.5 && askedMargin > MIN_MARGIN + 0.2;
+        if (askedAt == 0L || moved || removed != askedRemoved || added != askedAdded && time - askedAt > 500_000_000L) {
             synchronized (LOCK) {
                 if (!busy) {
-                    askedX = aimX;
-                    askedY = aimY;
-                    askedZ = aimZ;
+                    askedX = cam.x + speedX * lead;
+                    askedY = cam.y + speedY * lead;
+                    askedZ = cam.z + speedZ * lead;
                     askedMargin = margin;
                     askedAdded = added;
                     askedRemoved = removed;
