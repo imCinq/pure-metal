@@ -120,21 +120,30 @@ public final class HiddenTerrain {
     private HiddenTerrain() {
     }
 
+    /** How many meshed sections were recorded, and how many were not because of a missing hook or a mesh of another world. */
+    private static final AtomicInteger RECORDED = new AtomicInteger(), REFUSED = new AtomicInteger();
+
     /** Meshing thread: remembers the solid cells of a section from the same copy of the blocks its mesh is built from. */
     public static void meshing(RenderSectionRegion region, SectionPos pos) {
         World w = world;
         // A mesh of the world that was just left must not mark ground in the new one.
         if (w != null && region.getLightEngine() == w.lightEngine && (Object) region instanceof Stamped made) record(w, region, pos, made.puremetal$stamp());
+        else REFUSED.incrementAndGet();
     }
 
     /** The same for a mesher whose blocks do not say which world they are of: {@code of} is {@link #enter}'s answer from when the task was made. */
     public static void meshing(@Nullable Object of, BlockGetter blocks, SectionPos pos, long stamp) {
         if (of instanceof World w && w == world) record(w, blocks, pos, stamp);
+        else REFUSED.incrementAndGet();
     }
 
     private static void record(World w, BlockGetter region, SectionPos pos, long stamp) {
         // Without the hooks that say when ground is gone, nothing may count as ground.
-        if (!MixinHooks.hiddenChunksReady()) return;
+        if (!MixinHooks.hiddenChunksReady()) {
+            REFUSED.incrementAndGet();
+            return;
+        }
+        RECORDED.incrementAndGet();
         int sy = pos.y() - w.minSectionY;
         if (sy < 0 || sy >= MAX_SECTIONS) return;
         long[] cells = new long[8]; // by layer, bit z * 8 + x
@@ -210,7 +219,10 @@ public final class HiddenTerrain {
             synchronized (LOCK) {
                 world = next;
                 answer = before = null;
-                request = null;
+                if (request != null) {
+                    request = null;
+                    busy = false; // the worker never saw it, and would leave this set for good
+                }
             }
         }
         return world;
@@ -298,9 +310,10 @@ public final class HiddenTerrain {
         }
         if (time - statsAt > 2_000_000_000L) {
             if (statsAt != 0L && frames > 0) {
-                LOGGER.info("HIDDEN-TERRAIN frames={} withAnswer={}% (inside {} none {} removed {} moved {}) sections/f={} hidden={}% faces/f={} hidden={}% updates={} ms/update={}", frames,
+                LOGGER.info("HIDDEN-TERRAIN frames={} withAnswer={}% (inside {} none {} removed {} moved {}) sections/f={} hidden={}% faces/f={} hidden={}% updates={} ms/update={} recorded={} refused={} hooks={}", frames,
                     100L * answered / frames, missInside, missNone, missRemoved, missMoved, sections / frames, 100L * hiddenSections / Math.max(1L, sections), faces / frames,
-                    100L * hiddenFaces / Math.max(1L, faces), workCount, workCount == 0 ? 0 : workNs / workCount / 100_000L / 10.0);
+                    100L * hiddenFaces / Math.max(1L, faces), workCount, workCount == 0 ? 0 : workNs / workCount / 100_000L / 10.0,
+                    RECORDED.get(), REFUSED.get(), Integer.toHexString(MixinHooks.bits()));
             }
             statsAt = time;
             sections = hiddenSections = faces = hiddenFaces = 0L;

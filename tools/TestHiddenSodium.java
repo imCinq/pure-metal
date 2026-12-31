@@ -23,6 +23,7 @@ public final class TestHiddenSodium {
         ClassLoader loader = new Knot(EnvType.CLIENT).init(new String[]{"--gameDir", args[0]});
         Class.forName("TestHiddenSodium$Ground", true, loader).getMethod("run").invoke(null);
         if (args[1].equals("sodium")) Class.forName("TestHiddenSodium$Body", true, loader).getMethod("run").invoke(null);
+        else Class.forName("TestHiddenSodium$Ground", true, loader).getMethod("vanilla").invoke(null);
     }
 
     /** Which ground is known, whatever draws it: old meshes, sections turned to air, chunks and worlds that are left. */
@@ -47,6 +48,25 @@ public final class TestHiddenSodium {
             if (column == null) return false;
             long[] cells = (long[]) Body.field(column.getClass(), "solid").get(column);
             return cells[SECTION >> 3] != 0L;
+        }
+
+        /** Without Sodium: Minecraft's own block copy, given to the mesher's hook, has to arrive as ground. */
+        public static void vanilla() throws Exception {
+            sun.misc.Unsafe unsafe = (sun.misc.Unsafe) Body.field(sun.misc.Unsafe.class, "theUnsafe").get(null);
+            Class<?> type = net.minecraft.client.renderer.chunk.RenderSectionRegion.class;
+            Body.check(io.github.imcinq.puremetal.perf.Stamped.class.isAssignableFrom(type), "Block copy hook missing");
+            Class<?> compiler = Class.forName("net.minecraft.client.renderer.chunk.SectionCompiler", false, type.getClassLoader());
+            Body.check(java.util.Arrays.stream(compiler.getDeclaredMethods()).anyMatch(m -> m.getName().contains("puremetal$beginLod")), "Mesher hook missing");
+            Object region = unsafe.allocateInstance(type), copy = unsafe.allocateInstance(net.minecraft.client.renderer.chunk.SectionCopy.class);
+            var copies = new net.minecraft.client.renderer.chunk.SectionCopy[27];
+            java.util.Arrays.fill(copies, copy);
+            Body.field(type, "sections").set(region, copies);
+            Object world = Body.make("World", null, -4, new AtomicReferenceArray<>(128 * 128), new AtomicInteger(), new AtomicInteger());
+            Body.field(HiddenTerrain.class, "world").set(null, world);
+            HiddenTerrain.meshing((net.minecraft.client.renderer.chunk.RenderSectionRegion) region, net.minecraft.core.SectionPos.of(1, 1, 1));
+            Body.check(((AtomicInteger) Body.field(world.getClass(), "added").get(world)).get() == 1, "A meshed section was not recorded");
+            Body.field(HiddenTerrain.class, "world").set(null, null);
+            System.out.println("PASS: Minecraft's mesher records the ground");
         }
 
         public static void run() throws Exception {
