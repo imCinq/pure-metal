@@ -9,13 +9,15 @@
 **Performance**
 - Improved FPS by about 2% to 6% with Shaders off when looking at the horizon during the day with Vignette on.
 - Reduced the delay before a frame reaches the screen by about 13 ms on 60 Hz displays with VSync off, when FPS is well above 60 (with and without Sodium).
-- Terrain LOD now merges matching far block faces into larger ones. In one test, this improved FPS by about 20% at 32 chunks with LOD Distance at 50% (without Sodium).
+- Terrain LOD now merges matching far block faces, fills dark caves in the distance and draws far kelp more simply. With the new default LOD Distance, this improved FPS by about 20% at 32 chunks in testing (with and without Sodium).
+- LOD Distance now defaults to 60% instead of 80%. Saved settings stay as they are (with and without Sodium).
 - Reduced the CPU work needed to draw terrain with Metal 4.
 - Reduced memory use by about 170 MB with Metal 3 during testing.
 
 **Fixes**
 - Fixed jagged pale lines in water reflections near stepped banks on High and Ultra.
 - Fixed about 90 MB of memory staying in use after turning off High shaders with Metal 4.
+- Fixed thin lines that could appear across distant water with Shaders on Medium or higher (with and without Sodium).
 
 **Miscellaneous**
 - Added more automated tests for water, sky and terrain.
