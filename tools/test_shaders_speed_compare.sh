@@ -13,7 +13,7 @@ trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/base/src/main/native" "$T/base/tools"
 git show "$BASE:src/main/native/puremetal.m" > "$T/base/src/main/native/puremetal.m"
 git show "$BASE:src/main/native/present_credits.h" > "$T/base/src/main/native/present_credits.h"
-for inc in static_models.inc static_draw.inc; do
+for inc in static_models.inc static_draw.inc present_hold.h; do
     if git cat-file -e "$BASE:src/main/native/$inc" 2>/dev/null; then
         git show "$BASE:src/main/native/$inc" > "$T/base/src/main/native/$inc"
     fi

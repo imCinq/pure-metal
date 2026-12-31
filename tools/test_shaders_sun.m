@@ -2183,6 +2183,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     sp->res[1] = 1.0f; sp->res[2] = (float)c.top; // leaf coverage on and the heightmap cut as the game sends them
     if (preset) sp->res[3] = !strcmp(preset, "medium") ? 1.0f : 2.0f;
     if (getenv("PM_SUN_AO")) sp->res[3] = (float)atoi(getenv("PM_SUN_AO")); // phase 5 AO: 1 Medium, 2 High
+    if (getenv("PM_SUN_PERF_JIT")) { sp->jit[0] = 0.25f / W; sp->jit[1] = -0.5f / H; } // the cost of a MetalFX Temporal frame
     // PM_SUN_RGBA8=1 measures an 8-bit world target (the light data then goes in through an RGBA8 copy; no image compare)
     int rgba8 = getenv("PM_SUN_RGBA8") != NULL;
     MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:rgba8 ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
@@ -3712,6 +3713,117 @@ static SfStats run_sflicker(PMDevice *d, uint64_t *seq, int div, int jitter, int
     g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
     return st;
 }
+// What the player sees: a still camera, the game's 8 jitter steps, and the real MetalFX Temporal scaler at 100 % render scale on the lit picture (8 bit, display values).
+// Printed: the share of output pixels that jump by more than 20 of 255 at least 3 times in 16 settled frames (exact shadows: none). PM_SUN_TX_ONLY=1 runs only this.
+static double tx_scale(id<MTLDevice> dev, int W, int H, uint8_t *const *color, float *const *depth, const double (*jit)[2], int phases) {
+    MTLFXTemporalScalerDescriptor *desc = [MTLFXTemporalScalerDescriptor new];
+    desc.inputWidth = desc.outputWidth = W; desc.inputHeight = desc.outputHeight = H;
+    desc.colorTextureFormat = desc.outputTextureFormat = MTLPixelFormatRGBA8Unorm;
+    desc.depthTextureFormat = MTLPixelFormatR32Float; desc.motionTextureFormat = MTLPixelFormatRG16Float;
+    desc.autoExposureEnabled = NO;
+    id<MTLFXTemporalScaler> sc = [desc newTemporalScalerWithDevice:dev];
+    if (!sc) { printf("  no temporal scaler\n"); return 0.0; }
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLTexture> (^tex)(MTLPixelFormat, int, int, MTLTextureUsage) = ^(MTLPixelFormat f, int w, int h, MTLTextureUsage u) {
+        MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
+        t.usage = u; t.storageMode = MTLStorageModeShared;
+        return [dev newTextureWithDescriptor:t];
+    };
+    id<MTLTexture> c = tex(MTLPixelFormatRGBA8Unorm, W, H, sc.colorTextureUsage), z = tex(MTLPixelFormatR32Float, W, H, sc.depthTextureUsage), m = tex(MTLPixelFormatRG16Float, W, H, sc.motionTextureUsage);
+    id<MTLTexture> ex = tex(MTLPixelFormatR16Float, 1, 1, MTLTextureUsageShaderRead);
+    MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+    od.usage = sc.outputTextureUsage; od.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> o = [dev newTextureWithDescriptor:od];
+    id<MTLBuffer> back = [dev newBufferWithLength:(size_t)W * H * 4 options:MTLResourceStorageModeShared];
+    uint16_t one = 0x3c00;
+    [ex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&one bytesPerRow:2];
+    uint32_t *zero = calloc((size_t)W * H, 4);
+    [m replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:zero bytesPerRow:W * 4];
+    free(zero);
+    uint8_t *prev = malloc((size_t)W * H), *cnt = calloc((size_t)W * H, 1);
+    const int warm = 40, N = warm + 17;
+    for (int k = 0; k < N; k++) {
+        int ph = k % phases;
+        [c replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:color[ph] bytesPerRow:W * 4];
+        [z replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:depth[ph] bytesPerRow:W * 4];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        sc.colorTexture = c; sc.depthTexture = z; sc.motionTexture = m; sc.exposureTexture = ex; sc.outputTexture = o;
+        sc.inputContentWidth = W; sc.inputContentHeight = H;
+        sc.jitterOffsetX = (float)jit[ph][0]; sc.jitterOffsetY = (float)jit[ph][1];
+        sc.motionVectorScaleX = sc.motionVectorScaleY = 1.0f; sc.preExposure = 1.0f; sc.depthReversed = YES; sc.reset = k == 0;
+        [sc encodeToCommandBuffer:cb];
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromTexture:o sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:back destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:0];
+        [b endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        const uint8_t *px = back.contents;
+        for (int i = 0; i < W * H; i++) {
+            int v = px[i * 4], dl = abs(v - prev[i]);
+            if (k > warm) cnt[i] += dl > 20;
+            prev[i] = (uint8_t)v;
+        }
+    }
+    long a = 0;
+    for (int i = 0; i < W * H; i++) a += cnt[i] >= 3;
+    free(prev); free(cnt);
+    return 100.0 * a / (W * H);
+}
+static double run_tx(PMDevice *d, uint64_t *seq, int div, double elev, double az, int snow) {
+    const int W = 960, H = 600; enum { PH = 8 };
+    const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
+    SunCfg c = default_cfg();
+    c.div = div; c.taps = 12; c.passes = 1; c.top = 190; c.htop = 190; c.debug = 0; c.flags = 7;
+    set_light_elevation(&c, elev, az);
+    g_terrTrees = 1;
+    terrace_volume(-128, -200);
+    if (snow) {
+        for (int wz = -200; wz < 56; wz++) for (int wx = -128; wx < 128; wx++) {
+            int h = terrace_h(wx, wz);
+            if (!g_vox[tex_index(wx + 128, h + 1, wz + 200)]) put(wx, h + 1, wz, 3);
+        }
+        finish_scene();
+    }
+    Scene scene = upload_scene(d, seq);
+    g_win[2] = -200;
+    uint8_t *color[PH]; float *depth[PH]; double jit[PH][2];
+    for (int k = 0; k < PH; k++) {
+        Cam cam = { { 0.5, 137.5, g_terrZ0 + 8.0 }, 0.0, -25.0, fovy };
+        jit[k][0] = halton_d(k + 1, 2) - 0.5; jit[k][1] = halton_d(k + 1, 3) - 0.5;
+        Frame f;
+        make_frame(&f, W, H, &cam, jit[k][0], jit[k][1]);
+        float *lum = malloc((size_t)W * H * sizeof(float));
+        int r = 0;
+        Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+        CHECK(r == 1 && d->shSunSpecUsed >= 2, "temporal probe: not the game's sun pass (%d, %d)", r, d->shSunSpecUsed);
+        for (int i = 0; i < W * H; i++) lum[i] = 0.299f * o.rgba[i * 4] + 0.587f * o.rgba[i * 4 + 1] + 0.114f * o.rgba[i * 4 + 2];
+        free_out(&o);
+        color[k] = malloc((size_t)W * H * 4); depth[k] = malloc((size_t)W * H * sizeof(float));
+        memcpy(depth[k], f.depth, (size_t)W * H * sizeof(float));
+        for (int i = 0; i < W * H; i++) {
+            uint8_t v = (uint8_t)(255.0f * powf(fminf(fmaxf(1.6f * lum[i], 0.0f), 1.0f), 1.0f / 2.2f) + 0.5f);
+            color[k][i * 4] = color[k][i * 4 + 1] = color[k][i * 4 + 2] = v; color[k][i * 4 + 3] = 255;
+        }
+        free(lum);
+        free_frame(&f);
+    }
+    double jumpy = tx_scale(DEV_MTL(d), W, H, color, depth, jit, PH);
+    for (int k = 0; k < PH; k++) { free(color[k]); free(depth[k]); }
+    free_scene(&scene);
+    g_terrTrees = 0;
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+    return jumpy;
+}
+static void test_temporal_picture(PMDevice *d, uint64_t *seq) {
+    if (d->m4) return; // the same picture on both
+    // Before the per pixel ray up close: bare 0.0163 % Medium and 0.0055 % High, snow 0.0210 % and 0.0074 %.
+    const double limit[2][2] = { { 0.0100, 0.0050 }, { 0.0160, 0.0074 } };
+    for (int snow = 0; snow < 2; snow++) for (int div = 4; div >= 2; div -= 2) {
+        double sum = 0.0;
+        for (int az = 5; az < 40; az += 10) for (int el = 35; el <= 65; el += 10) sum += run_tx(d, seq, div, el, az, snow) / 16.0;
+        printf("  %s MetalFX Temporal, still camera, %s, %s: %.4f %% of the pixels keep jumping\n", mode_name(d), snow ? "snow" : "bare", div == 4 ? "Medium" : "High", sum);
+        CHECK(sum <= limit[snow][div == 2], "sunlit patches near the camera flicker with MetalFX Temporal: %.4f %%", sum);
+    }
+}
 static void test_moving_shadow_flicker(PMDevice *d, uint64_t *seq) {
     const int divs[2] = { 4, 2 };
     // Baseline percentages at 9387817 for the 17-frame paths, ordered by camera, preset and jitter.
@@ -4080,6 +4192,7 @@ int main(void) {
             if (getenv("PM_SUN_LONE_ONLY")) { test_lone_leaf_shadow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_ROOF_ONLY")) { test_plant_roof(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SNOW_ONLY")) { test_snow_edges(d, &seq); test_swaying_snow(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_TX_ONLY")) { test_temporal_picture(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SFLICKER_ONLY")) { test_moving_shadow_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_JFLICKER_ONLY")) { test_jitter_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_STRIP_ONLY")) { test_loading_strip(d, &seq); pm_device_destroy(d); continue; }
@@ -4124,6 +4237,7 @@ int main(void) {
             test_heightmap_top(d, &seq);
             test_far_terraces(d, &seq);
             test_jitter_flicker(d, &seq);
+            test_temporal_picture(d, &seq);
             test_moving_shadow_flicker(d, &seq);
             build_stage();
             free_scene(&scene);

@@ -12076,12 +12076,15 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
                       texture2d<uint, access::read> pk, int2 f, Surf c0, float3 vb, float3 n, float vis, texture3d<uint, access::read> coarse, constant SunWind &wind) {
     // Only pixels on the block plane itself: a wider tolerance let pixels at block corners retrace from the neighbouring face
     // and drew thin lit lines along the edges of shaded faces.
+    bool layer = false;
     float plane = dot(round(vb) - vb, n);
     float planeTol = 0.003 + 0.0001 * max(c0.w - 32.0, 0.0);
     if (abs(plane) >= planeTol) {
         // Far away a snow layer's top (and a slab's) counts too: it lies an eighth step above the block plane, and left out whole snow fields took the light of
         // whatever the coarse texels hit, another mix every frame.
-        if (n.y < 0.5 || c0.w < 26.0) return vis;
+        // Up close only with the jitter of MetalFX Temporal, where the tips of sunlit patches on snow came and went with its steps.
+        if (n.y < 0.5 || (c0.w < 26.0 && !(s.jit.x != 0.0 || s.jit.y != 0.0))) return vis;
+        layer = s.jit.x != 0.0 || s.jit.y != 0.0;
         plane = round(vb.y * 8.0) * 0.125 - vb.y;
         if (abs(plane) >= planeTol) return vis;
         uint top = sun_probe(p, vol, vb - float3(0.0, 0.06, 0.0));
@@ -12117,6 +12120,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     // blockerless back facing samples of a shaded corner, and the short retrace relit the crease (thin lit lines on block edges).
     // Far away a block is as small as a texel, so what the texels around a pixel hit changes with every step of the camera. There the pixel's own ray decides alone.
     float own = max(lowSun ? reachWeight : 0.0, smoothstep(26.0, 34.0, c0.w));
+    if (layer) own = 1.0;
     bool mixed = any(uz >= 128u) || !all(solidT || plantT);
     if (mixed && own <= 0.0) return vis;
     uint4 uw = uint4(u0.w, u1.w, u2.w, u3.w);
@@ -12785,7 +12789,7 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
     }
     if (bandT > 0.0 && leafPix) tFar = bandT;
     if (sun_half_c == 1u) {
-        g.a = uint2(as_type<uint>(vis), face | (leafPix ? 8u : 0u) | (refineCand || c0.w >= 26.0 ? 16u : 0u) | (vbUp ? 32u : 0u) | (tFar > 0.0 ? 64u : 0u) | 128u);
+        g.a = uint2(as_type<uint>(vis), face | (leafPix ? 8u : 0u) | (refineCand || c0.w >= 26.0 || (s.jit.x != 0.0 || s.jit.y != 0.0) ? 16u : 0u) | (vbUp ? 32u : 0u) | (tFar > 0.0 ? 64u : 0u) | 128u);
         if (sun_glass_c) {
             uint3 t = uint3(saturate(transmission) * float3(2097151.0, 2097151.0, 4194303.0) + 0.5);
             g.b = uint2(t.x | (t.z << 21), t.y | ((t.z >> 11) << 21));
@@ -13205,7 +13209,10 @@ fragment SunHalf pm_sh_sun_relight_q_fs(SunRelightV in [[stage_in]], texture2d<f
     bool refine = !same || (u[0].x > 0u && u[0].x < 255u);
     if (!refine && c0.w >= 26.0)
         refine = (u[0].x > 0u && u[0].x < 255u) || sum < 0.5 || c0.w >= 96.0 || c0.w * length(c0.p) > 0.2 * s.pen.y * max(abs(cp), 1.0e-3);
-    if (refine && same && (flag & 8u) == 0u && face < 6u && c0.w >= 34.0) {
+    // MetalFX Temporal: the texels move with the jitter, so in some of its steps all four miss a small shadow beside the pixel and in others not. Look for one up close too.
+    bool nearJit = (s.jit.x != 0.0 || s.jit.y != 0.0) && c0.w < 26.0 && !refine && lo >= 128u;
+    if (nearJit && (flag & 8u) == 0u && face < 6u) refine = true;
+    if (refine && same && (flag & 8u) == 0u && face < 6u && (c0.w >= 34.0 || nearJit)) {
         if (lo >= 128u) {
             // Four sunlit texels: what can have slipped between them is a block right beside the pixel. Its own ray only has to run where there is one.
             float3 L = s.light.xyz, o = vb + sun_face_n(face) * 0.002;
@@ -13217,7 +13224,7 @@ fragment SunHalf pm_sh_sun_relight_q_fs(SunRelightV in [[stage_in]], texture2d<f
                 if (next.x <= t) { q.x += st.x; next.x += dt.x; } else if (next.y <= t) { q.y += st.y; next.y += dt.y; } else { q.z += st.z; next.z += dt.z; }
                 uint id = sun_probe(p, vol, q);
                 if (id == 255u) id = o.y + L.y * t < float(hmap.read(as_type<uint2>(int2(floor(q.xz)) + p.winMin.xz) & 511u).x & 0x7fffu) - 1.2 ? 1u : 0u;
-                if (id != 0u && id != 26u && id != 27u) refine = true;
+                if (id != 0u && id != 26u && id != 27u && !(nearJit && id == 3u)) refine = true; // (up close not a field of single snow layers)
             }
         } else if (hi < 128u && all((uint4(u[0].z, u[1].z, u[2].z, u[3].z) & 79u) == (64u | face))) refine = false; // four dark texels of this very face
     }
