@@ -499,6 +499,9 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
                 if (beginEnd && methodHasTargetCall(m, "net/minecraft/client/renderer/block/ModelBlockRenderer", "tesselateBlock", blockDesc)) {
                     compilerOk = true;
                 }
+                if (beginEnd && methodHasWovenCall(targetClass, m, "puremetal$flushFaces")) {
+                    MixinHooks.confirm(MixinHooks.VLOD_FACES);
+                }
                 if (beginEnd && methodHasTargetCall(m, "net/minecraft/client/renderer/block/FluidRenderer", "tesselate", fluidDesc)) {
                     waterOk = true;
                 }

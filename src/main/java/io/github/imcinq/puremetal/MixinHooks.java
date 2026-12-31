@@ -15,6 +15,8 @@ public final class MixinHooks {
     public static final int VLOD_EXTRACTOR = 1 << 5;
     /** 26.4: the SectionBufferBuilder hook that keeps per-corner light on the merged water top (FluidCornerLight). */
     public static final int VLOD_WATER_CORNERS = 1 << 16;
+    /** The section compiler hook that writes the merged faces (FaceMerger) before the layers are built. */
+    public static final int VLOD_FACES = 1 << 17;
     private static final int VLOD_CORE = VLOD_COMPILER | VLOD_RESULTS | VLOD_MESH | VLOD_EXTRACTOR;
     private static final int VLOD_WATER = VLOD_CORE | VLOD_WATER_EMIT | VLOD_WATER_SKIP | VLOD_WATER_CORNERS;
 
@@ -57,6 +59,10 @@ public final class MixinHooks {
 
     public static boolean vanillaWaterReady() {
         return has(VLOD_WATER);
+    }
+
+    public static boolean vanillaFacesReady() {
+        return has(VLOD_CORE | VLOD_FACES);
     }
 
     public static boolean sodiumLodReady() {

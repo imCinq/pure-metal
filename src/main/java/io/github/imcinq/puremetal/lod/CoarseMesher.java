@@ -58,6 +58,9 @@ import org.jspecify.annotations.Nullable;
  * </ul>
  * Every other block (partial cells, glass, custom or modded models) is meshed by the normal path at full detail.
  *
+ * <p>With face merging (vanilla mesher, {@link FaceMerger}) solid cells stay as they are: all their visible faces are merged with their neighbors instead,
+ * which leaves fewer faces and keeps every block's own texture. Leaf cells are still made, and water tops grow up to the size of the section.
+ *
  * <p>One instance per mesher thread; begin/end bracket one section build.
  */
 public final class CoarseMesher {
@@ -120,6 +123,8 @@ public final class CoarseMesher {
     private BlockStateModelSet models;
     private BlockColors colors;
     private @Nullable FluidStateModelSet fluidModels;
+    private final FaceMerger merger = new FaceMerger();
+    private boolean faces;
     private boolean ambientOcclusion;
     private int ox;
     private int oy;
@@ -150,7 +155,20 @@ public final class CoarseMesher {
         final boolean ambientOcclusion, final BlockStateModelSet models, final BlockColors colors,
         final @Nullable FluidStateModelSet fluidModels
     ) {
+        return begin(level, sectionX, sectionY, sectionZ, ambientOcclusion, models, colors, fluidModels, false);
+    }
+
+    /** faces: the caller sends the section's blocks through {@link #merger()} and flushes it before it builds the layers. */
+    public static @Nullable CoarseMesher begin(
+        final BlockAndTintGetter level, final int sectionX, final int sectionY, final int sectionZ,
+        final boolean ambientOcclusion, final BlockStateModelSet models, final BlockColors colors,
+        final @Nullable FluidStateModelSet fluidModels, final boolean faces
+    ) {
         CoarseMesher m = LOCAL.get();
+        m.faces = faces;
+        if (faces) {
+            m.merger.begin();
+        }
         m.active = false;
         m.result = TerrainLod.NONE;
         m.mergedCells = 0;
@@ -163,6 +181,11 @@ public final class CoarseMesher {
         m.fluidModels = fluidModels;
         m.prepare(level, sectionX << 4, sectionY << 4, sectionZ << 4, coarse, ambientOcclusion, models, colors);
         return m.active ? m : null;
+    }
+
+    /** Collects this section's faces, or null when they are drawn one by one. */
+    public @Nullable FaceMerger merger() {
+        return this.faces ? this.merger : null;
     }
 
     /** The mesher of the section being built on this thread, or null if nothing is merged. */
@@ -203,7 +226,7 @@ public final class CoarseMesher {
 
     /** Does a merged water top start at this block, i.e. is it the north-west block of its footprint? */
     public boolean startsWaterTop(final int x, final int y, final int z) {
-        return ((x | z) & 1) == 0 && this.hasWaterTop(x, y, z);
+        return !this.faces && ((x | z) & 1) == 0 && this.hasWaterTop(x, y, z);
     }
 
     /** Must the fluid renderer skip the top face of the water block at this world position? */
@@ -270,6 +293,11 @@ public final class CoarseMesher {
                 return;
             }
         } else {
+            if (this.faces) {
+                // Nearly every section with blocks merges some faces; the caller drops the ones that turn out empty.
+                this.result = TerrainLod.FULL;
+                return;
+            }
             // Near sections only need the first eligible exposed cell. Fetch states lazily, retaining
             // a section-local snapshot for repeated neighbor checks without pre-reading all 4096 blocks.
             java.util.Arrays.fill(this.states, null);
@@ -278,7 +306,7 @@ public final class CoarseMesher {
             for (int cz = 0; cz < 16; cz += 2) {
                 for (int cx = 0; cx < 16; cx += 2) {
                     int kind = this.cellKind(cx, cy, cz);
-                    if (kind == NOT_MERGEABLE) {
+                    if (kind == NOT_MERGEABLE || this.faces && kind == SOLID_KIND) {
                         continue;
                     }
                     int faces = this.exposedFaces(cx, cy, cz);
@@ -309,7 +337,7 @@ public final class CoarseMesher {
         }
         this.scanWaterTops();
         // A coarse attempt that changed nothing equals the full mesh: NONE, so it is never rebuilt for LOD again.
-        this.active = this.mergedCells > 0 || this.hiddenPlants > 0 || this.waterTopCount > 0;
+        this.active = this.faces || this.mergedCells > 0 || this.hiddenPlants > 0 || this.waterTopCount > 0;
         this.result = this.active ? TerrainLod.COARSE : TerrainLod.NONE;
     }
 
@@ -725,6 +753,77 @@ public final class CoarseMesher {
 
     /** Emits the merged top of the footprint starting at (x, y, z); one tint sample, light copied per corner like vanilla. */
     public void emitWaterTop(final int x, final int y, final int z, final WaterEmitter out) {
+        FluidModel model = this.sampleWaterTop(x, y, z);
+        out.waterTop(model, x, y, z, this.waterHeight, this.vertexColor, this.vertexLight, this.waterTint, this.waterShade);
+    }
+
+    /** Face merging: footprints next to each other at one height become one top as long as their light and tint nearly match. */
+    public void emitMergedWater(final VanillaEmitter out) {
+        if (this.waterTopCount == 0) {
+            return;
+        }
+        int[] tints = new int[64];
+        int[] lights = new int[256];
+        int[] corners = new int[4];
+        for (int y = 0; y < 16; y++) {
+            long left = this.waterTops[y];
+            for (long bits = left; bits != 0L; bits &= bits - 1L) {
+                int i = Long.numberOfTrailingZeros(bits);
+                this.sampleWaterTop((i & 7) * 2, y, (i >> 3) * 2);
+                tints[i] = this.waterTint;
+                System.arraycopy(this.vertexLight, 0, lights, i * 4, 4);
+            }
+            for (int i = 0; i < 64; i++) {
+                if ((left & 1L << i) == 0L) {
+                    continue;
+                }
+                int x = i & 7;
+                int z = i >> 3;
+                int w = 1;
+                while (x + w < 8 && waterJoins(left, tints, lights, i, i + w)) {
+                    w++;
+                }
+                int h = 1;
+                grow:
+                while (z + h < 8) {
+                    for (int k = 0; k < w; k++) {
+                        if (!waterJoins(left, tints, lights, i, i + h * 8 + k)) {
+                            break grow;
+                        }
+                    }
+                    h++;
+                }
+                for (int j = 0; j < h; j++) {
+                    left &= ~((1L << w) - 1L << i + j * 8);
+                }
+                FluidModel model = this.sampleWaterTop(x * 2, y, z * 2);
+                for (int corner = 0; corner < 4; corner++) {
+                    corners[corner] = lights[(i + (corner >> 1) * (w - 1) + (corner & 1) * (h - 1) * 8) * 4 + corner];
+                }
+                out.waterTop(model, x * 2, y, z * 2, w * 2, h * 2, this.waterHeight, corners, this.waterTint, this.waterShade);
+            }
+        }
+    }
+
+    private static boolean waterJoins(final long left, final int[] tints, final int[] lights, final int i, final int j) {
+        if ((left & 1L << j) == 0L || !FaceMerger.near(tints[i], tints[j])) {
+            return false;
+        }
+        for (int corner = 0; corner < 4; corner++) {
+            int a = lights[i * 4];
+            int b = lights[j * 4 + corner];
+            if (Math.abs((a & 0xFF) - (b & 0xFF)) > FaceMerger.LIGHT_TOLERANCE || Math.abs((a >>> 16 & 0xFF) - (b >>> 16 & 0xFF)) > FaceMerger.LIGHT_TOLERANCE) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private float waterHeight;
+    private int waterTint;
+    private short waterShade;
+
+    private FluidModel sampleWaterTop(final int x, final int y, final int z) {
         BlockState state = this.states[index(x, y, z)];
         FluidModel model = this.fluidModels.get(state.getFluidState());
         BlockTintSource tint = model.tintSource();
@@ -739,7 +838,10 @@ public final class CoarseMesher {
                 LightCoordsUtil.getLightCoords(this.level, this.scratch2.setWithOffset(pos, Direction.UP))
             );
         }
-        out.waterTop(model, x, y, z, state.getFluidState().getOwnHeight() - WATER_TOP_INSET, this.vertexColor, this.vertexLight, base, (short)ARGB.as8BitChannel(up));
+        this.waterHeight = state.getFluidState().getOwnHeight() - WATER_TOP_INSET;
+        this.waterTint = base;
+        this.waterShade = (short) ARGB.as8BitChannel(up);
+        return model;
     }
 
     private void lightCorner(final int k, final Direction d, final int t1, final int t2) {

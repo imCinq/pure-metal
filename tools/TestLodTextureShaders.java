@@ -154,7 +154,7 @@ public class TestLodTextureShaders {
         deviceField.set(null,stub);
         proof();
         Path out=Path.of(args[0]); Files.createDirectories(out);
-        var emptyBindings=new MetalPipeline.Bindings(new UniformType[0],new int[0],new int[0],new int[0],new int[0]);
+        var emptyBindings=new MetalPipeline.Bindings(new UniformType[0],new int[0],new int[0],new int[0],new int[0],new boolean[0]);
         try(var original=new Source(); var compiler=new GlslCompiler()) {
             ShaderSource source=LodTextureRepeat.wrap(original);
             check(LodTextureRepeat.ready(false)&&LodTextureRepeat.ready(true),"Stock sources must enable both prototypes");

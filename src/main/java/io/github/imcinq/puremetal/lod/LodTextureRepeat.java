@@ -98,6 +98,11 @@ public final class LodTextureRepeat {
         return UVPair.pack(UVPair.unpackU(uv) + 2.0f, UVPair.unpackV(uv));
     }
 
+    /** Marks a face of {@code w} by {@code h} blocks (1 to 16) along the two axes of its plane, in x, y, z order: U + 2w, V + 2h. Vanilla terrain only. */
+    public static long mark(long uv, int w, int h) {
+        return UVPair.pack(UVPair.unpackU(uv) + 2.0f * w, UVPair.unpackV(uv) + 2.0f * h);
+    }
+
     private static boolean stock(String source, String hash) {
         if (source == null) return false;
         try {

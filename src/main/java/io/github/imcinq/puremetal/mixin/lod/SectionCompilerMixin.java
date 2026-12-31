@@ -5,7 +5,10 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import io.github.imcinq.puremetal.lod.CoarseMesher;
+import io.github.imcinq.puremetal.lod.FaceMerger;
 import io.github.imcinq.puremetal.lod.LodState;
+import io.github.imcinq.puremetal.lod.LodTextureRepeat;
+import io.github.imcinq.puremetal.lod.TerrainLod;
 import io.github.imcinq.puremetal.lod.VanillaEmitter;
 import net.minecraft.client.color.block.BlockColors;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
@@ -25,6 +28,7 @@ import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
@@ -32,6 +36,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 /** Vanilla section mesher: merged cells replace their blocks' normal geometry in the outer LOD band. */
 @Mixin(SectionCompiler.class)
 public abstract class SectionCompilerMixin {
+    /** -Dpuremetal.lodFaceMerge=false: far blocks merge only as 2x2x2 cells. */
+    @Unique private static final boolean MERGE_FACES = Boolean.parseBoolean(System.getProperty("puremetal.lodFaceMerge", "true"));
+
     @Shadow @Final private boolean ambientOcclusion;
     @Shadow @Final private BlockStateModelSet blockModelSet;
     @Shadow @Final private BlockColors blockColors;
@@ -50,7 +57,8 @@ public abstract class SectionCompilerMixin {
     ) {
         if (!io.github.imcinq.puremetal.MixinHooks.vanillaLodReady()) return;
         CoarseMesher.begin(region, sectionPos.x(), sectionPos.y(), sectionPos.z(), this.ambientOcclusion, this.blockModelSet, this.blockColors,
-            io.github.imcinq.puremetal.MixinHooks.vanillaWaterReady() ? this.fluidModelSet : null);
+            io.github.imcinq.puremetal.MixinHooks.vanillaWaterReady() ? this.fluidModelSet : null,
+            MERGE_FACES && io.github.imcinq.puremetal.MixinHooks.vanillaFacesReady() && LodTextureRepeat.ready(false));
     }
 
     @WrapOperation(
@@ -63,17 +71,22 @@ public abstract class SectionCompilerMixin {
         final Operation<Void> original
     ) {
         CoarseMesher mesher = CoarseMesher.current();
+        BlockQuadOutput target = output;
         if (mesher != null) {
             int lx = pos.getX() & 15;
             int ly = pos.getY() & 15;
             int lz = pos.getZ() & 15;
+            FaceMerger merger = mesher.merger();
+            if (merger != null) {
+                target = merger.collect(output);
+            }
             if (mesher.covers(lx, ly, lz)) {
                 mesher.emitIfOrigin(lx, ly, lz, VanillaEmitter.of(output));
                 return;
             }
         }
         // Snow layers on leaves mesh through the leaf-waving snow alias (SnowOnLeaves); every other block passes its own model.
-        original.call(renderer, output, x, y, z, level, pos, state, io.github.imcinq.puremetal.visual.SnowOnLeaves.wrap(model, state, level, pos), seed);
+        original.call(renderer, target, x, y, z, level, pos, state, io.github.imcinq.puremetal.visual.SnowOnLeaves.wrap(model, state, level, pos), seed);
     }
 
     /** Emits a merged water top next to the fluid renderer's own faces; the renderer skips those tops itself. */
@@ -90,11 +103,28 @@ public abstract class SectionCompilerMixin {
             int lx = pos.getX() & 15;
             int ly = pos.getY() & 15;
             int lz = pos.getZ() & 15;
+            if (mesher.merger() != null) {
+                VanillaEmitter.ofFluid(output);
+            }
             if (mesher.startsWaterTop(lx, ly, lz)) {
                 mesher.emitWaterTop(lx, ly, lz, VanillaEmitter.ofFluid(output));
             }
         }
         return true;
+    }
+
+    /** The layers are built right after this: write what was kept back. */
+    @Inject(
+        method = "compile",
+        at = @At(value = "INVOKE", target = "Ljava/util/Map;entrySet()Ljava/util/Set;", ordinal = 0)
+    )
+    private void puremetal$flushFaces(final CallbackInfoReturnable<SectionCompiler.Results> cir) {
+        CoarseMesher mesher = CoarseMesher.current();
+        FaceMerger merger = mesher == null ? null : mesher.merger();
+        if (merger != null) {
+            merger.flush();
+            mesher.emitMergedWater(VanillaEmitter.current());
+        }
     }
 
     @Inject(
@@ -111,6 +141,9 @@ public abstract class SectionCompilerMixin {
         @Local final SectionCompiler.Results results
     ) {
         byte state = CoarseMesher.end();
+        if (state == TerrainLod.FULL && results.renderedLayers.isEmpty()) {
+            state = TerrainLod.NONE;
+        }
         if ((Object) results instanceof LodState lod) {
             lod.puremetal$setLodState(state);
         }

@@ -85,7 +85,8 @@ public final class TestLodMixins {
         boolean textureHook = java.util.Arrays.stream(frontend.getDeclaredMethods())
             .anyMatch(m -> m.getName().contains("puremetal$repeatSource"));
         boolean textureExpected = Boolean.parseBoolean(System.getProperty("puremetal.experimentalLodTextures", "true"))
-            || Boolean.parseBoolean(System.getProperty("puremetal.rgssEarlyOut", "true"));
+            || Boolean.parseBoolean(System.getProperty("puremetal.rgssEarlyOut", "true"))
+            || Boolean.parseBoolean(System.getProperty("puremetal.skyClip", "true"));
         if (textureHook != textureExpected) {
             throw new AssertionError("LOD/RGSS shader hook enablement incorrect");
         }

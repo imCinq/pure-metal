@@ -1,5 +1,6 @@
-// Experimental 2x2 face repetition. Input UVs remain unwrapped for derivatives.
-// The face is exactly axis-aligned, two blocks wide, and aligned to even section coordinates.
+// Texture repetition on merged faces. Input UVs remain unwrapped for derivatives: the sprite covers the whole face.
+// repeatFace 1: the face is exactly axis-aligned, two blocks wide, and aligned to even section coordinates.
+// repeatFace above 1: width + 256 * height blocks (1 to 16 each), and localPos starts at the face's lowest corner.
 // Reconstruct its affine UV rectangle instead of adding sprite tables or expanding the vertex format.
 vec4 pmSampleLod(sampler2D atlas, vec2 uv, vec2 pixelSize, bool rgss, vec3 localPos, uint repeatFace) {
     vec2 du = dFdx(uv), dv = dFdy(uv);
@@ -20,14 +21,20 @@ vec4 pmSampleLod(sampler2D atlas, vec2 uv, vec2 pixelSize, bool rgss, vec3 local
     }
     vec2 a = (du * dy.y - dv * dx.y) / det;
     vec2 b = (dv * dx.x - du * dy.x) / det;
-    vec2 cell = p - floor(p * 0.5) * 2.0;
+    vec2 blocks = repeatFace == 1u ? vec2(2.0) : vec2(float(repeatFace & 255u), float(repeatFace >> 8u));
+    vec2 cell = repeatFace == 1u ? p - floor(p * 0.5) * 2.0 : p;
     vec2 base = uv - a * cell.x - b * cell.y;
-    vec2 lo = base + min(a * 2.0, vec2(0.0)) + min(b * 2.0, vec2(0.0));
-    vec2 hi = base + max(a * 2.0, vec2(0.0)) + max(b * 2.0, vec2(0.0));
+    vec2 lo = base + min(a * blocks.x, vec2(0.0)) + min(b * blocks.y, vec2(0.0));
+    vec2 hi = base + max(a * blocks.x, vec2(0.0)) + max(b * blocks.y, vec2(0.0));
     vec2 middle = (lo + hi) * 0.5;
-    vec2 tiled = base + a * (fract(p.x) * 2.0) + b * (fract(p.y) * 2.0);
+    vec2 tiled = base + a * (fract(p.x) * blocks.x) + b * (fract(p.y) * blocks.y);
     // Correct mip gradients come from the continuous coordinates, never from fract(tiled).
-    du *= 2.0; dv *= 2.0;
+    if (repeatFace == 1u) {
+        du *= 2.0; dv *= 2.0;
+    } else {
+        du = a * (blocks.x * dx.x) + b * (blocks.y * dx.y);
+        dv = a * (blocks.x * dy.x) + b * (blocks.y * dy.y);
+    }
     // Linear mip filtering needs a half texel of the coarsest sampled mip, not a base-level texel.
     float gradientMip = max(0.0, log2(max(max(length(du / pixelSize), length(dv / pixelSize)), 1e-20)));
     vec2 margin = pixelSize * exp2(ceil(gradientMip)) * 0.5;
