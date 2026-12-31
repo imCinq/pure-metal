@@ -9,6 +9,7 @@
 **Performance**
 - Improved FPS by about 2% to 6% with Shaders off when looking at the horizon during the day with Vignette on.
 - Reduced the delay before a frame reaches the screen by about 13 ms on 60 Hz displays with VSync off, when FPS is well above 60 (with and without Sodium).
+- Terrain LOD now merges matching far block faces into larger ones. In one test, this improved FPS by about 20% at 32 chunks with LOD Distance at 50% (without Sodium).
 - Reduced the CPU work needed to draw terrain with Metal 4.
 - Reduced memory use by about 170 MB with Metal 3 during testing.
 
