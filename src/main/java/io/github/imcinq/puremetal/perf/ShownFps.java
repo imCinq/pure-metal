@@ -27,7 +27,7 @@ public final class ShownFps {
     }
 
     static String format(final long rendered, final long shown, final long ns) {
-        return Math.round(rendered * 1e9 / ns) + " fps rendered / " + Math.round(shown * 1e9 / ns) + " fps shown";
+        return "FPS: " + Math.round(rendered * 1e9 / ns) + " rendered | " + Math.round(shown * 1e9 / ns) + " shown";
     }
 
     /** Null until the first second has been measured. */
