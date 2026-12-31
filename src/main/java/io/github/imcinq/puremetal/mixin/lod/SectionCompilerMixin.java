@@ -5,6 +5,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import io.github.imcinq.puremetal.lod.CoarseMesher;
+import io.github.imcinq.puremetal.lod.FaceGrid;
 import io.github.imcinq.puremetal.lod.FaceMerger;
 import io.github.imcinq.puremetal.lod.LodState;
 import io.github.imcinq.puremetal.lod.LodTextureRepeat;
@@ -28,7 +29,6 @@ import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
-import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
@@ -36,9 +36,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 /** Vanilla section mesher: merged cells replace their blocks' normal geometry in the outer LOD band. */
 @Mixin(SectionCompiler.class)
 public abstract class SectionCompilerMixin {
-    /** -Dpuremetal.lodFaceMerge=false: far blocks merge only as 2x2x2 cells. */
-    @Unique private static final boolean MERGE_FACES = Boolean.parseBoolean(System.getProperty("puremetal.lodFaceMerge", "true"));
-
     @Shadow @Final private boolean ambientOcclusion;
     @Shadow @Final private BlockStateModelSet blockModelSet;
     @Shadow @Final private BlockColors blockColors;
@@ -58,7 +55,7 @@ public abstract class SectionCompilerMixin {
         if (!io.github.imcinq.puremetal.MixinHooks.vanillaLodReady()) return;
         CoarseMesher.begin(region, sectionPos.x(), sectionPos.y(), sectionPos.z(), this.ambientOcclusion, this.blockModelSet, this.blockColors,
             io.github.imcinq.puremetal.MixinHooks.vanillaWaterReady() ? this.fluidModelSet : null,
-            MERGE_FACES && io.github.imcinq.puremetal.MixinHooks.vanillaFacesReady() && LodTextureRepeat.ready(false));
+            FaceGrid.ENABLED && io.github.imcinq.puremetal.MixinHooks.vanillaFacesReady() && LodTextureRepeat.ready(false));
     }
 
     @WrapOperation(
@@ -123,7 +120,7 @@ public abstract class SectionCompilerMixin {
         FaceMerger merger = mesher == null ? null : mesher.merger();
         if (merger != null) {
             merger.flush();
-            mesher.emitMergedWater(VanillaEmitter.current());
+            mesher.emitMergedWater(VanillaEmitter.current(), false);
         }
     }
 

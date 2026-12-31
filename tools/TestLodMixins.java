@@ -17,6 +17,7 @@ public final class TestLodMixins {
         System.out.println("PASS: LOD " + (expectedEnabled ? "defaults on" : "respects saved off"));
         boolean sodium = args.length > 1 && args[1].equals("sodium");
         String[] targets = sodium ? new String[]{
+            "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer",
             "net.caffeinemc.mods.sodium.client.render.chunk.compile.tasks.ChunkBuilderMeshingTask",
             "net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager",
             "net.caffeinemc.mods.sodium.client.render.chunk.RenderSection",
@@ -139,6 +140,7 @@ public final class TestLodMixins {
         int mask = (int) hooks.getMethod("bits").invoke(null);
         if (sodium) {
             if (!(boolean) hooks.getMethod("sodiumLodReady").invoke(null)) throw new AssertionError("MixinHooks.sodiumLodReady() false, bits=0x" + Integer.toHexString(mask));
+            if (!(boolean) hooks.getMethod("sodiumFacesReady").invoke(null)) throw new AssertionError("MixinHooks.sodiumFacesReady() false, bits=0x" + Integer.toHexString(mask));
             if (!(boolean) hooks.getMethod("sodiumWaterReady").invoke(null)) throw new AssertionError("MixinHooks.sodiumWaterReady() false, bits=0x" + Integer.toHexString(mask));
         } else {
             if (!(boolean) hooks.getMethod("vanillaLodReady").invoke(null)) throw new AssertionError("MixinHooks.vanillaLodReady() false, bits=0x" + Integer.toHexString(mask));

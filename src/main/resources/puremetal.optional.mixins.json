@@ -52,6 +52,7 @@
     "lod.CompiledSectionMeshMixin",
     "lod.LevelExtractorMixin",
     "lod.LodTextureShaderMixin",
+    "lod.sodium.BlockRendererFacesMixin",
     "lod.sodium.ChunkBuilderMeshingTaskMixin",
     "lod.sodium.DefaultFluidRendererMixin",
     "lod.sodium.DefaultFluidRendererSideVisibleMixin",

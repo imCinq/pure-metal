@@ -65,6 +65,13 @@ public final class TestSodiumLodGuard {
         rejected(meshing, SodiumLodSupport::meshingTask, node -> {
             for (MethodNode method : node.methods) method.instructions.clear();
         });
+        String renderer = "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer";
+        accepted(renderer, SodiumLodSupport::blockRenderer);
+        rejected(renderer, SodiumLodSupport::blockRenderer, rename());
+        rejected(renderer, SodiumLodSupport::blockRenderer, removeMethod("bufferQuad"));
+        rejected(renderer, SodiumLodSupport::blockRenderer, node -> {
+            for (MethodNode method : node.methods) method.instructions.clear();
+        });
         rejected(manager, SodiumLodSupport::renderManager, removeMethod("prepareFrame"));
         rejected(section, SodiumLodSupport::renderSection, removeMethod("getChunkX"));
         rejected(context, SodiumLodSupport::buildContext, node -> node.fields.removeIf(field -> field.name.equals("buffers")));

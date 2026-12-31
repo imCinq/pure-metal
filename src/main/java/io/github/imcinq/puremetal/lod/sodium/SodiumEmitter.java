@@ -28,6 +28,7 @@ public final class SodiumEmitter implements CoarseMesher.Emitter, CoarseMesher.W
     private final ChunkVertexEncoder.Vertex[] flipped = new ChunkVertexEncoder.Vertex[4];
     private ChunkBuildBuffers buffers;
     private TranslucentGeometryCollector collector;
+    private SodiumFaceMerger merger;
     private final IdentityHashMap<Material, Material> repeatMaterials = new IdentityHashMap<>();
 
     public static SodiumEmitter of(final ChunkBuildBuffers buffers) {
@@ -44,15 +45,24 @@ public final class SodiumEmitter implements CoarseMesher.Emitter, CoarseMesher.W
         return e;
     }
 
+    /** Sides of merged leaf cells join the faces around them in this merger; null draws them as they are. */
+    public static void merger(final SodiumFaceMerger merger) {
+        LOCAL.get().merger = merger;
+    }
+
     /** Release per-section buffer references after a worker finishes the section. */
     public static void end() {
         SodiumEmitter e = LOCAL.get();
         e.buffers = null;
         e.collector = null;
+        e.merger = null;
     }
 
     @Override
     public void quad(final BakedQuad q, final int cellX, final int cellY, final int cellZ, final int[] colors, final int[] lights, final int tint, final short[] brightness) {
+        if (this.merger != null && this.merger.addCell(cellX, cellY, cellZ, q, tint, brightness, lights)) {
+            return;
+        }
         int emission = q.materialInfo().lightEmission();
         for (int v = 0; v < 4; v++) {
             Vector3fc p = q.position(v);
@@ -78,11 +88,13 @@ public final class SodiumEmitter implements CoarseMesher.Emitter, CoarseMesher.W
     }
 
     @Override
-    public void waterTop(final FluidModel model, final int x, final int y, final int z, final float height, final int[] colors, final int[] lights, final int tint, final short brightness) {
+    public void waterTop(final FluidModel model, final int x, final int y, final int z, final int w, final int h, final float height, final int[] colors, final int[] lights, final int tint, final short brightness) {
         TextureAtlasSprite sprite = model.stillMaterial().sprite();
         Material material = DefaultMaterials.forChunkLayer(model.layer());
+        int bits = material.bits();
         if (LodTextureRepeat.ready(true)) {
-            material = this.repeating(material);
+            // Bits 3 and 4: the top covers 2, 4, 8 or 16 blocks (LodShaderPatch). It lies at a multiple of its size, so it may be cut when it is sorted.
+            bits |= LodTextureRepeat.SODIUM_FLAG | Integer.numberOfTrailingZeros(w) - 1 << 3;
         }
         float top = y + height;
         float u0 = sprite.getU0();
@@ -90,14 +102,14 @@ public final class SodiumEmitter implements CoarseMesher.Emitter, CoarseMesher.W
         float v0 = sprite.getV0();
         float v1 = sprite.getV1();
         // Corner index is 2 * east + south. Same vertex order and flat aligned normal as DefaultFluidRenderer's top.
-        this.waterVertex(0, x + 2, top, z, colors[2], u1, v0, lights[2]);
+        this.waterVertex(0, x + w, top, z, colors[2], u1, v0, lights[2]);
         this.waterVertex(1, x, top, z, colors[0], u0, v0, lights[0]);
-        this.waterVertex(2, x, top, z + 2, colors[1], u0, v1, lights[1]);
-        this.waterVertex(3, x + 2, top, z + 2, colors[3], u1, v1, lights[3]);
+        this.waterVertex(2, x, top, z + h, colors[1], u0, v1, lights[1]);
+        this.waterVertex(3, x + w, top, z + h, colors[3], u1, v1, lights[3]);
         ChunkModelBuilder builder = this.buffers.get(material);
         builder.addSprite(sprite);
-        this.pushWaterTop(builder, material, ModelQuadFacing.POS_Y, false);
-        this.pushWaterTop(builder, material, ModelQuadFacing.NEG_Y, true);
+        this.pushWaterTop(builder, material, bits, ModelQuadFacing.POS_Y, false);
+        this.pushWaterTop(builder, material, bits, ModelQuadFacing.NEG_Y, true);
     }
 
     private void waterVertex(final int i, final float x, final float y, final float z, final int color, final float u, final float v, final int light) {
@@ -113,7 +125,7 @@ public final class SodiumEmitter implements CoarseMesher.Emitter, CoarseMesher.W
     }
 
     /** The back face reuses the vertices in the reversed order DefaultFluidRenderer flips them to. */
-    private void pushWaterTop(final ChunkModelBuilder builder, final Material material, final ModelQuadFacing facing, final boolean flip) {
+    private void pushWaterTop(final ChunkModelBuilder builder, final Material material, final int bits, final ModelQuadFacing facing, final boolean flip) {
         ChunkVertexEncoder.Vertex[] quad = this.vertices;
         if (flip) {
             quad = this.flipped;
@@ -126,7 +138,7 @@ public final class SodiumEmitter implements CoarseMesher.Emitter, CoarseMesher.W
         if (material.isTranslucent() && this.collector != null && this.collector.appendQuad(quad, facing, normal)) {
             return;
         }
-        builder.getVertexBuffer(facing).push(quad, material);
+        builder.getVertexBuffer(facing).push(quad, bits);
     }
 
     private Material repeating(final Material material) {

@@ -58,7 +58,7 @@ import org.jspecify.annotations.Nullable;
  * </ul>
  * Every other block (partial cells, glass, custom or modded models) is meshed by the normal path at full detail.
  *
- * <p>With face merging (vanilla mesher, {@link FaceMerger}) solid cells stay as they are: all their visible faces are merged with their neighbors instead,
+ * <p>With face merging ({@link FaceGrid}) solid cells stay as they are: all their visible faces are merged with their neighbors instead,
  * which leaves fewer faces and keeps every block's own texture. Leaf cells are still made, and water tops grow up to the size of the section.
  *
  * <p>One instance per mesher thread; begin/end bracket one section build.
@@ -74,11 +74,12 @@ public final class CoarseMesher {
     }
 
     /**
-     * Receives a merged water top: the 2x2 quad at section-relative block (x, y, z) at the given surface height, with
+     * Receives a merged water top: the quad at section-relative block (x, y, z) at the given surface height, with
      * per-corner color and light indexed (a, b) = (east, south) as 2a + b.
      */
     public interface WaterEmitter {
-        void waterTop(FluidModel model, int x, int y, int z, float height, int[] colors, int[] lights, int tint, short brightness);
+        /** {@code w} by {@code h} blocks (east, south); 2 by 2 unless faces are merged. */
+        void waterTop(FluidModel model, int x, int y, int z, int w, int h, float height, int[] colors, int[] lights, int tint, short brightness);
     }
 
     private static final ThreadLocal<CoarseMesher> LOCAL = ThreadLocal.withInitial(CoarseMesher::new);
@@ -158,7 +159,7 @@ public final class CoarseMesher {
         return begin(level, sectionX, sectionY, sectionZ, ambientOcclusion, models, colors, fluidModels, false);
     }
 
-    /** faces: the caller sends the section's blocks through {@link #merger()} and flushes it before it builds the layers. */
+    /** faces: the caller sends the section's blocks through a {@link FaceGrid} and flushes it before it builds the layers. */
     public static @Nullable CoarseMesher begin(
         final BlockAndTintGetter level, final int sectionX, final int sectionY, final int sectionZ,
         final boolean ambientOcclusion, final BlockStateModelSet models, final BlockColors colors,
@@ -183,7 +184,12 @@ public final class CoarseMesher {
         return m.active ? m : null;
     }
 
-    /** Collects this section's faces, or null when they are drawn one by one. */
+    /** Are the faces of this section merged with their neighbors? */
+    public boolean mergesFaces() {
+        return this.faces;
+    }
+
+    /** Collects this section's faces for the vanilla mesher, or null when they are drawn one by one. */
     public @Nullable FaceMerger merger() {
         return this.faces ? this.merger : null;
     }
@@ -754,11 +760,14 @@ public final class CoarseMesher {
     /** Emits the merged top of the footprint starting at (x, y, z); one tint sample, light copied per corner like vanilla. */
     public void emitWaterTop(final int x, final int y, final int z, final WaterEmitter out) {
         FluidModel model = this.sampleWaterTop(x, y, z);
-        out.waterTop(model, x, y, z, this.waterHeight, this.vertexColor, this.vertexLight, this.waterTint, this.waterShade);
+        out.waterTop(model, x, y, z, 2, 2, this.waterHeight, this.vertexColor, this.vertexLight, this.waterTint, this.waterShade);
     }
 
-    /** Face merging: footprints next to each other at one height become one top as long as their light and tint nearly match. */
-    public void emitMergedWater(final VanillaEmitter out) {
+    /**
+     * Face merging: footprints next to each other at one height become one top as long as their light and tint nearly match. {@code squares}: only
+     * squares of 2, 4, 8 or 16 blocks at multiples of their size, for a mesher that may cut the tops into pieces later.
+     */
+    public void emitMergedWater(final WaterEmitter out, final boolean squares) {
         if (this.waterTopCount == 0) {
             return;
         }
@@ -780,12 +789,19 @@ public final class CoarseMesher {
                 int x = i & 7;
                 int z = i >> 3;
                 int w = 1;
-                while (x + w < 8 && waterJoins(left, tints, lights, i, i + w)) {
-                    w++;
-                }
                 int h = 1;
+                if (squares) {
+                    while (w < 8 && (x | z) % (w * 2) == 0 && squareJoins(left, tints, lights, i, w * 2)) {
+                        w *= 2;
+                    }
+                    h = w;
+                } else {
+                    while (x + w < 8 && waterJoins(left, tints, lights, i, i + w)) {
+                        w++;
+                    }
+                }
                 grow:
-                while (z + h < 8) {
+                while (!squares && z + h < 8) {
                     for (int k = 0; k < w; k++) {
                         if (!waterJoins(left, tints, lights, i, i + h * 8 + k)) {
                             break grow;
@@ -800,19 +816,28 @@ public final class CoarseMesher {
                 for (int corner = 0; corner < 4; corner++) {
                     corners[corner] = lights[(i + (corner >> 1) * (w - 1) + (corner & 1) * (h - 1) * 8) * 4 + corner];
                 }
-                out.waterTop(model, x * 2, y, z * 2, w * 2, h * 2, this.waterHeight, corners, this.waterTint, this.waterShade);
+                out.waterTop(model, x * 2, y, z * 2, w * 2, h * 2, this.waterHeight, this.vertexColor, corners, this.waterTint, this.waterShade);
             }
         }
     }
 
+    private static boolean squareJoins(final long left, final int[] tints, final int[] lights, final int i, final int size) {
+        for (int k = 0; k < size * size; k++) {
+            if (!waterJoins(left, tints, lights, i, i + k / size * 8 + k % size)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static boolean waterJoins(final long left, final int[] tints, final int[] lights, final int i, final int j) {
-        if ((left & 1L << j) == 0L || !FaceMerger.near(tints[i], tints[j])) {
+        if ((left & 1L << j) == 0L || !FaceGrid.near(tints[i], tints[j])) {
             return false;
         }
         for (int corner = 0; corner < 4; corner++) {
             int a = lights[i * 4];
             int b = lights[j * 4 + corner];
-            if (Math.abs((a & 0xFF) - (b & 0xFF)) > FaceMerger.LIGHT_TOLERANCE || Math.abs((a >>> 16 & 0xFF) - (b >>> 16 & 0xFF)) > FaceMerger.LIGHT_TOLERANCE) {
+            if (Math.abs((a & 0xFF) - (b & 0xFF)) > FaceGrid.LIGHT_TOLERANCE || Math.abs((a >>> 16 & 0xFF) - (b >>> 16 & 0xFF)) > FaceGrid.LIGHT_TOLERANCE) {
                 return false;
             }
         }

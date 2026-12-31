@@ -82,13 +82,9 @@ public final class VanillaEmitter implements CoarseMesher.Emitter, CoarseMesher.
         this.output.put(cellX, cellY, cellZ, scaled, this.instance);
     }
 
-    @Override
-    public void waterTop(final FluidModel model, final int x, final int y, final int z, final float height, final int[] colors, final int[] lights, final int tint, final short brightness) {
-        this.waterTop(model, x, y, z, 2, 2, height, lights, tint, brightness);
-    }
-
     /** A water top of {@code w} by {@code h} blocks (east, south). Other sizes than 2 by 2 need the repeat shader. */
-    void waterTop(final FluidModel model, final int x, final int y, final int z, final int w, final int h, final float height, final int[] lights, final int tint, final short brightness) {
+    @Override
+    public void waterTop(final FluidModel model, final int x, final int y, final int z, final int w, final int h, final float height, final int[] colors, final int[] lights, final int tint, final short brightness) {
         TextureAtlasSprite sprite = model.stillMaterial().sprite();
         // The sprite fills the whole top, so it is always a face the texture repeat shader can tile.
         boolean cell = w == 2 && h == 2;

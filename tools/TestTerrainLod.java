@@ -560,7 +560,7 @@ public final class TestTerrainLod {
             }
             r.quads.add(new Emitted((int) x, (int) y, (int) z, quad, c, l));
         });
-        CoarseMesher.WaterEmitter water = (model, x, y, z, height, c, l, tint, brightness) -> r.tops.add(new WaterTop(x, y, z, height, c.clone(), l.clone()));
+        CoarseMesher.WaterEmitter water = (model, x, y, z, width, depth, height, c, l, tint, brightness) -> r.tops.add(new WaterTop(x, y, z, height, c.clone(), l.clone()));
         for (int x = 0; x < 16; x++) {
             for (int y = 0; y < 16; y++) {
                 for (int z = 0; z < 16; z++) {

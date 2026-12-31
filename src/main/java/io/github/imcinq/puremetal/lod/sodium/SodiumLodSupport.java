@@ -105,6 +105,25 @@ public final class SodiumLodSupport {
             && method(node, "getBlockModels", "()Lnet/minecraft/client/renderer/block/BlockStateModelSet;") != null;
     }
 
+    /** Face merging takes over the one call that stores a finished opaque quad, and reads three values around it. */
+    public static boolean blockRenderer(ClassNode node) {
+        if (!BLOCK_RENDERER.equals(node.name)) return false;
+        MethodNode store = method(node, "bufferQuad", "(Lnet/caffeinemc/mods/sodium/client/render/model/MutableQuadViewImpl;[F"
+            + "Lnet/caffeinemc/mods/sodium/client/render/chunk/terrain/material/Material;)V");
+        if (store == null) return false;
+        int push = 0;
+        int sprite = 0;
+        int facing = 0;
+        for (AbstractInsnNode insn : store.instructions) {
+            if (!(insn instanceof MethodInsnNode call)) continue;
+            if ("push".equals(call.name) && call.owner.endsWith("/ChunkMeshBufferBuilder")
+                && "([Lnet/caffeinemc/mods/sodium/client/render/chunk/vertex/format/ChunkVertexEncoder$Vertex;I)V".equals(call.desc)) push++;
+            if (call.desc.endsWith(")Lnet/minecraft/client/renderer/texture/TextureAtlasSprite;")) sprite++;
+            if (call.desc.endsWith(")Lnet/caffeinemc/mods/sodium/client/model/quad/properties/ModelQuadFacing;")) facing++;
+        }
+        return push == 1 && sprite == 1 && facing == 1;
+    }
+
     private static boolean hasField(ClassNode node, String name, String desc) {
         return node.fields.stream().anyMatch(f -> name.equals(f.name) && desc.equals(f.desc));
     }

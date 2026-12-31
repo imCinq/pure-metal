@@ -147,6 +147,10 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
             }
             return supported;
         }
+        if (mixinClassName.endsWith(".lod.sodium.BlockRendererFacesMixin")) {
+            // Without it far blocks merge as 2x2x2 cells.
+            return SODIUM && isSodiumLodSupported() && isSodiumFacesSupported();
+        }
         if (mixinClassName.contains(".lod.sodium.")) {
             // The state interfaces, mesher and manager hooks only work together; one shared shape check skips all of them.
             return SODIUM && isSodiumLodSupported();
@@ -190,6 +194,19 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
                     "net.caffeinemc.mods.sodium.client.world.cloned.ChunkRenderContext"))
                 && io.github.imcinq.puremetal.lod.sodium.SodiumLodSupport.renderCache(inspectClass(
                     "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderCache"));
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    private static boolean isSodiumFacesSupported() {
+        try {
+            boolean supported = io.github.imcinq.puremetal.lod.sodium.SodiumLodSupport.blockRenderer(inspectClass(
+                "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer"));
+            if (!supported) {
+                LOGGER.info("Pure Metal: Terrain LOD merges far blocks in groups of eight only, this Sodium version is not supported");
+            }
+            return supported;
         } catch (Throwable unavailable) {
             return false;
         }
@@ -549,6 +566,14 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
                 && hasTargetCall(targetClass, "execute", "net/caffeinemc/mods/sodium/client/render/chunk/compile/pipeline/FluidRenderer", "render",
                     "(Lnet/caffeinemc/mods/sodium/client/world/LevelSlice;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/BlockPos;Lnet/caffeinemc/mods/sodium/client/render/chunk/translucent_sorting/TranslucentGeometryCollector;Lnet/caffeinemc/mods/sodium/client/render/chunk/compile/ChunkBuildBuffers;)V")) {
                 MixinHooks.confirm(MixinHooks.SLOD_WATER_EMIT);
+            }
+            if (hasWovenCall(targetClass, "puremetal$flushFaces")) {
+                MixinHooks.confirm(MixinHooks.SLOD_FACES_FLUSH);
+            }
+        } else if (mixinClassName.endsWith(".lod.sodium.BlockRendererFacesMixin")) {
+            if (implementsInterface(targetClass, "io/github/imcinq/puremetal/lod/sodium/FaceMergeHost")
+                && hasMethodContaining(targetClass, "puremetal$collectFace")) {
+                MixinHooks.confirm(MixinHooks.SLOD_FACES_COLLECT);
             }
         } else if (mixinClassName.contains(".lod.sodium.DefaultFluidRenderer")) {
             boolean sideVisible = mixinClassName.endsWith("SideVisibleMixin");
