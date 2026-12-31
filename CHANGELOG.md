@@ -3,12 +3,10 @@
 ## 1.4.3
 
 **Shaders**
-- Improved water.
-  - Added a soft, slightly moving shoreline where water meets land.
-  - Water gets darker and bluer the deeper you look while underwater.
-- Improved shadows on snow.
-  - Shadows on nearby snow have clean edges that stay in place as you move.
-  - Snow on leaves no longer flickers in the wind.
+- Added a soft, slightly moving shoreline where water meets land.
+- Water gets darker and bluer the deeper you look while underwater.
+- Shadows on nearby snow have clean edges that stay in place as you move.
+- Snow on leaves no longer flickers in the wind.
 - Reduced flicker of small sunlit and shaded spots near you with MetalFX Temporal.
 
 **Performance**
@@ -17,19 +15,18 @@
   - About 45% more FPS on average without Sodium.
 - Added Hidden Terrain Culling. Terrain hidden behind hills and mountains is no longer drawn.
   - About 11% more FPS when standing still with Sodium and Shaders off.
-  - About 6% to 7% more FPS when standing still with Medium Shaders.
-  - Works on Fabric and NeoForge, with and without Sodium.
-- Reduced input delay with VSync off and high FPS.
+  - About 7% more FPS when standing still with Sodium and Medium Shaders.
+  - About 6% more FPS when standing still without Sodium and with Medium Shaders.
+  - Works with and without Sodium.
+- Reduced input delay with VSync off and high FPS, by waiting for the newest frame before sending it to the screen.
   - About 13 ms less on 60 Hz displays.
 - Improved FPS by about 2% to 6% when looking at the horizon during the day with Shaders off.
 - Reduced memory use by about 170 MB with Metal 3 (without Sodium).
-- Your CPU now does less work.
-  - Drawing terrain takes less work (without Sodium).
-  - Metal 4 takes less work.
+- Reduced CPU work when drawing terrain (without Sodium) and when using Metal 4.
 
 **Terrain LOD**
 - Updated Terrain LOD, which improves FPS by about 20% at 32 chunks.
-  - Far blocks, caves, kelp and snow take less work to draw and look almost the same.
+- Far blocks, caves, kelp and snow take less work to draw and look almost the same.
 - LOD Distance is now called Full Detail Distance.
   - It now shows the distance in chunks.
   - The default is now 60% of your Render Distance instead of 80%.
