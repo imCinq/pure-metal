@@ -8,6 +8,7 @@
 
 **Performance**
 - Improved FPS by about 2% to 6% with Shaders off when looking at the horizon during the day with Vignette on.
+- Reduced the delay before a frame reaches the screen by about 13 ms on 60 Hz displays with VSync off, when FPS is well above 60.
 - Reduced the CPU work needed to draw terrain with Metal 4.
 - Reduced memory use by about 170 MB with Metal 3 during testing.
 

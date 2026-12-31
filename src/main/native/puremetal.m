@@ -16,6 +16,7 @@
 #include <string.h>
 #include <math.h>
 #include "present_credits.h"
+#include "present_hold.h"
 
 #define PM_EXPORT __attribute__((visibility("default")))
 
@@ -976,6 +977,7 @@ typedef struct PMDevice {
     // 29..34. Then the time blocked in the surface's vsyncDepth/slotsFree semaphore waits and how many of those waits blocked: 35, 36.
     _Atomic uint64_t encCounts[6];
     _Atomic uint64_t surfaceWaitNs, surfaceWaitCount; // blocked only: the uncontended attempt is not counted
+    atomic_int presentHoldOff; // 1 = finished frames never wait for a newer one before they are presented (present_hold.h)
     _Atomic uint64_t drawableWaitMaxNs, layerConfigureMaxNs; // frame-trace only; consumed once per reporting interval
     // pm_release deferrals (a Metal 4 command buffer does not retain what it uses) and how many handles of each tracked allocation exist.
     pthread_mutex_t m4Lock;
@@ -3719,6 +3721,7 @@ PM_EXPORT PMDevice *pm_device_create(int debugLabels, int metal4) {
 // (set once at startup, before any frame).
 PM_EXPORT void pm_set_option(PMDevice *d, int which, int value) {
     if (which == 0) d->foldDepthClears = value != 0;
+    if (which == 21) atomic_store(&d->presentHoldOff, value == 0);
     if (which == 1) d->m4FullBarriers = value != 0;
     if (which == 2) d->m4FrameFence = value != 0;
     if (which == 3) d->m4EventCompletion = value != 0;
@@ -7003,6 +7006,8 @@ typedef struct PMSurface {
     PMPresentCredits shown;   // two generation-tagged presentation credits
     int waitingSlot;          // finished frame waiting for the screen, or -1 (present dispatch queue only)
     double lastPresent;       // CACurrentMediaTime() of the last present (present dispatch queue only)
+    double holdUntil;         // finished frames wait until then for a newer one, 0 = no hold (present dispatch queue only)
+    PMPresentHold hold;       // present dispatch queue only
     atomic_int onScreenPending;  // presented drawables whose presented handler has not run yet
     atomic_int presentsPending;  // present command buffers whose completion handler has not finished
     // Dev stats, read and reset by pm_surface_take_stats: [0] skipped (a newer frame was ready), [1] dropped (no free
@@ -21439,7 +21444,7 @@ static void drop_waiting(PMSurface *s);
 
 // Runs on s->dispatch after the frame presented last is on screen (or was dropped by the compositor); `shown` has
 // already been signalled directly by the presented handler, since with vsync this queue may be blocked waiting on it.
-static void frame_shown(PMSurface *s) {
+static void present_waiting(PMSurface *s) {
     if (atomic_load(&s->shutdown)) return;
     if (s->waitingSlot >= 0 && PM_OBJ(id<MTLSharedEvent>, s->event).signaledValue > s->slotValue[s->waitingSlot]) {
         // A newer frame is already finished; its own callback (queued behind this one) presents it instead.
@@ -21467,6 +21472,48 @@ static void drop_waiting(PMSurface *s) {
     }
 }
 
+// With VSync off and another frame already queued for the next refresh, a frame presented right after a refresh only waits
+// behind it. Holding the free credit for part of the refresh lets a newer frame take its place, so what is shown is more
+// recent. Nothing is held when no frame is queued: that one must go out at once, or every second refresh would be missed.
+static double present_hold(PMSurface *s, double now) {
+    if (atomic_load_explicit(&s->device->presentHoldOff, memory_order_relaxed)) return 0;
+    pthread_mutex_lock(&s->cfgLock);
+    uint64_t refresh = s->pacingState.refreshNs;
+    int active = !s->vsync && surface_display_sync_locked(s, refresh);
+    pthread_mutex_unlock(&s->cfgLock);
+    return active ? pm_hold_for(&s->hold, now, (double)refresh * 1e-9, pm_credits_held(&s->shown)) : 0;
+}
+
+// Runs on s->dispatch after a presented handler; `shownAt` is when the frame reached the screen, 0 if it never did;
+// `missed`: a refresh passed without a new frame before it.
+static void frame_shown(PMSurface *s, double shownAt, int missed) {
+    if (atomic_load(&s->shutdown)) return;
+    double now = CACurrentMediaTime();
+    pm_hold_shown(&s->hold, now, missed);
+    double hold = shownAt > 0 ? present_hold(s, now) : 0;
+    s->holdUntil = 0;
+    if (hold > 0 && shownAt + hold > now) {
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, (__bridge dispatch_queue_t)s->dispatch);
+        if (timer) {
+            double until = shownAt + hold;
+            s->holdUntil = until;
+            atomic_fetch_add(&s->pending, 1); // the surface's destroy waits for the timer
+            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((until - now) * 1e9)), DISPATCH_TIME_FOREVER, 0);
+            dispatch_source_set_event_handler(timer, ^{
+                dispatch_source_cancel(timer); // also breaks the timer's reference to itself
+                if (s->holdUntil == until) {
+                    s->holdUntil = 0;
+                    present_waiting(s);
+                }
+                atomic_fetch_sub(&s->pending, 1);
+            });
+            dispatch_resume(timer);
+            return;
+        }
+    }
+    present_waiting(s);
+}
+
 static void present_slot(PMSurface *s, int slot, uint64_t value) {
     if (atomic_load(&s->shutdown)) {
         release_slot(s, slot);
@@ -21484,6 +21531,12 @@ static void present_slot(PMSurface *s, int slot, uint64_t value) {
         // A newer frame is already finished; its own callback (queued behind this one) handles it.
         atomic_fetch_add(&s->stats[0], 1);
         release_slot(s, slot);
+        return;
+    }
+    if (s->holdUntil > 0) {
+        // The timer in frame_shown presents the newest waiting frame.
+        drop_waiting(s);
+        s->waitingSlot = slot;
         return;
     }
     PMPresentLease lease = pm_credits_acquire(&s->shown, 0);
@@ -21677,9 +21730,11 @@ static void draw_and_present(PMSurface *s, int slot, PMPresentLease lease) {
                     }
                 }
                 trace_ev(9, (int64_t)pm_sec_ns(done.presentedTime), 0, 0);
+                int missed = 0;
                 if (done.presentedTime > 0) {
                     uint64_t shownNs = (uint64_t)(done.presentedTime * 1e9);
                     int hitch = pacing_record_shown(s, shownNs, pacingGen, presentSeq);
+                    missed = hitch > 0;
                     if (hitch >= 0 && atomic_load(&s->statsEnabled)) {
                         atomic_fetch_add(&s->stats[8], 1);
                         if (hitch > 0) atomic_fetch_add(&s->stats[7], 1);
@@ -21691,9 +21746,10 @@ static void draw_and_present(PMSurface *s, int slot, PMPresentLease lease) {
                     atomic_fetch_add(&s->stats[3], 1);
                     atomic_fetch_add(&s->stats[4], (uint64_t)((done.presentedTime - submitted) * 1e6));
                 }
-                pm_credits_finish(&s->shown, lease, done.presentedTime > 0);
+                double shownAt = done.presentedTime;
+                pm_credits_finish(&s->shown, lease, shownAt > 0);
                 dispatch_async((__bridge dispatch_queue_t)s->dispatch, ^{
-                    frame_shown(s);
+                    frame_shown(s, shownAt, missed);
                     atomic_fetch_sub(&s->onScreenPending, 1);
                 });
                 if (shownContext) {

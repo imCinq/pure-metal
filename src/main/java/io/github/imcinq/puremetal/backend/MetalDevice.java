@@ -170,6 +170,9 @@ final class MetalDevice implements GpuDeviceBackend {
             });
         }
         io.github.imcinq.puremetal.bench.Bench.registerAB("depthClearFold", on -> MetalNative.setOption(handle, 0, on ? 1 : 0));
+        if (!Boolean.parseBoolean(System.getProperty("puremetal.presentHold", "true"))) {
+            MetalNative.setOption(handle, 21, 0); // VSync off: present a finished frame at once instead of waiting for a newer one
+        }
         if (Boolean.getBoolean("puremetal.m4FullBarriers")) {
             MetalNative.setOption(handle, 1, 1); // Metal 4 only: every encoder waits for the whole queue (A/B against tracked barriers)
         }
