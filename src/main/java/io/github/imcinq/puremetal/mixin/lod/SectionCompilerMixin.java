@@ -52,6 +52,7 @@ public abstract class SectionCompilerMixin {
         @Local(argsOnly = true) final SectionPos sectionPos,
         @Local(argsOnly = true) final RenderSectionRegion region
     ) {
+        if (io.github.imcinq.puremetal.perf.HiddenTerrain.ENABLED) io.github.imcinq.puremetal.perf.HiddenTerrain.meshing(region, sectionPos);
         if (!io.github.imcinq.puremetal.MixinHooks.vanillaLodReady()) return;
         CoarseMesher.begin(region, sectionPos.x(), sectionPos.y(), sectionPos.z(), this.ambientOcclusion, this.blockModelSet, this.blockColors,
             io.github.imcinq.puremetal.MixinHooks.vanillaWaterReady() ? this.fluidModelSet : null,

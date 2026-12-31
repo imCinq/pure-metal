@@ -203,11 +203,17 @@ public final class TerrainDrawList {
     public boolean collect(List<SectionRenderDispatcher.RenderSection> sections, SectionRenderDispatcher dispatcher, boolean ordered,
                            long now, long fade, Vec3 cam, @Nullable Frustum frustum, double sway) {
         this.clear();
+        if (HiddenTerrain.ENABLED) {
+            HiddenTerrain.frame(net.minecraft.client.Minecraft.getInstance().level, cam);
+        }
         int currentEpoch = epoch;
         for (int s = 0, end = sections.size(); s < end; s++) {
             SectionRenderDispatcher.RenderSection section = sections.get(s);
             SectionMesh mesh = section.getSectionMesh();
             if (mesh == CompiledSectionMesh.EMPTY || mesh == CompiledSectionMesh.UNCOMPILED) {
+                if (HiddenTerrain.ENABLED && mesh == CompiledSectionMesh.EMPTY) {
+                    HiddenTerrain.empty(section.getRenderOrigin());
+                }
                 continue;
             }
             if (!(mesh instanceof Holder holder)) {
@@ -222,6 +228,17 @@ public final class TerrainDrawList {
                 continue;
             }
             BlockPos origin = section.getRenderOrigin();
+            if (HiddenTerrain.ENABLED) {
+                boolean hidden = HiddenTerrain.hidden(origin);
+                if (HiddenTerrain.active) {
+                    int faces = 0;
+                    for (Slot slot : slots.layers) faces += slot.indexCount / 6;
+                    HiddenTerrain.count(faces, hidden);
+                }
+                if (hidden) {
+                    continue;
+                }
+            }
             float relX = (float) (cam.x - origin.getX());
             float relY = (float) (cam.y - origin.getY());
             float relZ = (float) (cam.z - origin.getZ());
