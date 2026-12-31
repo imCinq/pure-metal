@@ -68,7 +68,7 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         .setBinding(TerrainLodConfig::setEnabled, TerrainLodConfig::enabled))
                     .addOption(builder.createIntegerOption(id("terrain_lod_ratio"))
                         .setName(LodOptions.ratioName())
-                        .setTooltip(LodOptions.ratioTooltip())
+                        .setTooltip(LodOptions::ratioTooltip)
                         .setImpact(OptionImpact.MEDIUM)
                         .setFlags(OptionFlag.REQUIRES_RENDERER_RELOAD)
                         .setRange(TerrainLodConfig.MIN_RATIO, TerrainLodConfig.MAX_RATIO, 5)

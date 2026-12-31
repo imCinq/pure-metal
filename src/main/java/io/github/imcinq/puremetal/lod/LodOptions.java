@@ -25,14 +25,30 @@ public final class LodOptions {
         return Lang.text("puremetal.options.terrainLod.tooltip");
     }
 
-    public static Component ratioTooltip() {
-        return Lang.text("puremetal.options.terrainLodRatio.tooltip");
+    /** What the distance means, then how the current Render Distance is split at this value (nothing when all of it stays in full detail). */
+    public static Component ratioTooltip(final int percent) {
+        Component text = Lang.text("puremetal.options.terrainLodRatio.tooltip");
+        int distance = renderDistance();
+        int chunks = TerrainLod.fullRadius(distance, TerrainLodConfig.enabled(), percent);
+        return chunks < 0 ? text : Component.empty().append(text).append("\n\n")
+            .append(Lang.text("puremetal.options.terrainLodRatio.split", chunks, distance - chunks));
     }
 
-    /** The distance in chunks at the current Render Distance, or that nothing is simplified right now (Terrain LOD off or a short Render Distance). */
+    /** The distance in chunks at the current Render Distance, or why nothing is simplified right now. */
     public static Component ratioLabel(final int percent) {
-        int chunks = TerrainLod.fullRadius(Minecraft.getInstance().options.getEffectiveRenderDistance(), TerrainLodConfig.enabled(), percent);
-        return chunks < 0 ? Lang.text("puremetal.options.terrainLodRatio.inactive", percent) : Lang.text("puremetal.options.terrainLodRatio.value", chunks, percent);
+        if (!TerrainLodConfig.enabled()) {
+            return CommonComponents.OPTION_OFF;
+        }
+        int distance = renderDistance();
+        if (distance < TerrainLod.MIN_RENDER_DISTANCE) {
+            return Lang.text("puremetal.options.terrainLodRatio.needsDistance", TerrainLod.MIN_RENDER_DISTANCE);
+        }
+        int chunks = TerrainLod.fullRadius(distance, true, percent);
+        return Lang.text("puremetal.options.terrainLodRatio.value", chunks < 0 ? distance : chunks, percent);
+    }
+
+    private static int renderDistance() {
+        return Minecraft.getInstance().options.getEffectiveRenderDistance();
     }
 
     /** Rebuilds all loaded chunks with the new setting (vanilla; Sodium's page reloads its renderer itself). */
@@ -59,7 +75,7 @@ public final class LodOptions {
             ), enabledName()),
             new OptionInstance<>(
                 "puremetal.options.terrainLodRatio",
-                value -> Tooltip.create(ratioTooltip()),
+                value -> Tooltip.create(ratioTooltip(value)),
                 (caption, value) -> Options.genericValueLabel(ratioName(), ratioLabel(value)),
                 new OptionInstance.IntRange(TerrainLodConfig.MIN_RATIO, TerrainLodConfig.MAX_RATIO, false),
                 TerrainLodConfig.ratioPercent(),
