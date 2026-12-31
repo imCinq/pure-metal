@@ -21,8 +21,8 @@
 - Reduced input delay with VSync off and high FPS, by waiting for the newest frame before sending it to the screen.
   - About 13 ms less on 60 Hz displays.
 - Improved FPS by about 2% to 6% when looking at the horizon during the day with Shaders off.
-- Reduced memory use by about 170 MB with Metal 3 (without Sodium).
-- Reduced CPU work when drawing terrain (without Sodium) and when using Metal 4.
+- Reduced memory use by about 170 MB at 12 chunks with Metal 3 (without Sodium).
+- Reduced CPU work when drawing terrain (without Sodium).
 
 **Terrain LOD**
 - Updated Terrain LOD, which improves FPS by about 20% at 32 chunks.
