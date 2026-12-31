@@ -255,7 +255,7 @@ public final class HiddenTerrain {
         }
     }
 
-    /** A section without blocks is never meshed: forget what was solid in it. True: the answer in use is void, start over. */
+    /** A section that turned to air is never meshed again: forget what was solid in it. True: the answer in use is void, start over. */
     public static boolean empty(BlockPos origin) {
         World w = world;
         if (w == null) return false;
@@ -266,6 +266,10 @@ public final class HiddenTerrain {
         int word = sy >> 3, shift = (sy & 7) * 8;
         for (int i = 0; i < 64; i++) {
             if ((c.solid[i * WORDS + word] >>> shift & 255L) != 0L) {
+                // Sections buried in rock have no mesh either, and those are the best ground there is.
+                ClientLevel l = level;
+                var chunk = l == null ? null : l.getChunkSource().getChunk(cx, cz, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
+                if (chunk == null || !chunk.getSection(sy).hasOnlyAir()) return false;
                 store(w, cx, sy, cz, null);
                 current = null;
                 return true;
