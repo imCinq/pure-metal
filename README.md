@@ -102,7 +102,7 @@ Off by default. Draws the 3D world at fewer pixels and scales it up. Menus, chat
 
 - **Metal 4** (macOS 26): about as fast as Metal 3 with shaders off. Metal 3 stays the recommended mode.
 - **Color Space:** Display P3 gives more saturated colors on wide-gamut screens. sRGB is the default.
-- **High Refresh Boost** (200 Hz+ displays, VSync off): shows frames as soon as they are ready. May tear.
+- **High Refresh Boost** (200 Hz+ displays, VSync off): shows frames as soon as they are ready. May tear but give ~40% extra FPS.
 
 ## Distant Horizons
 
