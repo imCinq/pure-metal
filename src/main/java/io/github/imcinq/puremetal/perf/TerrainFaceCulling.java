@@ -38,6 +38,9 @@ public final class TerrainFaceCulling {
     public static final int BUCKET_WEST = 5;       // -X: visible when relX <= maxWestX + EPS
     public static final int BUCKET_NORTH = 6;      // -Z: visible when relZ <= maxNorthZ + EPS
     public static final int BUCKET_COUNT = 7;
+    /** Ints per range of {@link Buckets#ranges}, and room for the most ranges 7 buckets can split into. */
+    static final int RANGE_STRIDE = 4;
+    static final int RANGE_WORDS = 4 * RANGE_STRIDE;
 
     /**
      * Maximum culled quads in an interior gap between two visible buckets that we bridge to emit 1 draw instead of 2.
@@ -261,14 +264,21 @@ public final class TerrainFaceCulling {
             final List<DynamicGpuData.IndexedDraw> draws,
             final float relX, final float relY, final float relZ, final int baseInstance, @Nullable Frustum view, BlockPos origin
         ) {
-            int vis = this.visibleMask(relX, relY, relZ);
+            int[] out = new int[RANGE_WORDS];
+            int n = this.ranges(this.visibleMask(relX, relY, relZ), out);
+            for (int i = 0; i < n; i += RANGE_STRIDE) {
+                emitRange(draws, out[i], out[i + 1], baseInstance, out[i + 2], out[i + 3], relX, relY, relZ, view, origin);
+            }
+        }
+
+        /** The merged ranges for a {@link #visibleMask}: start quad, quad count, first and last bucket of each. Returns the ints written. */
+        int ranges(final int vis, final int[] out) {
             if (vis == 0) {
-                return;
+                return 0;
             }
             int gapLimit = TEST_GAPS ? testLimit : GAP_BRIDGE_QUADS;
             int quadOffset = 0;
-            int first = 0, last = 0;
-            int runStart = 0;
+            int n = 0;
             int runCount = 0;
             int gapCount = 0;
             for (int b = 0; b < BUCKET_COUNT; b++) {
@@ -278,31 +288,27 @@ public final class TerrainFaceCulling {
                 }
                 if ((vis & (1 << b)) != 0) {
                     if (runCount == 0) {
-                        first = b;
-                        runStart = quadOffset;
+                        out[n] = quadOffset;
+                        out[n + 2] = b;
                         runCount = c;
-                        gapCount = 0;
-                    } else if (gapCount == 0) {
-                        runCount += c;
-                    } else if (gapCount <= gapLimit) {
+                    } else if (gapCount == 0 || gapCount <= gapLimit) {
                         runCount += gapCount + c;
-                        gapCount = 0;
                     } else {
-                        emitRange(draws, runStart, runCount, baseInstance, first, last, relX, relY, relZ, view, origin);
-                        first = b;
-                        runStart = quadOffset;
+                        out[n + 1] = runCount;
+                        n += RANGE_STRIDE;
+                        out[n] = quadOffset;
+                        out[n + 2] = b;
                         runCount = c;
-                        gapCount = 0;
                     }
-                    last = b;
+                    gapCount = 0;
+                    out[n + 3] = b;
                 } else if (runCount > 0) {
                     gapCount += c;
                 }
                 quadOffset += c;
             }
-            if (runCount > 0) {
-                emitRange(draws, runStart, runCount, baseInstance, first, last, relX, relY, relZ, view, origin);
-            }
+            out[n + 1] = runCount;
+            return n + RANGE_STRIDE;
         }
 
         private void emitRange(List<DynamicGpuData.IndexedDraw> draws, int start, int count, int instance,

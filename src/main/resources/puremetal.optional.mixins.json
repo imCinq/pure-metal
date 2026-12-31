@@ -43,6 +43,8 @@
     "perf.SectionBufferBuilderCullingMixin",
     "perf.CompiledSectionMeshCullingMixin",
     "perf.LevelRendererFaceCullingMixin",
+    "perf.LevelRendererDrawListMixin",
+    "perf.UberGpuBufferSlotsMixin",
     "lod.SectionCompilerMixin",
     "lod.SectionBufferBuilderFluidMixin",
     "lod.FluidRendererMixin",

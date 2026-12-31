@@ -145,6 +145,7 @@ final class MetalDevice implements GpuDeviceBackend {
     MetalDevice(final long handle, final GpuDebugOptions debugOptions) {
         this.handle = handle;
         io.github.imcinq.puremetal.bench.Bench.registerAB("directPresent", on -> this.directPresent = on);
+        Bench.registerAB("terrainList", on -> io.github.imcinq.puremetal.perf.TerrainDrawList.active = on);
         if (TerrainRangeBounds.TEST) {
             Bench.registerAB("terrainTrim", TerrainRangeBounds::setBenchmarkActive);
         }

@@ -110,6 +110,10 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         if (mixinClassName.endsWith(".perf.UberGpuBufferSizeMixin")) {
             return !SODIUM && io.github.imcinq.puremetal.perf.TerrainHeapSize.ENABLED;
         }
+        if (mixinClassName.endsWith(".perf.LevelRendererDrawListMixin") || mixinClassName.endsWith(".perf.UberGpuBufferSlotsMixin")) {
+            return !SODIUM && io.github.imcinq.puremetal.perf.TerrainFaceCulling.ENABLED
+                && !"false".equalsIgnoreCase(System.getProperty("puremetal.terrainList"));
+        }
         if (mixinClassName.endsWith(".perf.LevelRendererEarlyUploadMixin")
             || mixinClassName.endsWith(".perf.LevelExtractorEarlyUploadMixin")) {
             return !SODIUM && !Boolean.getBoolean("puremetal.disableEarlyTerrainUpload");
