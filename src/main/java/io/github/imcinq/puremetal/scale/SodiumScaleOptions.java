@@ -142,17 +142,15 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         })
                         .setBinding(ScaleConfig::setColorSpace, ScaleConfig::colorSpace))
                     .addOption(metal4Option(builder))
-                    .addOption(builder.createBooleanOption(id("high_refresh_boost"))
-                        .setName(io.github.imcinq.puremetal.perf.HighRefreshBoostOptions.name())
-                        .setTooltip(value -> io.github.imcinq.puremetal.perf.HighRefreshBoostOptions.tooltip())
+                    .addOption(builder.createBooleanOption(id("allow_tearing"))
+                        .setName(io.github.imcinq.puremetal.perf.AllowTearingOptions.name())
+                        .setTooltip(value -> io.github.imcinq.puremetal.perf.AllowTearingOptions.tooltip())
                         .setImpact(OptionImpact.LOW)
                         .setDefaultValue(false)
-                        // This page is built at startup, before the refresh rate is known, so the check runs each time the screen opens.
-                        .setEnabledProvider(state -> !io.github.imcinq.puremetal.perf.FramePacing.boostForced()
-                            && io.github.imcinq.puremetal.perf.FramePacing.boostDisplay(), ConfigState.UPDATE_ON_REBUILD)
+                        .setEnabledProvider(state -> !io.github.imcinq.puremetal.perf.FramePacing.tearingForced(), ConfigState.UPDATE_ON_REBUILD)
                         .setStorageHandler(() -> {
                         })
-                        .setBinding(io.github.imcinq.puremetal.perf.FramePacing::setBoostEnabled, io.github.imcinq.puremetal.perf.FramePacing::boostEnabled))));
+                        .setBinding(io.github.imcinq.puremetal.perf.FramePacing::setTearingEnabled, io.github.imcinq.puremetal.perf.FramePacing::tearingEnabled))));
     }
 
     /**

@@ -6969,7 +6969,7 @@ typedef struct PMSurface {
     _Atomic uint64_t targetSize; // packed drawable width/height, read by GPU completion callbacks
     uint64_t eventValue;   // last value signalled (render thread)
     int vsync;             // render thread
-    int allowTearing;      // render thread, with vsync off: 1 never syncs, 0 always does, -1 (High Refresh Boost) syncs below 200 Hz
+    int allowTearing;      // render thread, with vsync off: 1 never syncs, 0 always does
     // Layer settings requested by pm_surface_configure / pm_surface_set_hdr, applied on the present queue before the next drawable
     // is taken (the layer must not change while that queue is inside nextDrawable, and the render thread must not wait for it).
     pthread_mutex_t cfgLock;
@@ -21292,10 +21292,8 @@ static void apply_layer_config(PMSurface *s, float slotBoost) {
 
 // With vsync off, frames that miss a refresh are skipped (like Vulkan's MAILBOX) instead of tearing, which needs display
 // sync. That only works while a present can follow a returned drawable within one refresh. At 240 Hz it mostly cannot:
-// frames alternated between one and two refreshes and about 170 reached the screen per second. High Refresh Boost
-// (allowTearing -1) stops syncing on displays of 200 Hz and up instead, which showed about 235 at 240 Hz and may tear.
-// FramePacing.BOOST_REFRESH_NS is the same limit.
-#define PM_BOOST_REFRESH_NS 5000000ULL
+// frames alternated between one and two refreshes and about 170 reached the screen per second. Allow Tearing
+// (allowTearing 1) stops syncing instead, which showed about 235 at 240 Hz and may tear.
 
 static PMPacingState pacing_snapshot(PMSurface *s) {
     pthread_mutex_lock(&s->cfgLock);
@@ -21391,10 +21389,8 @@ static int pacing_record_shown(PMSurface *s, uint64_t shownNs, uint64_t drawable
 }
 
 // Must be called with cfgLock held.
-static int surface_display_sync_locked(PMSurface *s, uint64_t refreshNs) {
-    if (s->vsync || s->allowTearing == 0) return 1;
-    if (s->allowTearing > 0) return 0;
-    return !(refreshNs && refreshNs <= PM_BOOST_REFRESH_NS);
+static int surface_display_sync_locked(PMSurface *s) {
+    return s->vsync || !s->allowTearing;
 }
 
 PM_EXPORT void pm_surface_configure(PMSurface *s, int width, int height, int vsync, int allowTearing) {
@@ -21403,13 +21399,13 @@ PM_EXPORT void pm_surface_configure(PMSurface *s, int width, int height, int vsy
     atomic_store(&s->targetSize, ((uint64_t)(uint32_t)width << 32) | (uint32_t)height);
     pthread_mutex_lock(&s->cfgLock);
     int prevVsync = s->vsync;
-    int prevDisplaySync = surface_display_sync_locked(s, s->pacingState.refreshNs);
+    int prevDisplaySync = surface_display_sync_locked(s);
     s->vsync = vsync;
     s->allowTearing = allowTearing;
     s->cfgWidth = width;
     s->cfgHeight = height;
     // Vsync only decides whether the render thread waits for a free slot; see surface_display_sync_locked for the layer.
-    int displaySync = surface_display_sync_locked(s, s->pacingState.refreshNs);
+    int displaySync = surface_display_sync_locked(s);
     s->cfgDisplaySync = displaySync;
     s->cfgPending = 1;
     if (prevVsync != vsync || prevDisplaySync != displaySync) {
@@ -21479,7 +21475,7 @@ static double present_hold(PMSurface *s, double now) {
     if (atomic_load_explicit(&s->device->presentHoldOff, memory_order_relaxed)) return 0;
     pthread_mutex_lock(&s->cfgLock);
     uint64_t refresh = s->pacingState.refreshNs;
-    int active = !s->vsync && surface_display_sync_locked(s, refresh);
+    int active = !s->vsync && surface_display_sync_locked(s);
     pthread_mutex_unlock(&s->cfgLock);
     return active ? pm_hold_for(&s->hold, now, (double)refresh * 1e-9, pm_credits_held(&s->shown)) : 0;
 }
@@ -21953,15 +21949,15 @@ PM_EXPORT void pm_surface_set_pacing(PMSurface *s, uint64_t refreshNs, uint64_t 
     uint64_t prevRefresh = s->pacingState.refreshNs;
     uint64_t prevPacing = s->pacingState.pacingIntervalNs;
     uint64_t prevExpected = s->pacingState.expectedIntervalNs;
-    int prevDisplaySync = surface_display_sync_locked(s, prevRefresh);
+    int prevDisplaySync = surface_display_sync_locked(s);
     s->pacingState.enabled = wantPacing;
     s->pacingState.refreshNs = refreshNs;
     s->pacingState.pacingIntervalNs = pacingIntervalNs;
     s->pacingState.expectedIntervalNs = expectedIntervalNs;
     // The refresh rate and FPS limit arrive after the first configure and change on display switches, Battery Saver
-    // transitions, or Max FPS changes; High Refresh Boost can be toggled at any time.
+    // transitions, or Max FPS changes; Allow Tearing can be toggled at any time.
     s->allowTearing = allowTearing;
-    int displaySync = surface_display_sync_locked(s, refreshNs);
+    int displaySync = surface_display_sync_locked(s);
     if (prevEnabled != wantPacing || prevRefresh != refreshNs || prevPacing != pacingIntervalNs
             || prevExpected != expectedIntervalNs || prevDisplaySync != displaySync) {
         pacing_reset_history_locked(s);

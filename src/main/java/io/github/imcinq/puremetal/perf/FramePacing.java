@@ -18,14 +18,12 @@ import net.minecraft.client.Minecraft;
  * Off by default; toggled in Pure Metal's settings (stored as smoothFramePacing in config/puremetal.properties),
  * or forced at startup with -Dpuremetal.smoothFramePacing=true|false.
  *
- * Also holds High Refresh Boost (off by default and experimental, stored as highRefreshBoost): with VSync off on a display
- * of 200 Hz or more, each frame is shown as soon as it is ready instead of at the next refresh, which may tear.
- * -Dpuremetal.allowTearing=true|false decides that for the whole session instead, on any display.
+ * Also holds Allow Tearing (off by default and experimental, stored as allowTearing): with VSync off, each frame is shown
+ * as soon as it is ready instead of at the next refresh, which may tear.
+ * -Dpuremetal.allowTearing=true|false decides that for the whole session instead.
  */
 public final class FramePacing {
     private static final long REFRESH_RECHECK_NS = 1_000_000_000L;
-    /** High Refresh Boost acts on displays of 200 Hz and up; surface_display_sync in the native code has the same limit. */
-    private static final long BOOST_REFRESH_NS = 5_000_000L;
     /** Vanilla treats Max FPS 260 and above as unlimited. */
     private static final int UNLIMITED_FPS = 260;
     /** Skip scheduled future pacing below 20 FPS (e.g., 10 FPS iconified/AFK) so wake-up stays instant. */
@@ -34,7 +32,8 @@ public final class FramePacing {
     private static final int FORCED_TEARING = readForcedTearing();
 
     private static volatile boolean enabled = readEnabled();
-    private static volatile boolean boost = saved("highRefreshBoost");
+    /** Up to 1.4.2 this was High Refresh Boost, for displays of 200 Hz and up only; whoever had it on keeps it. */
+    private static volatile boolean tearing = saved(hasSaved("allowTearing") ? "allowTearing" : "highRefreshBoost");
 
     private static long refreshNs;
     private static long pacingIntervalNs;
@@ -44,7 +43,7 @@ public final class FramePacing {
     private static long sentPacingIntervalNs = -1L;
     private static long sentExpectedIntervalNs = -1L;
     private static int sentPacing = -1;
-    private static int sentBoost;
+    private static int sentTearing;
 
     private FramePacing() {
     }
@@ -72,6 +71,11 @@ public final class FramePacing {
         return p != null && Boolean.parseBoolean(p.getProperty(key, "false").trim());
     }
 
+    private static boolean hasSaved(final String key) {
+        Properties p = ScaleConfig.readProperties();
+        return p != null && p.getProperty(key) != null;
+    }
+
     public static boolean enabled() {
         return enabled;
     }
@@ -84,20 +88,20 @@ public final class FramePacing {
         ScaleConfig.writeProperties(p -> p.setProperty("smoothFramePacing", Boolean.toString(value)));
     }
 
-    public static boolean boostEnabled() {
-        return boost;
+    public static boolean tearingEnabled() {
+        return tearing;
     }
 
-    public static void setBoostEnabled(final boolean value) {
-        if (value == boost) {
+    public static void setTearingEnabled(final boolean value) {
+        if (value == tearing) {
             return;
         }
-        boost = value;
-        ScaleConfig.writeProperties(p -> p.setProperty("highRefreshBoost", Boolean.toString(value)));
+        tearing = value;
+        ScaleConfig.writeProperties(p -> p.setProperty("allowTearing", Boolean.toString(value)));
     }
 
-    /** True while -Dpuremetal.allowTearing is set: it decides instead of High Refresh Boost, so the toggle does nothing. */
-    public static boolean boostForced() {
+    /** True while -Dpuremetal.allowTearing is set: it decides instead of the setting, so the toggle does nothing. */
+    public static boolean tearingForced() {
         return FORCED_TEARING >= 0;
     }
 
@@ -117,22 +121,11 @@ public final class FramePacing {
         return mode == null ? 0.0F : mode.getRefreshRate();
     }
 
-    /** The refresh rate last looked up by update(), rounded; 0 when unknown. */
-    public static int refreshHz() {
-        return refreshNs > 0L ? (int)Math.round(1.0e9 / refreshNs) : 0;
-    }
-
-    /** True when the window's display is fast enough for High Refresh Boost to act. Render thread. */
-    public static boolean boostDisplay() {
-        return refreshNs > 0L && refreshNs <= BOOST_REFRESH_NS;
-    }
-
     /**
-     * What the native surface does with VSync off: 1 never waits for the refresh, 0 always does, -1 (High Refresh Boost)
-     * stops waiting on displays of 200 Hz and up.
+     * What the native surface does with VSync off: 1 never waits for the refresh, 0 always does.
      */
     public static int allowTearing() {
-        return FORCED_TEARING >= 0 ? FORCED_TEARING : boost ? -1 : 0;
+        return FORCED_TEARING >= 0 ? FORCED_TEARING : tearing ? 1 : 0;
     }
 
     /**
@@ -199,17 +192,17 @@ public final class FramePacing {
         pacingIntervalNs = pacingIntervalNs(refreshNs, limit);
         expectedIntervalNs = expectedIntervalNs(refreshNs, limit);
         int pacing = enabled && vsync && refreshNs > 0L ? 1 : 0;
-        int tearing = allowTearing();
+        int allowTearing = allowTearing();
         if (pacing == sentPacing && refreshNs == sentRefreshNs
             && pacingIntervalNs == sentPacingIntervalNs && expectedIntervalNs == sentExpectedIntervalNs
-            && tearing == sentBoost) {
+            && allowTearing == sentTearing) {
             return false;
         }
         sentPacing = pacing;
         sentRefreshNs = refreshNs;
         sentPacingIntervalNs = pacingIntervalNs;
         sentExpectedIntervalNs = expectedIntervalNs;
-        sentBoost = tearing;
+        sentTearing = allowTearing;
         return true;
     }
 
