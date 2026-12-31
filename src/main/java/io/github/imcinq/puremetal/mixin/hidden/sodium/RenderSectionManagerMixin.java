@@ -1,6 +1,5 @@
 package io.github.imcinq.puremetal.mixin.hidden.sodium;
 
-import io.github.imcinq.puremetal.MixinHooks;
 import io.github.imcinq.puremetal.perf.HiddenTerrain;
 import io.github.imcinq.puremetal.perf.sodium.HiddenSections;
 import io.github.imcinq.puremetal.perf.sodium.OfWorld;
@@ -20,7 +19,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-/** The frame, the world and the sections without blocks, for {@link HiddenTerrain} with Sodium. */
+/** The frame and the world of each meshing task, for {@link HiddenTerrain} with Sodium. */
 @Mixin(value = RenderSectionManager.class, remap = false)
 public abstract class RenderSectionManagerMixin {
     @Shadow @Final private ClientLevel level;
@@ -32,22 +31,9 @@ public abstract class RenderSectionManagerMixin {
     private void puremetal$made(
         final RenderSection section, final int frame, final boolean important, final long time, final CallbackInfoReturnable<ChunkBuilderMeshingTask> cir
     ) {
-        if (!MixinHooks.hiddenSodiumReady()) return;
-        Object world = HiddenTerrain.enter(this.level);
-        ChunkBuilderMeshingTask task = cir.getReturnValue();
-        if (task == null) {
-            // Only air is left: there will be no mesh to say so.
-            HiddenTerrain.empty(section.getChunkX(), section.getChunkY(), section.getChunkZ());
-        } else if ((Object) task instanceof OfWorld of) {
-            of.puremetal$setWorld(world);
+        if ((Object) cir.getReturnValue() instanceof OfWorld task) {
+            task.puremetal$setWorld(HiddenTerrain.enter(this.level), HiddenTerrain.stamp());
         }
-    }
-
-    /** A chunk that comes back with a section of only air gets no task for it either. */
-    @Inject(method = "onSectionAdded", at = @At("TAIL"))
-    private void puremetal$added(final int x, final int y, final int z, final CallbackInfo ci) {
-        HiddenTerrain.enter(this.level);
-        HiddenTerrain.empty(x, y, z);
     }
 
     @Inject(method = "prepareChunkRendering", at = @At("HEAD"))

@@ -211,10 +211,6 @@ public final class TerrainDrawList {
             SectionRenderDispatcher.RenderSection section = sections.get(s);
             SectionMesh mesh = section.getSectionMesh();
             if (mesh == CompiledSectionMesh.EMPTY || mesh == CompiledSectionMesh.UNCOMPILED) {
-                if (HiddenTerrain.ENABLED && mesh == CompiledSectionMesh.EMPTY && HiddenTerrain.empty(section.getRenderOrigin())) {
-                    this.clear();
-                    s = -1;
-                }
                 continue;
             }
             if (!(mesh instanceof Holder holder)) {

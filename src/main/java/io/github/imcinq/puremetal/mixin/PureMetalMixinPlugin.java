@@ -160,6 +160,9 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
             // HiddenTerrain.ENABLED, read here: loading that class now would load game classes before other mods' mixins are ready.
             return SODIUM && Boolean.getBoolean("puremetal.hiddenTerrain") && isSodiumHiddenSupported();
         }
+        if (mixinClassName.contains(".hidden.")) {
+            return Boolean.getBoolean("puremetal.hiddenTerrain") && (!SODIUM || !mixinClassName.endsWith(".RenderSectionRegionMixin"));
+        }
         if (mixinClassName.contains(".visual.sodium.")) {
             return SODIUM;
         }
@@ -601,10 +604,10 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
             if (hasWovenCall(targetClass, "puremetal$flushFaces")) {
                 MixinHooks.confirm(MixinHooks.SLOD_FACES_FLUSH);
             }
-        } else if (mixinClassName.endsWith(".hidden.sodium.RenderSectionManagerMixin")) {
+        } else if (mixinClassName.endsWith(".hidden.ClientChunkCacheMixin")) {
             // Ground that turned to air has to be noticed, or terrain behind it would stay hidden: without these hooks nothing is recorded.
-            if (hasWovenCall(targetClass, "puremetal$made") && hasWovenCall(targetClass, "puremetal$added")) {
-                MixinHooks.confirm(MixinHooks.HIDDEN_SODIUM);
+            if (hasWovenCall(targetClass, "puremetal$emptied") && hasWovenCall(targetClass, "puremetal$arrived") && hasWovenCall(targetClass, "puremetal$left")) {
+                MixinHooks.confirm(MixinHooks.HIDDEN_CHUNKS);
             }
         } else if (mixinClassName.endsWith(".lod.sodium.BlockRendererFacesMixin")) {
             if (implementsInterface(targetClass, "io/github/imcinq/puremetal/lod/sodium/FaceMergeHost")

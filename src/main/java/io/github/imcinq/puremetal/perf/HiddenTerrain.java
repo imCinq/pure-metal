@@ -1,5 +1,6 @@
 package io.github.imcinq.puremetal.perf;
 
+import io.github.imcinq.puremetal.MixinHooks;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -7,6 +8,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.chunk.RenderSectionRegion;
@@ -45,17 +47,21 @@ public final class HiddenTerrain {
     private static final int RADIUS = 33, GRID = 2 * RADIUS + 1, GRID_CELLS = GRID * 8, REACH = RADIUS * 16;
     private static final int STORE = 128;
     private static final int THREADS = 3;
-    private static final ExecutorService HELPERS = Executors.newFixedThreadPool(THREADS - 1, task -> {
-        Thread t = new Thread(task, "Pure Metal Hidden Terrain Helper");
-        t.setDaemon(true);
-        return t;
-    });
-    private static final double[] COS = new double[WEDGES + 1], SIN = new double[WEDGES + 1];
 
-    static {
-        for (int i = 0; i <= WEDGES; i++) {
-            COS[i] = Math.cos(2 * Math.PI * i / WEDGES);
-            SIN[i] = Math.sin(2 * Math.PI * i / WEDGES);
+    /** Made with the first search, so that nothing of it exists while this is off. */
+    private static final class Tools {
+        static final ExecutorService HELPERS = Executors.newFixedThreadPool(THREADS - 1, task -> {
+            Thread t = new Thread(task, "Pure Metal Hidden Terrain Helper");
+            t.setDaemon(true);
+            return t;
+        });
+        static final double[] COS = new double[WEDGES + 1], SIN = new double[WEDGES + 1];
+
+        static {
+            for (int i = 0; i <= WEDGES; i++) {
+                COS[i] = Math.cos(2 * Math.PI * i / WEDGES);
+                SIN[i] = Math.sin(2 * Math.PI * i / WEDGES);
+            }
         }
     }
 
@@ -63,11 +69,14 @@ public final class HiddenTerrain {
     private static final class Column {
         final int x, z;
         final long[] solid = new long[64 * WORDS];
+        /** Of the blocks each section was last recorded from. */
+        final long[] stamps = new long[MAX_SECTIONS];
         volatile int known;
 
-        Column(int x, int z) {
+        Column(int x, int z, long stamp) {
             this.x = x;
             this.z = z;
+            Arrays.fill(this.stamps, stamp);
         }
     }
 
@@ -81,6 +90,7 @@ public final class HiddenTerrain {
     private record Answer(World world, double x, double y, double z, double margin, int chunkX, int chunkZ, int[] shown, int removed) {
     }
 
+    private static final AtomicLong STAMP = new AtomicLong();
     private static volatile @Nullable World world;
     /** The newest answer and the one before it: either will do while the camera is within its margin. */
     private static volatile @Nullable Answer answer, before;
@@ -114,15 +124,17 @@ public final class HiddenTerrain {
     public static void meshing(RenderSectionRegion region, SectionPos pos) {
         World w = world;
         // A mesh of the world that was just left must not mark ground in the new one.
-        if (w != null && region.getLightEngine() == w.lightEngine) record(w, region, pos);
+        if (w != null && region.getLightEngine() == w.lightEngine && (Object) region instanceof Stamped made) record(w, region, pos, made.puremetal$stamp());
     }
 
     /** The same for a mesher whose blocks do not say which world they are of: {@code of} is {@link #enter}'s answer from when the task was made. */
-    public static void meshing(@Nullable Object of, BlockGetter blocks, SectionPos pos) {
-        if (of instanceof World w && w == world) record(w, blocks, pos);
+    public static void meshing(@Nullable Object of, BlockGetter blocks, SectionPos pos, long stamp) {
+        if (of instanceof World w && w == world) record(w, blocks, pos, stamp);
     }
 
-    private static void record(World w, BlockGetter region, SectionPos pos) {
+    private static void record(World w, BlockGetter region, SectionPos pos, long stamp) {
+        // Without the hooks that say when ground is gone, nothing may count as ground.
+        if (!MixinHooks.hiddenChunksReady()) return;
         int sy = pos.y() - w.minSectionY;
         if (sy < 0 || sy >= MAX_SECTIONS) return;
         long[] cells = new long[8]; // by layer, bit z * 8 + x
@@ -139,20 +151,22 @@ public final class HiddenTerrain {
                 }
             }
         }
-        store(w, pos.x(), sy, pos.z(), cells);
+        store(w, pos.x(), sy, pos.z(), cells, stamp);
     }
 
-    private static void store(World w, int cx, int sy, int cz, long @Nullable [] cells) {
+    private static void store(World w, int cx, int sy, int cz, long @Nullable [] cells, long stamp) {
         int slot = Math.floorMod(cz, STORE) * STORE + Math.floorMod(cx, STORE);
         Column column = w.columns.get(slot);
         while (column == null || column.x != cx || column.z != cz) {
             if (cells == null) return;
-            Column fresh = new Column(cx, cz);
+            Column fresh = new Column(cx, cz, 0L);
             if (w.columns.compareAndSet(slot, column, fresh)) column = fresh;
             else column = w.columns.get(slot);
         }
         boolean removed = false, changed;
         synchronized (column) {
+            if (stamp < column.stamps[sy]) return; // made before what is known now
+            column.stamps[sy] = stamp;
             changed = (column.known >>> sy & 1) == 0;
             int word = sy >> 3, shift = (sy & 7) * 8;
             for (int i = 0; i < 64; i++) {
@@ -190,10 +204,14 @@ public final class HiddenTerrain {
         if (now != level) {
             level = now;
             current = null;
-            answer = before = null;
             askedAt = 0L;
-            world = now == null || now.getHeight() > MAX_SECTIONS * 16 ? null
+            World next = now == null || now.getHeight() > MAX_SECTIONS * 16 ? null
                 : new World(now.getLightEngine(), now.getMinY() >> 4, new AtomicReferenceArray<>(STORE * STORE), new AtomicInteger(), new AtomicInteger());
+            synchronized (LOCK) {
+                world = next;
+                answer = before = null;
+                request = null;
+            }
         }
         return world;
     }
@@ -327,31 +345,30 @@ public final class HiddenTerrain {
         }
     }
 
-    /** A section that turned to air is never meshed again: forget what was solid in it. True: the answer in use is void, start over. */
-    public static boolean empty(BlockPos origin) {
-        return empty(origin.getX() >> 4, origin.getY() >> 4, origin.getZ() >> 4);
+    /** Render thread: a number for what the blocks look like now. A mesh made from an older copy must not bring back ground that is gone. */
+    public static long stamp() {
+        return STAMP.incrementAndGet();
     }
 
-    public static boolean empty(int cx, int sectionY, int cz) {
+    /** Render thread: a section has only air left. It is never meshed again, so nothing else would say that its ground is gone. */
+    public static void emptied(ClientLevel in, int cx, int sectionY, int cz) {
         World w = world;
-        if (w == null) return false;
+        if (w == null || in != level) return;
         int sy = sectionY - w.minSectionY;
-        if (sy < 0 || sy >= MAX_SECTIONS) return false;
-        Column c = w.columns.get(Math.floorMod(cz, STORE) * STORE + Math.floorMod(cx, STORE));
-        if (c == null || c.x != cx || c.z != cz || (c.known >>> sy & 1) == 0) return false;
-        int word = sy >> 3, shift = (sy & 7) * 8;
-        for (int i = 0; i < 64; i++) {
-            if ((c.solid[i * WORDS + word] >>> shift & 255L) != 0L) {
-                // Sections buried in rock have no mesh either, and those are the best ground there is.
-                ClientLevel l = level;
-                var chunk = l == null ? null : l.getChunkSource().getChunk(cx, cz, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
-                if (chunk == null || !chunk.getSection(sy).hasOnlyAir()) return false;
-                store(w, cx, sy, cz, null);
-                current = null;
-                return true;
-            }
-        }
-        return false;
+        if (sy >= 0 && sy < MAX_SECTIONS) store(w, cx, sy, cz, null, stamp());
+    }
+
+    /** Render thread: a chunk arrived or left. What was known about it may no longer be so. */
+    public static void chunk(ClientLevel in, int cx, int cz, boolean arrived) {
+        World w = world;
+        if (w == null || in != level) return;
+        int slot = Math.floorMod(cz, STORE) * STORE + Math.floorMod(cx, STORE);
+        Column old = w.columns.get(slot);
+        if (old == null || old.x != cx || old.z != cz) return;
+        // Stamped, so that a mesh still being made from the old blocks is not believed either.
+        w.columns.set(slot, new Column(cx, cz, stamp()));
+        // A chunk that left is mostly far behind the player: a new answer soon is enough. One replaced in place may show what is behind it at once.
+        (arrived ? w.removed : w.added).incrementAndGet();
     }
 
     private static void work() {
@@ -372,8 +389,12 @@ public final class HiddenTerrain {
             long start = System.nanoTime();
             try {
                 Answer next = find(r);
-                before = answer;
-                answer = next;
+                synchronized (LOCK) {
+                    if (r.world == world) { // else that world was left meanwhile, and nothing may keep it
+                        before = answer;
+                        answer = next;
+                    }
+                }
             } catch (Exception e) {
                 LOGGER.error("Pure Metal: hidden terrain stopped", e);
                 answer = before = null;
@@ -383,6 +404,7 @@ public final class HiddenTerrain {
             slowWorkNs = Math.min(100_000_000L, Math.max(took, slowWorkNs - slowWorkNs / 8));
             workNs += took;
             workCount++;
+            r = null; // waiting must not keep a world that was left
         }
     }
 
@@ -411,7 +433,7 @@ public final class HiddenTerrain {
         List<Future<int[]>> parts = new ArrayList<>();
         for (int i = 1; i < THREADS; i++) {
             int first = i;
-            parts.add(HELPERS.submit(() -> search(r, columns, known, chunkX, chunkZ, first)));
+            parts.add(Tools.HELPERS.submit(() -> search(r, columns, known, chunkX, chunkZ, first)));
         }
         int[] seen = search(r, columns, known, chunkX, chunkZ, 0);
         for (Future<int[]> part : parts) {
@@ -431,6 +453,7 @@ public final class HiddenTerrain {
         int[] seen = new int[GRID * GRID];
         double camX = r.x - chunkX * 16.0, camY = r.y - r.world.minSectionY * 16.0, camZ = r.z - chunkZ * 16.0;
         double widen = 1.0 / Math.cos(Math.PI / WEDGES);
+        double[] COS = Tools.COS, SIN = Tools.SIN;
         long[] open = new long[BIN_WORDS];
         for (int i = first; i < WEDGES; i += THREADS) {
             Arrays.fill(open, -1L);

@@ -133,7 +133,7 @@ public final class TestSodiumLodGuard {
         });
         rejected(list, n -> hiddenFits(n, meshing, manager, draws, 1), removeMethod("sectionsWithGeometryIterator"));
         rejected(list, n -> hiddenFits(n, meshing, manager, draws, 1), node -> node.fields.removeIf(field -> field.name.equals("sectionsWithGeometryMap")));
-        for (String hook : new String[]{"createRebuildTask", "onSectionAdded", "getRenderLists", "prepareChunkRendering"}) {
+        for (String hook : new String[]{"createRebuildTask", "getRenderLists", "prepareChunkRendering"}) {
             rejected(manager, n -> hiddenFits(n, meshing, list, draws, 2), removeMethod(hook));
         }
         rejected(draws, n -> hiddenFits(n, meshing, list, manager, 3), removeMethod("fillCommandBuffer"));

@@ -1,4 +1,4 @@
-// Headless: hidden terrain in Sodium's section lists, with the real mixins applied by Fabric. Starts no game and no window.
+// Headless: hidden terrain with the real mixins applied by Fabric; with "sodium" also Sodium's section lists. Starts no game and no window.
 import io.github.imcinq.puremetal.perf.HiddenTerrain;
 import io.github.imcinq.puremetal.perf.sodium.HiddenSections;
 import io.github.imcinq.puremetal.perf.sodium.OfWorld;
@@ -21,7 +21,89 @@ import net.fabricmc.loader.impl.launch.knot.Knot;
 public final class TestHiddenSodium {
     public static void main(String[] args) throws Exception {
         ClassLoader loader = new Knot(EnvType.CLIENT).init(new String[]{"--gameDir", args[0]});
-        Class.forName("TestHiddenSodium$Body", true, loader).getMethod("run").invoke(null);
+        Class.forName("TestHiddenSodium$Ground", true, loader).getMethod("run").invoke(null);
+        if (args[1].equals("sodium")) Class.forName("TestHiddenSodium$Body", true, loader).getMethod("run").invoke(null);
+    }
+
+    /** Which ground is known, whatever draws it: old meshes, sections turned to air, chunks and worlds that are left. */
+    public static final class Ground {
+        private static final int SECTION = 5;
+
+        private static Object call(Object on, String name, Object... args) throws Exception {
+            for (var m : HiddenTerrain.class.getDeclaredMethods()) {
+                if (!m.getName().equals(name) || m.getParameterCount() != args.length) continue;
+                m.setAccessible(true);
+                return m.invoke(on, args);
+            }
+            throw new AssertionError(name);
+        }
+
+        private static boolean solid(Object world, int cx, int cz) throws Exception {
+            Object column = null;
+            for (Field f : world.getClass().getDeclaredFields()) {
+                f.setAccessible(true);
+                if (f.getName().equals("columns")) column = ((AtomicReferenceArray<?>) f.get(world)).get(Math.floorMod(cz, 128) * 128 + Math.floorMod(cx, 128));
+            }
+            if (column == null) return false;
+            long[] cells = (long[]) Body.field(column.getClass(), "solid").get(column);
+            return cells[SECTION >> 3] != 0L;
+        }
+
+        public static void run() throws Exception {
+            ClassLoader loader = Ground.class.getClassLoader();
+            Class.forName("net.minecraft.client.multiplayer.ClientChunkCache", false, loader);
+            Body.check(io.github.imcinq.puremetal.MixinHooks.hiddenChunksReady(), "Hooks for ground going away not confirmed");
+            Class<?> extractor = Class.forName("net.minecraft.client.renderer.extract.LevelExtractor", false, loader);
+            Body.check(java.util.Arrays.stream(extractor.getDeclaredMethods()).anyMatch(m -> m.getName().contains("puremetal$enter")), "World hook missing");
+
+            AtomicInteger removed = new AtomicInteger();
+            Object world = Body.make("World", null, -4, new AtomicReferenceArray<>(128 * 128), new AtomicInteger(), removed);
+            Body.field(HiddenTerrain.class, "world").set(null, world);
+            long[] rock = new long[8], air = new long[8];
+            java.util.Arrays.fill(rock, -1L);
+
+            long old = HiddenTerrain.stamp(), now = HiddenTerrain.stamp();
+            call(null, "store", world, 3, SECTION, -7, rock, old);
+            Body.check(solid(world, 3, -7), "Ground not recorded");
+            call(null, "store", world, 3, SECTION, -7, air, now);
+            Body.check(!solid(world, 3, -7) && removed.get() == 1, "Ground still there after a new mesh");
+            call(null, "store", world, 3, SECTION, -7, rock, old);
+            Body.check(!solid(world, 3, -7), "A mesh of older blocks brought ground back");
+
+            long made = HiddenTerrain.stamp();
+            call(null, "store", world, 3, SECTION, -7, rock, made);
+            HiddenTerrain.emptied(null, 3, SECTION - 4, -7);
+            Body.check(!solid(world, 3, -7) && removed.get() == 2, "Ground still there after the section turned to air");
+            call(null, "store", world, 3, SECTION, -7, rock, made);
+            Body.check(!solid(world, 3, -7), "A mesh of older blocks brought ground back into air");
+
+            for (boolean arrived : new boolean[]{false, true}) {
+                made = HiddenTerrain.stamp();
+                call(null, "store", world, 3, SECTION, -7, rock, made);
+                Body.check(solid(world, 3, -7), "Ground not recorded again");
+                HiddenTerrain.chunk(null, 4, -7, arrived);
+                Body.check(solid(world, 3, -7), "Another chunk took this one's ground");
+                HiddenTerrain.chunk(null, 3, -7, arrived);
+                Body.check(!solid(world, 3, -7), "Ground of a chunk that left or was replaced is still there");
+                call(null, "store", world, 3, SECTION, -7, rock, made);
+                Body.check(!solid(world, 3, -7), "A mesh of the old chunk brought its ground back");
+            }
+            Body.check(removed.get() == 3, "A replaced chunk has to void the answers, one that left not: " + removed.get());
+
+            // Nothing may keep a world that was left, also when an answer for it is still being searched.
+            Object answer = Body.make("Answer", world, 0.0, 0.0, 0.0, 1.0, 0, 0, new int[67 * 67], 0);
+            for (String kept : new String[]{"answer", "before", "current"}) Body.field(HiddenTerrain.class, kept).set(null, answer);
+            net.minecraft.SharedConstants.tryDetectVersion();
+            net.minecraft.server.Bootstrap.bootStrap();
+            sun.misc.Unsafe unsafe = (sun.misc.Unsafe) Body.field(sun.misc.Unsafe.class, "theUnsafe").get(null);
+            Field level = Body.field(HiddenTerrain.class, "level");
+            level.set(null, unsafe.allocateInstance(level.getType()));
+            HiddenTerrain.enter(null);
+            for (String kept : new String[]{"answer", "before", "current", "world", "level", "request"}) {
+                Body.check(Body.field(HiddenTerrain.class, kept).get(null) == null, "Kept after leaving the world: " + kept);
+            }
+            System.out.println("PASS: ground that went away stays away, and a world that was left is let go");
+        }
     }
 
     public static final class Body {
@@ -59,12 +141,11 @@ public final class TestHiddenSodium {
         }
 
         public static void run() throws Exception {
-            // The three mixins are in, and the hooks that notice ground going away are confirmed.
+            // The mixins are in.
             Class<?> manager = Class.forName("net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager", false, Body.class.getClassLoader());
-            for (String hook : new String[]{"puremetal$made", "puremetal$added", "puremetal$hideTerrain"}) {
+            for (String hook : new String[]{"puremetal$made", "puremetal$hideTerrain"}) {
                 check(java.util.Arrays.stream(manager.getDeclaredMethods()).anyMatch(m -> m.getName().contains(hook)), "Missing " + hook);
             }
-            check(io.github.imcinq.puremetal.MixinHooks.hiddenSodiumReady(), "Hooks not confirmed");
             check(OfWorld.class.isAssignableFrom(ChunkBuilderMeshingTask.class), "Meshing task hook missing");
             check(HiddenSections.class.isAssignableFrom(ChunkRenderList.class), "Section list hook missing");
 

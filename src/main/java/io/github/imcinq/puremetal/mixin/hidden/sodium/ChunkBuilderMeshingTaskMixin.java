@@ -20,10 +20,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 public abstract class ChunkBuilderMeshingTaskMixin implements OfWorld {
     @Shadow @Final private ChunkRenderContext renderContext;
     @Unique private Object puremetal$world;
+    @Unique private long puremetal$stamp;
 
     @Override
-    public void puremetal$setWorld(final Object world) {
+    public void puremetal$setWorld(final Object world, final long stamp) {
         this.puremetal$world = world;
+        this.puremetal$stamp = stamp;
     }
 
     @Inject(
@@ -31,6 +33,6 @@ public abstract class ChunkBuilderMeshingTaskMixin implements OfWorld {
         at = @At(value = "INVOKE", target = "Lnet/caffeinemc/mods/sodium/client/render/chunk/compile/pipeline/BlockRenderer;prepare(Lnet/caffeinemc/mods/sodium/client/render/chunk/compile/ChunkBuildBuffers;Lnet/caffeinemc/mods/sodium/client/world/LevelSlice;Lnet/caffeinemc/mods/sodium/client/render/chunk/translucent_sorting/TranslucentGeometryCollector;)V")
     )
     private void puremetal$solidGround(final ChunkBuildContext context, final CancellationToken token, final CallbackInfoReturnable<ChunkBuildOutput> cir) {
-        HiddenTerrain.meshing(this.puremetal$world, context.cache.getWorldSlice(), this.renderContext.getOrigin());
+        HiddenTerrain.meshing(this.puremetal$world, context.cache.getWorldSlice(), this.renderContext.getOrigin(), this.puremetal$stamp);
     }
 }

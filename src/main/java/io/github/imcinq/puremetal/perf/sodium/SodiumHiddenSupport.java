@@ -32,7 +32,6 @@ public final class SodiumHiddenSupport {
             && method(list, "sectionsWithGeometryIterator", "(Z)L" + SODIUM + "util/iterator/ByteIterator;") != null
             && field(manager, "level", "Lnet/minecraft/client/multiplayer/ClientLevel;")
             && method(manager, "createRebuildTask", "(L" + CHUNK + "RenderSection;IZJ)L" + CHUNK + "compile/tasks/ChunkBuilderMeshingTask;") != null
-            && method(manager, "onSectionAdded", "(III)V") != null
             && method(manager, "getRenderLists", "()L" + CHUNK + "lists/SortedRenderLists;") != null
             && method(manager, "prepareChunkRendering", "(L" + CHUNK + "ChunkRenderMatrices;DDDZ)V") != null
             && fillsFromList(renderer);

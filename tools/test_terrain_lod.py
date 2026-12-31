@@ -102,13 +102,14 @@ def main():
                             "-Dfabric.defaultModDistributionNamespace=official", "-Dfabric.defaultMixinRemapType=static",
                             "-Dfabric.classPathGroups=" + groups, "-cp", str(compiled) + os.pathsep + mode_cp,
                             "TestLodMixins", str(game), mode, "off" if saved_off else "on"], cwd=game, check=True)
-        game = temp / "hidden-sodium"
-        game.mkdir()
-        subprocess.run([str(java), "-Djava.awt.headless=true", "-Dfabric.development=true", "-Dpuremetal.hiddenTerrain=true",
-                        "--sun-misc-unsafe-memory-access=allow",
-                        "-Dfabric.defaultModDistributionNamespace=official", "-Dfabric.defaultMixinRemapType=static",
-                        "-Dfabric.classPathGroups=" + groups, "-cp", str(compiled) + os.pathsep + cp,
-                        "TestHiddenSodium", str(game)], cwd=game, check=True)
+        for mode in ("vanilla", "sodium"):
+            game = temp / ("hidden-" + mode)
+            game.mkdir()
+            subprocess.run([str(java), "-Djava.awt.headless=true", "-Dfabric.development=true", "-Dpuremetal.hiddenTerrain=true",
+                            "--sun-misc-unsafe-memory-access=allow",
+                            "-Dfabric.defaultModDistributionNamespace=official", "-Dfabric.defaultMixinRemapType=static",
+                            "-Dfabric.classPathGroups=" + groups, "-cp", str(compiled) + os.pathsep + (cp if mode == "sodium" else vanilla_cp),
+                            "TestHiddenSodium", str(game), mode], cwd=game, check=True)
         for disabled in (False, True):
             game = temp / ("callbacks-disabled" if disabled else "callbacks-enabled")
             game.mkdir()
