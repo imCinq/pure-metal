@@ -25,21 +25,21 @@ public final class LodOptions {
         return Lang.text("puremetal.options.terrainLod.tooltip");
     }
 
-    /** What the distance means, then how the current Render Distance is split at this value (nothing when all of it stays in full detail). */
-    public static Component ratioTooltip(final int percent) {
+    /** What the distance means, then how the picked Render Distance is split at this value (nothing when all of it stays in full detail). */
+    public static Component ratioTooltip(final int percent, final boolean enabled, final int picked) {
         Component text = Lang.text("puremetal.options.terrainLodRatio.tooltip");
-        int distance = renderDistance();
-        int chunks = TerrainLod.fullRadius(distance, TerrainLodConfig.enabled(), percent);
+        int distance = usedDistance(picked);
+        int chunks = TerrainLod.fullRadius(distance, enabled, percent);
         return chunks < 0 ? text : Component.empty().append(text).append("\n\n")
             .append(Lang.text("puremetal.options.terrainLodRatio.split", chunks, distance - chunks));
     }
 
-    /** The distance in chunks at the current Render Distance, or why nothing is simplified right now. */
-    public static Component ratioLabel(final int percent) {
-        if (!TerrainLodConfig.enabled()) {
+    /** The distance in chunks at the picked Render Distance, or why nothing is simplified. */
+    public static Component ratioLabel(final int percent, final boolean enabled, final int picked) {
+        if (!enabled) {
             return CommonComponents.OPTION_OFF;
         }
-        int distance = renderDistance();
+        int distance = usedDistance(picked);
         if (distance < TerrainLod.MIN_RENDER_DISTANCE) {
             return Lang.text("puremetal.options.terrainLodRatio.needsDistance", TerrainLod.MIN_RENDER_DISTANCE);
         }
@@ -47,8 +47,21 @@ public final class LodOptions {
         return Lang.text("puremetal.options.terrainLodRatio.value", chunks < 0 ? distance : chunks, percent);
     }
 
+    /**
+     * A server can send less than the picked distance. The own world follows the setting, but only once the game is no longer paused, so there the
+     * game's effective distance is still the old one while the settings are open.
+     */
+    private static int usedDistance(final int picked) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null || mc.hasSingleplayerServer()) {
+            return picked;
+        }
+        int effective = mc.options.getEffectiveRenderDistance();
+        return effective < mc.options.renderDistance().get() ? Math.min(picked, effective) : picked;
+    }
+
     private static int renderDistance() {
-        return Minecraft.getInstance().options.getEffectiveRenderDistance();
+        return Minecraft.getInstance().options.renderDistance().get();
     }
 
     /** Rebuilds all loaded chunks with the new setting (vanilla; Sodium's page reloads its renderer itself). */
@@ -75,8 +88,8 @@ public final class LodOptions {
             ), enabledName()),
             new OptionInstance<>(
                 "puremetal.options.terrainLodRatio",
-                value -> Tooltip.create(ratioTooltip(value)),
-                (caption, value) -> Options.genericValueLabel(ratioName(), ratioLabel(value)),
+                value -> Tooltip.create(ratioTooltip(value, TerrainLodConfig.enabled(), renderDistance())),
+                (caption, value) -> Options.genericValueLabel(ratioName(), ratioLabel(value, TerrainLodConfig.enabled(), renderDistance())),
                 new OptionInstance.IntRange(TerrainLodConfig.MIN_RATIO, TerrainLodConfig.MAX_RATIO, false),
                 TerrainLodConfig.ratioPercent(),
                 value -> {

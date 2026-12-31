@@ -77,7 +77,7 @@
   "puremetal.options.terrainLodRatio": "Full Detail Distance",
   "puremetal.options.terrainLodRatio.value": "%s chunks (%s%%)",
   "puremetal.options.terrainLodRatio.needsDistance": "Needs %s+ chunks",
-  "puremetal.options.terrainLodRatio.split": "Now: %s chunks in full detail, %s simplified.",
+  "puremetal.options.terrainLodRatio.split": "%s chunks in full detail, %s simplified.",
   "puremetal.options.terrainLodRatio.tooltip": "How far terrain stays in full detail. Everything beyond that is simplified to raise FPS.",
   "puremetal.options.generationFpsCap": "Faster World Generation",
   "puremetal.options.generationFpsCap.tooltip": "Loads new terrain faster in singleplayer.\n\nThe game draws frames and builds chunks on the same CPU. While chunks near you are still missing, FPS is limited to twice your refresh rate, so the CPU time saved goes to building chunks.\n\nNormal FPS returns once they have loaded.",

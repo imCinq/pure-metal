@@ -68,11 +68,11 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         .setBinding(TerrainLodConfig::setEnabled, TerrainLodConfig::enabled))
                     .addOption(builder.createIntegerOption(id("terrain_lod_ratio"))
                         .setName(LodOptions.ratioName())
-                        .setTooltip(LodOptions::ratioTooltip)
+                        .setTooltip(percent -> io.github.imcinq.puremetal.lod.sodium.SodiumLodText.tooltip(percent, id("terrain_lod")))
                         .setImpact(OptionImpact.MEDIUM)
                         .setFlags(OptionFlag.REQUIRES_RENDERER_RELOAD)
                         .setRange(TerrainLodConfig.MIN_RATIO, TerrainLodConfig.MAX_RATIO, 5)
-                        .setValueFormatter(LodOptions::ratioLabel)
+                        .setValueFormatter(percent -> io.github.imcinq.puremetal.lod.sodium.SodiumLodText.label(percent, id("terrain_lod")))
                         .setDefaultValue(TerrainLodConfig.DEFAULT_RATIO)
                         .setStorageHandler(() -> {
                         })
