@@ -3,37 +3,28 @@
 ## Unreleased
 
 **Shaders**
-- Added a soft, slightly moving shoreline where water meets land. It is dimmer in the shade, and waterfalls and open water keep their look.
-- Water now gets darker and bluer the deeper you look while underwater, and walls look darker than the ground.
+- Added a soft, slightly moving shoreline where water meets land.
+- Water now gets darker and bluer the deeper you look while underwater.
+
+**Terrain LOD**
+- Improved FPS by about 20% at 32 chunks with the new default settings.
+- Far blocks, caves, kelp and snow now take less work to draw and look almost the same.
+- LOD Distance now defaults to 60% instead of 80%. If you already use Pure Metal, set it to 60% yourself.
+- Improved compatibility with future Sodium versions.
 
 **Performance**
-
-#### Distant terrain
-Terrain LOD now draws far chunks with fewer faces while keeping their shape and textures. With the new default LOD Distance, this improved FPS at 32 chunks by about 20% in testing on an M5 with Shaders off (with and without Sodium). With LOD Distance at 60% both before and after, the gain was about 7% (without Sodium).
-- Matching far block faces are merged into larger ones, up to 16 by 16 blocks. Textures still repeat on every block.
-- Distant unlit caves below sea level are filled in, so their walls are no longer drawn.
-- Far kelp is drawn as tall strips, and distant snow layers are merged like other blocks.
-
-#### Frame rate and response
-- Reduced the delay before a frame reaches the screen by about 13 ms on 60 Hz displays with VSync off, when FPS is well above 60 (with and without Sodium).
-- Improved FPS by about 2% to 6% with Shaders off when looking at the horizon during the day with Vignette on (with and without Sodium).
-- Reduced the CPU time needed to prepare visible chunks for drawing by about 40% when standing still (without Sodium).
-- Reduced the CPU work needed to draw terrain with Metal 4.
-
-#### Memory
-- Reduced memory use by about 170 MB at 12 chunks with Metal 3 and Shaders off during testing (without Sodium).
-
-**Settings**
-- LOD Distance now defaults to 60% instead of 80% for new installs. If you already use Pure Metal, set it to 60% yourself to get the same result.
+- Reduced input delay by about 13 ms on 60 Hz displays with VSync off and high FPS.
+- Improved FPS by about 2% to 6% when looking at the horizon during the day with Shaders off.
+- Reduced memory use by about 170 MB with Metal 3 (without Sodium).
+- Reduced CPU work when drawing terrain (without Sodium), and with Metal 4.
 
 **Fixes**
-- Fixed thin lines that could appear across distant water with Shaders on Medium or higher, mostly when standing still.
-- Fixed jagged pale lines in water reflections near stepped banks on High and Ultra.
+- Fixed thin dark lines across distant water with Shaders on.
+- Fixed jagged pale lines in water reflections on High and Ultra.
 - Fixed about 90 MB of memory staying in use after turning off High shaders with Metal 4.
 
 **Miscellaneous**
-- Terrain LOD now checks that the installed Sodium has everything it needs, whatever its version. If something does not fit, only the affected part turns off (Sodium only).
-- Added more automated tests for water, sky, terrain and Sodium compatibility.
+- Added more automated tests for water, sky, terrain and Sodium.
 
 ## 1.4.2
 
