@@ -2,6 +2,15 @@
 
 ## 1.4.3
 
+**Shaders**
+- Improved water.
+  - Added a soft, slightly moving shoreline where water meets land.
+  - Water gets darker and bluer the deeper you look while underwater.
+- Improved shadows on snow.
+  - Shadows on nearby snow have clean edges that stay in place as you move.
+  - Snow on leaves no longer flickers in the wind.
+- Reduced flicker of small sunlit and shaded spots near you with MetalFX Temporal.
+
 **Performance**
 - Pure Metal is now much faster in heavy terrain. Compared to 1.4.2 at a mountain view with 32 chunks and Shaders off:
   - About 55% more FPS on average with Sodium.
@@ -26,15 +35,6 @@
   - The default is now 60% of your Render Distance instead of 80%.
   - If you already use Pure Metal, set it to 60% yourself.
 - Improved compatibility with future Sodium versions.
-
-**Shaders**
-- Improved water.
-  - Added a soft, slightly moving shoreline where water meets land.
-  - Water gets darker and bluer the deeper you look while underwater.
-- Improved shadows on snow.
-  - Shadows on nearby snow have clean edges that stay in place as you move.
-  - Snow on leaves no longer flickers in the wind.
-- Reduced flicker of small sunlit and shaded spots near you with MetalFX Temporal.
 
 **Settings**
 - Added Allow Tearing, which replaces High Refresh Boost. Off by default.
