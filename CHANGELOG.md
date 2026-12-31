@@ -7,7 +7,7 @@
 - Water now gets darker and bluer the deeper you look while underwater.
 
 **Terrain LOD**
-- Improved FPS by about 20% at 32 chunks with the new default settings.
+- Improved FPS by about 20% at 32 chunks with the updated Terrain LOD.
 - Far blocks, caves, kelp and snow now take less work to draw and look almost the same.
 - Terrain now stays in full detail for 60% of your Render Distance by default, instead of 80%. If you already use Pure Metal, set it to 60% yourself.
 - LOD Distance is now called Full Detail Distance and shows the distance in chunks.
@@ -17,7 +17,8 @@
 - Reduced input delay by about 13 ms on 60 Hz displays with VSync off and high FPS.
 - Improved FPS by about 2% to 6% when looking at the horizon during the day with Shaders off.
 - Reduced memory use by about 170 MB with Metal 3 (without Sodium).
-- Reduced CPU work when drawing terrain (without Sodium), and with Metal 4.
+- Your CPU now does less work to draw terrain (without Sodium).
+- Your CPU now does less work when using Metal 4.
 
 **Settings**
 - Added Allow Tearing, which replaces High Refresh Boost and works on every display with VSync off. It shows more of the frames your Mac renders and lowers input delay by about 20 ms at 60 Hz, but the picture can tear when you turn quickly. Off by default.
