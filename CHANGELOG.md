@@ -19,7 +19,7 @@
 - Reduced CPU work when drawing terrain (without Sodium), and with Metal 4.
 
 **Settings**
-- Added Allow Tearing, which replaces High Refresh Boost and works on every display with VSync off. It shows more of the frames your Mac renders and lowers input delay by about 20 ms at 60 Hz, but the picture can tear when you turn quickly and FPS may drop slightly. Off by default.
+- Added Allow Tearing, which replaces High Refresh Boost and works on every display with VSync off. It shows more of the frames your Mac renders and lowers input delay by about 20 ms at 60 Hz, but the picture can tear when you turn quickly. Off by default.
 
 **Fixes**
 - Fixed thin dark lines across distant water with Shaders on.
