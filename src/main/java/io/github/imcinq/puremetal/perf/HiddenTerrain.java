@@ -127,7 +127,8 @@ public final class HiddenTerrain {
     public static void meshing(RenderSectionRegion region, SectionPos pos) {
         World w = world;
         // A mesh of the world that was just left must not mark ground in the new one.
-        if (w != null && region.getLightEngine() == w.lightEngine && (Object) region instanceof Stamped made) record(w, region, pos, made.puremetal$stamp());
+        long stamp = (Object) region instanceof Stamped made ? made.puremetal$stamp() : 0L;
+        if (w != null && stamp != 0L && region.getLightEngine() == w.lightEngine) record(w, region, pos, stamp);
         else REFUSED.incrementAndGet();
     }
 

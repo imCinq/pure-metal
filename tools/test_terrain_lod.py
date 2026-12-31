@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Build and check terrain geometry and Fabric hooks without starting a game or opening a window."""
+"""Check terrain geometry and Fabric and NeoForge hooks without starting a game or opening a window."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import zipfile
@@ -18,6 +19,17 @@ def main():
         temp = Path(directory)
         init = temp / "classpath.gradle"
         init.write_text("""rootProject {
+    project(':neoforge') {
+        afterEvaluate {
+            tasks.register('pmHiddenCheckClasspath') {
+                dependsOn tasks.named('jar')
+                doLast {
+                    println 'PM_HIDDEN_CP=' + configurations.runtimeClasspath.asPath
+                    println 'PM_HIDDEN_JAR=' + tasks.jar.archiveFile.get().asFile
+                }
+            }
+        }
+    }
     afterEvaluate {
         tasks.register('pmTerrainCheckClasspath') {
             dependsOn tasks.named('classes')
@@ -29,11 +41,20 @@ def main():
 }
 """)
         result = subprocess.run(
-            [str(root / "gradlew"), *([] if env.get("CI") else ["--offline"]), "-q", "-I", str(init), ":pmTerrainCheckClasspath",
+            [str(root / "gradlew"), *([] if env.get("CI") else ["--offline"]), "-q", "-I", str(init), ":pmTerrainCheckClasspath", ":neoforge:pmHiddenCheckClasspath",
              *(["-PsodiumVersion=" + env["SODIUM_VERSION"]] if env.get("SODIUM_VERSION") else [])],
             cwd=root, env=env, text=True, stdout=subprocess.PIPE, check=True,
         )
         cp = next(line.removeprefix("PM_LOD_CP=") for line in result.stdout.splitlines() if line.startswith("PM_LOD_CP="))
+        neo_cp = next(line.removeprefix("PM_HIDDEN_CP=") for line in result.stdout.splitlines() if line.startswith("PM_HIDDEN_CP="))
+        neo_jar = next(line.removeprefix("PM_HIDDEN_JAR=") for line in result.stdout.splitlines() if line.startswith("PM_HIDDEN_JAR="))
+        game = temp / "hidden-neoforge"
+        (game / "mods").mkdir(parents=True)
+        shutil.copy(neo_jar, game / "mods")
+        subprocess.run([str(javac), "-d", str(game), "-cp", neo_cp, str(root / "tools/TestHiddenNeoForge.java")], check=True)
+        subprocess.run([str(java), "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED", "-Djava.awt.headless=true",
+                        "-Dpuremetal.hiddenTerrain=true", "-Dmixin.debug.export=true", "-cp", str(game) + os.pathsep + neo_cp,
+                        "TestHiddenNeoForge"], cwd=game, check=True)
         paths = cp.split(os.pathsep)
         sodium = [p for p in paths if "/maven.modrinth/sodium/" in p]
         if len(sodium) != 1:

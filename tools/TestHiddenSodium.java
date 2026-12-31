@@ -56,15 +56,22 @@ public final class TestHiddenSodium {
             Class<?> type = net.minecraft.client.renderer.chunk.RenderSectionRegion.class;
             Body.check(io.github.imcinq.puremetal.perf.Stamped.class.isAssignableFrom(type), "Block copy hook missing");
             Class<?> compiler = Class.forName("net.minecraft.client.renderer.chunk.SectionCompiler", false, type.getClassLoader());
-            Body.check(java.util.Arrays.stream(compiler.getDeclaredMethods()).anyMatch(m -> m.getName().contains("puremetal$beginLod")), "Mesher hook missing");
+            var hook = java.util.Arrays.stream(compiler.getDeclaredMethods()).filter(m -> m.getName().contains("puremetal$solidGround")).findFirst().orElseThrow();
+            hook.setAccessible(true);
+            Object mesher = unsafe.allocateInstance(compiler);
             Object region = unsafe.allocateInstance(type), copy = unsafe.allocateInstance(net.minecraft.client.renderer.chunk.SectionCopy.class);
             var copies = new net.minecraft.client.renderer.chunk.SectionCopy[27];
             java.util.Arrays.fill(copies, copy);
             Body.field(type, "sections").set(region, copies);
             Object world = Body.make("World", null, -4, new AtomicReferenceArray<>(128 * 128), new AtomicInteger(), new AtomicInteger());
             Body.field(HiddenTerrain.class, "world").set(null, world);
-            HiddenTerrain.meshing((net.minecraft.client.renderer.chunk.RenderSectionRegion) region, net.minecraft.core.SectionPos.of(1, 1, 1));
-            Body.check(((AtomicInteger) Body.field(world.getClass(), "added").get(world)).get() == 1, "A meshed section was not recorded");
+            AtomicInteger added = (AtomicInteger) Body.field(world.getClass(), "added").get(world);
+            var pos = net.minecraft.core.SectionPos.of(1, 1, 1);
+            hook.invoke(mesher, null, pos, region);
+            Body.check(added.get() == 0, "An unstamped section was recorded");
+            Body.field(type, "puremetal$stamp").setLong(region, HiddenTerrain.stamp());
+            hook.invoke(mesher, null, pos, region);
+            Body.check(added.get() == 1, "A meshed section was not recorded");
             Body.field(HiddenTerrain.class, "world").set(null, null);
             System.out.println("PASS: Minecraft's mesher records the ground");
         }

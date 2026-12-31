@@ -14,9 +14,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class RenderSectionRegionMixin implements Stamped {
     @Unique private long puremetal$stamp;
 
-    @Inject(method = "<init>", at = @At("RETURN"))
+    // NeoForge's region cache calls the longer constructor directly.
+    @Inject(method = "<init>*", at = @At("RETURN"))
     private void puremetal$made(final CallbackInfo ci) {
-        this.puremetal$stamp = HiddenTerrain.stamp();
+        if (this.puremetal$stamp == 0L) this.puremetal$stamp = HiddenTerrain.stamp();
     }
 
     @Override

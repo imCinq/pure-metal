@@ -62,6 +62,7 @@
     "hidden.ClientChunkCacheMixin",
     "hidden.LevelExtractorMixin",
     "hidden.RenderSectionRegionMixin",
+    "hidden.SectionCompilerMixin",
     "hidden.sodium.ChunkBuilderMeshingTaskMixin",
     "hidden.sodium.ChunkRenderListMixin",
     "hidden.sodium.RenderSectionManagerMixin",

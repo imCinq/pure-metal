@@ -41,8 +41,7 @@ public abstract class SectionCompilerMixin {
     @Shadow @Final private BlockColors blockColors;
     @Shadow @Final private FluidStateModelSet fluidModelSet;
 
-    // Anchored on SectionPos.origin() so NeoForge's 4-arg delegator is skipped while both Fabric's 4-arg
-    // and NeoForge's 5-arg compile bodies are hooked without descriptor mismatch.
+    // Only start in the compile body, never in a delegating overload.
     @Inject(
         method = "compile",
         at = @At(value = "INVOKE", target = "Lnet/minecraft/core/SectionPos;origin()Lnet/minecraft/core/BlockPos;")
@@ -52,7 +51,6 @@ public abstract class SectionCompilerMixin {
         @Local(argsOnly = true) final SectionPos sectionPos,
         @Local(argsOnly = true) final RenderSectionRegion region
     ) {
-        if (io.github.imcinq.puremetal.perf.HiddenTerrain.ENABLED) io.github.imcinq.puremetal.perf.HiddenTerrain.meshing(region, sectionPos);
         if (!io.github.imcinq.puremetal.MixinHooks.vanillaLodReady()) return;
         CoarseMesher.begin(region, sectionPos.x(), sectionPos.y(), sectionPos.z(), this.ambientOcclusion, this.blockModelSet, this.blockColors,
             io.github.imcinq.puremetal.MixinHooks.vanillaWaterReady() ? this.fluidModelSet : null,

@@ -161,7 +161,9 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
             return SODIUM && Boolean.getBoolean("puremetal.hiddenTerrain") && isSodiumHiddenSupported();
         }
         if (mixinClassName.contains(".hidden.")) {
-            return Boolean.getBoolean("puremetal.hiddenTerrain") && (!SODIUM || !mixinClassName.endsWith(".RenderSectionRegionMixin"));
+            if (!Boolean.getBoolean("puremetal.hiddenTerrain")) return false;
+            if (mixinClassName.endsWith(".RenderSectionRegionMixin") || mixinClassName.endsWith(".SectionCompilerMixin")) return !SODIUM;
+            return true;
         }
         if (mixinClassName.contains(".visual.sodium.")) {
             return SODIUM;
