@@ -12076,20 +12076,21 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
                       texture2d<uint, access::read> pk, int2 f, Surf c0, float3 vb, float3 n, float vis, texture3d<uint, access::read> coarse, constant SunWind &wind) {
     // Only pixels on the block plane itself: a wider tolerance let pixels at block corners retrace from the neighbouring face
     // and drew thin lit lines along the edges of shaded faces.
-    bool layer = false;
+    bool layer = false, onLeaves = false;
     float plane = dot(round(vb) - vb, n);
     float planeTol = 0.003 + 0.0001 * max(c0.w - 32.0, 0.0);
     if (abs(plane) >= planeTol) {
-        // Far away a snow layer's top (and a slab's) counts too: it lies an eighth step above the block plane, and left out whole snow fields took the light of
-        // whatever the coarse texels hit, another mix every frame.
-        // Up close only with the jitter of MetalFX Temporal, where the tips of sunlit patches on snow came and went with its steps.
-        if (n.y < 0.5 || (c0.w < 26.0 && !(s.jit.x != 0.0 || s.jit.y != 0.0))) return vis;
-        layer = s.jit.x != 0.0 || s.jit.y != 0.0;
+        // A snow layer's top (and a slab's) counts too: it lies an eighth step above the block plane, and left out whole snow fields took the light of
+        // whatever the coarse texels hit: shadow edges in steps as wide as a texel that moved with the camera, another mix every frame far away.
+        if (n.y < 0.5) return vis;
         plane = round(vb.y * 8.0) * 0.125 - vb.y;
-        if (abs(plane) >= planeTol) return vis;
         uint top = sun_probe(p, vol, vb - float3(0.0, 0.06, 0.0));
+        // Snow on leaves sways with them, up to 0.02 up and down: its light is that of its place at rest.
+        onLeaves = c0.w < 72.0 && abs(plane) < 0.03 && top >= 3u && top <= 10u && sun_is_leaf(sun_probe(p, vol, vb - float3(0.0, 1.0, 0.0)));
+        if (abs(plane) >= planeTol && !onLeaves) return vis;
         // (there only a snow layer: the heightmap skips it, while a slab in it looks like a full block that would shade its own top)
         if (top == 255u ? abs(vb.y - floor(vb.y) - 0.125) > planeTol : (top < 3u || top > 10u)) return vis;
+        layer = c0.w < 26.0 || s.jit.x != 0.0 || s.jit.y != 0.0;
     }
     float2 hp = float2(f) / s.res.x;
     int2 h0 = int2(floor(hp));
@@ -12111,7 +12112,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     // on the coarse grid jumped with the camera. Nearer their texels (bit 7) keep the soft filtered edge.
     float reachWeight = sun_coarse_reach_weight(s);
     bool lowSun = reachWeight > 0.0 && !any(uz >= 128u);
-    bool farOk = lowSun || c0.w >= 26.0; // swaying leaf shadows have nearly come to rest there (sun_shadow)
+    bool farOk = lowSun || c0.w >= 26.0 || onLeaves; // swaying leaf shadows have nearly come to rest there (sun_shadow)
     bool4 leafS = farOk && uz >= 128u;
     if (farOk) uz &= 127u;
     bool4 plantT = uz == 102u; // a grass tuft texel: skipped, not cancelling
@@ -12128,7 +12129,8 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     // At distance the jittered grid can alternate between zero and several
     // plant taps. Both cases must trace far enough to see the same blocker.
     float fullRay = s.res.x == 4.0 ? (any(plantT) ? 1.0 : max(own, reachWeight)) : 0.0;
-    if (fullRay > 0.0 && !any(uw >= 16u)) {
+    // (snow on leaves: the full ray follows the leaves in the wind, and the snow flickered with them)
+    if (fullRay > 0.0 && !onLeaves && !any(uw >= 16u)) {
         float3 glass = 1.0;
         bool sawGlass = false;
         float value = sun_shadow(p, s, vol, coarse, hmap, hmap4, vb + n * plane, n, s.light.xyz, c0.w, false, false, wind, glass, sawGlass).x;
@@ -12209,7 +12211,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
             float blend = mix((1.0 - smoothstep(192.0, 240.0, bAvg)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bAvg)), 1.0, own);
             blend *= baseW;
             // Even the brightest tap can be on the wrong side of an edge, so use the clear ray itself.
-            if (any(leafS) || trans < 1.0) blend *= smoothstep(26.0, 34.0, c0.w);
+            if ((any(leafS) || trans < 1.0) && !onLeaves) blend *= smoothstep(26.0, 34.0, c0.w);
             // A thin riser can share all four taps with the terrace behind it.
             // Recover distant shadowing along the riser's own ray.
             if (lowSun && n.y == 0.0 && c0.w < 26.0 && s.hMin.y != 0)

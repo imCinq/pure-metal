@@ -3824,6 +3824,64 @@ static void test_temporal_picture(PMDevice *d, uint64_t *seq) {
         CHECK(sum <= limit[snow][div == 2], "sunlit patches near the camera flicker with MetalFX Temporal: %.4f %%", sum);
     }
 }
+// Light on snow tops from step to step: on full blocks while the camera moves slowly (edges only), and on leaves, carried off the voxel grid by the wind, while the wind goes on.
+// Before: 1.88 % (Medium) and 1.80 % (High) moving; on leaves 0.145 and 0.105 %, with the MetalFX jitter 0.342 and 0.236 %. PM_SUN_LEAFSNOW_ONLY=1 runs only this.
+static void test_leaf_snow_light(PMDevice *d, uint64_t *seq) {
+    if (d->m4) return;
+    enum { W = 640, H = 400, PH = 16 };
+    for (int kind = 0; kind < 3; kind++) { // 0 rigid snow while the camera drifts, 1 swaying snow on leaves, 2 the same with the MetalFX jitter
+        memset(g_vox, 0, VOL_BYTES);
+        for (int x = -10; x <= 10; x++) for (int z = -10; z <= 10; z++) {
+            int top = 66 + ((x * 7 + z * 13 + 400) / 5 % 3);
+            for (int y = 64; y <= top; y++) put(x, y, z, kind ? 2 : 1);
+            put(x, top + 1, z, 3);
+        }
+        finish_scene();
+        fill_heightmap();
+        Scene scene = upload_scene(d, seq);
+        for (int div = 4; div >= 2; div -= 2) {
+            float *prev = calloc((size_t)W * H, sizeof(float));
+            long n = 0, flips = 0, dark = 0;
+            for (int k = 0; k <= PH; k++) {
+                Cam cam = { { 1.7, 78.1, 13.2 }, 0, -40, 60 };
+                double jx = 0, jy = 0;
+                if (kind == 2) { jx = halton_d(3, 2) - 0.5; jy = halton_d(3, 3) - 0.5; } // the same step every 8 frames
+                if (!kind) cam.pos[0] += 0.02 * k;
+                Frame f;
+                make_frame(&f, W, H, &cam, jx, jy);
+                // The snow stays where the leaves carried it, the wind moves on: what still changes is its light alone.
+                if (kind) { f.cam.pos[0] += 0.031; f.cam.pos[1] += 0.013; f.cam.pos[2] -= 0.017; }
+                const uint8_t leaf = 0x80;
+                const float t = k * (kind == 2 ? 8.0f / 60.0f : 1.0f / 15.0f);
+                const float wind[12] = { 1.7f * t, 2.3f * t + 1, 3.1f * t + 2, 0.7f * t, kind ? 1.09f : 0, 1, 0, 0, (float)cam.pos[0], 1.62f, (float)cam.pos[2], 1.8f };
+                CHECK(pm_wave_grid(d, &leaf, 1, 1) && pm_wave_params(d, wind), "snow on leaves: wind");
+                SunCfg c = default_cfg();
+                c.div = div; c.taps = 12; c.passes = 1; c.flags = kind ? 23 : 7;
+                set_light_elevation(&c, 40.0, 150.0);
+                int r = 0;
+                Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+                CHECK(r == 1, "snow on leaves: sun pass");
+                for (int i = 0; i < W * H; i++) {
+                    float v = f.depth[i] > 0.0f && f.material[i] == 3 && f.nrm[i * 3 + 1] > 0.5 ? 0.299f * o.rgba[i * 4] + 0.587f * o.rgba[i * 4 + 1] + 0.114f * o.rgba[i * 4 + 2] : 0.0f;
+                    if (v > 0.0f && prev[i] > 0.0f) {
+                        n++;
+                        flips += fabsf(v - prev[i]) > 0.25f * fmaxf(v, prev[i]);
+                        dark += v < 0.25f;
+                    }
+                    prev[i] = v;
+                }
+                free_out(&o); free_frame(&f);
+            }
+            printf("  %s light on snow, %s, %s: %.3f %% of the top pixels change per step, %.1f %% dark, of %ld\n", mode_name(d), kind == 0 ? "rigid, camera moving" : kind == 1 ? "on swaying leaves" : "on swaying leaves, jitter",
+                   div == 4 ? "Medium" : "High", 100.0 * flips / n, 100.0 * dark / n, n);
+            CHECK(100.0 * flips / n < (kind ? 0.05 : 1.6), "light on snow flickers: %.3f %%", 100.0 * flips / n);
+            free(prev);
+        }
+        free_scene(&scene);
+    }
+    pm_wave_params(d, NULL);
+    pm_wave_grid(d, NULL, 0, 0);
+}
 static void test_moving_shadow_flicker(PMDevice *d, uint64_t *seq) {
     const int divs[2] = { 4, 2 };
     // Baseline percentages at 9387817 for the 17-frame paths, ordered by camera, preset and jitter.
@@ -4192,6 +4250,7 @@ int main(void) {
             if (getenv("PM_SUN_LONE_ONLY")) { test_lone_leaf_shadow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_ROOF_ONLY")) { test_plant_roof(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SNOW_ONLY")) { test_snow_edges(d, &seq); test_swaying_snow(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_LEAFSNOW_ONLY")) { test_leaf_snow_light(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_TX_ONLY")) { test_temporal_picture(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SFLICKER_ONLY")) { test_moving_shadow_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_JFLICKER_ONLY")) { test_jitter_flicker(d, &seq); pm_device_destroy(d); continue; }
@@ -4238,6 +4297,7 @@ int main(void) {
             test_far_terraces(d, &seq);
             test_jitter_flicker(d, &seq);
             test_temporal_picture(d, &seq);
+            test_leaf_snow_light(d, &seq);
             test_moving_shadow_flicker(d, &seq);
             build_stage();
             free_scene(&scene);
