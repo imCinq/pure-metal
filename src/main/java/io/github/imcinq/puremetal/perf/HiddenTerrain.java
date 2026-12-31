@@ -17,8 +17,8 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Section meshing records which 2x2x2 cells are fully opaque. A background thread cuts the circle around the camera into thin wedges and walks each one
  * outwards in 2 block rings, keeping the set of slopes a sight line can still have. Ground that is solid across the whole wedge takes slopes away; a
- * section is kept when any slope left passes through its box. The ground is shrunk by {@link #MARGIN} first, which makes the answer hold for every
- * camera within that distance. Outside it, or once solid ground went away, everything is drawn until the next answer.
+ * section is kept when any slope left passes through its box. The ground is shrunk by a margin first, which makes the answer hold for every camera within
+ * that distance: small while standing still (more is found), larger the faster the camera moves. Outside it, or once solid ground went away, everything is drawn until the next answer.
  *
  * <p>{@code tools/hidden_terrain_prototype.c} is the same method with a check against real sight lines.
  */
@@ -28,9 +28,9 @@ public final class HiddenTerrain {
     public static volatile boolean active = true;
 
     private static final Logger LOGGER = LoggerFactory.getLogger("puremetal");
-    private static final double MARGIN = 1.0;
+    private static final double MIN_MARGIN = 0.5, MAX_MARGIN = 2.0;
     /** View bobbing moves the eye a little without moving the camera position. */
-    private static final double USABLE = MARGIN - 0.15;
+    private static final double BOB = 0.15;
     private static final int CELL = 2, LEVELS = 192, WORDS = 3, MAX_SECTIONS = 24;
     private static final int WEDGES = 1024, BINS = 1024, BIN_WORDS = BINS / 64;
     private static final int RADIUS = 33, GRID = 2 * RADIUS + 1, GRID_CELLS = GRID * 8, REACH = RADIUS * 16;
@@ -56,14 +56,14 @@ public final class HiddenTerrain {
         }
     }
 
-    private record World(int minSectionY, AtomicReferenceArray<Column> columns, AtomicInteger added, AtomicInteger removed) {
+    private record World(Object lightEngine, int minSectionY, AtomicReferenceArray<Column> columns, AtomicInteger added, AtomicInteger removed) {
     }
 
-    private record Request(World world, double x, double y, double z) {
+    private record Request(World world, double x, double y, double z, double margin) {
     }
 
     /** {@code shown}: a bit per section that has to be drawn. */
-    private record Answer(World world, double x, double y, double z, int chunkX, int chunkZ, int[] shown, int removed) {
+    private record Answer(World world, double x, double y, double z, double margin, int chunkX, int chunkZ, int[] shown, int removed) {
     }
 
     private static volatile @Nullable World world;
@@ -76,15 +76,17 @@ public final class HiddenTerrain {
     private static @Nullable Thread worker;
 
     // Render thread.
-    private static double askedX, askedY, askedZ, oldX, oldY, oldZ, speedX, speedY, speedZ;
+    private static double askedX, askedY, askedZ, askedMargin, oldX, oldY, oldZ, speedX, speedY, speedZ;
     private static int askedAdded, askedRemoved;
     private static long askedAt, oldAt;
     private static @Nullable Answer current;
 
     // Numbers for the log.
     private static long statsAt, sections, hiddenSections, faces, hiddenFaces;
-    private static int frames, answered;
-    private static volatile long workNs;
+    private static int frames, answered, sliceFrames;
+    private static long sliceAt, sliceLast;
+    private static boolean sliceActive;
+    private static volatile long workNs, lastWorkNs;
     private static volatile int workCount;
 
     private HiddenTerrain() {
@@ -93,7 +95,8 @@ public final class HiddenTerrain {
     /** Meshing thread: remembers the solid cells of a section from the same copy of the blocks its mesh is built from. */
     public static void meshing(RenderSectionRegion region, SectionPos pos) {
         World w = world;
-        if (w == null) return;
+        // A mesh of the world that was just left must not mark ground in the new one.
+        if (w == null || region.getLightEngine() != w.lightEngine) return;
         int sy = pos.y() - w.minSectionY;
         if (sy < 0 || sy >= MAX_SECTIONS) return;
         long[] cells = new long[8]; // by layer, bit z * 8 + x
@@ -122,8 +125,9 @@ public final class HiddenTerrain {
             if (w.columns.compareAndSet(slot, column, fresh)) column = fresh;
             else column = w.columns.get(slot);
         }
-        boolean removed = false;
+        boolean removed = false, changed;
         synchronized (column) {
+            changed = (column.known >>> sy & 1) == 0;
             int word = sy >> 3, shift = (sy & 7) * 8;
             for (int i = 0; i < 64; i++) {
                 long bits = 0L;
@@ -132,12 +136,13 @@ public final class HiddenTerrain {
                 }
                 int k = i * WORDS + word;
                 long old = column.solid[k];
+                changed |= (old >>> shift & 255L) != bits;
                 removed |= ((old >>> shift & 255L) & ~bits) != 0L;
                 column.solid[k] = old & ~(255L << shift) | bits << shift;
             }
             column.known |= 1 << sy;
         }
-        (removed ? w.removed : w.added).incrementAndGet();
+        if (changed) (removed ? w.removed : w.added).incrementAndGet();
     }
 
     /** Render thread, before the draws of a frame are collected. */
@@ -148,12 +153,12 @@ public final class HiddenTerrain {
             answer = null;
             askedAt = 0L;
             world = now == null || now.getHeight() > MAX_SECTIONS * 16 ? null
-                : new World(now.getMinY() >> 4, new AtomicReferenceArray<>(STORE * STORE), new AtomicInteger(), new AtomicInteger());
+                : new World(now.getLightEngine(), now.getMinY() >> 4, new AtomicReferenceArray<>(STORE * STORE), new AtomicInteger(), new AtomicInteger());
         }
         World w = world;
         if (w == null) return;
         long time = System.nanoTime();
-        if (time - oldAt > 100_000_000L) {
+        if (time - oldAt > 50_000_000L) {
             double s = 1e9 / (time - oldAt);
             speedX = (cam.x - oldX) * s;
             speedY = (cam.y - oldY) * s;
@@ -164,21 +169,25 @@ public final class HiddenTerrain {
             oldAt = time;
         }
         int added = w.added.get(), removed = w.removed.get();
-        boolean moved = distance(cam, askedX, askedY, askedZ) > 0.3;
+        // Aim ahead: an answer is used from when it is ready until the next one is.
+        double took = workCount == 0 ? 0.0 : lastWorkNs * 1e-9, speed = Math.sqrt(speedX * speedX + speedY * speedY + speedZ * speedZ);
+        double lead = speed > 100.0 ? 0.0 : 1.5 * took; // teleports
+        double aimX = cam.x + speedX * lead, aimY = cam.y + speedY * lead, aimZ = cam.z + speedZ * lead;
+        double margin = Math.min(MAX_MARGIN, MIN_MARGIN + Math.min(speed, 100.0) * (0.5 * took + 0.02));
+        double dx = aimX - askedX, dy = aimY - askedY, dz = aimZ - askedZ;
+        // Moved, or came to rest and the finer answer is worth having.
+        boolean moved = dx * dx + dy * dy + dz * dz > 0.04 || margin < askedMargin - 0.2;
         if (askedAt == 0L || moved || removed != askedRemoved || added != askedAdded && time - askedAt > 250_000_000L) {
             synchronized (LOCK) {
                 if (!busy) {
-                    // Aim ahead: the answer is used from when it is ready until the next one is.
-                    double lead = workCount == 0 ? 0.0 : 1.5e-9 * workNs / workCount;
-                    double dx = speedX * lead, dy = speedY * lead, dz = speedZ * lead, length = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                    double scale = length > 0.7 ? 0.7 / length : 1.0;
-                    askedX = cam.x + dx * scale;
-                    askedY = cam.y + dy * scale;
-                    askedZ = cam.z + dz * scale;
+                    askedX = aimX;
+                    askedY = aimY;
+                    askedZ = aimZ;
+                    askedMargin = margin;
                     askedAdded = added;
                     askedRemoved = removed;
                     askedAt = time;
-                    request = new Request(w, askedX, askedY, askedZ);
+                    request = new Request(w, askedX, askedY, askedZ, margin);
                     busy = true;
                     if (worker == null) {
                         worker = new Thread(HiddenTerrain::work, "Pure Metal Hidden Terrain");
@@ -192,8 +201,20 @@ public final class HiddenTerrain {
         Answer a = answer;
         // A spectator inside a block sees through the ground; the game stops its own culling there too.
         boolean inside = now.getBlockState(BlockPos.containing(cam)).isSolidRender();
-        if (!inside && a != null && a.world == w && a.removed == w.removed.get() && distance(cam, a.x, a.y, a.z) <= USABLE) {
+        if (!inside && a != null && a.world == w && a.removed == w.removed.get() && distance(cam, a.x, a.y, a.z) <= a.margin - BOB) {
             current = a;
+        }
+        if (active != sliceActive || time - sliceAt > 2_300_000_000L) {
+            if (sliceFrames > 0) {
+                LOGGER.info("HIDDEN-TERRAIN slice {} {} fps={}", sliceActive ? "on" : "off", speed > 1.0 ? "moving" : "still",
+                    Math.round(sliceFrames * 1e10 / (sliceLast - sliceAt - 400_000_000L)) / 10.0);
+            }
+            sliceActive = active;
+            sliceAt = time;
+            sliceFrames = 0;
+        } else if (time - sliceAt > 400_000_000L) {
+            sliceFrames++;
+            sliceLast = time;
         }
         if (active) {
             frames++;
@@ -234,21 +255,23 @@ public final class HiddenTerrain {
         }
     }
 
-    /** A section without blocks is never meshed: forget what was solid in it. */
-    public static void empty(BlockPos origin) {
+    /** A section without blocks is never meshed: forget what was solid in it. True: the answer in use is void, start over. */
+    public static boolean empty(BlockPos origin) {
         World w = world;
-        if (w == null) return;
+        if (w == null) return false;
         int cx = origin.getX() >> 4, cz = origin.getZ() >> 4, sy = (origin.getY() >> 4) - w.minSectionY;
-        if (sy < 0 || sy >= MAX_SECTIONS) return;
+        if (sy < 0 || sy >= MAX_SECTIONS) return false;
         Column c = w.columns.get(Math.floorMod(cz, STORE) * STORE + Math.floorMod(cx, STORE));
-        if (c == null || c.x != cx || c.z != cz || (c.known >>> sy & 1) == 0) return;
+        if (c == null || c.x != cx || c.z != cz || (c.known >>> sy & 1) == 0) return false;
         int word = sy >> 3, shift = (sy & 7) * 8;
         for (int i = 0; i < 64; i++) {
             if ((c.solid[i * WORDS + word] >>> shift & 255L) != 0L) {
                 store(w, cx, sy, cz, null);
-                return;
+                current = null;
+                return true;
             }
         }
+        return false;
     }
 
     private static void work() {
@@ -274,7 +297,8 @@ public final class HiddenTerrain {
                 answer = null;
                 return; // busy stays set: no more requests, everything is drawn
             }
-            workNs += System.nanoTime() - start;
+            lastWorkNs = System.nanoTime() - start;
+            workNs += lastWorkNs;
             workCount++;
         }
     }
@@ -331,8 +355,8 @@ public final class HiddenTerrain {
                         }
                     }
                 }
-                int x0 = floor((left - MARGIN) / CELL - 1e-6), x1 = floor((right + MARGIN) / CELL + 1e-6);
-                int z0 = floor((back - MARGIN) / CELL - 1e-6), z1 = floor((front + MARGIN) / CELL + 1e-6);
+                int x0 = floor((left - r.margin) / CELL - 1e-6), x1 = floor((right + r.margin) / CELL + 1e-6);
+                int z0 = floor((back - r.margin) / CELL - 1e-6), z1 = floor((front + r.margin) / CELL + 1e-6);
                 if (x0 < 0 || z0 < 0 || x1 >= GRID_CELLS || z1 >= GRID_CELLS) continue;
                 long a = -1L, b = -1L, c = -1L;
                 for (int z = z0; z <= z1 && (a | b | c) != 0L; z++) {
@@ -352,7 +376,7 @@ public final class HiddenTerrain {
                 // Runs of solid cells: a sight line whose height is inside one anywhere in this ring has met the ground.
                 for (int at = next(a, b, c, 0); at < LEVELS;) {
                     int top = next(~a, ~b, ~c, at);
-                    double lo = at * CELL + MARGIN - camY, hi = top * CELL - MARGIN - camY;
+                    double lo = at * CELL + r.margin - camY, hi = top * CELL - r.margin - camY;
                     at = next(a, b, c, top);
                     if (lo < hi) {
                         close(open, (int) Math.ceil(bin(lo * (lo < 0 ? inv0 : inv1)) + 1e-6), floor(bin(hi * (hi > 0 ? inv0 : inv1)) - 1e-6));
@@ -368,7 +392,7 @@ public final class HiddenTerrain {
             double x = Math.abs(s % GRID * 16 + 8 - camX) + 8, z = Math.abs(s / GRID * 16 + 8 - camZ) + 8;
             seen[s] |= x * x + z * z > (double) REACH * REACH ? -1 : ~known[s];
         }
-        return new Answer(r.world, r.x, r.y, r.z, chunkX, chunkZ, seen, removed);
+        return new Answer(r.world, r.x, r.y, r.z, r.margin, chunkX, chunkZ, seen, removed);
     }
 
     /** First set bit from {@code i} on, or {@link #LEVELS}. */
