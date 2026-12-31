@@ -193,16 +193,25 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
                 && io.github.imcinq.puremetal.lod.sodium.SodiumLodSupport.renderContext(inspectClass(
                     "net.caffeinemc.mods.sodium.client.world.cloned.ChunkRenderContext"))
                 && io.github.imcinq.puremetal.lod.sodium.SodiumLodSupport.renderCache(inspectClass(
-                    "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderCache"));
+                    "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderCache"))
+                && linksToSodium("Terrain LOD", io.github.imcinq.puremetal.lod.sodium.SodiumLodSupport.CORE_CLASSES);
         } catch (Throwable unavailable) {
             return false;
         }
     }
 
+    /** Does the installed Sodium have every member that these classes of ours use? */
+    private static boolean linksToSodium(final String what, final java.util.List<String> classes) {
+        final String refusal = io.github.imcinq.puremetal.scale.SodiumUiShape.linkRefusal(PureMetalMixinPlugin::readClassOrNull, classes);
+        if (refusal != null) LOGGER.info("Pure Metal: {} does not fit this Sodium: {}", what, refusal);
+        return refusal == null;
+    }
+
     private static boolean isSodiumFacesSupported() {
         try {
             boolean supported = io.github.imcinq.puremetal.lod.sodium.SodiumLodSupport.blockRenderer(inspectClass(
-                "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer"));
+                "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer"))
+                && linksToSodium("Merging far faces", io.github.imcinq.puremetal.lod.sodium.SodiumLodSupport.FACE_CLASSES);
             if (!supported) {
                 LOGGER.info("Pure Metal: Terrain LOD merges far blocks in groups of eight only, this Sodium version is not supported");
             }

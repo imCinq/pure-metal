@@ -7,7 +7,6 @@ import io.github.imcinq.puremetal.lod.FaceGrid;
 import io.github.imcinq.puremetal.lod.LodState;
 import io.github.imcinq.puremetal.lod.LodTextureRepeat;
 import io.github.imcinq.puremetal.lod.TerrainLod;
-import io.github.imcinq.puremetal.lod.sodium.FaceMergeHost;
 import io.github.imcinq.puremetal.lod.sodium.SodiumEmitter;
 import io.github.imcinq.puremetal.lod.sodium.SodiumFaceMerger;
 import io.github.imcinq.puremetal.MixinHooks;
@@ -30,7 +29,6 @@ import net.minecraft.world.level.material.FluidState;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
-import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
@@ -56,14 +54,9 @@ public abstract class ChunkBuilderMeshingTaskMixin {
             MixinHooks.sodiumWaterReady() ? mc.getModelManager().getFluidStateModelSet() : null,
             FaceGrid.ENABLED && MixinHooks.sodiumFacesReady() && LodTextureRepeat.ready(true)
         );
-        puremetal$merge(context, mesher != null && mesher.mergesFaces() ? SodiumFaceMerger.start(context.buffers, mesher) : null);
-    }
-
-    @Unique
-    private static void puremetal$merge(final ChunkBuildContext context, final SodiumFaceMerger merger) {
-        SodiumEmitter.merger(merger);
-        if (context.cache.getBlockRenderer() instanceof FaceMergeHost host) {
-            host.puremetal$setFaceMerger(merger);
+        if (MixinHooks.sodiumFacesReady()) {
+            // Also without a merger: a section that was given up halfway leaves its own behind.
+            SodiumFaceMerger.attach(context, mesher != null && mesher.mergesFaces() ? SodiumFaceMerger.start(context.buffers, mesher) : null);
         }
     }
 
@@ -78,7 +71,7 @@ public abstract class ChunkBuilderMeshingTaskMixin {
     ) {
         CoarseMesher mesher = CoarseMesher.current();
         if (mesher != null && mesher.mergesFaces()) {
-            puremetal$merge(context, null);
+            SodiumFaceMerger.attach(context, null);
             SodiumFaceMerger.current().finish();
             SodiumEmitter emitter = SodiumEmitter.of(context.buffers, collector);
             mesher.emitColumns(emitter);

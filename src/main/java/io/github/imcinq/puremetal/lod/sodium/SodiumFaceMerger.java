@@ -7,6 +7,7 @@ import java.util.IdentityHashMap;
 import net.caffeinemc.mods.sodium.api.util.ColorARGB;
 import net.caffeinemc.mods.sodium.client.model.quad.properties.ModelQuadFacing;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildBuffers;
+import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildContext;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.material.DefaultMaterials;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.material.Material;
@@ -50,6 +51,14 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
         m.buffers = buffers;
         m.mesher = mesher;
         return m;
+    }
+
+    /** Connects the section's block renderer to the merger, or disconnects it with null. */
+    public static void attach(final ChunkBuildContext context, final SodiumFaceMerger merger) {
+        SodiumEmitter.merger(merger);
+        if (context.cache.getBlockRenderer() instanceof FaceMergeHost host) {
+            host.puremetal$setFaceMerger(merger);
+        }
     }
 
     public static SodiumFaceMerger current() {

@@ -43,6 +43,16 @@ public final class SodiumLodSupport {
     private static final String PREPARE_FRAME = "(Lorg/joml/Vector3dc;)V";
     private static final String SCHEDULE_REBUILD = "(IIIZ)V";
 
+    /** Our classes that run whenever Terrain LOD does; every Sodium member they use has to exist. */
+    public static final java.util.List<String> CORE_CLASSES = java.util.List.of(
+        "io/github/imcinq/puremetal/lod/sodium/SodiumEmitter",
+        "io/github/imcinq/puremetal/mixin/lod/sodium/ChunkBuilderMeshingTaskMixin",
+        "io/github/imcinq/puremetal/mixin/lod/sodium/RenderSectionManagerMixin");
+    /** The same for face merging alone. Nothing outside these classes may use a Sodium member that only face merging needs. */
+    public static final java.util.List<String> FACE_CLASSES = java.util.List.of(
+        "io/github/imcinq/puremetal/lod/sodium/SodiumFaceMerger",
+        "io/github/imcinq/puremetal/mixin/lod/sodium/BlockRendererFacesMixin");
+
     private SodiumLodSupport() {
     }
 

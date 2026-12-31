@@ -37,6 +37,26 @@ public final class TestSodiumLodGuard {
         return node -> node.methods.removeIf(method -> method.name.equals(name));
     }
 
+    /** Checks our classes against Sodium with one method or field of {@code target} taken away. */
+    private static void links(java.util.List<String> ours, String target, String method, String field, boolean expected) {
+        String refusal = io.github.imcinq.puremetal.scale.SodiumUiShape.linkRefusal(name -> {
+            ClassNode node = new ClassNode();
+            try (var input = ClassLoader.getSystemResourceAsStream(name + ".class")) {
+                if (input == null) return null;
+                new ClassReader(input).accept(node, 0);
+            } catch (java.io.IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+            if (name.equals(target)) {
+                boolean removed = method != null ? node.methods.removeIf(m -> m.name.equals(method)) : node.fields.removeIf(f -> f.name.equals(field));
+                check(removed, "Nothing to take away: " + target + " " + method + " " + field);
+            }
+            return node;
+        }, ours);
+        check((refusal == null) == expected, "Sodium link check of " + ours.getFirst() + " without " + target + "." + method + field + ": " + refusal);
+        check(target == null || expected || refusal.contains(target.substring(target.lastIndexOf('/') + 1)), "Refused for another reason: " + refusal);
+    }
+
     public static void main(String[] args) throws Exception {
         String meshing = "net.caffeinemc.mods.sodium.client.render.chunk.compile.tasks.ChunkBuilderMeshingTask";
         String manager = "net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager";
@@ -77,6 +97,20 @@ public final class TestSodiumLodGuard {
         rejected(context, SodiumLodSupport::buildContext, node -> node.fields.removeIf(field -> field.name.equals("buffers")));
         rejected(renderContext, SodiumLodSupport::renderContext, removeMethod("getOrigin"));
         rejected(cache, SodiumLodSupport::renderCache, removeMethod("getWorldSlice"));
+
+        // Every Sodium member our own classes use: the pinned release has them all, and losing any one of them switches off only what needs it.
+        links(SodiumLodSupport.CORE_CLASSES, null, null, null, true);
+        links(SodiumLodSupport.FACE_CLASSES, null, null, null, true);
+        String base = "net/caffeinemc/mods/sodium/client/render/chunk/";
+        String vertex = base + "vertex/format/ChunkVertexEncoder$Vertex";
+        links(SodiumLodSupport.FACE_CLASSES, vertex, null, "ao", false);
+        links(SodiumLodSupport.FACE_CLASSES, base + "compile/ChunkBuildBuffers", "get", null, false);
+        links(SodiumLodSupport.FACE_CLASSES, base + "terrain/material/DefaultMaterials", "forChunkLayer", null, false);
+        links(SodiumLodSupport.CORE_CLASSES, base + "terrain/material/DefaultMaterials", "forChunkLayer", null, false);
+        links(SodiumLodSupport.CORE_CLASSES, vertex, null, "light", false);
+        String cached = base + "compile/pipeline/BlockRenderCache";
+        links(SodiumLodSupport.FACE_CLASSES, cached, "getBlockRenderer", null, false);
+        links(SodiumLodSupport.CORE_CLASSES, cached, "getBlockRenderer", null, true);
 
         System.out.println("PASS: Sodium Terrain LOD shape guards accept the pinned release and reject changed shapes");
     }
