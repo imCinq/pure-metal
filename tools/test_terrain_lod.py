@@ -60,7 +60,7 @@ def main():
                         str(root / "tools/TestTerrainLod.java"), str(root / "tools/TestFaceMerger.java"), str(root / "tools/TestSodiumFaceMerger.java"), str(root / "tools/TestDarkFill.java"), str(root / "tools/TestLodMixins.java"),
                         str(root / "tools/TestPaletteScratch.java"), str(root / "tools/TestMeshBounds.java"), str(root / "tools/TestBoundsProjection.java"),
                         str(root / "tools/TestSodiumBlockCallbacks.java"), str(root / "tools/TestFluidCallbacks.java"),
-                        str(root / "tools/TestSodiumLodGuard.java")], check=True)
+                        str(root / "tools/TestSodiumLodGuard.java"), str(root / "tools/TestHiddenSodium.java")], check=True)
         subprocess.run([str(javac), "-d", str(compiled), "-cp", cp + os.pathsep + str(fluid_api),
                         str(root / "tools/TestFluidCarrierCost.java")], check=True)
         subprocess.run([str(java), "-Djava.awt.headless=true", "-cp", str(compiled) + os.pathsep + cp,
@@ -102,6 +102,13 @@ def main():
                             "-Dfabric.defaultModDistributionNamespace=official", "-Dfabric.defaultMixinRemapType=static",
                             "-Dfabric.classPathGroups=" + groups, "-cp", str(compiled) + os.pathsep + mode_cp,
                             "TestLodMixins", str(game), mode, "off" if saved_off else "on"], cwd=game, check=True)
+        game = temp / "hidden-sodium"
+        game.mkdir()
+        subprocess.run([str(java), "-Djava.awt.headless=true", "-Dfabric.development=true", "-Dpuremetal.hiddenTerrain=true",
+                        "--sun-misc-unsafe-memory-access=allow",
+                        "-Dfabric.defaultModDistributionNamespace=official", "-Dfabric.defaultMixinRemapType=static",
+                        "-Dfabric.classPathGroups=" + groups, "-cp", str(compiled) + os.pathsep + cp,
+                        "TestHiddenSodium", str(game)], cwd=game, check=True)
         for disabled in (False, True):
             game = temp / ("callbacks-disabled" if disabled else "callbacks-enabled")
             game.mkdir()

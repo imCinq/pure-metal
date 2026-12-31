@@ -12,13 +12,15 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.chunk.RenderSectionRegion;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Experiment, off unless {@code -Dpuremetal.hiddenTerrain=true}: leaves out terrain sections that lie behind solid ground. Without Sodium only.
+ * Experiment, off unless {@code -Dpuremetal.hiddenTerrain=true}: leaves out terrain sections that lie behind solid ground.
+ * With Sodium the sections are left out of its draw batches ({@code mixin.hidden.sodium}).
  *
  * <p>Section meshing records which 2x2x2 cells are fully opaque. A background thread cuts the circle around the camera into thin wedges and walks each one
  * outwards in 2 block rings, keeping the set of slopes a sight line can still have. Ground that is solid across the whole wedge takes slopes away; a
@@ -36,6 +38,8 @@ public final class HiddenTerrain {
     private static final double MIN_MARGIN = 0.5, MAX_MARGIN = 4.0;
     /** View bobbing moves the eye a little without moving the camera position. */
     private static final double BOB = 0.15;
+    /** Plants stand off the middle of their block and sway with Shaders: a mesh reaches a little out of its section. */
+    private static final double OVERHANG = 0.4;
     private static final int CELL = 2, LEVELS = 192, WORDS = 3, MAX_SECTIONS = 24;
     private static final int WEDGES = 1024, BINS = 1024, BIN_WORDS = BINS / 64;
     private static final int RADIUS = 33, GRID = 2 * RADIUS + 1, GRID_CELLS = GRID * 8, REACH = RADIUS * 16;
@@ -110,7 +114,15 @@ public final class HiddenTerrain {
     public static void meshing(RenderSectionRegion region, SectionPos pos) {
         World w = world;
         // A mesh of the world that was just left must not mark ground in the new one.
-        if (w == null || region.getLightEngine() != w.lightEngine) return;
+        if (w != null && region.getLightEngine() == w.lightEngine) record(w, region, pos);
+    }
+
+    /** The same for a mesher whose blocks do not say which world they are of: {@code of} is {@link #enter}'s answer from when the task was made. */
+    public static void meshing(@Nullable Object of, BlockGetter blocks, SectionPos pos) {
+        if (of instanceof World w && w == world) record(w, blocks, pos);
+    }
+
+    private static void record(World w, BlockGetter region, SectionPos pos) {
         int sy = pos.y() - w.minSectionY;
         if (sy < 0 || sy >= MAX_SECTIONS) return;
         long[] cells = new long[8]; // by layer, bit z * 8 + x
@@ -162,13 +174,7 @@ public final class HiddenTerrain {
     /** Render thread, before the draws of a frame are collected. */
     public static void frame(@Nullable ClientLevel now, Vec3 cam) {
         current = null;
-        if (now != level) {
-            level = now;
-            answer = before = null;
-            askedAt = 0L;
-            world = now == null || now.getHeight() > MAX_SECTIONS * 16 ? null
-                : new World(now.getLightEngine(), now.getMinY() >> 4, new AtomicReferenceArray<>(STORE * STORE), new AtomicInteger(), new AtomicInteger());
-        }
+        enter(now);
         World w = world;
         if (w == null) return;
         long time = System.nanoTime();
@@ -177,6 +183,19 @@ public final class HiddenTerrain {
         Answer found = step(w, cam, time);
         if (!inside) current = found;
         log(time, inside);
+    }
+
+    /** Render thread: what is known about this level, started afresh when it is a new one. */
+    public static @Nullable Object enter(@Nullable ClientLevel now) {
+        if (now != level) {
+            level = now;
+            current = null;
+            answer = before = null;
+            askedAt = 0L;
+            world = now == null || now.getHeight() > MAX_SECTIONS * 16 ? null
+                : new World(now.getLightEngine(), now.getMinY() >> 4, new AtomicReferenceArray<>(STORE * STORE), new AtomicInteger(), new AtomicInteger());
+        }
+        return world;
     }
 
     /** Asks for a new answer when it is time to, and returns one that holds for this camera, if any. */
@@ -278,11 +297,25 @@ public final class HiddenTerrain {
 
     /** Render thread, after {@link #frame}: nothing of this section can be seen. */
     public static boolean hidden(BlockPos origin) {
+        return hidden(origin.getX() >> 4, origin.getY() >> 4, origin.getZ() >> 4);
+    }
+
+    public static boolean hidden(int sectionX, int sectionY, int sectionZ) {
         Answer a = current;
         if (a == null || !active) return false;
-        int x = (origin.getX() >> 4) - a.chunkX, z = (origin.getZ() >> 4) - a.chunkZ, y = (origin.getY() >> 4) - a.world.minSectionY;
+        int x = sectionX - a.chunkX, z = sectionZ - a.chunkZ, y = sectionY - a.world.minSectionY;
         if (x < 0 || z < 0 || x >= GRID || z >= GRID || y < 0 || y >= MAX_SECTIONS) return false;
         return (a.shown[z * GRID + x] >>> y & 1) == 0;
+    }
+
+    /** Render thread, after {@link #frame}: another object whenever {@link #hidden} may have changed. Null: nothing is hidden. */
+    public static @Nullable Object token() {
+        return active ? current : null;
+    }
+
+    public static void countSections(int all, int hidden) {
+        sections += all;
+        hiddenSections += hidden;
     }
 
     public static void count(int sectionFaces, boolean hidden) {
@@ -296,9 +329,13 @@ public final class HiddenTerrain {
 
     /** A section that turned to air is never meshed again: forget what was solid in it. True: the answer in use is void, start over. */
     public static boolean empty(BlockPos origin) {
+        return empty(origin.getX() >> 4, origin.getY() >> 4, origin.getZ() >> 4);
+    }
+
+    public static boolean empty(int cx, int sectionY, int cz) {
         World w = world;
         if (w == null) return false;
-        int cx = origin.getX() >> 4, cz = origin.getZ() >> 4, sy = (origin.getY() >> 4) - w.minSectionY;
+        int sy = sectionY - w.minSectionY;
         if (sy < 0 || sy >= MAX_SECTIONS) return false;
         Column c = w.columns.get(Math.floorMod(cz, STORE) * STORE + Math.floorMod(cx, STORE));
         if (c == null || c.x != cx || c.z != cz || (c.known >>> sy & 1) == 0) return false;
@@ -405,8 +442,8 @@ public final class HiddenTerrain {
                 // Box around this piece of the ring. The axes are wedge edges, so a wedge never leaves its quadrant.
                 double left = camX + (loC < -1e-9 ? loC * outer : loC * r0), right = camX + (hiC > 1e-9 ? hiC * outer : hiC * r0);
                 double back = camZ + (loS < -1e-9 ? loS * outer : loS * r0), front = camZ + (hiS > 1e-9 ? hiS * outer : hiS * r0);
-                int sx0 = Math.max(0, floor(left / 16 - 1e-6)), sx1 = Math.min(GRID - 1, floor(right / 16 + 1e-6));
-                int sz0 = Math.max(0, floor(back / 16 - 1e-6)), sz1 = Math.min(GRID - 1, floor(front / 16 + 1e-6));
+                int sx0 = Math.max(0, floor((left - OVERHANG) / 16)), sx1 = Math.min(GRID - 1, floor((right + OVERHANG) / 16));
+                int sz0 = Math.max(0, floor((back - OVERHANG) / 16)), sz1 = Math.min(GRID - 1, floor((front + OVERHANG) / 16));
                 if (sx0 > sx1 || sz0 > sz1) break;
                 // Sections first: a sight line gets to the front of a section before this ring can stop it.
                 for (int sz = sz0; sz <= sz1; sz++) {
@@ -415,7 +452,7 @@ public final class HiddenTerrain {
                         while (todo != 0) {
                             int y = Integer.numberOfTrailingZeros(todo);
                             todo &= todo - 1;
-                            double lo = y * 16 - camY, hi = lo + 16;
+                            double lo = y * 16 - camY - OVERHANG, hi = lo + 16 + 2 * OVERHANG;
                             if (any(open, floor(bin(lo * (lo < 0 ? inv0 : inv1)) - 1e-6), floor(bin(hi * (hi > 0 ? inv0 : inv1)) + 1e-6) + 1)) {
                                 seen[s] |= 1 << y;
                             }

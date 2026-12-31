@@ -29,6 +29,8 @@ public final class MixinHooks {
     /** The Sodium hooks that collect block faces (SodiumFaceMerger) and write the merged ones before the section's meshes are built. */
     public static final int SLOD_FACES_COLLECT = 1 << 18;
     public static final int SLOD_FACES_FLUSH = 1 << 19;
+    /** Hidden terrain with Sodium: the hooks that notice ground going away. */
+    public static final int HIDDEN_SODIUM = 1 << 20;
     private static final int SLOD_CORE = SLOD_TASK | SLOD_OUTPUT | SLOD_SECTION | SLOD_MANAGER;
     private static final int SLOD_WATER = SLOD_CORE | SLOD_WATER_EMIT | SLOD_WATER_SKIP;
 
@@ -70,6 +72,10 @@ public final class MixinHooks {
 
     public static boolean sodiumLodReady() {
         return has(SLOD_CORE);
+    }
+
+    public static boolean hiddenSodiumReady() {
+        return has(HIDDEN_SODIUM);
     }
 
     public static boolean sodiumFacesReady() {

@@ -20,6 +20,7 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
     private static Boolean sodiumOptionListSupported;
     private static Boolean shaderToggleLiveSupported;
     private static Boolean sodiumLodSupported;
+    private static Boolean sodiumHiddenSupported;
     @Override
     public void onLoad(final String mixinPackage) {
         if (BOOT_APPLIED.compareAndSet(false, true)) {
@@ -155,6 +156,10 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
             // The state interfaces, mesher and manager hooks only work together; one shared shape check skips all of them.
             return SODIUM && isSodiumLodSupported();
         }
+        if (mixinClassName.contains(".hidden.sodium.")) {
+            // HiddenTerrain.ENABLED, read here: loading that class now would load game classes before other mods' mixins are ready.
+            return SODIUM && Boolean.getBoolean("puremetal.hiddenTerrain") && isSodiumHiddenSupported();
+        }
         if (mixinClassName.contains(".visual.sodium.")) {
             return SODIUM;
         }
@@ -198,6 +203,23 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         } catch (Throwable unavailable) {
             return false;
         }
+    }
+
+    /** Leaving out hidden terrain needs the mesher, the section lists and the manager together, or none of them. */
+    private static synchronized boolean isSodiumHiddenSupported() {
+        if (sodiumHiddenSupported == null) {
+            try {
+                String chunk = "net.caffeinemc.mods.sodium.client.render.chunk.";
+                sodiumHiddenSupported = io.github.imcinq.puremetal.perf.sodium.SodiumHiddenSupport.fits(
+                        inspectClass(chunk + "compile.tasks.ChunkBuilderMeshingTask"), inspectClass(chunk + "lists.ChunkRenderList"),
+                        inspectClass(chunk + "RenderSectionManager"), inspectClass(chunk + "DefaultChunkRenderer"))
+                    && linksToSodium("Hidden terrain", io.github.imcinq.puremetal.perf.sodium.SodiumHiddenSupport.CLASSES);
+            } catch (Throwable unavailable) {
+                sodiumHiddenSupported = false;
+            }
+            if (!sodiumHiddenSupported) LOGGER.info("Pure Metal: hidden terrain is drawn, this Sodium version is not supported");
+        }
+        return sodiumHiddenSupported;
     }
 
     /** Does the installed Sodium have every member that these classes of ours use? */
@@ -578,6 +600,11 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
             }
             if (hasWovenCall(targetClass, "puremetal$flushFaces")) {
                 MixinHooks.confirm(MixinHooks.SLOD_FACES_FLUSH);
+            }
+        } else if (mixinClassName.endsWith(".hidden.sodium.RenderSectionManagerMixin")) {
+            // Ground that turned to air has to be noticed, or terrain behind it would stay hidden: without these hooks nothing is recorded.
+            if (hasWovenCall(targetClass, "puremetal$made") && hasWovenCall(targetClass, "puremetal$added")) {
+                MixinHooks.confirm(MixinHooks.HIDDEN_SODIUM);
             }
         } else if (mixinClassName.endsWith(".lod.sodium.BlockRendererFacesMixin")) {
             if (implementsInterface(targetClass, "io/github/imcinq/puremetal/lod/sodium/FaceMergeHost")
