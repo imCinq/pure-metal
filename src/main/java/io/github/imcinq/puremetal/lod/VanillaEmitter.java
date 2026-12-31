@@ -82,6 +82,22 @@ public final class VanillaEmitter implements CoarseMesher.Emitter, CoarseMesher.
         this.output.put(cellX, cellY, cellZ, scaled, this.instance);
     }
 
+    @Override
+    public void column(final BakedQuad q, final int x, final int y, final int z, final int height, final int footLight, final int topLight, final short brightness) {
+        this.instance.setColor(-1);
+        for (int v = 0; v < 4; v++) {
+            this.instance.setBrightness(v, brightness);
+            this.instance.setLightCoords(v, q.position(v).y() > 0.5F ? topLight : footLight);
+        }
+        BakedQuad tall = height == 1 ? q : new BakedQuad(
+            new Vector3f(q.position0()).mul(1.0F, height, 1.0F), new Vector3f(q.position1()).mul(1.0F, height, 1.0F),
+            new Vector3f(q.position2()).mul(1.0F, height, 1.0F), new Vector3f(q.position3()).mul(1.0F, height, 1.0F),
+            LodTextureRepeat.mark(q.packedUV0(), height, 1), LodTextureRepeat.mark(q.packedUV1(), height, 1),
+            LodTextureRepeat.mark(q.packedUV2(), height, 1), LodTextureRepeat.mark(q.packedUV3(), height, 1), q.direction(), q.materialInfo()
+        );
+        this.output.put(x, y, z, tall, this.instance);
+    }
+
     /** A water top of {@code w} by {@code h} blocks (east, south). Other sizes than 2 by 2 need the repeat shader. */
     @Override
     public void waterTop(final FluidModel model, final int x, final int y, final int z, final int w, final int h, final float height, final int[] colors, final int[] lights, final int tint, final short brightness) {

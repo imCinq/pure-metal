@@ -61,11 +61,19 @@ import org.jspecify.annotations.Nullable;
  * <p>With face merging ({@link FaceGrid}) solid cells stay as they are: all their visible faces are merged with their neighbors instead,
  * which leaves fewer faces and keeps every block's own texture. Leaf cells are still made, and water tops grow up to the size of the section.
  *
+ * <p>It also turns on two more: stacked kelp becomes one tall plant per section, and caves are filled. Below sea level, space without any light or fluid
+ * counts as stone: nothing inside it is drawn, and a dark face closes it wherever lit or full detail space begins, so no hole can be seen.
+ *
  * <p>One instance per mesher thread; begin/end bracket one section build.
  */
 public final class CoarseMesher {
     /** Receives a merged face: the source quad, the cell origin (section-relative) and per-vertex color/light. */
     public interface Emitter {
+        /** A plant quad with its corners on whole blocks, {@code height} blocks tall, with one light at its foot and one at its top. */
+        default void column(BakedQuad quad, int x, int y, int z, int height, int footLight, int topLight, short brightness) {
+            throw new UnsupportedOperationException();
+        }
+
         /**
          * {@code colors} are the final per-vertex colors (AO shade times tint, as 26.3 wrote them); {@code tint} (-1 for none) and
          * {@code brightness} (per-vertex 0..255 shade) are the same values split the way 26.4's section format stores them.
@@ -98,6 +106,16 @@ public final class CoarseMesher {
     // One bit per 2x2 column footprint and height, see waterIndex().
     private final long[] waterTops = new long[16];
     private final byte[] cellFaces = new byte[512];
+    private final long[] kelp = new long[64];
+    // Which places around and in the section (-1 to 16 on each axis) are dark, filled in as they are asked for.
+    private final long[] darkKnown = new long[92];
+    private final long[] dark = new long[92];
+    private final BakedQuad[][] darkQuads = new BakedQuad[2][];
+    private final BakedQuad[] kelpQuads = new BakedQuad[4];
+    private boolean kelpReady;
+    private boolean fillDark;
+    private int darkBelow;
+    private final BlockPos.MutableBlockPos darkPos = new BlockPos.MutableBlockPos();
     private final BlockPos.MutableBlockPos scratch = new BlockPos.MutableBlockPos();
     private final BlockPos.MutableBlockPos scratch2 = new BlockPos.MutableBlockPos();
     // Kept separate from neighbor-query scratch: lighting needs the corner position throughout the call.
@@ -169,6 +187,7 @@ public final class CoarseMesher {
         m.faces = faces;
         if (faces) {
             m.merger.begin();
+            m.merger.mesher = m;
         }
         m.active = false;
         m.result = TerrainLod.NONE;
@@ -243,6 +262,246 @@ public final class CoarseMesher {
         return (x | y | z) >= 0 && x < 16 && y < 16 && z < 16 && this.hasWaterTop(x, y, z);
     }
 
+    /** Marks stacked kelp, which {@link #emitColumns} draws. */
+    private void scanKelp() {
+        java.util.Arrays.fill(this.kelp, 0L);
+        for (int i = 0; i < 4096; i++) {
+            if (this.states[i].getBlock() == Blocks.KELP_PLANT && this.kelpModel()) {
+                this.kelp[i >>> 6] |= 1L << i;
+                this.plants[i >>> 6] |= 1L << i;
+                this.hiddenPlants++;
+            }
+        }
+    }
+
+    private boolean isKelp(final int x, final int y, final int z) {
+        int i = index(x, y, z);
+        return y < 16 && (this.kelp[i >>> 6] & (1L << i)) != 0;
+    }
+
+    /** Is stacked kelp the usual cross of four whole-texture quads? Prepares them with their corners on whole blocks. */
+    private boolean kelpModel() {
+        if (!this.kelpReady) {
+            this.kelpReady = true;
+            this.kelpQuads[0] = null;
+            BlockState state = Blocks.KELP_PLANT.defaultBlockState();
+            if (this.models.get(state).getClass() != SingleVariant.class || state.hasOffsetFunction()) {
+                return false;
+            }
+            this.collectParts(state, BlockPos.ZERO);
+            try {
+                if (this.parts.size() != 1) {
+                    return false;
+                }
+                for (Direction d : DIRECTIONS) {
+                    if (!this.parts.getFirst().getQuads(d).isEmpty()) {
+                        return false;
+                    }
+                }
+                List<BakedQuad> quads = this.parts.getFirst().getQuads(null);
+                if (quads.size() != 4) {
+                    return false;
+                }
+                BakedQuad[] whole = new BakedQuad[4];
+                for (int i = 0; i < 4; i++) {
+                    whole[i] = wholeCross(quads.get(i));
+                    if (whole[i] == null) {
+                        return false;
+                    }
+                }
+                System.arraycopy(whole, 0, this.kelpQuads, 0, 4);
+            } finally {
+                this.parts.clear();
+            }
+        }
+        return this.kelpQuads[0] != null;
+    }
+
+    /** An upright diagonal quad from edge to edge of its block, or null when {@code q} is anything else. */
+    private static @Nullable BakedQuad wholeCross(final BakedQuad q) {
+        BakedQuad.MaterialInfo info = q.materialInfo();
+        if (info.layer().translucent() || info.tintIndex() != -1 || info.lightEmission() != 0 || info.sprite() == null) {
+            return null;
+        }
+        org.joml.Vector3f[] p = new org.joml.Vector3f[4];
+        int diagonal = 0;
+        for (int v = 0; v < 4; v++) {
+            Vector3fc from = q.position(v);
+            p[v] = new org.joml.Vector3f(Math.round(from.x()), Math.round(from.y()), Math.round(from.z()));
+            // The usual cross ends 0.05 blocks before the edges.
+            if (p[v].distance(from) > 0.1F) {
+                return null;
+            }
+            diagonal |= p[v].x == p[v].z ? 1 : 2;
+        }
+        // Seen from the side it must be a full face with a whole sprite, like any other face that repeats its texture.
+        BakedQuad side = new BakedQuad(flat(p[0]), flat(p[1]), flat(p[2]), flat(p[3]), q.packedUV0(), q.packedUV1(), q.packedUV2(), q.packedUV3(), Direction.WEST, info);
+        if (diagonal == 3 || !isFullFace(side, Direction.WEST) || !LodTextureRepeat.eligible(side)) {
+            return null;
+        }
+        return new BakedQuad(p[0], p[1], p[2], p[3], q.packedUV0(), q.packedUV1(), q.packedUV2(), q.packedUV3(), q.direction(), info);
+    }
+
+    private static org.joml.Vector3f flat(final org.joml.Vector3f p) {
+        return new org.joml.Vector3f(0.0F, p.y, p.z);
+    }
+
+    /** Face merging: draws stacked kelp, as tall as its light allows. */
+    public void emitColumns(final Emitter out) {
+        int[] lights = new int[16];
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                for (int y = 0; y < 16; y++) {
+                    if (!this.isKelp(x, y, z)) {
+                        continue;
+                    }
+                    BlockState state = this.states[index(x, y, z)];
+                    int height = 0;
+                    while (this.isKelp(x, y + height, z)) {
+                        lights[height] = this.lighter.getLightCoords(state, this.level, this.scratch.set(this.ox + x, this.oy + y + height, this.oz + z));
+                        if (height > 1 && !isEven(lights, height)) {
+                            break;
+                        }
+                        height++;
+                    }
+                    BlockPos pos = this.scratch.set(this.ox + x, this.oy + y, this.oz + z);
+                    for (BakedQuad q : this.kelpQuads) {
+                        this.lighter.prepareQuadFlat(this.level, state, pos, lights[0], q, this.lightOut);
+                        out.column(q, x, y, z, height, lights[0], lights[height - 1], this.lightOut.getBrightness(0));
+                    }
+                    y += height - 1;
+                }
+            }
+        }
+    }
+
+    /** Do the lights between the first and {@code last} lie close to a straight line? */
+    private static boolean isEven(final int[] lights, final int last) {
+        for (int shift = 0; shift <= 16; shift += 16) {
+            int a = lights[0] >>> shift & 0xFF;
+            int b = lights[last] >>> shift & 0xFF;
+            for (int i = 1; i < last; i++) {
+                if (Math.abs(a * (last - i) + b * i - (lights[i] >>> shift & 0xFF) * last) > FaceGrid.LIGHT_TOLERANCE * last) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /** Hides the blocks that only touch or stand in dark space. */
+    private void scanDark() {
+        this.darkBelow = TerrainLod.darkBelow();
+        if (this.oy >= this.darkBelow || this.darkFaces() == null) {
+            return;
+        }
+        this.fillDark = true;
+        java.util.Arrays.fill(this.darkKnown, 0L);
+        java.util.Arrays.fill(this.dark, 0L);
+        for (int i = 0; i < 4096; i++) {
+            BlockState s = this.states[i];
+            if (s.isAir()) {
+                continue;
+            }
+            int x = i & 15;
+            int y = i >> 8;
+            int z = i >> 4 & 15;
+            boolean hidden = this.isDark(x, y, z);
+            if (!hidden && s.isSolidRender()) {
+                boolean open = false;
+                boolean next = false;
+                for (Direction d : DIRECTIONS) {
+                    int nx = x + d.getStepX(), ny = y + d.getStepY(), nz = z + d.getStepZ();
+                    if (!isSide(nx, nz) && this.isDark(nx, ny, nz)) {
+                        next = true;
+                    } else if (!this.stateAt(nx, ny, nz).isSolidRender()) {
+                        open = true;
+                        break;
+                    }
+                }
+                hidden = next && !open;
+            }
+            if (hidden) {
+                this.plants[i >>> 6] |= 1L << i;
+                this.hiddenPlants++;
+            }
+        }
+    }
+
+    /** Space that is filled: no light at all, no fluid, not a full block, below sea level. */
+    private boolean isDark(final int x, final int y, final int z) {
+        if (this.oy + y >= this.darkBelow) {
+            return false;
+        }
+        int i = (y + 1) * 324 + (z + 1) * 18 + x + 1;
+        long bit = 1L << i;
+        if ((this.darkKnown[i >>> 6] & bit) == 0L) {
+            this.darkKnown[i >>> 6] |= bit;
+            BlockState s = this.stateAt(x, y, z);
+            if (!s.isSolidRender() && s.getLightEmission() == 0 && s.getFluidState().isEmpty()
+                && LightCoordsUtil.getLightCoords(this.level, this.darkPos.set(this.ox + x, this.oy + y, this.oz + z)) == 0) {
+                this.dark[i >>> 6] |= bit;
+            }
+        }
+        return (this.dark[i >>> 6] & bit) != 0L;
+    }
+
+    /** Must this full face of the block at (x, y, z) not be drawn, because it looks into filled space? */
+    public boolean hidesFace(final int x, final int y, final int z, final Direction d) {
+        return this.fillDark && !isSide(x + d.getStepX(), z + d.getStepZ()) && this.isDark(x + d.getStepX(), y + d.getStepY(), z + d.getStepZ());
+    }
+
+    /** Is this place in the next chunk? That one may be drawn in full, so filled space never reaches across. */
+    private static boolean isSide(final int x, final int z) {
+        return (x | z) < 0 || x > 15 || z > 15;
+    }
+
+    /** Closes filled space towards everything else, always including the next chunks. */
+    public void emitDarkFaces(final FaceGrid<?> out) {
+        if (!this.fillDark) {
+            return;
+        }
+        BakedQuad[] quads = this.darkFaces();
+        for (int y = 0; y < 16 && this.oy + y < this.darkBelow; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    if (!this.isDark(x, y, z)) {
+                        continue;
+                    }
+                    for (Direction d : DIRECTIONS) {
+                        int nx = x + d.getStepX(), ny = y + d.getStepY(), nz = z + d.getStepZ();
+                        if ((isSide(nx, nz) || !this.isDark(nx, ny, nz)) && !this.stateAt(nx, ny, nz).isSolidRender()) {
+                            out.recordDark(d, x, y, z, quads[d.ordinal()], ARGB.as8BitChannel(this.level.cardinalLighting().byFace(d)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** The six faces of the stone that fills this section, or null when they cannot be merged (some resource packs). */
+    private BakedQuad @Nullable [] darkFaces() {
+        int kind = this.oy < 0 ? 1 : 0;
+        BakedQuad[] quads = this.darkQuads[kind];
+        if (quads == null) {
+            this.darkQuads[kind] = quads = new BakedQuad[6];
+            this.collectParts((kind == 1 ? Blocks.DEEPSLATE : Blocks.STONE).defaultBlockState(), BlockPos.ZERO);
+            try {
+                for (Direction d : DIRECTIONS) {
+                    List<BakedQuad> own = this.parts.isEmpty() ? List.of() : this.parts.getFirst().getQuads(d);
+                    if (own.size() != 1 || !FaceMerger.canMerge(own.getFirst()) || !isFullFace(own.getFirst(), d)) {
+                        quads[0] = null;
+                        break;
+                    }
+                    quads[d.ordinal()] = own.getFirst();
+                }
+            } finally {
+                this.parts.clear();
+            }
+        }
+        return quads[0] == null ? null : quads;
+    }
+
     private boolean hasWaterTop(final int x, final int y, final int z) {
         int i = waterIndex(x, y, z);
         return (this.waterTops[i >>> 6] & (1L << i)) != 0;
@@ -272,10 +531,13 @@ public final class CoarseMesher {
             this.modelEligible.clear();
             this.opaqueQuads.clear();
             this.cachedModels = models;
+            java.util.Arrays.fill(this.darkQuads, null);
+            this.kelpReady = false;
         }
         java.util.Arrays.fill(this.skip, 0L);
         java.util.Arrays.fill(this.plants, 0L);
         java.util.Arrays.fill(this.waterTops, 0L);
+        this.fillDark = false;
         if (coarse) {
             boolean anyBlock = false;
             for (int y = 0; y < 16; y++) {
@@ -297,6 +559,10 @@ public final class CoarseMesher {
             }
             if (!anyBlock) {
                 return;
+            }
+            if (this.faces) {
+                this.scanKelp();
+                this.scanDark();
             }
         } else {
             if (this.faces) {
@@ -519,10 +785,14 @@ public final class CoarseMesher {
     }
 
     static boolean isFullFace(final BakedQuad q, final Direction d) {
+        return isFullTile(q, d, d.getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1.0F : 0.0F);
+    }
+
+    /** Does the quad cover the whole block, seen along its direction, at {@code plane} (0 to 1) of that axis? */
+    static boolean isFullTile(final BakedQuad q, final Direction d, final float plane) {
         int axis = d.getAxis().ordinal();
         int t1 = axis == 0 ? 1 : 0;
         int t2 = axis == 2 ? 1 : 2;
-        float plane = d.getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1.0F : 0.0F;
         float min1 = Float.MAX_VALUE;
         float max1 = -Float.MAX_VALUE;
         float min2 = Float.MAX_VALUE;

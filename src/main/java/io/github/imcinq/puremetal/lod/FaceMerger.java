@@ -54,6 +54,10 @@ public final class FaceMerger extends FaceGrid<BakedQuad> {
         }
         Direction d = quad.direction();
         int axis = d.getAxis().ordinal();
+        if (this.mesher != null && quad.position(0).get(axis) == (d.getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1.0F : 0.0F)
+            && this.mesher.hidesFace(x, y, z, d)) {
+            return true;
+        }
         int shade = 0;
         long lit = 0L;
         for (int v = 0; v < 4; v++) {
@@ -70,9 +74,7 @@ public final class FaceMerger extends FaceGrid<BakedQuad> {
     private boolean isEligible(final BakedQuad quad) {
         Boolean known = this.eligible.get(quad);
         if (known == null) {
-            BakedQuad.MaterialInfo material = quad.materialInfo();
-            known = material != null && material.lightEmission() == 0 && !material.layer().translucent()
-                && CoarseMesher.isFullFace(quad, quad.direction()) && LodTextureRepeat.eligible(quad);
+            known = canMerge(quad);
             if (this.eligible.size() >= MAX_CACHED_QUADS * 4) {
                 this.eligible.clear();
             }
@@ -81,9 +83,27 @@ public final class FaceMerger extends FaceGrid<BakedQuad> {
         return known;
     }
 
+    /** Also true for a face inside its block, such as the top of a snow layer. */
+    static boolean canMerge(final BakedQuad quad) {
+        BakedQuad.MaterialInfo material = quad.materialInfo();
+        if (material == null || material.lightEmission() != 0 || material.layer().translucent()) {
+            return false;
+        }
+        float plane = quad.position(0).get(quad.direction().getAxis().ordinal());
+        return plane >= 0.0F && plane <= 1.0F && CoarseMesher.isFullTile(quad, quad.direction(), plane) && LodTextureRepeat.eligible(quad);
+    }
+
+    @Override
+    protected void recordDark(final Direction d, final int x, final int y, final int z, final BakedQuad quad, final int shade) {
+        if (this.targets[0] != null) {
+            this.recordDark((byte) 0, d, x, y, z, quad, shade);
+        }
+    }
+
     @Override
     protected boolean sameLook(final BakedQuad a, final BakedQuad b) {
-        return a.materialInfo().sprite() == b.materialInfo().sprite() && a.materialInfo().layer() == b.materialInfo().layer();
+        return a.materialInfo().sprite() == b.materialInfo().sprite() && a.materialInfo().layer() == b.materialInfo().layer()
+            && a.position0().get(a.direction().getAxis().ordinal()) == b.position0().get(b.direction().getAxis().ordinal());
     }
 
     @Override

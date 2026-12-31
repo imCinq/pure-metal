@@ -119,7 +119,9 @@ public abstract class SectionCompilerMixin {
         CoarseMesher mesher = CoarseMesher.current();
         FaceMerger merger = mesher == null ? null : mesher.merger();
         if (merger != null) {
+            mesher.emitDarkFaces(merger);
             merger.flush();
+            mesher.emitColumns(VanillaEmitter.current());
             mesher.emitMergedWater(VanillaEmitter.current(), false);
         }
     }

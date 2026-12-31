@@ -147,7 +147,7 @@ public final class TestTerrainLod {
     }
 
     // ---- synthetic world ----
-    static final class World implements BlockAndTintGetter {
+    static class World implements BlockAndTintGetter {
         final Map<Long, BlockState> blocks = new HashMap<>();
         int stateReads;
 

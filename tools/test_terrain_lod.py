@@ -57,7 +57,7 @@ def main():
         compiled = temp / "classes"
         compiled.mkdir()
         subprocess.run([str(javac), "-d", str(compiled), "-cp", cp,
-                        str(root / "tools/TestTerrainLod.java"), str(root / "tools/TestFaceMerger.java"), str(root / "tools/TestSodiumFaceMerger.java"), str(root / "tools/TestLodMixins.java"),
+                        str(root / "tools/TestTerrainLod.java"), str(root / "tools/TestFaceMerger.java"), str(root / "tools/TestSodiumFaceMerger.java"), str(root / "tools/TestDarkFill.java"), str(root / "tools/TestLodMixins.java"),
                         str(root / "tools/TestPaletteScratch.java"), str(root / "tools/TestMeshBounds.java"), str(root / "tools/TestBoundsProjection.java"),
                         str(root / "tools/TestSodiumBlockCallbacks.java"), str(root / "tools/TestFluidCallbacks.java"),
                         str(root / "tools/TestSodiumLodGuard.java")], check=True)
@@ -67,6 +67,7 @@ def main():
                         "TestSodiumLodGuard"], cwd=temp, check=True)
         subprocess.run([str(java), "-cp", str(compiled) + os.pathsep + vanilla_cp, "TestTerrainLod"], cwd=temp, check=True)
         subprocess.run([str(java), "-cp", str(compiled) + os.pathsep + vanilla_cp, "TestFaceMerger"], cwd=temp, check=True)
+        subprocess.run([str(java), "--sun-misc-unsafe-memory-access=allow", "-cp", str(compiled) + os.pathsep + vanilla_cp, "TestDarkFill"], cwd=temp, check=True)
         subprocess.run([str(java), "--sun-misc-unsafe-memory-access=allow", "-cp", str(compiled) + os.pathsep + cp, "TestSodiumFaceMerger"], cwd=temp, check=True)
         subprocess.run([str(java), "-cp", str(compiled) + os.pathsep + vanilla_cp, "TestMeshBounds"], cwd=temp, check=True)
         subprocess.run([str(java), "-cp", str(compiled) + os.pathsep + vanilla_cp, "TestBoundsProjection"], cwd=temp, check=True)

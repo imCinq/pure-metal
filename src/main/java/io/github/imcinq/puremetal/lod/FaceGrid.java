@@ -1,6 +1,7 @@
 package io.github.imcinq.puremetal.lod;
 
 import java.util.Arrays;
+import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.Direction;
 import org.joml.Vector3fc;
 
@@ -36,6 +37,8 @@ public abstract class FaceGrid<F> {
     private long[] lights = new long[1024];
     private int[] next = new int[1024];
 
+    /** Tells which faces look into filled space; null keeps every face. */
+    protected CoarseMesher mesher;
     private final int[] corners = new int[4];
     protected final int[] cornerTint = new int[4];
     protected final int[] cornerShade = new int[4];
@@ -219,6 +222,14 @@ public abstract class FaceGrid<F> {
 
     /** Draws a face of {@code w} by {@code h} blocks at block (x, y, z); its colors and light are in the corner arrays. */
     protected abstract void write(byte output, F face, int x, int y, int z, int w, int h);
+
+    /** Keeps a dark face of the block at (x, y, z), which closes filled space (CoarseMesher). */
+    protected abstract void recordDark(Direction d, int x, int y, int z, BakedQuad quad, int shade);
+
+    protected final void recordDark(final byte output, final Direction d, final int x, final int y, final int z, final F face, final int shade) {
+        int axis = d.getAxis().ordinal();
+        this.record(output, d, axis == 0 ? x : axis == 1 ? y : z, axis == 0 ? y : x, axis == 2 ? y : z, face, -1, shade * 0x01010101, 0L);
+    }
 
     /** Splits a merged 2x2 leaf cell side into its four block faces, so it can join its neighbors. Shade and light are per corner. */
     protected final void recordCell(final byte output, final Direction d, final int x, final int y, final int z, final F face, final int tint, final int[] shades, final int[] lights) {

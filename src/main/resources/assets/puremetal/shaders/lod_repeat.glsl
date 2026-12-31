@@ -7,7 +7,8 @@ vec4 pmSampleLod(sampler2D atlas, vec2 uv, vec2 pixelSize, bool rgss, vec3 local
     vec3 px = dFdx(localPos), py = dFdy(localPos);
     vec3 normal = abs(cross(px, py));
     vec2 p, dx, dy;
-    if (normal.x >= normal.y && normal.x >= normal.z) {
+    // Doubled so that a plant across its block, equally far from both planes, always takes this one.
+    if (normal.x >= normal.y && normal.x * 2.0 >= normal.z) {
         p = localPos.yz; dx = px.yz; dy = py.yz;
     } else if (normal.y >= normal.z) {
         p = localPos.xz; dx = px.xz; dy = py.xz;

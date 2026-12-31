@@ -1,5 +1,6 @@
 package io.github.imcinq.puremetal.lod.sodium;
 
+import io.github.imcinq.puremetal.lod.CoarseMesher;
 import io.github.imcinq.puremetal.lod.FaceGrid;
 import io.github.imcinq.puremetal.lod.LodTextureRepeat;
 import java.util.IdentityHashMap;
@@ -32,8 +33,8 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
     private static final Direction[] DIRECTIONS = Direction.values();
     private static final ThreadLocal<SodiumFaceMerger> LOCAL = ThreadLocal.withInitial(SodiumFaceMerger::new);
 
-    /** What a face shows. {@code order} has four bits per vertex: its corner of the face (2 bits), then whether it is at the sprite's far U and far V. */
-    public record Look(TextureAtlasSprite sprite, TerrainRenderPass pass, int bits, Direction direction, int order, Look next) {
+    /** What a face shows. {@code offset} is where it lies in its block. {@code order} has four bits per vertex: its corner of the face (2 bits), then whether it is at the sprite's far U and far V. */
+    public record Look(TextureAtlasSprite sprite, TerrainRenderPass pass, int bits, Direction direction, float offset, int order, Look next) {
     }
 
     private final IdentityHashMap<TextureAtlasSprite, Look> looks = new IdentityHashMap<>();
@@ -43,10 +44,11 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
     private ChunkBuildBuffers buffers;
 
     /** Starts a section on this thread. */
-    public static SodiumFaceMerger start(final ChunkBuildBuffers buffers) {
+    public static SodiumFaceMerger start(final ChunkBuildBuffers buffers, final CoarseMesher mesher) {
         SodiumFaceMerger m = LOCAL.get();
         m.begin();
         m.buffers = buffers;
+        m.mesher = mesher;
         return m;
     }
 
@@ -56,8 +58,12 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
 
     /** Writes the merged faces into the section's buffers. */
     public void finish() {
+        if (this.mesher != null) {
+            this.mesher.emitDarkFaces(this);
+        }
         this.flush();
         this.buffers = null;
+        this.mesher = null;
     }
 
     @Override
@@ -79,8 +85,13 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
         int second = axis == 2 ? 1 : 2;
         float a = Math.min(at(quad[0], first), at(quad[2], first));
         float b = Math.min(at(quad[0], second), at(quad[2], second));
-        int depth = (int) plane - (d.getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1 : 0);
-        if (plane != (int) plane || a != (int) a || b != (int) b || depth < 0 || depth > 15 || a < 0.0F || a > 15.0F || b < 0.0F || b > 15.0F) {
+        int depth = (int) plane;
+        boolean edge = plane == depth;
+        if (edge && d.getAxisDirection() == Direction.AxisDirection.POSITIVE) {
+            depth--;
+        }
+        // The shader clears the bits below 1/1024 of a block.
+        if (plane < 0.0F || plane * 1024.0F != (int) (plane * 1024.0F) || a != (int) a || b != (int) b || depth < 0 || depth > 15 || a < 0.0F || a > 15.0F || b < 0.0F || b > 15.0F) {
             return false;
         }
         int order = 0;
@@ -106,7 +117,10 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
         if (!isRectangle(order)) {
             return false;
         }
-        this.record((byte) 0, d, depth, (int) a, (int) b, this.look(sprite, pass, bits, d, order), tint, shade, lit);
+        if (edge && this.mesher != null && this.mesher.hidesFace(axis == 0 ? depth : (int) a, axis == 1 ? depth : axis == 0 ? (int) a : (int) b, axis == 2 ? depth : (int) b, d)) {
+            return true;
+        }
+        this.record((byte) 0, d, depth, (int) a, (int) b, this.look(sprite, pass, bits, d, plane - depth, order), tint, shade, lit);
         return true;
     }
 
@@ -117,33 +131,51 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
         if (this.buffers == null || q.materialInfo().lightEmission() != 0 || (material.bits() & ~SODIUM_BITS) != 0 || !LodTextureRepeat.eligible(q)) {
             return false;
         }
-        int order = 0;
+        Look look = this.look(q, material);
+        if (look == null) {
+            return false;
+        }
         for (int v = 0; v < 4; v++) {
             int corner = corner(q.direction(), q.position(v));
-            int uv = spriteCorner(sprite, UVPair.unpackU(q.packedUV(v)), UVPair.unpackV(q.packedUV(v)));
-            if (uv < 0) {
-                return false;
-            }
-            order |= (corner | uv << 2) << v * 4;
             this.cellShade[corner] = shade[v] & 0xFF;
             this.cellLight[corner] = light[v];
         }
-        if (!isRectangle(order)) {
-            return false;
-        }
-        this.recordCell((byte) 0, q.direction(), x, y, z, this.look(sprite, material.pass, material.bits(), q.direction(), order), ColorARGB.toABGR(tint), this.cellShade, this.cellLight);
+        this.recordCell((byte) 0, q.direction(), x, y, z, look, ColorARGB.toABGR(tint), this.cellShade, this.cellLight);
         this.buffers.get(material.pass).addSprite(sprite);
         return true;
     }
 
-    private Look look(final TextureAtlasSprite sprite, final TerrainRenderPass pass, final int bits, final Direction d, final int order) {
+    @Override
+    protected void recordDark(final Direction d, final int x, final int y, final int z, final BakedQuad q, final int shade) {
+        Look look = this.look(q, DefaultMaterials.forChunkLayer(q.materialInfo().layer()));
+        if (look != null) {
+            this.recordDark((byte) 0, d, x, y, z, look, shade);
+        }
+    }
+
+    /** What a full block face shows, or null when its texture is not one whole sprite. */
+    private Look look(final BakedQuad q, final Material material) {
+        TextureAtlasSprite sprite = q.materialInfo().sprite();
+        int order = 0;
+        for (int v = 0; v < 4; v++) {
+            int uv = spriteCorner(sprite, UVPair.unpackU(q.packedUV(v)), UVPair.unpackV(q.packedUV(v)));
+            if (uv < 0) {
+                return null;
+            }
+            order |= (corner(q.direction(), q.position(v)) | uv << 2) << v * 4;
+        }
+        return !isRectangle(order) ? null
+            : this.look(sprite, material.pass, material.bits(), q.direction(), q.direction().getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1.0F : 0.0F, order);
+    }
+
+    private Look look(final TextureAtlasSprite sprite, final TerrainRenderPass pass, final int bits, final Direction d, final float offset, final int order) {
         Look head = this.looks.get(sprite);
         for (Look l = head; l != null; l = l.next) {
-            if (l.order == order && l.direction == d && l.pass == pass && l.bits == bits) {
+            if (l.order == order && l.direction == d && l.pass == pass && l.bits == bits && l.offset == offset) {
                 return l;
             }
         }
-        Look l = new Look(sprite, pass, bits, d, order, head);
+        Look l = new Look(sprite, pass, bits, d, offset, order, head);
         this.looks.put(sprite, l);
         return l;
     }
@@ -187,7 +219,7 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
 
     @Override
     protected boolean sameLook(final Look a, final Look b) {
-        return a.sprite == b.sprite && a.pass == b.pass && a.bits == b.bits;
+        return a.sprite == b.sprite && a.pass == b.pass && a.bits == b.bits && a.offset == b.offset;
     }
 
     @Override
@@ -195,7 +227,6 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
         Direction d = look.direction;
         int axis = d.getAxis().ordinal();
         boolean single = w == 1 && h == 1;
-        int side = d.getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1 : 0;
         for (int v = 0; v < 4; v++) {
             int vertex = look.order >>> v * 4 & 15;
             int corner = vertex & 3;
@@ -204,9 +235,9 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
             float a = farA * w + (single ? 0.0F : ((w - 1) * 2 + farA) * STEP);
             float b = farB * h + (single ? 0.0F : ((h - 1) * 2 + farB) * STEP);
             ChunkVertexEncoder.Vertex out = this.vertices[v];
-            out.x = x + (axis == 0 ? side : a);
-            out.y = y + (axis == 1 ? side : axis == 0 ? a : b);
-            out.z = z + (axis == 2 ? side : b);
+            out.x = x + (axis == 0 ? look.offset : a);
+            out.y = y + (axis == 1 ? look.offset : axis == 0 ? a : b);
+            out.z = z + (axis == 2 ? look.offset : b);
             out.color = this.cornerTint[corner];
             out.ao = this.cornerShade[corner] / 255.0F;
             out.u = (vertex & 4) != 0 ? look.sprite.getU1() : look.sprite.getU0();
@@ -215,6 +246,27 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
         }
         int bits = single ? look.bits : look.bits | LodTextureRepeat.SODIUM_FLAG | axis + 1 << AXIS_SHIFT;
         this.buffers.get(look.pass).getVertexBuffer(ModelQuadFacing.fromDirection(d)).push(this.vertices, bits);
+    }
+
+    /** A tall plant quad (CoarseMesher.Emitter). It lies across its block; its texture repeats along the height. */
+    static void column(final ChunkBuildBuffers buffers, final ChunkVertexEncoder.Vertex[] vertices, final BakedQuad q, final int x, final int y, final int z, final int height, final int footLight, final int topLight, final short brightness) {
+        for (int v = 0; v < 4; v++) {
+            int farY = q.position(v).y() > 0.5F ? 1 : 0;
+            int farZ = q.position(v).z() > 0.5F ? 1 : 0;
+            ChunkVertexEncoder.Vertex out = vertices[v];
+            out.x = x + q.position(v).x();
+            out.y = y + farY * height + (height == 1 ? 0.0F : ((height - 1) * 2 + farY) * STEP);
+            out.z = z + farZ + (height == 1 ? 0.0F : farZ * STEP);
+            out.color = 0xFF000000 | (brightness & 0xFF) * 0x010101;
+            out.ao = 1.0F;
+            out.u = UVPair.unpackU(q.packedUV(v));
+            out.v = UVPair.unpackV(q.packedUV(v));
+            out.light = farY == 1 ? topLight : footLight;
+        }
+        Material material = DefaultMaterials.forChunkLayer(q.materialInfo().layer());
+        int bits = height == 1 || (material.bits() & ~SODIUM_BITS) != 0 ? material.bits() : material.bits() | LodTextureRepeat.SODIUM_FLAG | 1 << AXIS_SHIFT;
+        buffers.get(material.pass).getVertexBuffer(ModelQuadFacing.UNASSIGNED).push(vertices, bits);
+        buffers.get(material.pass).addSprite(q.materialInfo().sprite());
     }
 
     private static Direction direction(final ModelQuadFacing facing) {

@@ -56,7 +56,7 @@ public abstract class ChunkBuilderMeshingTaskMixin {
             MixinHooks.sodiumWaterReady() ? mc.getModelManager().getFluidStateModelSet() : null,
             FaceGrid.ENABLED && MixinHooks.sodiumFacesReady() && LodTextureRepeat.ready(true)
         );
-        puremetal$merge(context, mesher != null && mesher.mergesFaces() ? SodiumFaceMerger.start(context.buffers) : null);
+        puremetal$merge(context, mesher != null && mesher.mergesFaces() ? SodiumFaceMerger.start(context.buffers, mesher) : null);
     }
 
     @Unique
@@ -80,7 +80,9 @@ public abstract class ChunkBuilderMeshingTaskMixin {
         if (mesher != null && mesher.mergesFaces()) {
             puremetal$merge(context, null);
             SodiumFaceMerger.current().finish();
-            mesher.emitMergedWater(SodiumEmitter.of(context.buffers, collector), true);
+            SodiumEmitter emitter = SodiumEmitter.of(context.buffers, collector);
+            mesher.emitColumns(emitter);
+            mesher.emitMergedWater(emitter, true);
         }
     }
 

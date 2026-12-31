@@ -57,7 +57,7 @@ public final class TestSodiumFaceMerger {
             boolean flat = round == 0;
             int spread = round % 3 == 0 ? 0 : round % 3 == 1 ? 40 : 200;
             buffers.init(new BuiltSectionInfo.Builder(), 0);
-            SodiumFaceMerger merger = SodiumFaceMerger.start(buffers);
+            SodiumFaceMerger merger = SodiumFaceMerger.start(buffers, null);
             Map<Unit, int[]> wanted = new HashMap<>();
             for (Direction d : Direction.values()) for (int depth = 0; depth < 16; depth += 5) for (int a = 0; a < 16; a++) for (int b = 0; b < 16; b++) {
                 if (!flat && random.nextInt(8) == 0) continue;

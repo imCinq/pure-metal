@@ -88,6 +88,11 @@ public final class SodiumEmitter implements CoarseMesher.Emitter, CoarseMesher.W
     }
 
     @Override
+    public void column(final BakedQuad q, final int x, final int y, final int z, final int height, final int footLight, final int topLight, final short brightness) {
+        SodiumFaceMerger.column(this.buffers, this.vertices, q, x, y, z, height, footLight, topLight, brightness);
+    }
+
+    @Override
     public void waterTop(final FluidModel model, final int x, final int y, final int z, final int w, final int h, final float height, final int[] colors, final int[] lights, final int tint, final short brightness) {
         TextureAtlasSprite sprite = model.stillMaterial().sprite();
         Material material = DefaultMaterials.forChunkLayer(model.layer());
