@@ -29,8 +29,10 @@ public final class LodOptions {
         return Lang.text("puremetal.options.terrainLodRatio.tooltip");
     }
 
+    /** The distance in chunks at the current Render Distance, or that nothing is simplified right now (Terrain LOD off or a short Render Distance). */
     public static Component ratioLabel(final int percent) {
-        return Component.literal(percent + "%");
+        int chunks = TerrainLod.fullRadius(Minecraft.getInstance().options.getEffectiveRenderDistance(), TerrainLodConfig.enabled(), percent);
+        return chunks < 0 ? Lang.text("puremetal.options.terrainLodRatio.inactive", percent) : Lang.text("puremetal.options.terrainLodRatio.value", chunks, percent);
     }
 
     /** Rebuilds all loaded chunks with the new setting (vanilla; Sodium's page reloads its renderer itself). */

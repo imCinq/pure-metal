@@ -9,7 +9,8 @@
 **Terrain LOD**
 - Improved FPS by about 20% at 32 chunks with the new default settings.
 - Far blocks, caves, kelp and snow now take less work to draw and look almost the same.
-- LOD Distance now defaults to 60% instead of 80%. If you already use Pure Metal, set it to 60% yourself.
+- Terrain now stays in full detail for 60% of your Render Distance by default, instead of 80%. If you already use Pure Metal, set it to 60% yourself.
+- LOD Distance is now called Full Detail Distance and shows the distance in chunks.
 - Improved compatibility with future Sodium versions.
 
 **Performance**

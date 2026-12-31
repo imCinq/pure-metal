@@ -71,7 +71,10 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         this.list.addHeader(Lang.text("puremetal.options.section.resolution"));
         this.list.addSmall(ScaleOptions.vanillaResolution());
         this.list.addHeader(Lang.text("puremetal.options.section.terrain"));
-        this.list.addSmall(LodOptions.vanilla());
+        // One per row: the distance label needs the width.
+        for (var option : LodOptions.vanilla()) {
+            this.list.addBig(option);
+        }
         this.list.addHeader(Lang.text("puremetal.options.section.visuals"));
         var shaders = io.github.imcinq.puremetal.visual.ShadersOptions.vanilla(this::refreshShaderControls);
         this.list.addSmall(shaders);
