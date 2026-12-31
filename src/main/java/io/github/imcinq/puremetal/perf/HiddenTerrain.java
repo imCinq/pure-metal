@@ -168,7 +168,6 @@ public final class HiddenTerrain {
         int slot = Math.floorMod(cz, STORE) * STORE + Math.floorMod(cx, STORE);
         Column column = w.columns.get(slot);
         while (column == null || column.x != cx || column.z != cz) {
-            if (cells == null) return;
             Column fresh = new Column(cx, cz, 0L);
             if (w.columns.compareAndSet(slot, column, fresh)) column = fresh;
             else column = w.columns.get(slot);
@@ -378,9 +377,10 @@ public final class HiddenTerrain {
         if (w == null || in != level) return;
         int slot = Math.floorMod(cz, STORE) * STORE + Math.floorMod(cx, STORE);
         Column old = w.columns.get(slot);
-        if (old == null || old.x != cx || old.z != cz) return;
-        // Stamped, so that a mesh still being made from the old blocks is not believed either.
-        w.columns.set(slot, new Column(cx, cz, stamp()));
+        if (!arrived && old != null && (old.x != cx || old.z != cz)) return; // the place belongs to a chunk nearer to the player by now
+        // Stamped, also when nothing was known yet, so that a mesh still being made from the old blocks is not believed either.
+        old = w.columns.getAndSet(slot, new Column(cx, cz, stamp()));
+        if (old == null || old.x != cx || old.z != cz || old.known == 0) return;
         // A chunk that left is mostly far behind the player: a new answer soon is enough. One replaced in place may show what is behind it at once.
         (arrived ? w.removed : w.added).incrementAndGet();
     }

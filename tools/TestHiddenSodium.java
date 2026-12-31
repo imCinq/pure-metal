@@ -117,6 +117,21 @@ public final class TestHiddenSodium {
             }
             Body.check(removed.get() == 3, "A replaced chunk has to void the answers, one that left not: " + removed.get());
 
+            // The same while nothing is known about the chunk yet: its first mesh is still being made.
+            for (int way = 0; way < 3; way++) {
+                int x = 20 + way;
+                made = HiddenTerrain.stamp();
+                if (way == 0) HiddenTerrain.emptied(null, x, SECTION - 4, 9);
+                else HiddenTerrain.chunk(null, x, 9, way == 1);
+                call(null, "store", world, x, SECTION, 9, rock, made);
+                Body.check(!solid(world, x, 9), "The first mesh brought back ground that was gone, case " + way);
+                call(null, "store", world, x, SECTION, 9, rock, HiddenTerrain.stamp());
+                Body.check(solid(world, x, 9), "Newer ground not recorded, case " + way);
+            }
+            HiddenTerrain.chunk(null, 20 + 128, 9, false);
+            Body.check(solid(world, 20, 9), "A far chunk that left took the place of a near one");
+            Body.check(removed.get() == 3, "Chunks without known ground must not void the answers: " + removed.get());
+
             // Nothing may keep a world that was left, also when an answer for it is still being searched.
             Object answer = Body.make("Answer", world, 0.0, 0.0, 0.0, 1.0, 0, 0, new int[67 * 67], 0);
             for (String kept : new String[]{"answer", "before", "current"}) Body.field(HiddenTerrain.class, kept).set(null, answer);
