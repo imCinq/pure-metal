@@ -46,6 +46,8 @@ public final class Bench {
     private static volatile boolean optionsSaveHeld;
     /** -Dpuremetal.benchWalk=true: fly forward, sprinting, the whole time, so every run takes the same route. */
     private static final boolean WALK = Boolean.getBoolean("puremetal.benchWalk");
+    /** -Dpuremetal.benchSpin=D: turn the camera D degrees per second, a little on every frame (teleport commands only turn it once per tick). */
+    private static final float SPIN = Float.parseFloat(System.getProperty("puremetal.benchSpin", "0"));
     /** -Dpuremetal.benchShot=name: hide the HUD and save screenshots/name.png 3 s into the recording (gallery images). */
     private static final String SHOT = System.getProperty("puremetal.benchShot");
     private static boolean shotTaken;
@@ -430,6 +432,11 @@ public final class Bench {
             minecraft.player.getAbilities().flying = true;
             minecraft.options.keyUp.setDown(true);
             minecraft.options.keySprint.setDown(true);
+        }
+        if (SPIN != 0.0F && minecraft.player != null) {
+            float yaw = (float)(now % 3_600_000_000_000L * 1.0e-9 * SPIN % 360.0);
+            minecraft.player.setYRot(yaw);
+            minecraft.player.yRotO = yaw; // no blending between ticks
         }
         if (GRAPHICS != null && !graphicsSet) {
             graphicsSet = true;
