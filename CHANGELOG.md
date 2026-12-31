@@ -5,6 +5,7 @@
 **Shaders**
 - Added a soft, slightly moving shoreline where water meets land.
 - Water now gets darker and bluer the deeper you look while underwater.
+- Shadows on nearby snow now have clean edges that stay in place as you move.
 
 **Terrain LOD**
 - Improved FPS by about 20% at 32 chunks with the updated Terrain LOD.
@@ -14,6 +15,7 @@
 - Improved compatibility with future Sodium versions.
 
 **Performance**
+- Terrain hidden behind hills and mountains is no longer drawn. This improves FPS by about 11% when standing still with Sodium and Shaders off.
 - Reduced input delay by about 13 ms on 60 Hz displays with VSync off and high FPS.
 - Improved FPS by about 2% to 6% when looking at the horizon during the day with Shaders off.
 - Reduced memory use by about 170 MB with Metal 3 (without Sodium).
@@ -24,6 +26,8 @@
 - Added Allow Tearing, which replaces High Refresh Boost and works on every display with VSync off. It shows more of the frames your Mac renders and lowers input delay by about 20 ms at 60 Hz, but the picture can tear when you turn quickly. Off by default.
 
 **Fixes**
+- Fixed snow on leaves flickering in the wind with Shaders on.
+- Reduced flicker of small sunlit and shaded spots near you with MetalFX Temporal.
 - Fixed thin dark lines across distant water with Shaders on.
 - Fixed jagged pale lines in water reflections on High and Ultra.
 - Fixed about 90 MB of memory staying in use after turning off High shaders with Metal 4.

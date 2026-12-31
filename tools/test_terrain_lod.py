@@ -53,7 +53,7 @@ def main():
         shutil.copy(neo_jar, game / "mods")
         subprocess.run([str(javac), "-d", str(game), "-cp", neo_cp, str(root / "tools/TestHiddenNeoForge.java")], check=True)
         subprocess.run([str(java), "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED", "-Djava.awt.headless=true",
-                        "-Dpuremetal.hiddenTerrain=true", "-Dmixin.debug.export=true", "-cp", str(game) + os.pathsep + neo_cp,
+                        "-Dmixin.debug.export=true", "-cp", str(game) + os.pathsep + neo_cp,
                         "TestHiddenNeoForge"], cwd=game, check=True)
         paths = cp.split(os.pathsep)
         sodium = [p for p in paths if "/maven.modrinth/sodium/" in p]
@@ -118,7 +118,7 @@ def main():
                             "-Dpuremetal.profile=" + str(mode != "baseline").lower(),
                             "-Dpuremetal.terrainDiagnostics=" + str(mode != "baseline").lower(),
                             "-Dpuremetal.terrainOcclusionProbe=" + str(mode != "baseline").lower(),
-                            *(["-Dpuremetal.experimentalLodTextures=false", "-Dpuremetal.rgssEarlyOut=false"] if mode == "baseline" else []),
+                            *(["-Dpuremetal.experimentalLodTextures=false", "-Dpuremetal.rgssEarlyOut=false", "-Dpuremetal.hiddenTerrain=false"] if mode == "baseline" else []),
                             "-Dpuremetal.disablePaletteScratch=" + str(mode == "baseline").lower(),
                             "-Dfabric.defaultModDistributionNamespace=official", "-Dfabric.defaultMixinRemapType=static",
                             "-Dfabric.classPathGroups=" + groups, "-cp", str(compiled) + os.pathsep + mode_cp,
@@ -126,7 +126,7 @@ def main():
         for mode in ("vanilla", "sodium"):
             game = temp / ("hidden-" + mode)
             game.mkdir()
-            subprocess.run([str(java), "-Djava.awt.headless=true", "-Dfabric.development=true", "-Dpuremetal.hiddenTerrain=true",
+            subprocess.run([str(java), "-Djava.awt.headless=true", "-Dfabric.development=true", # hidden terrain is on by default
                             "--sun-misc-unsafe-memory-access=allow",
                             "-Dfabric.defaultModDistributionNamespace=official", "-Dfabric.defaultMixinRemapType=static",
                             "-Dfabric.classPathGroups=" + groups, "-cp", str(compiled) + os.pathsep + (cp if mode == "sodium" else vanilla_cp),

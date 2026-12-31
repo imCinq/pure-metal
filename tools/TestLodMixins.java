@@ -54,6 +54,12 @@ public final class TestLodMixins {
         }
         for (String name : targets) {
             Class<?> target = Class.forName(name, false, loader);
+            if (name.equals("net.minecraft.client.renderer.chunk.SectionCompiler") && !args[1].equals("sodium")) {
+                boolean on = !"false".equals(System.getProperty("puremetal.hiddenTerrain"));
+                if (java.util.Arrays.stream(target.getDeclaredMethods()).anyMatch(m -> m.getName().contains("puremetal$solidGround")) != on) {
+                    throw new AssertionError("Hidden terrain hook present: " + !on + ", switched on: " + on);
+                }
+            }
             // Force verification/resolution of transformed methods without running class initializers.
             target.getDeclaredMethods();
             boolean hook = java.util.Arrays.stream(target.getDeclaredMethods()).anyMatch(m -> m.getName().contains("puremetal$"));

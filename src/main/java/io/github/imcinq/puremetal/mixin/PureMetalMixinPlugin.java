@@ -158,10 +158,10 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         }
         if (mixinClassName.contains(".hidden.sodium.")) {
             // HiddenTerrain.ENABLED, read here: loading that class now would load game classes before other mods' mixins are ready.
-            return SODIUM && Boolean.getBoolean("puremetal.hiddenTerrain") && isSodiumHiddenSupported();
+            return SODIUM && Boolean.parseBoolean(System.getProperty("puremetal.hiddenTerrain", "true")) && isSodiumHiddenSupported();
         }
         if (mixinClassName.contains(".hidden.")) {
-            if (!Boolean.getBoolean("puremetal.hiddenTerrain")) return false;
+            if (!Boolean.parseBoolean(System.getProperty("puremetal.hiddenTerrain", "true"))) return false;
             if (mixinClassName.endsWith(".RenderSectionRegionMixin") || mixinClassName.endsWith(".SectionCompilerMixin")) return !SODIUM;
             return true;
         }

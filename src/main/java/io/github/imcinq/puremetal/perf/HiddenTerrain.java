@@ -21,7 +21,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Experiment, off unless {@code -Dpuremetal.hiddenTerrain=true}: leaves out terrain sections that lie behind solid ground.
+ * Leaves out terrain sections that lie behind solid ground. {@code -Dpuremetal.hiddenTerrain=false} turns it off.
  * With Sodium the sections are left out of its draw batches ({@code mixin.hidden.sodium}).
  *
  * <p>Section meshing records which 2x2x2 cells are fully opaque. A background thread cuts the circle around the camera into thin wedges and walks each one
@@ -32,7 +32,9 @@ import org.slf4j.LoggerFactory;
  * <p>{@code tools/hidden_terrain_prototype.c} is the same method with a check against real sight lines.
  */
 public final class HiddenTerrain {
-    public static final boolean ENABLED = Boolean.getBoolean("puremetal.hiddenTerrain");
+    public static final boolean ENABLED = Boolean.parseBoolean(System.getProperty("puremetal.hiddenTerrain", "true"));
+    /** Numbers in the log every two seconds: benchmarks and {@code -Dpuremetal.hiddenTerrainLog=true} only. */
+    private static final boolean LOG = Boolean.getBoolean("puremetal.hiddenTerrainLog") || System.getProperty("puremetal.bench") != null;
     /** Runtime switch for {@code -Dpuremetal.benchAB=hiddenTerrain}; the background work goes on either way. */
     public static volatile boolean active = true;
 
@@ -205,7 +207,7 @@ public final class HiddenTerrain {
         boolean inside = now.getBlockState(BlockPos.containing(cam)).isSolidRender();
         Answer found = step(w, cam, time);
         if (!inside) current = found;
-        log(time, inside);
+        if (LOG) log(time, inside);
     }
 
     /** Render thread: what is known about this level, started afresh when it is a new one. */
