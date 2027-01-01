@@ -56,6 +56,7 @@
 - Color Space is no longer experimental and is now under Display.
 
 **Fixes**
+- Fixed white spots flashing on distant snow when moving the camera.
 - Fixed Distant Horizons terrain taking on the color of the sky, such as blue mountains by day and orange ones at sunset (fixes [#44](https://github.com/imCinq/pure-metal/issues/44)).
 - Fixed thin dark lines across distant water with Shaders on.
 - Fixed jagged pale lines in water reflections on High and Ultra.

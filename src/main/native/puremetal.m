@@ -12903,6 +12903,26 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
             refineCand = true;
         }
     }
+    // At a step a snow top can borrow a wall's shade correction, or look like
+    // foliage beyond the voxels when neither vertical neighbour hits the layer.
+    // Require a better fit to the thin layer's plane than to either wall.
+    if (has && (face != 2u || leafPix) && c0.w >= 26.0 && c0.p.y < 0.0) {
+        float snowErr = abs(fract(vb.y) - 0.125);
+        float2 wall = abs(vb.xz - round(vb.xz));
+        if (snowErr < min(0.0005, min(wall.x, wall.y))) {
+            uint id = sun_probe(p, vol, vb - float3(0.0, 0.06, 0.0));
+            int2 b = int2(floor(vb.xz)) + p.winMin.xz;
+            bool rigidSnow = id == 3u && (c0.w >= 72.0 || !sun_is_leaf(sun_probe(p, vol, vb - float3(0.0, 1.0, 0.0))));
+            // The heightmap skips the layer and stores the ground height plus one.
+            if (rigidSnow || (id == 255u && s.hMin.y != 0 && all(uint2(b - s.hMin.xz) < 512u) &&
+                (hmap.read(uint2(b) & 511u).x & 0x7fffu) == uint(floor(vb.y) + 1.0))) {
+                face = 2u;
+                leafPix = false;
+                tFar = 0.0;
+                refineCand = true;
+            }
+        }
+    }
     if (!aoCave && has && !leafPix && face < 6u && (flags & 1u) != 0u && ld.x > 4u) {
         float3 n = sun_face_n(face);
         if (dot(n, s.light.xyz) <= 0.0) vis = 0.0;

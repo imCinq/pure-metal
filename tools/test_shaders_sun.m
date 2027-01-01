@@ -4241,7 +4241,52 @@ static int snow_face(const double *n) { // 0 sky, 1 top, 2 side (horizontal), 3 
     if (n[1] < -0.7) return 3;
     return 2;
 }
+// A lit wall gets a much larger multiplier than a snow top. At grazing angles a
+// pixel can land on the thin layer while its shadow texel sees the wall.
+static void test_distant_snow(PMDevice *d, uint64_t *seq) {
+    enum { W = 950, H = 360 };
+    int oldZ = g_win[2], oldAO = g_aoMode;
+    terrace_volume(-128, (g_terrZ0 - 130) & ~15);
+    // The heightmap describes the ground below the non-colliding snow.
+    for (int z = g_win[2]; z < g_win[2] + 256; z++)
+        for (int x = -128; x < 128; x++) put(x, terrace_h(x, z) + 1, z, 3);
+    finish_scene();
+    Scene scene = upload_scene(d, seq);
+    SunCfg c = default_cfg();
+    c.passes = 2; c.top = c.htop = 180;
+    set_light_elevation(&c, 45.0, 60.0);
+    g_aoMode = 2;
+    float *rgb = malloc(W * H * 3 * sizeof(float));
+    int tops = 0, bright[2] = {0};
+    for (int k = 0; k < 12; k++) { // with the temporal jitter, then without
+        Cam cam = { { 0.5 + 0.02 * k, 160.5, g_terrZ0 + 108.0 + 0.01 * k }, 0.0, -8.0, 26.2 };
+        Frame f; make_frame(&f, W, H, &cam, k < 6 ? halton_d(k + 1, 2) - 0.5 : 0.0, k < 6 ? halton_d(k + 1, 3) - 0.5 : 0.0);
+        for (int i = 0; i < W * H; i++) {
+            double *n = f.nrm + 3 * i;
+            float shade = fabs(n[0]) > 0.5 ? 0.6f : fabs(n[2]) > 0.5 ? 0.8f : 1.0f;
+            for (int j = 0; j < 3; j++) rgb[3 * i + j] = 0.9f * shade;
+        }
+        for (int far = 0; far < 2; far++) {
+            memset(g_filled, far ? 0 : 0xff, sizeof(g_filled));
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, rgb, &r, NULL);
+            CHECK(r == 1, "distant snow sun pass");
+            for (int i = 0; i < W * H; i++) {
+                if (f.material[i] != 3 || f.nrm[3 * i + 1] < 0.9 || f.view[i] < 60) continue;
+                if (!far) tops++;
+                if (o.rgba[4 * i + 1] > 1.2f) bright[far]++;
+            }
+            free_out(&o);
+        }
+        memset(g_filled, 0xff, sizeof(g_filled));
+        free_frame(&f);
+    }
+    printf("  %s distant snow: %d bright tops, %d heightmap only, of %d each\n", mode_name(d), bright[0], bright[1], tops);
+    CHECK(tops > 10000 && !bright[0] && !bright[1], "distant snow flashes: %d loaded, %d heightmap of %d", bright[0], bright[1], tops);
+    free(rgb); free_scene(&scene); g_win[2] = oldZ; g_aoMode = oldAO;
+}
 static void test_snow_edges(PMDevice *d, uint64_t *seq) {
+    test_distant_snow(d, seq);
     const int thresh = 4;
     const int W = 960, H = 600;
     const Cam cams[2] = {
