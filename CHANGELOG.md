@@ -61,6 +61,7 @@
 - Fixed thin dark lines across distant water with Shaders on.
 - Fixed jagged pale lines in water reflections on High and Ultra.
 - Fixed missing and flickering shadows from trees high above distant ground on High and Ultra.
+- Fixed Terrain LOD doing nothing on NeoForge without Sodium.
 - Fixed about 90 MB of memory staying in use after turning off High shaders with Metal 4.
 
 **Miscellaneous**

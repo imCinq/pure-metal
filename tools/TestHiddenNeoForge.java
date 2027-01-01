@@ -30,6 +30,13 @@ public final class TestHiddenNeoForge {
             if (!chunks || !stamped || !records) {
                 throw new AssertionError("NeoForge hidden terrain: chunk hooks=" + chunks + ", stamp=" + stamped + ", meshing=" + records);
             }
+            for (String name : new String[]{"CompiledSectionMesh", "SectionCompiler$Results"}) Class.forName((CHUNK + name).replace('/', '.'), false, loader);
+            for (String name : new String[]{"net.minecraft.client.renderer.extract.LevelExtractor", "net.minecraft.client.renderer.block.FluidRenderer",
+                "com.mojang.blaze3d.vertex.SectionBufferBuilder"}) Class.forName(name, false, loader);
+            for (String ready : new String[]{"vanillaLodReady", "vanillaFacesReady", "vanillaWaterReady"}) {
+                if (!(boolean) hooks.getMethod(ready).invoke(null)) throw new AssertionError("NeoForge Terrain LOD is off: " + ready);
+            }
+            System.out.println("PASS: NeoForge Terrain LOD, face merging and water hooks reach the method that meshes sections");
             System.out.println("PASS: NeoForge stamps and records on the overloads used by section meshing");
         }
     }

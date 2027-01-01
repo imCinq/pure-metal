@@ -7,6 +7,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * JDK types only so {@code PureMetalMixinPlugin} can update it during transformation without loading target classes early.
  */
 public final class MixinHooks {
+    /** SectionCompiler's compile method, and the overload that has its body on NeoForge. */
+    public static final String COMPILE = "compile(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;";
+    public static final String COMPILE_NEOFORGE = "compile(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;Ljava/util/List;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;";
+
     public static final int VLOD_COMPILER = 1 << 0;
     public static final int VLOD_WATER_EMIT = 1 << 1;
     public static final int VLOD_WATER_SKIP = 1 << 2;

@@ -4,6 +4,7 @@ import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
+import io.github.imcinq.puremetal.MixinHooks;
 import io.github.imcinq.puremetal.lod.CoarseMesher;
 import io.github.imcinq.puremetal.lod.FaceGrid;
 import io.github.imcinq.puremetal.lod.FaceMerger;
@@ -41,9 +42,9 @@ public abstract class SectionCompilerMixin {
     @Shadow @Final private BlockColors blockColors;
     @Shadow @Final private FluidStateModelSet fluidModelSet;
 
-    // Only start in the compile body, never in a delegating overload.
+    // A bare "compile" selects only the first overload, on NeoForge one that just calls the other. Only the body has the calls below.
     @Inject(
-        method = "compile",
+        method = {MixinHooks.COMPILE, MixinHooks.COMPILE_NEOFORGE},
         at = @At(value = "INVOKE", target = "Lnet/minecraft/core/SectionPos;origin()Lnet/minecraft/core/BlockPos;")
     )
     private void puremetal$beginLod(
@@ -51,14 +52,14 @@ public abstract class SectionCompilerMixin {
         @Local(argsOnly = true) final SectionPos sectionPos,
         @Local(argsOnly = true) final RenderSectionRegion region
     ) {
-        if (!io.github.imcinq.puremetal.MixinHooks.vanillaLodReady()) return;
+        if (!MixinHooks.vanillaLodReady()) return;
         CoarseMesher.begin(region, sectionPos.x(), sectionPos.y(), sectionPos.z(), this.ambientOcclusion, this.blockModelSet, this.blockColors,
-            io.github.imcinq.puremetal.MixinHooks.vanillaWaterReady() ? this.fluidModelSet : null,
-            FaceGrid.ENABLED && io.github.imcinq.puremetal.MixinHooks.vanillaFacesReady() && LodTextureRepeat.ready(false));
+            MixinHooks.vanillaWaterReady() ? this.fluidModelSet : null,
+            FaceGrid.ENABLED && MixinHooks.vanillaFacesReady() && LodTextureRepeat.ready(false));
     }
 
     @WrapOperation(
-        method = "compile",
+        method = {MixinHooks.COMPILE, MixinHooks.COMPILE_NEOFORGE},
         at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/block/ModelBlockRenderer;tesselateBlock(Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFFLnet/minecraft/client/renderer/block/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;J)V")
     )
     private void puremetal$coarseBlock(
@@ -87,7 +88,7 @@ public abstract class SectionCompilerMixin {
 
     /** Emits a merged water top next to the fluid renderer's own faces; the renderer skips those tops itself. */
     @WrapWithCondition(
-        method = "compile",
+        method = {MixinHooks.COMPILE, MixinHooks.COMPILE_NEOFORGE},
         at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/block/FluidRenderer;tesselate(Lnet/minecraft/client/renderer/block/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/client/renderer/block/FluidRenderer$Output;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;)V")
     )
     private boolean puremetal$coarseWater(
@@ -111,7 +112,7 @@ public abstract class SectionCompilerMixin {
 
     /** The layers are built right after this: write what was kept back. */
     @Inject(
-        method = "compile",
+        method = {MixinHooks.COMPILE, MixinHooks.COMPILE_NEOFORGE},
         at = @At(value = "INVOKE", target = "Ljava/util/Map;entrySet()Ljava/util/Set;", ordinal = 0)
     )
     private void puremetal$flushFaces(final CallbackInfoReturnable<SectionCompiler.Results> cir) {
@@ -126,7 +127,7 @@ public abstract class SectionCompilerMixin {
     }
 
     @Inject(
-        method = "compile",
+        method = {MixinHooks.COMPILE, MixinHooks.COMPILE_NEOFORGE},
         at = @At(
             value = "FIELD",
             target = "Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;visibilitySet:Lnet/minecraft/client/renderer/chunk/VisibilitySet;",
