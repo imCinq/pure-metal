@@ -16,6 +16,8 @@ public final class FaceMerger extends FaceGrid<BakedQuad> {
     private final BlockQuadOutput[] targets = new BlockQuadOutput[2];
     private final BlockQuadOutput[] collectors = new BlockQuadOutput[2];
     private final IdentityHashMap<BakedQuad, Boolean> eligible = new IdentityHashMap<>();
+    /** Faces of blocks that the game turns at random: they merge whichever way their texture lies. */
+    private final IdentityHashMap<BakedQuad, Boolean> anyTurn = new IdentityHashMap<>();
     private final IdentityHashMap<BakedQuad, BakedQuad[]> scaled = new IdentityHashMap<>();
     private final QuadInstance instance = new QuadInstance();
     private final int[] cellShade = new int[4];
@@ -49,7 +51,7 @@ public final class FaceMerger extends FaceGrid<BakedQuad> {
 
     private boolean add(final byte output, final float fx, final float fy, final float fz, final BakedQuad quad, final QuadInstance light) {
         int x = (int) fx, y = (int) fy, z = (int) fz;
-        if (x != fx || y != fy || z != fz || (x | y | z) < 0 || x > 15 || y > 15 || z > 15 || !this.isEligible(quad)) {
+        if (x != fx || y != fy || z != fz || (x | y | z) < 0 || x > 15 || y > 15 || z > 15 || !this.isEligible(quad, x, y, z)) {
             return false;
         }
         Direction d = quad.direction();
@@ -71,12 +73,16 @@ public final class FaceMerger extends FaceGrid<BakedQuad> {
     }
 
     /** A full face whose texture is one whole sprite, so it can repeat. */
-    private boolean isEligible(final BakedQuad quad) {
+    private boolean isEligible(final BakedQuad quad, final int x, final int y, final int z) {
         Boolean known = this.eligible.get(quad);
         if (known == null) {
             known = canMerge(quad);
             if (this.eligible.size() >= MAX_CACHED_QUADS * 4) {
                 this.eligible.clear();
+                this.anyTurn.clear();
+            }
+            if (known && this.mesher != null && !this.mesher.keepsTurn(x, y, z)) {
+                this.anyTurn.put(quad, true);
             }
             this.eligible.put(quad, known);
         }
@@ -103,7 +109,21 @@ public final class FaceMerger extends FaceGrid<BakedQuad> {
     @Override
     protected boolean sameLook(final BakedQuad a, final BakedQuad b) {
         return a.materialInfo().sprite() == b.materialInfo().sprite() && a.materialInfo().layer() == b.materialInfo().layer()
-            && a.position0().get(a.direction().getAxis().ordinal()) == b.position0().get(b.direction().getAxis().ordinal());
+            && a.position0().get(a.direction().getAxis().ordinal()) == b.position0().get(b.direction().getAxis().ordinal())
+            && (sameTurn(a, b) || this.anyTurn.containsKey(a) && this.anyTurn.containsKey(b));
+    }
+
+    /** Does the texture lie the same way on both faces? */
+    private static boolean sameTurn(final BakedQuad a, final BakedQuad b) {
+        for (int v = 0; v < 4; v++) {
+            int corner = corner(a.direction(), a.position(v));
+            for (int w = 0; w < 4; w++) {
+                if (corner(b.direction(), b.position(w)) == corner && a.packedUV(v) != b.packedUV(w)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     @Override
@@ -151,7 +171,7 @@ public final class FaceMerger extends FaceGrid<BakedQuad> {
 
     /** Takes a side of a merged leaf cell. False: the caller has to draw it. */
     boolean addCell(final BlockQuadOutput target, final int x, final int y, final int z, final BakedQuad quad, final int tint, final short[] shade, final int[] light) {
-        if (!this.isEligible(quad)) {
+        if (!this.isEligible(quad, x, y, z)) {
             return false;
         }
         this.collect(target);

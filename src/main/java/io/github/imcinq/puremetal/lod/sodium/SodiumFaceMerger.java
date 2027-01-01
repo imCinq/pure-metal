@@ -34,8 +34,9 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
     private static final Direction[] DIRECTIONS = Direction.values();
     private static final ThreadLocal<SodiumFaceMerger> LOCAL = ThreadLocal.withInitial(SodiumFaceMerger::new);
 
-    /** What a face shows. {@code offset} is where it lies in its block. {@code order} has four bits per vertex: its corner of the face (2 bits), then whether it is at the sprite's far U and far V. */
-    public record Look(TextureAtlasSprite sprite, TerrainRenderPass pass, int bits, Direction direction, float offset, int order, Look next) {
+    /** What a face shows. {@code offset} is where it lies in its block. {@code order} has four bits per vertex: its corner of the face (2 bits), then whether it is at the sprite's far U and far V.
+     * {@code turn} is which way the texture lies, or -1 for a block that the game turns at random: those merge whichever way they lie. */
+    public record Look(TextureAtlasSprite sprite, TerrainRenderPass pass, int bits, Direction direction, float offset, int order, int turn, Look next) {
     }
 
     private final IdentityHashMap<TextureAtlasSprite, Look> looks = new IdentityHashMap<>();
@@ -129,7 +130,8 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
         if (edge && this.mesher != null && this.mesher.hidesFace(axis == 0 ? depth : (int) a, axis == 1 ? depth : axis == 0 ? (int) a : (int) b, axis == 2 ? depth : (int) b, d)) {
             return true;
         }
-        this.record((byte) 0, d, depth, (int) a, (int) b, this.look(sprite, pass, bits, d, plane - depth, order), tint, shade, lit);
+        boolean anyTurn = this.mesher != null && !this.mesher.keepsTurn(axis == 0 ? depth : (int) a, axis == 1 ? depth : axis == 0 ? (int) a : (int) b, axis == 2 ? depth : (int) b);
+        this.record((byte) 0, d, depth, (int) a, (int) b, this.look(sprite, pass, bits, d, plane - depth, order, anyTurn ? -1 : turn(order)), tint, shade, lit);
         return true;
     }
 
@@ -174,17 +176,17 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
             order |= (corner(q.direction(), q.position(v)) | uv << 2) << v * 4;
         }
         return !isRectangle(order) ? null
-            : this.look(sprite, material.pass, material.bits(), q.direction(), q.direction().getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1.0F : 0.0F, order);
+            : this.look(sprite, material.pass, material.bits(), q.direction(), q.direction().getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1.0F : 0.0F, order, turn(order));
     }
 
-    private Look look(final TextureAtlasSprite sprite, final TerrainRenderPass pass, final int bits, final Direction d, final float offset, final int order) {
+    private Look look(final TextureAtlasSprite sprite, final TerrainRenderPass pass, final int bits, final Direction d, final float offset, final int order, final int turn) {
         Look head = this.looks.get(sprite);
         for (Look l = head; l != null; l = l.next) {
-            if (l.order == order && l.direction == d && l.pass == pass && l.bits == bits && l.offset == offset) {
+            if (l.order == order && l.turn == turn && l.direction == d && l.pass == pass && l.bits == bits && l.offset == offset) {
                 return l;
             }
         }
-        Look l = new Look(sprite, pass, bits, d, offset, order, head);
+        Look l = new Look(sprite, pass, bits, d, offset, order, turn, head);
         this.looks.put(sprite, l);
         return l;
     }
@@ -201,6 +203,16 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
             return corner | 2;
         }
         return Math.abs(v - s.getV0()) < UV_EPS ? corner : -1;
+    }
+
+    /** The sprite corner at each corner of the face, whichever vertex comes first. */
+    private static int turn(final int order) {
+        int turn = 0;
+        for (int i = 0; i < 4; i++) {
+            int vertex = order >>> i * 4 & 15;
+            turn |= (vertex >> 2) << (vertex & 3) * 2;
+        }
+        return turn;
     }
 
     /** All four corners once, going around the face, with the whole sprite turned or mirrored onto them. */
@@ -228,7 +240,7 @@ public final class SodiumFaceMerger extends FaceGrid<SodiumFaceMerger.Look> {
 
     @Override
     protected boolean sameLook(final Look a, final Look b) {
-        return a.sprite == b.sprite && a.pass == b.pass && a.bits == b.bits && a.offset == b.offset;
+        return a.sprite == b.sprite && a.pass == b.pass && a.bits == b.bits && a.offset == b.offset && a.turn == b.turn;
     }
 
     @Override

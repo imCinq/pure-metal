@@ -164,6 +164,30 @@ public final class TestSodiumFaceMerger {
             unmerged += wanted.size();
             merged += out;
         }
+        // Two faces side by side: with the texture turned they stay apart, with another first vertex they still merge.
+        for (int way = 0; way < 4; way++) {
+            buffers.init(new BuiltSectionInfo.Builder(), 0);
+            SodiumFaceMerger merger = SodiumFaceMerger.start(buffers, null);
+            int turn = way & 1, start = way >> 1;
+            for (int a = 0; a < 2; a++) {
+                for (int v = 0; v < 4; v++) {
+                    int from = v + a * start & 3;
+                    int[] at = order[from], uv = order[from + a * turn & 3];
+                    set(quad[v], 1, 1);
+                    set(quad[v], 0, a + at[0]);
+                    set(quad[v], 2, at[1]);
+                    quad[v].color = -1;
+                    quad[v].ao = 1.0F;
+                    quad[v].u = 0.25F + 0.25F * uv[0];
+                    quad[v].v = 0.5F + 0.25F * uv[1];
+                    quad[v].light = 232 | 224 << 16;
+                }
+                check(merger.add(quad, passes[0], bits[0], ModelQuadFacing.POS_Y, sprite), "full face refused");
+            }
+            merger.finish();
+            int faces = buffers.get(passes[0]).getVertexBuffer(ModelQuadFacing.POS_Y).count() / 4;
+            check(faces == 1 + turn, "turned " + turn + ", other first vertex " + start + ": " + faces + " faces");
+        }
         buffers.destroy();
         System.out.println("PASS: Sodium's stored far faces decode to every block face once (" + unmerged + " to " + merged + ")");
     }

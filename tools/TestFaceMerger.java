@@ -125,6 +125,28 @@ public final class TestFaceMerger {
             for (int times : covered.values()) check(times == 1, "face drawn twice");
             if (flat) check(out[0] == 6 * 4, "a flat plane must become one face, got " + out[0]);
         }
+        // A turned texture stays apart, unless the game itself turns that block at random.
+        BakedQuad one = quads[Direction.UP.ordinal()][0];
+        BakedQuad turned = new BakedQuad(one.position0(), one.position1(), one.position2(), one.position3(),
+            one.packedUV1(), one.packedUV2(), one.packedUV3(), one.packedUV0(), one.direction(), one.materialInfo());
+        BakedQuad moved = new BakedQuad(one.position1(), one.position2(), one.position3(), one.position0(),
+            one.packedUV1(), one.packedUV2(), one.packedUV3(), one.packedUV0(), one.direction(), one.materialInfo());
+        ((Map<BakedQuad, Boolean>) known.get(merger)).put(turned, true);
+        ((Map<BakedQuad, Boolean>) known.get(merger)).put(moved, true);
+        var anyTurn = FaceMerger.class.getDeclaredField("anyTurn");
+        anyTurn.setAccessible(true);
+        for (int way = 0; way < 3; way++) {
+            if (way == 2) for (BakedQuad q : List.of(one, turned)) ((Map<BakedQuad, Boolean>) anyTurn.get(merger)).put(q, true);
+            begin.invoke(merger);
+            int[] out = new int[1];
+            BlockQuadOutput in = merger.collect((x, y, z, q, l) -> out[0]++);
+            QuadInstance light = new QuadInstance();
+            light.setColor(-1);
+            in.put(0, 0, 0, one, light);
+            in.put(1, 0, 0, way == 1 ? moved : turned, light);
+            merger.flush();
+            check(out[0] == (way == 0 ? 2 : 1), "turned faces, case " + way + ": " + out[0]);
+        }
         System.out.println("PASS: merged far faces cover every block face once with its texture and light");
     }
 }

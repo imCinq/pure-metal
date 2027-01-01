@@ -14,6 +14,7 @@ import net.minecraft.client.renderer.block.FluidModel;
 import net.minecraft.client.renderer.block.FluidStateModelSet;
 import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
 import net.minecraft.client.renderer.block.dispatch.BlockStateModelPart;
+import net.minecraft.client.renderer.block.dispatch.WeightedVariants;
 import net.minecraft.client.renderer.block.dispatch.SingleVariant;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
@@ -453,6 +454,11 @@ public final class CoarseMesher {
     public boolean hidesFace(final int x, final int y, final int z, final Direction d) {
         int nx = x + d.getStepX(), ny = y + d.getStepY(), nz = z + d.getStepZ();
         return this.fillDark && !this.isEdge(nx, ny, nz) && this.isDark(nx, ny, nz);
+    }
+
+    /** Must the texture of this block keep its direction? Not when the game itself turns it at random, as for grass, sand and stone. */
+    public boolean keepsTurn(final int x, final int y, final int z) {
+        return !(this.models.get(this.stateAt(x, y, z)) instanceof WeightedVariants);
     }
 
     /** Is this place in the next chunk? That one may be drawn in full, so filled space never reaches across. */
