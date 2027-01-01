@@ -533,6 +533,13 @@ public final class Shaders {
         return water() && (preset == Preset.HIGH || preset == Preset.ULTRA);
     }
 
+    private static final boolean RIPPLES_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersRipples"));
+
+    /** Ripples and wakes of swimming players, mobs and boats: High, finer on Ultra, unless -Dpuremetal.shadersRipples=false. */
+    public static boolean waterRipples() {
+        return !RIPPLES_FORCED_OFF && waterSsr();
+    }
+
     private static final boolean REFLECTIVE_FORCED_OFF = "false".equalsIgnoreCase(System.getProperty("puremetal.shadersReflective"));
 
     /** Reflective Materials (metal and gem blocks mirror their surroundings): High and Ultra, unless -Dpuremetal.shadersReflective=false. */

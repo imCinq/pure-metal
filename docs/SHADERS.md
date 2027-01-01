@@ -713,6 +713,21 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
 - **Debug**: `-Dpuremetal.shadersDebug=materials` (levels), `=reflections` (the reflection alone); `-Dpuremetal.shadersReflective=false` forces it off.
 - **Test**: `tools/test_shaders_reflect.m` (Metal 3 and 4, debug layer).
 
+## Water ripples (High and Ultra)
+
+Swimming players, mobs and boats leave rings and wakes (`Shaders.waterRipples()`, with Water Effects; `-Dpuremetal.shadersRipples=false` turns them off).
+
+- **Waves** (`WaterRipples`, no Minecraft classes): the wave equation on a 64 x 64 block field around the camera, 60 steps a second, 4 cells per block on High and 8 on
+  Ultra. A body lifts the water where it was and lowers it where it is, so rings, wakes and entry splashes need no special cases; strokes add rings to slow
+  swimmers. Waves run 2 blocks per second: a boat is faster and draws a V. Banks reflect, the border absorbs.
+- **Feed** (`WaterRippleFeed`): entities at the surface, and the water height per column closest to the camera's height (224 columns per update). The steps run on
+  their own thread, and only while something moves in the water or waves are left.
+- **Shading**: `pm_shaders_water_ripples` uploads the slopes (RG16Float, four textures in turn). `wa_ripples` adds them to the wave slope, so reflection, refraction
+  and glint follow, also seen from below. Ultra samples them with a cubic filter. Rings fade out before they get under a few pixels.
+- **Limits**: one water surface per column; items, arrows and fishing bobbers make no ripples; Distant Horizons water has none.
+- **Cost** (offline): about 0.13 ms GPU on Ultra at 2940 x 1846 with ripples in the whole view. On the worker thread about 0.2 ms per step on High and 0.8 ms on Ultra.
+- **Tests**: `tools/TestWaterRipples.java`, `PM_WATER_ONLY=ripples` in `tools/test_shaders_water.m`.
+
 ## Shoreline (water pass, from above)
 
 `wa_shoreline` draws a thin soft line where water meets a bank. The distance to the block edge is exact (world grid), so the line has the same width on every

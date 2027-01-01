@@ -443,6 +443,7 @@ public final class ShaderPasses {
         // Phase 8: the water needs this frame's sky block (the analytic sky runs: overworld, not in a fluid, no blindness) and the temporal camera rule.
         if ((skyWanted || waterUnder) && Shaders.water() && io.github.imcinq.puremetal.backend.MetalUpscaler.active()) {
             waterWanted = true;
+            waterPartial = partial;
             WATER.fog[0] = camera.fogData.environmentalStart;
             WATER.fog[1] = camera.fogData.environmentalEnd;
             WATER.fog[2] = camera.fogData.renderDistanceStart;
@@ -1096,6 +1097,7 @@ public final class ShaderPasses {
     private static final double[] WATER_CAMERA = new double[3];
     /** The water runs this frame (captureFrame): Medium or High, the analytic sky staged, temporal camera rule. */
     private static boolean waterWanted;
+    private static float waterPartial;
     /** Phase 9: this frame's water is the slim under water pass (captureFrame). */
     private static boolean waterUnder;
     private static boolean waterAllocated;
@@ -1158,6 +1160,12 @@ public final class ShaderPasses {
         m.followDay = Shaders.haze();
         double above = waterSurfaceY - m.camY;
         m.surfaceAbove = above > 0.05 && !OPEN_WATER.standaloneWall() ? above : 0.05; // also before the first search (NaN)
+        ClientLevel level = Minecraft.getInstance().level;
+        if (level != null && Shaders.waterRipples() && !ShaderCostBench.ENABLED) {
+            WaterRippleFeed.update(level, m.camX, m.camY, m.camZ, waterPartial, Shaders.quality() >= 3);
+        } else {
+            WaterRippleFeed.stop(true);
+        }
         int view = ShadersIsolate.waterView();
         m.debugView = view != 0 ? view : DEBUG_WATER ? 1 : 0;
         m.compute();
@@ -1307,6 +1315,7 @@ public final class ShaderPasses {
 
     /** Water turned off (preset, property, F3+K) or Shaders off: frees the water targets. One static check when nothing is allocated. */
     private static void releaseWater() {
+        WaterRippleFeed.stop(true);
         waterOpen = false;
         waterArmed = false;
         waterArmNext = false;

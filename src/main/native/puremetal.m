@@ -766,6 +766,7 @@ typedef struct PMDevice {
     struct PMAsyncPipeJob *shWaterJob[60]; // specialized variants built off the render thread
     void *shWaterMark, *shWaterSnapC, *shWaterSnapD, *shWaterHiz, *shWaterHiz2, *shWaterHizView[14], *shWaterHemi, *shWaterTile;
     int shWaterHizLevels, shWaterTileFailed;
+    void *shRip[4]; int shRipCur, shRipSize; float shRipP[4]; // pm_shaders_water_ripples
     void *shUwRoof[4]; int shUwRoofCur; int32_t shUwBlock[4]; float shUwFrac[4]; // pm_shaders_underwater
     int shWaterHemiDrawn; // the hemisphere map holds a drawn sky (a recent frame's: the reflective materials read it before this frame's is drawn)
     // Reflective Materials (High and Ultra): one pipeline per world color format, built on a worker, and the world color snapshot the reflections read.
@@ -5045,6 +5046,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->shWaterTile);
         d->shWaterTile = NULL;
         for (int i = 0; i < 4; i++) { pm_release(d->shUwRoof[i]); d->shUwRoof[i] = NULL; }
+        for (int i = 0; i < 4; i++) { pm_release(d->shRip[i]); d->shRip[i] = NULL; }
         d->shUwBlock[3] = 0;
         for (int f = 0; f < 60; f++) {
             pm_release(d->shWaterPipe[f]); d->shWaterPipe[f] = NULL;
@@ -16559,6 +16561,22 @@ float2 wa_swells(constant WaterP &w, texture2d<float> tile, float2 x, float2 gx,
     }
     return slope;
 }
+// The ripples of swimmers and boats (WaterRipples): the slope at a camera relative x z. rp: the field's corner, 1 / its width, 0 none, 1 High (bilinear), 2 Ultra
+// (cubic: four bilinear taps, no creases in the mirror image up close). fp: blocks per pixel; rings that would get under a few pixels fade out.
+float2 wa_ripples(texture2d<float> t, constant float4 &rp, float2 x, float fp) {
+    if (rp.w < 0.5) return float2(0.0);
+    float2 uv = (x - rp.xy) * rp.z;
+    float fade = 1.0 - smoothstep(0.2, 0.7, fp);
+    if (fade <= 0.0 || any(uv <= 0.0) || any(uv >= 1.0)) return float2(0.0);
+    if (rp.w < 1.5) return t.sample(wa_lin, uv, level(0.0)).xy * fade;
+    float n = float(t.get_width());
+    float2 g = uv * n - 0.5, i = floor(g), f = g - i, r = 1.0 - f;
+    float2 w0 = r * r * r, w3 = f * f * f, w1 = 3.0 * w3 - 6.0 * f * f + 4.0, a = w0 + w1, b = 6.0 - a;
+    float2 p0 = (i - 0.5 + w1 / a) / n, p1 = (i + 1.5 + w3 / b) / n;
+    float2 s = (t.sample(wa_lin, p0, level(0.0)).xy * a.x + t.sample(wa_lin, float2(p1.x, p0.y), level(0.0)).xy * b.x) * a.y
+             + (t.sample(wa_lin, float2(p0.x, p1.y), level(0.0)).xy * a.x + t.sample(wa_lin, p1, level(0.0)).xy * b.x) * b.y;
+    return s * (fade / 36.0);
+}
 float wa_ggx(float ndh, float a2) { float d = ndh * ndh * (a2 - 1.0) + 1.0; return a2 / max(3.14159265 * d * d, 1e-8); }
 float wa_vis(float ndl, float ndv, float a) { float k = a * 0.5; return 0.25 / max((ndl * (1.0 - k) + k) * (ndv * (1.0 - k) + k), 1e-4); }
 // Screen space reflection (High) against the snapshot depth through the Hi-Z max pyramid: the reflected ray in screen space (pixels and NDC z, linear in the screen),
@@ -16821,7 +16839,7 @@ struct WaShade { float4 color; float depth; bool keep; };
 WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst, device uint *mark, uint idx, uint key, bool rejectHidden,
                  texture2d<float> snapC, texture2d<float, access::read> snapD, texture2d<float> hemi, texture2d<float> tile,
                  texture2d<float> cloudSh, uint hizLevels, constant CloudP &c, texture2d<float> hc,
-                 texture2d<float, access::read> hdep, float3 skyAmbIn, float2 cloudTIn, float3 camCIn, uint chOkIn, uint4 skyL, uint4 skyR, float skyCell, float invBandW) {
+                 texture2d<float, access::read> hdep, texture2d<float> ripT, constant float4 &rp, float3 skyAmbIn, float2 cloudTIn, float3 camCIn, uint chOkIn, uint4 skyL, uint4 skyR, float skyCell, float invBandW) {
     WaShade o;
     o.color = dst;
     o.depth = 0.0;
@@ -16944,6 +16962,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                 tw /= max(tw.x + tw.y + tw.z, 1e-6);
                 if (tw.y > 0.005) {
                     float2 sl = wa_under_plane_sl(w, tile, X.xz, dx3.xz, dy3.xz, f2, f3, ampU);
+                    if (ceilU) sl += 0.6 * wa_ripples(ripT, rp, P.xz, max(abs(dx3.x) + abs(dy3.x), abs(dx3.z) + abs(dy3.z)));
                     G += float3(sl.x, 0.0, sl.y) * tw.y;
                 }
                 if (tw.x > 0.005) {
@@ -17227,7 +17246,9 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         float resolved = smoothstep(0.0, 0.32, abs(hgt));
         lost += drawn * (1.0 - resolved * resolved);
         drawn *= resolved * resolved;
-        slope = wv.slope * resolved;
+        float2 rip = wa_ripples(ripT, rp, P.xz, max(foot.x, foot.y)) * resolved;
+        slope = wv.slope * resolved + rip;
+        drawn += 0.5 * dot(rip, rip);
         N = normalize(float3(-slope.x, 1.0, -slope.y));
     } else if (side) {
         // Falling water / waterfall side faces: downward-scrolling ripples so waterfalls match realistic water.
@@ -17553,7 +17574,7 @@ fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], devi
                               texture2d<float> snapC [[texture(1)]], texture2d<float, access::read> snapD [[texture(2)]],
                               texture2d<float> hemi [[texture(3)]], texture2d<float> tile [[texture(4)]], texture2d<float> cloudSh [[texture(5)]],
                               texture2d<float> hc [[texture(7)]],
-                              texture2d<float, access::read> hdep [[texture(8)]],
+                              texture2d<float, access::read> hdep [[texture(8)]], texture2d<float> ripT [[texture(6)]], constant float4 &rp [[buffer(6)]],
                               constant WaterP &w [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant CloudP &c [[buffer(2)]], constant uint4 &lv [[buffer(4)]],
                               device uint *gate [[buffer(5)]]) {
     uint2 px = uint2(in.pos.xy);
@@ -17569,7 +17590,7 @@ fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], devi
     // SSR only when this frame's Hi-Z was built (the gate's indirect block drew 3 vertices); otherwise the sky reflection alone, never an older pyramid (the
     // first frame as water comes back into view after the gate closed).
     uint levels = wa_ssr_c && gate[0] == 0u ? 0u : lv.x;
-    WaShade s = wa_shade(w, k, in.pos.xy, dst, mark, idx, key, lv.y != 0u, snapC, snapD, hemi, tile, cloudSh, levels, c, hc, hdep,
+    WaShade s = wa_shade(w, k, in.pos.xy, dst, mark, idx, key, lv.y != 0u, snapC, snapD, hemi, tile, cloudSh, levels, c, hc, hdep, ripT, rp,
                          in.skyAmb, in.cloudT, in.camC, in.chOk, in.skyL, in.skyR, in.skyCell, in.invBandW);
     // Water shaded: restart the gate's countdown at the next frame's hemisphere pass (one lane per SIMD group writes).
     if (s.keep && simd_is_first()) gate[8] = 1u;
@@ -18452,6 +18473,8 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         bind_texture(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, hemi, 3);
         bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shWaterTile), 4);
         bind_texture(d, e, PM_STAGE_FRAGMENT, cloudSh, 5);
+        float rip[4] = { d->shRipP[0], d->shRipP[1], d->shRipP[2], d->shRip[d->shRipCur] ? d->shRipP[3] : 0.0f };
+        bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, rip[3] > 0.0f ? d->shRip[d->shRipCur] : d->shWaterTile), 6);
         bind_texture(d, e, PM_STAGE_FRAGMENT, clouds ? PM_OBJ(id<MTLTexture>, d->shCloudHistC[d->shCloudCur]) : hemi, 7);
         bind_texture(d, e, PM_STAGE_FRAGMENT, clouds ? PM_OBJ(id<MTLTexture>, d->shCloudHistD[d->shCloudCur]) : snapD, 8);
         id<MTLBuffer> mark = PM_OBJ(id<MTLBuffer>, d->shWaterMark);
@@ -18476,6 +18499,7 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &d->shWaterSky, sizeof(PMSkyParams), 1);
         bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloud, sizeof(PMCloudParams), 2);
         bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, lv, sizeof(lv), 4);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, rip, sizeof(rip), 6);
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         // Nothing the binding cache knew about the encoder holds any more: pipeline, depth state, cull, fill, bindings, inline bytes. The viewport and scissor go back to
         // the pass's.
@@ -18494,9 +18518,48 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
     }
 }
 
+static void water_release_ripples(PMDevice *d) {
+    for (int i = 0; i < 4; i++) { pm_release(d->shRip[i]); d->shRip[i] = NULL; }
+    d->shRipSize = 0;
+    d->shRipP[3] = 0.0f;
+}
+
+// The ripples the water shading adds to its waves (WaterRipples): `slopes`, size x size pairs of half floats, go into the next of four textures, so frames in flight
+// keep theirs; NULL keeps the last ones. x, z: the corner relative to the camera; quality 0: no ripples, 1 High, 2 Ultra. 1 when there is something to draw.
+PM_EXPORT int pm_shaders_water_ripples(PMDevice *d, const void *slopes, int size, float x, float z, float inverseSpan, int quality) {
+    if (!d) return 0;
+    @autoreleasepool {
+        d->shRipP[3] = 0.0f;
+        if (quality <= 0 || size < 16 || size > 2048 || !isfinite(x) || !isfinite(z) || !isfinite(inverseSpan)) return 0;
+        if (d->shRipSize != size) {
+            if (!slopes) return 0;
+            water_release_ripples(d);
+            d->shRipSize = size;
+        }
+        if (slopes) {
+            int next = (d->shRipCur + 1) & 3;
+            if (!d->shRip[next]) {
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:(NSUInteger)size height:(NSUInteger)size mipmapped:NO];
+                td.usage = MTLTextureUsageShaderRead;
+                td.storageMode = MTLStorageModeShared;
+                id<MTLTexture> t = [DEV_MTL(d) newTextureWithDescriptor:td];
+                t.label = @"Pure Metal water ripples";
+                d->shRip[next] = pm_retain(t);
+            }
+            if (!d->shRip[next]) return 0;
+            [PM_OBJ(id<MTLTexture>, d->shRip[next]) replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)size, (NSUInteger)size) mipmapLevel:0 withBytes:slopes bytesPerRow:(NSUInteger)size * 4];
+            d->shRipCur = next;
+        }
+        if (!d->shRip[d->shRipCur]) return 0;
+        d->shRipP[0] = x; d->shRipP[1] = z; d->shRipP[2] = inverseSpan; d->shRipP[3] = (float)quality;
+        return 1;
+    }
+}
+
 // Frees the water targets (water turned off while Shaders stays on); the wave tile and the pipelines stay (small).
 PM_EXPORT void pm_shaders_water_release(PMDevice *d) {
     if (!d) return;
+    water_release_ripples(d);
     water_release_targets(d);
     d->shWaterValid = 0;
     d->shWaterFailW = d->shWaterFailH = 0;

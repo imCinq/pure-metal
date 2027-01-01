@@ -335,6 +335,16 @@ public final class MetalShaders {
         return waterReady && device != null && MetalPipeline.oitWaterReady() && MetalNative.shadersWaterInpass(device.handle(), 2) == 1;
     }
 
+    /**
+     * The ripples of this frame (see WaterRipples): {@code slopes} when {@code changed}, else the last ones; {@code x}, {@code z}: their corner relative to the camera.
+     * {@code size} 0: none. False when there is nothing to draw.
+     */
+    public static boolean waterRipples(final java.nio.@org.jspecify.annotations.Nullable ByteBuffer slopes, final boolean changed, final int size, final float x, final float z, final boolean ultra) {
+        MetalDevice device = MetalDevice.current;
+        return device != null && MetalNative.shadersWaterRipples(device.handle(), changed && slopes != null ? MemoryUtil.memAddress(slopes, 0) : 0L, size, x, z,
+            1.0F / io.github.imcinq.puremetal.visual.WaterRipples.SPAN, size == 0 ? 0 : ultra ? 2 : 1) == 1;
+    }
+
     /** Phase 8: frees the water targets (water turned off). */
     public static void releaseWater() {
         waterStaged = false;

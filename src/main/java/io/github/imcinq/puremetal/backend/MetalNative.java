@@ -58,7 +58,7 @@ public final class MetalNative {
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
     private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceShownTotal, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetDisplayP3, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersSkyInpass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_clearAlphaScene, H_shadersPrewarm, H_shadersCloudsReady, H_shadersCloudDh, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterFeatures, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_wavePlayer, H_dhParams, H_passBindDh, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease, H_shadersReflect, H_shadersReflectRelease, H_shadersUnderwater, H_shadersP1Plan;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersSkyInpass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_clearAlphaScene, H_shadersPrewarm, H_shadersCloudsReady, H_shadersCloudDh, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterFeatures, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_wavePlayer, H_dhParams, H_passBindDh, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease, H_shadersReflect, H_shadersReflectRelease, H_shadersUnderwater, H_shadersWaterRipples, H_shadersP1Plan;
 
     private MetalNative() {
     }
@@ -271,6 +271,7 @@ public final class MetalNative {
         H_shadersReflect = fn("pm_shaders_reflect", false, I, L, L, L, L, L, L, L, I, L, I, L, I);
         H_shadersReflectRelease = fn("pm_shaders_reflect_release", false, null, L);
         H_shadersAtmosRelease = fn("pm_shaders_atmos_release", false, null, L);
+        H_shadersWaterRipples = fn("pm_shaders_water_ripples", false, I, L, L, I, F, F, F, I);
         H_shadersUnderwater = fn("pm_shaders_underwater", false, I, L, L, I, I, I, F, F, F);
     }
 
@@ -1242,6 +1243,15 @@ public final class MetalNative {
     static int shadersWaterInpass(final long device, final int flags) {
         try {
             return (int) H_shadersWaterInpass.invokeExact(device, flags);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** The ripple slopes (see WaterRipples; 0 keeps the last ones) and where they are; {@code quality} 0: none, 1 High, 2 Ultra. */
+    static int shadersWaterRipples(final long device, final long slopes, final int size, final float x, final float z, final float inverseSpan, final int quality) {
+        try {
+            return (int)H_shadersWaterRipples.invokeExact(device, slopes, size, x, z, inverseSpan, quality);
         } catch (Throwable t) {
             throw rethrow(t);
         }

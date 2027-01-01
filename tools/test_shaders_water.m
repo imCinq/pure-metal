@@ -1223,7 +1223,14 @@ static void take_ms(PMDevice *d, char *buf, double out[5]) {
     }
 }
 
+static uint16_t *ripple_rings(int n);
 static void bench(PMDevice *d, uint64_t *seq, Ctx *x) {
+    if (getenv("PM_WATER_BENCH_RIPPLES")) { // ripples all around the camera (1 High, 2 Ultra)
+        int q = atoi(getenv("PM_WATER_BENCH_RIPPLES")), n = q == 2 ? 512 : 256;
+        uint16_t *px = ripple_rings(n);
+        CHECK(pm_shaders_water_ripples(d, px, n, -32.0f, -32.0f, 1.0f / 64.0f, q) == 1, "bench ripples");
+        free(px);
+    }
     if (!pm_pass_timing_enable(d)) { printf("  %s GPU pass counters unavailable\n", d->m4 ? "Metal 4" : "Metal 3"); return; }
     enum { BW = 2940, BH = 1846, ROUNDS = 7, FR = 6 };
     Img m;
@@ -2160,6 +2167,100 @@ static void test_strip(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
     img_free(&a);
 }
 
+static const Look LAKE_RIPPLES = { "ripples", GOLDEN, 1.9f, -0.42f, 5.0f, { 0.25f, 0.46f, 0.89f }, 0, 0, 0, 0, 1, 1, 0, 0.12f, -60.0f, 18.0f };
+// ---- 10d: ripples of swimmers and boats ----------------------------------------------------------------------------------------------------------------------------
+// Rings around a point in front of the camera: seen on High and Ultra, from above and below, gone again without them, and nothing changes outside the field.
+// PM_WATER_RIPPLES=ripples.bin (tools/TestWaterRipples.java) with PM_WATER_OUT writes ripples-<High, Ultra>.png of a boat's wake.
+static uint16_t *ripple_rings(int n) {
+    uint16_t *px = malloc((size_t)n * n * 4);
+    for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) {
+        float x = ((float)i + 0.5f) * 64.0f / (float)n - 32.0f, z = ((float)j + 0.5f) * 64.0f / (float)n - 32.0f, r = fmaxf(sqrtf(x * x + z * z), 1e-3f);
+        float g = 0.15f * sinf(r * 4.0f) * expf(-r * 0.12f);
+        px[((size_t)j * n + i) * 2] = water_half(g * x / r);
+        px[((size_t)j * n + i) * 2 + 1] = water_half(g * z / r);
+    }
+    return px;
+}
+static void test_ripples(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
+    const int W = 960, H = 540;
+    Img a, b;
+    img_init(d, &a, W, H);
+    img_init(d, &b, W, H);
+    for (int under = 0; under < 2; under++) for (int q = 1; q <= 2; q++) {
+        int n = q == 2 ? 512 : 256;
+        uint16_t *px = ripple_rings(n);
+        Look L = under ? UNDER : BASE;
+        if (!under) { L.glass = 0; L.floater = 0; L.pillar = 0; L.high = q == 2 ? 1 : 2; L.maxDepth = 18.0f; }
+        Frame f;
+        if (under) under_setup(&L, W, H, 0, &f); else setup(&L, W, H, 0, 0, 1234.5, &f);
+        float t = fabsf(L.height / f.dir.y), cx = f.dir.x * t, cz = f.dir.z * t; // the middle of the picture
+        int clouds = L.clouds ? 4 : 1;
+        CHECK(pm_shaders_water_ripples(d, NULL, 0, 0, 0, 0, 0) == 0, "no ripples");
+        // the first run settles the cloud history and the Hi-Z gate
+        frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, clouds, 0, NULL, NULL, false, false);
+        frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, clouds, 0, NULL, NULL, false, false);
+        img_read(d, seq, &a);
+        CHECK(pm_shaders_water_ripples(d, px, n, cx - 32.0f, cz - 32.0f, 1.0f / 64.0f, q) == 1, "ripples");
+        frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, clouds, 0, NULL, NULL, false, false);
+        img_read(d, seq, &b);
+        check_finite(b.px, (size_t)W * H, "ripples");
+        long on = 0, all = 0;
+        for (int y = H / 2 - 100; y < H / 2 + 100; y++) for (int i = W / 2 - 150; i < W / 2 + 150; i++) {
+            size_t at = ((size_t)y * W + i) * 4;
+            float l0 = luma3(a.px + at), l1 = luma3(b.px + at);
+            all++; on += fabsf(l1 - l0) > 0.02f * fmaxf(l0, 0.05f);
+        }
+        long changed = img_diff(&a, &b);
+        CHECK(pm_shaders_water_ripples(d, NULL, n, 500.0f, 500.0f, 1.0f / 64.0f, q) == 1, "ripples elsewhere");
+        frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, clouds, 0, NULL, NULL, false, false);
+        img_read(d, seq, &b);
+        long outside = img_diff(&a, &b);
+        CHECK(pm_shaders_water_ripples(d, NULL, n, NAN, 0.0f, 1.0f / 64.0f, q) == 0, "garbage refused");
+        frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, clouds, 0, NULL, NULL, false, false);
+        img_read(d, seq, &b);
+        long off = img_diff(&a, &b);
+        printf("  %s ripples %s, %s: %.1f %% of the middle changes visibly, %ld pixels in all, %ld with the field elsewhere, %ld without\n", d->m4 ? "Metal 4" : "Metal 3",
+               under ? "from below" : "from above", q == 2 ? "Ultra" : "High", 100.0 * on / all, changed, outside, off);
+        CHECK(on > all / 10, "ripples hardly show (%ld of %ld)", on, all);
+        CHECK(outside == 0 && off == 0, "ripples change water they are not on (%ld, %ld)", outside, off);
+        checks += 5;
+        free(px);
+    }
+    const char *file = getenv("PM_WATER_RIPPLES");
+    if (file && out) {
+        uint16_t *px = malloc(512 * 512 * 4), *half = malloc(256 * 256 * 4);
+        FILE *fp = fopen(file, "rb");
+        CHECK(fp && fread(px, 4, 512 * 512, fp) == 512 * 512, "ripples %s (run TestWaterRipples with this directory)", file);
+        fclose(fp);
+        for (int j = 0; j < 256; j++) for (int i = 0; i < 256; i++) for (int c = 0; c < 2; c++) {
+            float s = 0.0f;
+            for (int k = 0; k < 4; k++) { __fp16 h; memcpy(&h, &px[(((size_t)j * 2 + (k >> 1)) * 512 + i * 2 + (k & 1)) * 2 + c], 2); s += 0.25f * (float)h; }
+            half[((size_t)j * 256 + i) * 2 + c] = water_half(s);
+        }
+        void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+        uint8_t *row = malloc((size_t)W * H * 4);
+        for (int q = 1; q <= 2; q++) {
+            Look L = LAKE_RIPPLES;
+            L.high = q == 2 ? 1 : 2;
+            Frame f;
+            setup(&L, W, H, 0, 0, 1234.5, &f);
+            float t = fabsf(L.height / f.dir.y);
+            // the boat (20 + 32 blocks into the field, its middle row) a little past the middle of the picture
+            pm_shaders_water_ripples(d, q == 2 ? px : half, q == 2 ? 512 : 256, f.dir.x * t - 38.0f, f.dir.z * t - 32.0f, 1.0f / 64.0f, q);
+            frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 8, 0, NULL, NULL, false, false);
+            graded8(d, seq, a.color, out8, W, H, L.scene, row);
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/ripples-%s.png", out, q == 2 ? "Ultra" : "High");
+            write_png(path, row, W, H);
+        }
+        pm_release(out8);
+        free(row); free(px); free(half);
+    }
+    pm_shaders_water_ripples(d, NULL, 0, 0, 0, 0, 0);
+    img_free(&a);
+    img_free(&b);
+}
+
 // ---- 10c: holes in the reflection of a terraced bank -------------------------------------------------------------------------------------------------------------
 // A reflected ray that finds nothing shows the sky; between two steps of a bank that was a ragged pale line. Counts pale pixels with the dark bank within 6 pixels on
 // both sides, in the reflection alone. PM_WATER_OUT writes ragged-<n>.png (the frame) and ragged-<n>-refl.png.
@@ -2542,6 +2643,7 @@ int main(void) {
             if (!only || strstr(only, "shoreline")) test_shoreline(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             if (!only || strstr(only, "strip")) test_strip(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             if (!only || strstr(only, "ragged")) test_ragged(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
+            if (!only || strstr(only, "ripples")) test_ripples(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             if (!only || strstr(only, "ssr")) test_ssr(d, &seq, &x);
             if (!only || strstr(only, "gate")) test_gate(d, &seq, &x);
             if (!only || strstr(only, "fresnel")) test_fresnel(d, &seq, &x);
