@@ -12300,7 +12300,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     for (int k = 0; k < steps; k++) {
         float t = min(next.x, min(next.y, next.z));
         if (t >= limit) {
-            if (highLeaf && trans >= 1.0) return vis;
+            if (highLeaf) return vis; // (ended below the leaves or among them)
             float blend = mix((1.0 - smoothstep(192.0, 240.0, bAvg)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bAvg)), 1.0, own);
             blend *= baseW;
             // Even the brightest tap can be on the wrong side of an edge, so use the clear ray itself.

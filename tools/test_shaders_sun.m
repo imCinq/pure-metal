@@ -3887,19 +3887,26 @@ static void test_snow_shade(PMDevice *d, uint64_t *seq) {
     }
 }
 
+// From 21 to 49 blocks up: leaves (2), some with snow on them (3).
+static int high_tree_id(int x, int y, int z) {
+    if (abs(x) > 14 || abs(z) > 14) return 0;
+    unsigned h = (unsigned)(x * 73856093) ^ (unsigned)(z * 19349663);
+    h = (h ^ h >> 13) * 1274126177u;
+    int tall = (int)(h >> 16 & 3) - ((x + 40) % 7 < 2 || (z + 40) % 9 < 2);
+    int up = y - (86 + (x + 14));
+    return tall <= 0 || up < 0 || up > tall ? 0 : up < tall ? 2 : h >> 20 & 1 ? 3 : 0;
+}
+static bool high_tree_at(int x, int y, int z) { return high_tree_id(x, y, z) == 2; }
+
 // Uneven trees with some snow on them, high above snow 40 blocks away. The camera stays still and only the MetalFX jitter moves: the shadow has to stay too.
 // PM_SUN_SNOWSHADE_ONLY=1 runs this as well.
 static void test_high_tree_shadow(PMDevice *d, uint64_t *seq) {
     enum { W = 960, H = 600 };
     memset(g_vox, 0, VOL_BYTES);
     for (int x = -60; x <= 60; x++) for (int z = -60; z <= 60; z++) { put(x, 64, z, 1); put(x, 65, z, 3); }
-    for (int x = -14; x <= 14; x++) for (int z = -14; z <= 14; z++) {
-        unsigned h = (unsigned)(x * 73856093) ^ (unsigned)(z * 19349663);
-        h = (h ^ h >> 13) * 1274126177u;
-        int tall = (int)(h >> 16 & 3) - ((x + 40) % 7 < 2 || (z + 40) % 9 < 2);
-        int base = 86 + (x + 14); // from 21 to 49 blocks up
-        for (int y = 0; y < tall; y++) put(x, base + y, z, 2);
-        if (tall > 0 && h >> 20 & 1) put(x, base + tall, z, 3);
+    for (int x = -14; x <= 14; x++) for (int z = -14; z <= 14; z++) for (int y = 84; y < 122; y++) {
+        int id = high_tree_id(x, y, z);
+        if (id) put(x, y, z, id);
     }
     finish_scene();
     fill_heightmap();
@@ -3910,7 +3917,7 @@ static void test_high_tree_shadow(PMDevice *d, uint64_t *seq) {
         set_light_elevation(&c, 50.0, 150.0);
         const double away = 35 / (double)c.light[1];
         float *prev = calloc((size_t)W * H, sizeof(float));
-        long n = 0, flips = 0;
+        long n = 0, flips = 0, deepN = 0, deepLit = 0;
         for (int k = 0; k < 9; k++) {
             Cam cam = { { 0.3 - c.light[0] * away, 90.3, -35.0 - c.light[2] * away }, 180, -35, 50 };
             Frame f;
@@ -3923,6 +3930,21 @@ static void test_high_tree_shadow(PMDevice *d, uint64_t *seq) {
                 float v = snow ? o.rgba[i * 4] + 1.0f : 0.0f;
                 if (v > 0.0f && prev[i] > 0.0f && fminf(v, prev[i]) < 1.9f) { n++; flips += fabsf(v - prev[i]) > 0.25f; }
                 prev[i] = v;
+                if (!snow || k > 1) continue;
+                // Inside the shadow: this pixel's ray and those half a block around it all go through two blocks of a tree or more.
+                bool deep = true;
+                for (int a = 0; a < 5 && deep; a++) {
+                    int cells = 0, last[3] = { -999, 0, 0 };
+                    for (double t = 0.3; t < 75 && cells < 2; t += 0.05) {
+                        int q[3];
+                        for (int b = 0; b < 3; b++) q[b] = (int)floor(f.hit[i * 3 + b] + g_win[b] + c.light[b] * t + (b == 0 ? (a == 1) - (a == 2) : b == 2 ? (a == 3) - (a == 4) : 0) * 0.5);
+                        if (q[1] < 84 || (q[0] == last[0] && q[1] == last[1] && q[2] == last[2])) continue;
+                        memcpy(last, q, sizeof(q));
+                        cells += high_tree_at(q[0], q[1], q[2]);
+                    }
+                    deep = cells > 1;
+                }
+                deepN += deep; deepLit += deep && v > 1.45f;
             }
             if (getenv("PM_SUN_OUT") && !k) {
                 char path[600]; snprintf(path, sizeof(path), "%s/hightree-%d.ppm", getenv("PM_SUN_OUT"), preset);
@@ -3937,9 +3959,11 @@ static void test_high_tree_shadow(PMDevice *d, uint64_t *seq) {
             free_out(&o); free_frame(&f);
         }
         printf("  %s shadow of high trees, %s: %.2f %% of the shaded pixels change per jitter step, of %ld\n", mode_name(d), preset == 0 ? "Medium" : preset == 1 ? "High" : "Ultra", 100.0 * flips / fmax(n, 1), n);
+        printf("    lit inside the shadow: %.3f %% of %ld\n", 100.0 * deepLit / fmax(deepN, 1), deepN);
         // Before the fix 3.78 and 5.03 %, with most of the shadow missing: its pixels' rays ended below the trees.
         CHECK(n > 450000, "shadow of high trees: only %ld shaded pixels", n);
-        CHECK(!preset || 100.0 * flips / n < 0.6, "shadow of high trees flickers: %.2f %%", 100.0 * flips / n);
+        CHECK(!preset || 100.0 * flips / n < 0.2, "shadow of high trees flickers: %.2f %%", 100.0 * flips / n); // (0.28 and 0.31 % with grainy patches where the rays ended among the leaves)
+        CHECK(deepN > 50000 && (!preset || deepLit * 2000 < deepN), "shadow of high trees: %ld of %ld pixels inside are lit", deepLit, deepN);
         free(prev);
     }
     free_scene(&scene);
