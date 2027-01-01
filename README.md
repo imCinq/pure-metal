@@ -57,7 +57,7 @@ Shaders work in every dimension and with all other Pure Metal settings, Sodium a
 | --- | --- |
 | **Shader Shadows** | Sun and cloud shadows, contact shadows and AO. High and Ultra add indirect light, where nearby walls and floors tint each other, and wet ground in rain |
 | **Volumetric Clouds** | 3D clouds that cast shadows. Off uses vanilla clouds |
-| **Water Effects** | Waves, lighting and reflections. High and Ultra also reflect the land, and players, mobs and boats leave ripples and splash rings. Underwater, it adds sun rays and moving light patterns (these also need Glow and Light Shafts) |
+| **Water Effects** | Ripples, lighting and reflections. High and Ultra also reflect the land, and players, mobs and boats leave ripples and splash rings. Underwater, it adds sun rays and moving light patterns (these also need Glow and Light Shafts) |
 | **Reflective Materials** | High and Ultra: iron, gold, diamond, emerald, netherite and clean copper blocks reflect the world around them |
 | **Glow and Light Shafts** | Bloom, distance haze and light shafts. Underwater, it makes the water change color with the time of day |
 | **Colored Block Lighting** | High and Ultra with Shader Shadows on: torches, lanterns, exposed ores and other light sources tint the blocks around them. 60% by default, 0% turns it off |
@@ -100,7 +100,7 @@ Off by default. Draws the 3D world at fewer pixels and scales it up. Menus, chat
 - **Smooth Frame Pacing** (needs VSync): shows frames at an even pace.
 - **Allow Tearing** (VSync off): shows frames as soon as they are ready for lower input delay. May tear.
 - **Color Space:** Display P3 gives more saturated colors on wide-gamut screens. sRGB is the default.
-- **Metal API:** Metal 3 (default, recommended) or Metal 4, Apple's newer graphics API (macOS 26). Both look the same and run at about the same speed. You can switch while playing, without restarting.
+- **Metal API:** Metal 3 (default, recommended) or Metal 4, Apple's newer graphics API (macOS 26). Both run at about the same speed. You can switch while playing, without restarting.
 
 ## Distant Horizons
 
