@@ -467,7 +467,8 @@ public final class ShaderPasses {
             SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), rain, thunder, shadows);
             sunComputed = true;
         }
-        stageDhParams(camera, dhOverworld, rain, thunder);
+        // LODs get only what nearby terrain gets too, or they stand out in another color (issue #44).
+        stageDhParams(camera, dhOverworld && (shadows || Shaders.haze() || Shaders.water()), shadows, rain, thunder);
         captureReflections(camera, atmospheric, sunComputed && SUN_LIGHT.active, rain);
         if (!shadows || !atmospheric || !(overworldSky || aoOnly) || !lmOk) {
             return;
@@ -909,7 +910,7 @@ public final class ShaderPasses {
 
     private static final java.nio.ByteBuffer DH_INVERSE = java.nio.ByteBuffer.allocateDirect(64).order(java.nio.ByteOrder.LITTLE_ENDIAN);
 
-    private static void stageDhParams(final CameraRenderState camera, final boolean active, final double rain, final double thunder) {
+    private static void stageDhParams(final CameraRenderState camera, final boolean active, final boolean relight, final double rain, final double thunder) {
         if (!active || camera.fogData == null || camera.fogData.color == null) {
             if (dhReady) {
                 dhReady = false;
@@ -945,12 +946,12 @@ public final class ShaderPasses {
          .putFloat((float) fogEnd);
         // 6: skyCol (sRGB zenith sky color for DH water reflection), waterOn flag (w)
         b.putFloat((float) SKY.zenith[0]).putFloat((float) SKY.zenith[1]).putFloat((float) SKY.zenith[2]).putFloat(Shaders.water() ? 1.0F : 0.0F);
-        // 7: LOD distance haze by preset: rate (per block), cap, desaturation
+        // 7: LOD distance haze by preset: rate (per block; 0 also turns the sun glow off), cap, desaturation; sun relight flag (w)
         int q = Shaders.quality();
-        float hazeRate = q >= 3 ? 1.0F / 700.0F : q == 2 ? 1.0F / 850.0F : 1.0F / 1000.0F;
+        float hazeRate = !Shaders.haze() ? 0.0F : q >= 3 ? 1.0F / 700.0F : q == 2 ? 1.0F / 850.0F : 1.0F / 1000.0F;
         float hazeCap = q >= 3 ? 0.68F : q == 2 ? 0.60F : 0.50F;
         float hazeDesat = q >= 3 ? 0.40F : q == 2 ? 0.35F : 0.30F;
-        b.putFloat(hazeRate).putFloat(hazeCap).putFloat(hazeDesat).putFloat(0.0F);
+        b.putFloat(hazeRate).putFloat(hazeCap).putFloat(hazeDesat).putFloat(relight ? 1.0F : 0.0F);
         b.flip();
         dhReady = MetalShaders.dhParams(b);
     }

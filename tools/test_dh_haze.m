@@ -102,6 +102,29 @@ int main(int argc, char **argv) {
         printf("farT dist1500 r=%.4f (without glow %.4f)\n", o[0], r);
         CHECK(o[0] > r + 0.05f, "far sun glow should be visible at 1500 blocks with fog end 1e6");
 
+        // Haze off and no relight (Glow and Shader Shadows off): DH's own color, far away and in full daylight.
+        p[3] = 1.0f; p[4] = 0.9f; p[5] = 0.8f; p[6] = 0.6f; p[8] = 0.4f; p[9] = 0.45f; p[10] = 0.55f;
+        for (int relight = 0; relight < 2; relight++) {
+            p[28] = 0.0f; p[31] = (float)relight;
+            memcpy(paramb.contents, p, sizeof(p));
+            cb = [q commandBuffer];
+            e = [cb computeCommandEncoder];
+            [e setComputePipelineState:ps];
+            [e setBuffer:outb offset:0 atIndex:0];
+            [e setBuffer:fragb offset:0 atIndex:1];
+            [e setBuffer:wposb offset:0 atIndex:2];
+            [e setBuffer:nidxb offset:0 atIndex:3];
+            [e setBuffer:waterb offset:0 atIndex:4];
+            [e setBuffer:paramb offset:0 atIndex:27];
+            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            bool same = fabsf(o[0] - 0.2f) < 1e-4f && fabsf(o[1] - 0.4f) < 1e-4f && fabsf(o[2] - 0.1f) < 1e-4f;
+            printf("haze off, relight %d: (%.4f %.4f %.4f)\n", relight, o[0], o[1], o[2]);
+            CHECK(same == (relight == 0), "relight flag %d not respected", relight);
+        }
+
         printf("PASS DH haze applies at block distance and far glow works with vanilla fog off\n");
     }
     return 0;

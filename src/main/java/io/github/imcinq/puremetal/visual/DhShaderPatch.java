@@ -9,8 +9,8 @@ import org.jspecify.annotations.Nullable;
  * ({@code assets/distanthorizons/shaders/terrain/blaze/frag.fsh}) so DH LODs receive Pure Metal's
  * tilted sun relighting, hemisphere sky ambient, subtle water sheen, and BSL atmospheric haze.
  *
- * <p>Only used when Shaders is on (Medium/High/Ultra or Low); with Shaders Off the stock DH pipeline
- * draws untouched. Reads one 32-float constant block at fragment buffer {@link #PARAM_INDEX}.
+ * <p>Each part follows the setting that gives nearby terrain the same look: the relight needs Shader Shadows, the haze and sun glow need Glow, the water
+ * needs Water Effects. With all three off (always on Low and Off) the stock DH pipeline draws untouched. Reads one 32-float constant block at fragment buffer {@link #PARAM_INDEX}.
  */
 public final class DhShaderPatch {
     public static final int PARAM_INDEX = 27;
@@ -29,7 +29,7 @@ public final class DhShaderPatch {
             float4 glowCol;  // xyz: sun forward glow color, w: invFogEnd
             float4 cam;      // x: camX (wrapped), y: camZ (wrapped), z: animated time (s), w: fogEnd
             float4 skyCol;   // xyz: zenith sky color (sRGB) for DH water reflection, w: exposureMax
-            float4 haze;     // x: haze rate (per block), y: haze cap, z: desaturation (all by Shaders preset), w: unused
+            float4 haze;     // x: haze rate (per block), y: haze cap, z: desaturation (all by Shaders preset; 0 with the haze off), w: 1 = sun relight, 0 = keep DH's own light
         };
         static inline float3 pm_dh_knee(float3 xs) {
             return select(xs, 1.0 + (xs - 1.0) / (1.0 + (xs - 1.0)), xs > 1.0);
@@ -82,7 +82,7 @@ public final class DhShaderPatch {
                 col += p.sunCol.rgb * glint;
                 // Keep steeper angles translucent like Pure Metal water, rising to solid reflection only at grazing angles.
                 alpha = mix(alpha, 0.95, graz * 0.80);
-            } else if (day > 0.001) {
+            } else if (day > 0.001 && p.haze.w > 0.5) {
                 // Exact sRGB relight formula from pm_sh_sun_relight_fs (no gamma corruption, no double-fogging on top of DH's own fog pass).
                 bool isFoliage = col.g > col.r * 1.12 && col.g > col.b * 1.12;
                 float hemi = (N.y > 0.5 ? 1.0 : (N.y < -0.5 ? 0.60 : 0.85)) * (isFoliage ? 1.18 : 1.0);
