@@ -67,7 +67,7 @@
   "puremetal.options.metalApi": "Metal API",
   "puremetal.options.metalApi.metal_3": "Metal 3",
   "puremetal.options.metalApi.metal_4": "Metal 4",
-  "puremetal.options.metalApi.tooltip": "Pure Metal が使用する Apple の Metal グラフィックス API のバージョンを選びます。見た目は同じで、速度もほぼ同じです。\n\nMetal 3 を推奨します。Metal 4 には macOS 26 と M1 以降が必要です。\n\n変更後はゲームを再起動してください。",
+  "puremetal.options.metalApi.tooltip": "Pure Metal が使用する Apple の Metal グラフィックス API のバージョンを選びます。見た目は同じで、速度もほぼ同じです。\n\nMetal 3 を推奨します。Metal 4 には macOS 26 と M1 以降が必要です。\n\nプレイ中に切り替えられます。",
   "puremetal.options.metalApi.unsupported": "この Mac では効果がありません: Apple シリコン搭載の macOS 26 以降が必要です。",
   "puremetal.metalOff.note": "前回の起動時に Metal がオフになりました: %s は%s。%s",
   "puremetal.metalOff.reason.opengl": "OpenGL で直接描画しています",

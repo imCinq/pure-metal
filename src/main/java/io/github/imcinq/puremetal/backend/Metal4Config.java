@@ -4,7 +4,7 @@ import io.github.imcinq.puremetal.scale.ScaleConfig;
 import java.util.Properties;
 import org.jspecify.annotations.Nullable;
 
-/** Whether shaders compile through Metal 4 (macOS 26+): config/puremetal.properties, overridden by -Dpuremetal.metal4=true|false. */
+/** Whether Pure Metal runs on Metal 4 (macOS 26+): config/puremetal.properties, overridden by -Dpuremetal.metal4=true|false. */
 public final class Metal4Config {
     /** The choices the settings screens show. */
     public enum Version {
@@ -84,7 +84,7 @@ public final class Metal4Config {
         ScaleConfig.writeProperties(p -> p.setProperty("metal4", Boolean.toString(enabled)));
         MetalDevice device = MetalDevice.current;
         if (device != null) {
-            device.configureMetal4();
+            device.metalApiChanged();
         }
     }
 }

@@ -48,6 +48,7 @@
 - Settings are now grouped into Display, Performance and Advanced instead of Miscellaneous and Experimental.
 - Metal 4 is no longer experimental. Pick Metal 3 or Metal 4 with the new Metal API option.
   - Metal 3 is still the default.
+  - You can switch while playing, without restarting or rejoining your world.
 
 **Fixes**
 - Fixed thin dark lines across distant water with Shaders on.

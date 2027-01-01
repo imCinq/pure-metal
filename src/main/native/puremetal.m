@@ -114,8 +114,9 @@ PM_EXPORT void pm_enc_take(uint64_t *out) {
 #define PM_VERTEX_BUFFER_BASE 16
 #define PM_MAX_VERTEX_SLOTS 31 // Metal's vertex layout and attribute tables each have 31 entries
 
-// The device running the Metal 4 command model, or NULL. Metal 4 does not retain what a command buffer uses, so every retain and
-// release of a buffer, texture, pipeline or sampler is routed through m4_retained / m4_released (below).
+// The device that can run the Metal 4 command model (macOS 26+), or NULL. Metal 4 does not retain what a command buffer uses, so every
+// retain and release of a buffer, texture, pipeline or sampler is routed through m4_retained / m4_released (below). On Metal 3 they only
+// count the handles of each buffer and texture, so a running game can switch to Metal 4 and make all of them resident.
 static struct PMDevice *g_m4Device;
 static void m4_retained(id obj);
 static bool m4_released(void *object);
@@ -855,7 +856,7 @@ typedef struct PMDevice {
     void *byteCopyPipeline, *byteMovePipeline; // id<MTLComputePipelineState>, lazy compute kernels for unaligned copies
     _Atomic int mtl4On, mtl4Warned, cbWarned; // cbWarned: no frame command buffer could be created (logged once)
     bool m4Pipelines;
-    // Metal 4 command model, decided once in pm_device_create (opt-in). With m4 set, the command buffer, render and blit slots above hold
+    // Metal 4 command model (opt-in), chosen in pm_device_create and changed between two submits by pm_metal4_switch. With m4 set, the command buffer, render and blit slots above hold
     // MTL4CommandBuffer / MTL4RenderCommandEncoder / MTL4ComputeCommandEncoder objects (blits run on the compute encoder). Code both
     // paths share only sends them selectors both protocols declare; everything else branches on m4.
     int m4;
@@ -872,7 +873,7 @@ typedef struct PMDevice {
     void *m4FrameEvent;      // id<MTLSharedEvent>, signaled with the frame number once the frame's command buffer has finished
     void *m4CompletionQueue; // dispatch_queue_t (serial), retained
     void *m4CompletionListener; // MTLSharedEventListener for m4FrameEvent, retained
-    int64_t m4IndexBase;     // submit index - frame number, fixed once: the timeline counts frames, Java waits on submit indexes
+    int64_t m4IndexBase;     // submit index - frame number, fixed while on Metal 4: the timeline counts frames, Java waits on submit indexes
     bool m4IndexKnown;
     bool m4EventCompletion;  // A/B switch (-Dpuremetal.m4EventCompletion=false): completion comes only from the commit feedback
     // One allocator and reusable command buffer per frame slot (frame m4Seq uses slot m4Seq % PM_M4_FRAMES), reset when the slot's
@@ -883,7 +884,7 @@ typedef struct PMDevice {
     void *m4PresentAlloc[PM_PRESENT_SLOTS], *m4PresentCb[PM_PRESENT_SLOTS]; // per present slot, reset when the slot is reused
     void *m4PresentConst[PM_PRESENT_SLOTS];                                  // id<MTLBuffer>, the present pass's constant
     void *m4Scratch;         // id<MTLBuffer>, target of the fence encoder's fill
-    _Atomic uint64_t m4Seq;  // frame being recorded, from 1; advanced by every pm_submit (the present thread reads it under m4Lock)
+    _Atomic uint64_t m4Seq;  // frame being recorded, from 1; advanced by every Metal 4 pm_submit (the present thread reads it under m4Lock)
     uint64_t m4UploadWait;   // event value the next frame command buffer waits for: signaled behind the early uploads
     uint64_t m4Armed, m4UploadArmed; // frame whose allocator has been reset
     _Atomic uint64_t m4Done; // newest frame the GPU has finished (a prefix: every frame <= it has finished)
@@ -1117,6 +1118,11 @@ static inline bool m4_reflected_stages(const PMDevice *d) {
     return d->m4PreciseBarriers || (d->m4 && d->m4PassFences && d->m4ReflectedStages && !d->m4FullBarriers);
 }
 
+// Whether new pipelines get the mask. Also on Metal 3 when the game could switch to Metal 4 later, which keeps its pipelines.
+static inline bool m4_attach_stages(const PMDevice *d) {
+    return d->m4PreciseBarriers || (d->m4Tracked && d->m4PassFences && d->m4ReflectedStages && !d->m4FullBarriers);
+}
+
 // The pipeline reflection names the slots each stage actually reads (MTLBinding.index, .used),
 // which is what lets pm_pass_bind register a texture the fragment shader alone samples for MTLStageFragment only. Buffers and
 // textures have separate index spaces in the reflection, just as in the argument table. The mask lives on the pipeline state as
@@ -1252,7 +1258,7 @@ static id<MTLRenderPipelineState> pm_new_render_pipeline(PMDevice *d, MTLRenderP
                 }
                 NSError *e4 = nil;
                 // Ask for the binding reflection the masks on the pipeline are built from.
-                if (m4_reflected_stages(d)) {
+                if (m4_attach_stages(d)) {
                     MTL4PipelineOptions *opts = [MTL4PipelineOptions new];
                     opts.shaderReflection = MTL4ShaderReflectionBindingInfo;
                     rd.options = opts;
@@ -1260,14 +1266,14 @@ static id<MTLRenderPipelineState> pm_new_render_pipeline(PMDevice *d, MTLRenderP
                 id<MTLRenderPipelineState> state = [PM_OBJ(id<MTL4Compiler>, d->mtl4Compiler) newRenderPipelineStateWithDescriptor:rd
                                                                                                                compilerTaskOptions:nil error:&e4];
                 if (state) {
-                    if (m4_reflected_stages(d) && state.reflection) pm_pipeline_attach_mask(state, state.reflection);
+                    if (m4_attach_stages(d) && state.reflection) pm_pipeline_attach_mask(state, state.reflection);
                     return state;
                 }
                 pm_mtl4_failed(d, @"render pipeline", e4);
             }
         }
     }
-    if (m4_reflected_stages(d)) {
+    if (m4_attach_stages(d)) {
         // Metal 3 fallback with the same reflection, so the masks do not depend on which path built the pipeline.
         MTLAutoreleasedRenderPipelineReflection reflection = nil;
         id<MTLRenderPipelineState> state = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p options:MTLPipelineOptionBindingInfo
@@ -1348,7 +1354,7 @@ PM_EXPORT int pm_metal4_enable(PMDevice *d, int enable, char *reason, int cap) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Metal 4 command model (opt-in, decided once in pm_device_create). Commands go through an MTL4CommandQueue with one
+// Metal 4 command model (opt-in, chosen in pm_device_create and by pm_metal4_switch). Commands go through an MTL4CommandQueue with one
 // MTL4CommandAllocator per frame slot, bindings through MTL4ArgumentTables and residency through one MTLResidencySet that holds
 // every buffer and root texture. Metal 4 tracks no hazards and retains nothing a command buffer uses, so this section also owns:
 //  - barriers: an encoder waits for the stages that last wrote (or, for a write, read) a resource it touches, tracked per buffer /
@@ -1395,8 +1401,20 @@ static int pm_kind(id obj) {
     return kind;
 }
 
-// Every pm_retain of a buffer or texture counts one handle; the first one puts a root allocation (not a view, not a texel buffer's
-// texture, which share their parent's memory) into the residency set, committed before the next command buffer.
+// Puts a root allocation (not a view, not a texel buffer's texture, which share their parent's memory) into the residency set. Held
+// under m4Lock.
+API_AVAILABLE(macos(26.0))
+static void m4_make_resident(PMDevice *d, id obj) {
+    if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
+        id<MTLTexture> t = (id<MTLTexture>)obj;
+        if (t.parentTexture || t.buffer || t.storageMode == MTLStorageModeMemoryless) return; // memoryless: tile memory only, nothing to keep resident
+    }
+    [PM_OBJ(id<MTLResidencySet>, d->m4Residency) addAllocation:(id<MTLAllocation>)obj];
+    d->m4Dirty = 1;
+}
+
+// Every pm_retain of a buffer or texture counts one handle; on Metal 4 the first one makes it resident, committed before the next
+// command buffer.
 static void m4_retained(id obj) {
     PMDevice *d = g_m4Device;
     if (!d || pm_kind(obj) != 1) return;
@@ -1404,23 +1422,14 @@ static void m4_retained(id obj) {
         pthread_mutex_lock(&d->m4Lock);
         uintptr_t handles = (uintptr_t)CFDictionaryGetValue(d->m4Tracked, (__bridge const void *)obj);
         CFDictionarySetValue(d->m4Tracked, (__bridge const void *)obj, (const void *)(handles + 1));
-        if (handles == 0) {
-            bool root = true;
-            if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
-                id<MTLTexture> t = (id<MTLTexture>)obj;
-                root = !t.parentTexture && !t.buffer && t.storageMode != MTLStorageModeMemoryless; // tile memory only: nothing to keep resident
-            }
-            if (root) {
-                [PM_OBJ(id<MTLResidencySet>, d->m4Residency) addAllocation:(id<MTLAllocation>)obj];
-                d->m4Dirty = 1;
-            }
-        }
+        if (handles == 0 && d->m4) m4_make_resident(d, obj);
         pthread_mutex_unlock(&d->m4Lock);
     }
 }
 
 // Returns true when the object must not be released now: it is parked until the frame being recorded has finished on the GPU
-// (m4_sync frees it). Other handles of the same allocation, and objects no command can reference, are released at once.
+// (m4_sync frees it). Other handles of the same allocation, and objects no command can reference, are released at once, and so is
+// everything on Metal 3, whose command buffers retain what they use.
 static bool m4_released(void *object) {
     PMDevice *d = g_m4Device;
     int kind = d ? pm_kind((__bridge id)object) : 0;
@@ -1434,6 +1443,10 @@ static bool m4_released(void *object) {
             return false;
         }
         CFDictionaryRemoveValue(d->m4Tracked, object);
+    }
+    if (!d->m4) {
+        pthread_mutex_unlock(&d->m4Lock);
+        return false;
     }
     if (d->m4GraveCount == d->m4GraveCap) {
         d->m4GraveCap = d->m4GraveCap ? d->m4GraveCap * 2 : 256;
@@ -2889,7 +2902,7 @@ static id<MTL4ArgumentTable> m4_new_table(id<MTLDevice> device, NSString *label,
 }
 
 // Creates the Metal 4 queues, allocators, residency set and tables. Nothing is stored in the device unless all of it exists, so a
-// failure leaves the device on Metal 3 for the session; `why` says what failed.
+// failure leaves the device on Metal 3; `why` says what failed. m4_enter makes them the active command model.
 API_AVAILABLE(macos(26.0))
 static bool m4_setup(PMDevice *d, id<MTLDevice> device, NSString **why) {
     if (![device supportsFamily:MTLGPUFamilyApple7]) { *why = @"this GPU is older than Apple7"; return false; }
@@ -2938,8 +2951,6 @@ static bool m4_setup(PMDevice *d, id<MTLDevice> device, NSString **why) {
     [queue addResidencySet:residency];
     [presentQueue addResidencySet:residency];
     d->m4Track = (PMM4Track){ .uses = uses, .gen = 1 };
-    pthread_mutex_init(&d->m4Lock, NULL);
-    d->m4Tracked = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
     d->m4Queue = pm_retain(queue);
     d->m4PresentQueue = pm_retain(presentQueue);
     d->m4Residency = pm_retain(residency);
@@ -2947,6 +2958,31 @@ static bool m4_setup(PMDevice *d, id<MTLDevice> device, NSString **why) {
     d->m4FrameEvent = pm_retain(frameEvent);
     d->m4CompletionQueue = (__bridge_retained void *)completionQueue;
     d->m4CompletionListener = pm_retain(completionListener);
+    d->m4Table = pm_retain(table);
+    d->m4PresentTable = pm_retain(presentTable);
+    for (int i = 0; i < PM_M4_FRAMES; i++) {
+        d->m4Alloc[i] = pm_retain(allocs[i]);
+        d->m4UploadAlloc[i] = pm_retain(uploadAllocs[i]);
+        d->m4Cb[i] = pm_retain(cbs[i]);
+        d->m4UploadCb[i] = pm_retain(uploadCbs[i]);
+    }
+    for (int i = 0; i < PM_PRESENT_SLOTS; i++) {
+        d->m4PresentAlloc[i] = pm_retain(presentAllocs[i]);
+        d->m4PresentCb[i] = pm_retain(presentCbs[i]);
+    }
+    d->m4TsFreq = [device respondsToSelector:@selector(queryTimestampFrequency)] ? [device queryTimestampFrequency] : 0;
+    // With profiling off nothing writes these, but they must already mean "no span open": a close (which every frame runs) must
+    // find nothing to write into a heap that does not exist.
+    d->m4TsOpen = -1;
+    d->m4TsPass = -1;
+    for (int i = 0; i < PM_PRESENT_SLOTS; i++) d->m4PresentConst[i] = pm_retain(presentConst[i]);
+    return true;
+}
+
+// Starts counting buffer and texture handles and sets the defaults of the Metal 4 options (pm_set_option). Once, before any resource exists.
+static void m4_track_start(PMDevice *d) {
+    pthread_mutex_init(&d->m4Lock, NULL);
+    d->m4Tracked = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
     d->m4EventCompletion = true;
     d->m4EarlyUploads = true;
     d->m4RetireCompleted = true;
@@ -2960,29 +2996,32 @@ static bool m4_setup(PMDevice *d, id<MTLDevice> device, NSString **why) {
     d->m4SingleCopy = true;
     d->m4TrackedUploads = false; // -Dpuremetal.m4TrackedUploads: the early-upload encoder tracks its copies instead of waiting for the queue
     d->m4TileSize = 0;           // -Dpuremetal.m4TileSize: 0 lets Metal pick the tile size, as the Metal 3 path does
-    d->m4Table = pm_retain(table);
-    d->m4PresentTable = pm_retain(presentTable);
-    for (int i = 0; i < PM_M4_FRAMES; i++) {
-        d->m4Alloc[i] = pm_retain(allocs[i]);
-        d->m4UploadAlloc[i] = pm_retain(uploadAllocs[i]);
-        d->m4Cb[i] = pm_retain(cbs[i]);
-        d->m4UploadCb[i] = pm_retain(uploadCbs[i]);
-    }
-    for (int i = 0; i < PM_PRESENT_SLOTS; i++) {
-        d->m4PresentAlloc[i] = pm_retain(presentAllocs[i]);
-        d->m4PresentCb[i] = pm_retain(presentCbs[i]);
-    }
     d->m4Seq = 1;
-    d->m4TsFreq = [device respondsToSelector:@selector(queryTimestampFrequency)] ? [device queryTimestampFrequency] : 0;
-    // With profiling off nothing writes these, but they must already mean "no span open": a close (which every frame runs) must
-    // find nothing to write into a heap that does not exist.
-    d->m4TsOpen = -1;
-    d->m4TsPass = -1;
-    d->m4 = 1;
     g_m4Device = d;
-    // From here on pm_retain tracks buffers: these join the residency set.
-    for (int i = 0; i < PM_PRESENT_SLOTS; i++) d->m4PresentConst[i] = pm_retain(presentConst[i]);
-    return true;
+}
+
+// Makes Metal 4 the active command model, with every buffer and texture that already exists resident. m4_setup has succeeded and no
+// work of the other model is left. Other threads may be creating and releasing resources meanwhile, hence the lock.
+API_AVAILABLE(macos(26.0))
+static void m4_enter(PMDevice *d) {
+    pthread_mutex_lock(&d->m4Lock);
+    CFIndex count = CFDictionaryGetCount(d->m4Tracked);
+    const void **objects = count ? malloc((size_t)count * sizeof(void *)) : NULL;
+    if (objects) {
+        CFDictionaryGetKeysAndValues(d->m4Tracked, objects, NULL);
+        for (CFIndex i = 0; i < count; i++) m4_make_resident(d, (__bridge id)objects[i]);
+        free(objects);
+    }
+    if (d->m4Dirty) {
+        [PM_OBJ(id<MTLResidencySet>, d->m4Residency) commit];
+        d->m4Dirty = 0;
+    }
+    // Frame numbers go on across switches; the submit index Java waits on moved without them, so the first frame maps it again.
+    atomic_store(&d->m4Done, atomic_load(&d->m4Seq) - 1);
+    memset(d->m4DoneMark, 0, sizeof(d->m4DoneMark));
+    d->m4IndexKnown = false;
+    d->m4 = 1;
+    pthread_mutex_unlock(&d->m4Lock);
 }
 
 // 1 when the Metal 4 command model is active; reason says why it is not (empty when it was not asked for).
@@ -2994,42 +3033,70 @@ PM_EXPORT int pm_metal4_encoding(PMDevice *d, char *reason, int cap) {
     return d->m4;
 }
 
-// Frees what m4_setup created, after the GPU has drained.
+// Back to Metal 3: frees what m4_setup and the frames since created, after the GPU has drained. m4_setup can run again afterwards.
 API_AVAILABLE(macos(26.0))
-static void m4_teardown(PMDevice *d) {
+static void m4_leave(PMDevice *d) {
+    pthread_mutex_lock(&d->m4Lock);
+    d->m4 = 0; // from here on releases are immediate again, so nothing new is parked behind m4_sync
+    pthread_mutex_unlock(&d->m4Lock);
     m4_sync(d, true);
-    g_m4Device = NULL;
+    #define PM_DROP(slot) do { pm_release(slot); (slot) = NULL; } while (0)
     for (int i = 0; i < PM_M4_FRAMES; i++) {
-        for (int c = 0; c < d->m4ChunkCount[i]; c++) pm_release(d->m4Chunks[i][c]);
-        for (int j = 0; j < PM_M4_PASS_FENCES; j++) pm_release(d->m4PassFence[i][j]);
-        pm_release(d->m4Alloc[i]);
-        pm_release(d->m4UploadFence[i]);
-        pm_release(d->m4UploadAlloc[i]);
-        pm_release(d->m4Cb[i]);
-        pm_release(d->m4UploadCb[i]);
-        pm_release(d->m4TsHeap[i]);
-        pm_release(d->m4QHeap[i]);
+        for (int c = 0; c < d->m4ChunkCount[i]; c++) PM_DROP(d->m4Chunks[i][c]);
+        for (int j = 0; j < PM_M4_PASS_FENCES; j++) PM_DROP(d->m4PassFence[i][j]);
+        PM_DROP(d->m4Alloc[i]);
+        PM_DROP(d->m4UploadFence[i]);
+        PM_DROP(d->m4UploadAlloc[i]);
+        PM_DROP(d->m4Cb[i]);
+        PM_DROP(d->m4UploadCb[i]);
+        PM_DROP(d->m4TsHeap[i]);
+        PM_DROP(d->m4QHeap[i]);
+        atomic_store(&d->m4TsBusy[i], 0);
+        atomic_store(&d->m4QBusy[i], 0);
     }
     for (int i = 0; i < PM_PRESENT_SLOTS; i++) {
-        pm_release(d->m4PresentAlloc[i]);
-        pm_release(d->m4PresentCb[i]);
-        pm_release(d->m4PresentConst[i]);
+        PM_DROP(d->m4PresentAlloc[i]);
+        PM_DROP(d->m4PresentCb[i]);
+        PM_DROP(d->m4PresentConst[i]);
     }
-    pm_release(d->m4Scratch);
-    pm_release(d->m4Table);
-    pm_release(d->m4PresentTable);
-    pm_release(d->m4Event);
-    pm_release(d->m4FrameEvent);
-    pm_release(d->m4CompletionListener);
+    PM_DROP(d->m4Scratch);
+    PM_DROP(d->m4Table);
+    PM_DROP(d->m4PresentTable);
+    PM_DROP(d->m4Event);
+    PM_DROP(d->m4FrameEvent);
+    PM_DROP(d->m4CompletionListener);
     CFRelease(d->m4CompletionQueue);
-    pm_release(d->m4Residency);
-    pm_release(d->m4Queue);
-    pm_release(d->m4PresentQueue);
+    d->m4CompletionQueue = NULL;
+    [PM_OBJ(id<MTL4CommandQueue>, d->m4Queue) removeResidencySet:PM_OBJ(id<MTLResidencySet>, d->m4Residency)];
+    [PM_OBJ(id<MTL4CommandQueue>, d->m4PresentQueue) removeResidencySet:PM_OBJ(id<MTLResidencySet>, d->m4Residency)];
+    PM_DROP(d->m4Residency);
+    PM_DROP(d->m4Queue);
+    PM_DROP(d->m4PresentQueue);
+    #undef PM_DROP
     free(d->m4Grave);
+    d->m4Grave = NULL;
+    d->m4GraveCount = d->m4GraveCap = d->m4Dirty = 0;
     free(d->m4Track.uses);
-    d->m4Track.uses = NULL;
-    CFRelease(d->m4Tracked);
-    pthread_mutex_destroy(&d->m4Lock);
+    memset(&d->m4Track, 0, sizeof(d->m4Track));
+    memset(&d->m4Cache, 0, sizeof(d->m4Cache));
+    memset(d->m4AllocTrim, 0, sizeof(d->m4AllocTrim));
+    memset(d->m4UploadTrim, 0, sizeof(d->m4UploadTrim));
+    memset(d->m4ChunkCount, 0, sizeof(d->m4ChunkCount));
+    memset(d->m4ChunkPeak, 0, sizeof(d->m4ChunkPeak));
+    memset(d->m4ChunkSince, 0, sizeof(d->m4ChunkSince));
+    memset(d->m4QUsed, 0, sizeof(d->m4QUsed));
+    memset(d->m4FenceLastWait, 0, sizeof(d->m4FenceLastWait));
+    memset(d->m4FencedPass, 0, sizeof(d->m4FencedPass));
+    d->m4ChunkSeq = d->m4UploadFenceFrame = d->m4Armed = d->m4UploadArmed = 0;
+    d->m4ChunkContents = NULL;
+    d->m4EventValue = d->m4UploadWait = 0;
+    d->m4PassEncoder = NULL;
+    d->m4PassFenceCount = 0;
+    d->m4PassNeedsFence = d->m4PassVertexReader = d->m4UploadOrderAll = d->m4UploadNeedsFull = d->m4QInitFailed = false;
+    d->m4UploadOrdered = 0;
+    d->m4SignalCount = 0;
+    d->m4Profile = 0;
+    d->inlineValid = 0;
 }
 
 // Developer-only stage-boundary timestamps. Do not split or serialize encoders to collect samples.
@@ -3691,11 +3758,14 @@ PM_EXPORT PMDevice *pm_device_create(int debugLabels, int metal4) {
         memset(d->doneMark, 0, sizeof(d->doneMark));
         atomic_store(&d->m4Done, 0);
         memset(d->m4DoneMark, 0, sizeof(d->m4DoneMark));
+        if (@available(macOS 26.0, *)) {
+            if ([device supportsFamily:MTLGPUFamilyApple7]) m4_track_start(d);
+        }
         if (metal4) {
             NSString *why = @"needs macOS 26 or newer";
             if (@available(macOS 26.0, *)) {
-                why = nil;
-                m4_setup(d, device, &why);
+                why = @"this GPU is older than Apple7";
+                if (d->m4Tracked && m4_setup(d, device, &why)) m4_enter(d);
             }
             if (!d->m4) snprintf(d->m4Reason, sizeof(d->m4Reason), "%s", why ? why.UTF8String : "setup failed");
         }
@@ -4698,7 +4768,7 @@ PM_EXPORT void pm_submit(PMDevice *d, uint64_t index) {
             submit_finished(d, index);
             // With the completion timeline the listener owns m4Done, because the shared event's value is a finished prefix. Without it
             // the feedback is all there is, and it is a prefix there too (the commit feedbacks are unordered like these).
-            if (!d->m4EventCompletion || !d->m4FrameEvent) {
+            if (d->m4 && (!d->m4EventCompletion || !d->m4FrameEvent)) {
                 done_mark(d->m4DoneMark, &d->m4Done, frame);
                 done_advance(d->m4DoneMark, &d->m4Done);
             }
@@ -5032,7 +5102,12 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
             pm_release(d->probeSlots[i].results);
             pm_release(d->probeSlots[i].samples);
         }
-        PM_IF_M4(d) m4_teardown(d);
+        PM_IF_M4(d) m4_leave(d);
+        if (d->m4Tracked) {
+            if (g_m4Device == d) g_m4Device = NULL;
+            CFRelease(d->m4Tracked);
+            pthread_mutex_destroy(&d->m4Lock);
+        }
         pm_release(d->queue);
         pm_release(d->device);
         pthread_mutex_destroy(&d->lock);
@@ -5139,7 +5214,7 @@ PM_EXPORT void *pm_sampler_create(PMDevice *d, int addressU, int addressV, int m
         desc.lodMaxClamp = maxLod;
         // Applies to explicit level() and gradient2d() sampling too, which is how terrain samples.
         if (@available(macOS 26.0, *)) desc.lodBias = lodBias;
-        desc.supportArgumentBuffers = d->m4 != 0; // argument tables bind samplers by resource ID
+        desc.supportArgumentBuffers = d->m4Tracked != NULL; // Metal 4 argument tables bind samplers by resource ID
         return pm_retain([DEV_MTL(d) newSamplerStateWithDescriptor:desc]);
     }
 }
@@ -6959,7 +7034,7 @@ typedef struct PMShownContext PMShownContext;
 typedef struct PMSurface {
     void *layer;           // CAMetalLayer, borrowed from SDL's view
     PMDevice *device;
-    PMShownContext *shownContext; // Metal 4 presented handlers can outlive the surface.
+    PMShownContext *shownContext; // Presented handlers can outlive the surface.
     void *dispatch;        // dispatch_queue_t (serial) the listener runs on, retained
     void *listener;        // MTLSharedEventListener, retained
     void *event;           // id<MTLSharedEvent>, retained
@@ -7487,7 +7562,7 @@ static int ensure_upscale_pipeline(PMDevice *d, MTLPixelFormat format) {
         sd.magFilter = MTLSamplerMinMagFilterLinear;
         sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
         sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
-        sd.supportArgumentBuffers = d->m4 != 0;
+        sd.supportArgumentBuffers = d->m4Tracked != NULL;
         id<MTLSamplerState> sampler = [DEV_MTL(d) newSamplerStateWithDescriptor:sd];
         if (!sampler) { set_error(d, @"could not create the upscale sampler"); return 0; }
         d->upscaleSampler = pm_retain(sampler);
@@ -21117,13 +21192,11 @@ PM_EXPORT PMSurface *pm_surface_create(PMDevice *d, void *layer, int hdr) {
         }
         PMSurface *s = calloc(1, sizeof(PMSurface));
         if (!s) return NULL;
-        if (d->m4) {
-            s->shownContext = calloc(1, sizeof(PMShownContext));
-            if (!s->shownContext) { free(s); return NULL; }
-            pthread_mutex_init(&s->shownContext->lock, NULL);
-            s->shownContext->surface = s;
-            atomic_init(&s->shownContext->refs, 1);
-        }
+        s->shownContext = calloc(1, sizeof(PMShownContext));
+        if (!s->shownContext) { free(s); return NULL; }
+        pthread_mutex_init(&s->shownContext->lock, NULL);
+        s->shownContext->surface = s;
+        atomic_init(&s->shownContext->refs, 1);
         s->layer = layer;
         if (!hdr && l.colorspace) s->defaultSdrSpace = CGColorSpaceRetain(l.colorspace);
         s->device = d;
@@ -22193,4 +22266,74 @@ PM_EXPORT int pm_surface_destroy(PMSurface *s) {
     free(s);
     if (shownContext) shown_context_release(shownContext);
     return 1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Switching the command model of a running game.
+
+static bool wait_zero(atomic_int *count) {
+    for (int i = 0; i < 2000; i++) {
+        if (atomic_load(count) == 0) return true;
+        usleep(1000);
+    }
+    return atomic_load(count) == 0;
+}
+
+// Switches the command model between two submits: 1 when the device now runs the one asked for, 0 when it stays on the old one (`reason`
+// says why), -1 when this is not a moment to switch (something is being recorded): ask again after the next submit. `s` is the live
+// surface or NULL. Buffers, textures, pipelines and samplers are the same objects on both, so the world stays loaded; only MetalFX's
+// scalers belong to one of them and are built again. Render thread.
+PM_EXPORT int pm_metal4_switch(PMDevice *d, PMSurface *s, int enable, char *reason, int cap) {
+    @autoreleasepool {
+        pm_copy_string(@"", reason, cap);
+        if ((enable != 0) == (d->m4 != 0)) return 1;
+        if (@available(macOS 26.0, *)) {
+            if (!d->m4Tracked) { pm_copy_string(@"this GPU is older than Apple7", reason, cap); return 0; }
+            if (d->passTiming || d->profileCounterSet || d->m4Profile || d->models || d->probeReduce) {
+                pm_copy_string(@"GPU diagnostics are on", reason, cap);
+                return 0;
+            }
+            if (d->render || d->parked || d->blit || d->cb || d->uploadCb || d->clearCount || d->bgDst || d->pendingQueryCount
+                    || d->m4SignalCount) return -1;
+            // Everything that can fail comes before the switch, so a failure changes nothing.
+            if (enable) {
+                NSString *why = nil;
+                if (!m4_setup(d, DEV_MTL(d), &why)) {
+                    pm_copy_string(why ?: @"setup failed", reason, cap);
+                    return 0;
+                }
+            }
+            // The present thread records on its own. Hold its queue for the switch: frames waiting there are presented by the new model.
+            dispatch_semaphore_t held = dispatch_semaphore_create(0), resume = dispatch_semaphore_create(0);
+            if (s) {
+                dispatch_async((__bridge dispatch_queue_t)s->dispatch, ^{
+                    dispatch_semaphore_signal(held);
+                    dispatch_semaphore_wait(resume, DISPATCH_TIME_FOREVER);
+                });
+            }
+            bool idle = !s || dispatch_semaphore_wait(held, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0;
+            idle = idle && (!s || wait_zero(&s->presentsPending)) && pm_wait_idle(d) && wait_zero(&d->handlers);
+            if (idle) {
+                reset_metalfx(d);
+                reset_temporal(d);
+                id<MTLResidencySet> drawables = s ? PM_OBJ(CAMetalLayer *, s->layer).residencySet : nil;
+                if (enable) {
+                    m4_enter(d);
+                    if (drawables) [PM_OBJ(id<MTL4CommandQueue>, d->m4PresentQueue) addResidencySet:drawables];
+                } else {
+                    if (drawables) [PM_OBJ(id<MTL4CommandQueue>, d->m4PresentQueue) removeResidencySet:drawables];
+                    m4_leave(d);
+                }
+                d->inlineValid = 0;
+                d->m4Reason[0] = 0;
+            } else {
+                if (enable) m4_leave(d); // drops the unused objects
+                pm_copy_string(@"the GPU did not go idle", reason, cap);
+            }
+            dispatch_semaphore_signal(resume);
+            return idle ? 1 : 0;
+        }
+        pm_copy_string(@"needs macOS 26 or newer", reason, cap);
+        return 0;
+    }
 }

@@ -43,7 +43,7 @@ public final class MetalNative {
     private static MethodHandle H_shaderBenchCapture, H_takeShaderBench;
     private static MethodHandle H_passTimingEnable, H_passTimingReset, H_takePassTiming, H_takePassTimingDropped;
     private static MethodHandle H_modelsInit, H_modelReset, H_modelReady, H_modelStore, H_modelRender;
-    private static MethodHandle H_probeEnable, H_takeProbeStats, H_passProbeQueries, H_takePassTrace, H_setOption, H_metal4Enable, H_metal4Encoding;
+    private static MethodHandle H_probeEnable, H_takeProbeStats, H_passProbeQueries, H_takePassTrace, H_setOption, H_metal4Switch, H_metal4Enable, H_metal4Encoding;
     private static MethodHandle H_submit, H_completed, H_waitSubmit, H_waitIdle;
     private static MethodHandle H_sampleGpuTimestampNs, H_queryPoolCreate, H_queryPoolDestroy, H_queryWrite, H_queryRead, H_queryReadRange;
     // Resources.
@@ -158,6 +158,7 @@ public final class MetalNative {
         H_takeStat = fn("pm_take_stat", true, L, L, I);
         H_setOption = fn("pm_set_option", false, null, L, I, I);
         H_metal4Enable = fn("pm_metal4_enable", false, I, L, I, L, I);
+        H_metal4Switch = fn("pm_metal4_switch", false, I, L, L, I, L, I);
         H_metal4Encoding = fn("pm_metal4_encoding", false, I, L, L, I);
 
         H_bufferCreate = fn("pm_buffer_create", false, L, L, L);
@@ -348,7 +349,7 @@ public final class MetalNative {
         }
     }
 
-    /** Creates the device; {@code metal4} asks for the Metal 4 command model (decided here, for the session). */
+    /** Creates the device; {@code metal4} asks for the Metal 4 command model ({@link #metal4Switch} changes it later). */
     static long deviceCreate(final int a0, final int metal4) {
         try {
             return (long) H_deviceCreate.invokeExact(a0, metal4);
@@ -1385,6 +1386,18 @@ public final class MetalNative {
     static int metal4Enable(final long device, final int enable, final long reason, final int cap) {
         try {
             return (int) H_metal4Enable.invokeExact(device, enable, reason, cap);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Switches the command model between two submits. Returns 1 when the device runs the one asked for, 0 when it stays on the old one,
+     * with the reason written to reason, and -1 when something is being recorded and it has to be tried again after the next submit.
+     */
+    static int metal4Switch(final long device, final long surface, final int enable, final long reason, final int cap) {
+        try {
+            return (int) H_metal4Switch.invokeExact(device, surface, enable, reason, cap);
         } catch (Throwable t) {
             throw rethrow(t);
         }

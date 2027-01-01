@@ -67,7 +67,7 @@
   "puremetal.options.metalApi": "Metal API",
   "puremetal.options.metalApi.metal_3": "Metal 3",
   "puremetal.options.metalApi.metal_4": "Metal 4",
-  "puremetal.options.metalApi.tooltip": "Chooses which version of Apple's Metal graphics API Pure Metal uses. Both look the same and run at about the same speed.\n\nMetal 3 is recommended. Metal 4 needs macOS 26 and an M1 or newer.\n\nRestart the game after changing this.",
+  "puremetal.options.metalApi.tooltip": "Chooses which version of Apple's Metal graphics API Pure Metal uses. Both look the same and run at about the same speed.\n\nMetal 3 is recommended. Metal 4 needs macOS 26 and an M1 or newer.\n\nYou can switch while playing.",
   "puremetal.options.metalApi.unsupported": "Has no effect on this Mac: needs macOS 26 or newer on Apple silicon.",
   "puremetal.metalOff.note": "Metal turned off last launch: %s %s. %s",
   "puremetal.metalOff.reason.opengl": "draws with OpenGL directly",
