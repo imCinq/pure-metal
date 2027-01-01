@@ -73,6 +73,14 @@ public final class Metal4Config {
         return override != null ? override : enabled;
     }
 
+    /** The running game could not change over: the setting goes back to what it still uses, so that the two never disagree. */
+    static void switchFailed(final boolean running) {
+        if (override() == null && enabled != running) {
+            enabled = running;
+            ScaleConfig.writeProperties(p -> p.setProperty("metal4", Boolean.toString(enabled)));
+        }
+    }
+
     public static void setEnabled(final boolean value) {
         if (ScaleConfig.benchLocked()) {
             return;

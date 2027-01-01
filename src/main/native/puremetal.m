@@ -3001,18 +3001,17 @@ static void m4_track_start(PMDevice *d) {
     g_m4Device = d;
 }
 
+API_AVAILABLE(macos(26.0))
+static void m4_make_tracked_resident(const void *obj, const void *handles, void *d) {
+    m4_make_resident(d, (__bridge id)obj);
+}
+
 // Makes Metal 4 the active command model, with every buffer and texture that already exists resident. m4_setup has succeeded and no
 // work of the other model is left. Other threads may be creating and releasing resources meanwhile, hence the lock.
 API_AVAILABLE(macos(26.0))
 static void m4_enter(PMDevice *d) {
     pthread_mutex_lock(&d->m4Lock);
-    CFIndex count = CFDictionaryGetCount(d->m4Tracked);
-    const void **objects = count ? malloc((size_t)count * sizeof(void *)) : NULL;
-    if (objects) {
-        CFDictionaryGetKeysAndValues(d->m4Tracked, objects, NULL);
-        for (CFIndex i = 0; i < count; i++) m4_make_resident(d, (__bridge id)objects[i]);
-        free(objects);
-    }
+    CFDictionaryApplyFunction(d->m4Tracked, m4_make_tracked_resident, d);
     if (d->m4Dirty) {
         [PM_OBJ(id<MTLResidencySet>, d->m4Residency) commit];
         d->m4Dirty = 0;

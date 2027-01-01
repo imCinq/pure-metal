@@ -344,6 +344,7 @@ final class MetalDevice implements GpuDeviceBackend {
                 String name = want ? "Metal 4" : "Metal 3";
                 if (result == 0) {
                     LOGGER.warn("Pure Metal: could not switch to {}: {}", name, MemoryUtil.memUTF8(MemoryUtil.memAddress(out)));
+                    Metal4Config.switchFailed(this.metal4Encoding);
                 } else {
                     LOGGER.info("Pure Metal: switched to {} in {} ms", name, (System.nanoTime() - start) / 1_000_000L);
                 }
