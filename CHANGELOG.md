@@ -46,8 +46,8 @@
 - Shaders now has its own settings page.
 - Settings are now grouped into Display, Performance and Advanced instead of Miscellaneous and Experimental.
 - Metal 4 is no longer experimental. Pick Metal 3 or Metal 4 with the new Metal API option.
-  - You can switch while playing, without restarting or rejoining your world.
   - Metal 3 is still the default.
+- You can switch between Metal 3 and Metal 4 while playing, without restarting or rejoining your world.
 - Color Space is no longer experimental and is now under Display.
 
 **Fixes**
