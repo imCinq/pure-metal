@@ -40,6 +40,9 @@
   - Lowers input delay by about 20 ms at 60 Hz.
   - Works on every display with VSync off, instead of just 200 Hz and above.
   - The picture can tear when you turn quickly.
+- Improved Auto Render Scale.
+  - Lowers Render Scale faster when FPS drops below your target.
+  - Returns to full quality sooner when your GPU can handle it.
 
 **Fixes**
 - Fixed thin dark lines across distant water with Shaders on.
