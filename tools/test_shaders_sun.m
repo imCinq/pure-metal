@@ -3828,13 +3828,15 @@ static void test_temporal_picture(PMDevice *d, uint64_t *seq) {
 // Deep inside their shadow no pixel may be lit. PM_SUN_SNOWSHADE_ONLY=1 runs only this, PM_SUN_OUT writes the pictures.
 static void test_snow_shade(PMDevice *d, uint64_t *seq) {
     enum { W = 960, H = 600 };
-    const char *kinds[3] = { "under a snowy tree", "under leaves", "under a high roof" };
-    for (int kind = 0; kind < 3; kind++) {
+    // The last three from 40 blocks away: trees as far up as the ray of a pixel reaches, and farther (on a cliff).
+    const char *kinds[6] = { "under a snowy tree", "under leaves", "under a high roof", "far away, leaves 15 blocks up", "far away, leaves 36 blocks up", "far away, a snowy tree 36 blocks up" };
+    for (int kind = 0; kind < 6; kind++) {
+        const bool far = kind > 2, snowy = kind == 0 || kind == 5;
         memset(g_vox, 0, VOL_BYTES);
         for (int x = -40; x <= 40; x++) for (int z = -40; z <= 40; z++) { put(x, 64, z, 1); put(x, 65, z, 3); }
-        const int base = kind == 2 ? 90 : 76;
+        const int base = kind == 2 ? 90 : kind == 3 ? 80 : kind > 3 ? 101 : 76;
         for (int y = base; y < base + 3; y++) for (int x = -6; x <= 6; x++) for (int z = -6; z <= 6; z++) put(x, y, z, kind == 2 ? 1 : 2);
-        if (!kind) for (int x = -6; x <= 6; x++) for (int z = -6; z <= 6; z++) put(x, base + 3, z, 3);
+        if (snowy) for (int x = -6; x <= 6; x++) for (int z = -6; z <= 6; z++) put(x, base + 3, z, 3);
         finish_scene();
         fill_heightmap();
         Scene scene = upload_scene(d, seq);
@@ -3845,6 +3847,7 @@ static void test_snow_shade(PMDevice *d, uint64_t *seq) {
             // Looks at the middle of the shadow.
             const double away = (base - 65) / (double)c.light[1];
             Cam cam = { { 0.3 - c.light[0] * away, 72.3, -9.0 - c.light[2] * away }, 180, -38, 70 };
+            if (far) { cam.pos[1] += 24; cam.pos[2] -= 26; cam.fovyDeg = 35; }
             Frame f;
             make_frame(&f, W, H, &cam, j ? halton_d(3, 2) - 0.5 : 0, j ? halton_d(3, 3) - 0.5 : 0);
             int r = 0;
@@ -3853,7 +3856,7 @@ static void test_snow_shade(PMDevice *d, uint64_t *seq) {
             long n = 0, lit = 0;
             const double L[3] = { c.light[0], c.light[1], c.light[2] };
             for (int i = 0; i < W * H; i++) {
-                if (f.depth[i] <= 0.0f || f.material[i] != 3 || f.nrm[i * 3 + 1] < 0.5 || f.view[i] > 25.0) continue;
+                if (f.depth[i] <= 0.0f || f.material[i] != 3 || f.nrm[i * 3 + 1] < 0.5 || f.view[i] > (far ? 70.0 : 25.0)) continue;
                 // The sun's ray goes through the whole height of what is above, well inside its sides.
                 bool deep = true;
                 for (int k = 0; k < 2; k++) for (int a = 0; a < 3; a += 2) {
@@ -3865,7 +3868,7 @@ static void test_snow_shade(PMDevice *d, uint64_t *seq) {
                 lit += o.rgba[i * 4] > 0.6f;
             }
             printf("  %s snow %s, %s%s: %.3f %% of the shaded pixels are lit, of %ld\n", mode_name(d), kinds[kind], preset == 0 ? "Medium" : preset == 1 ? "High" : "Ultra", j ? ", jitter" : "", 100.0 * lit / fmax(n, 1), n);
-            CHECK(n > 20000, "snow shade: only %ld pixels in the shadow", n);
+            CHECK(n > 10000, "snow shade: only %ld pixels in the shadow", n);
             // (a little sun gets through the leaves themselves; before the fix 22 %)
             CHECK(lit * 500 < n, "snow %s: %.3f %% of the shaded pixels are lit", kinds[kind], 100.0 * lit / n);
             if (getenv("PM_SUN_OUT")) {
@@ -3882,6 +3885,64 @@ static void test_snow_shade(PMDevice *d, uint64_t *seq) {
         }
         free_scene(&scene);
     }
+}
+
+// Uneven trees with some snow on them, high above snow 40 blocks away. The camera stays still and only the MetalFX jitter moves: the shadow has to stay too.
+// PM_SUN_SNOWSHADE_ONLY=1 runs this as well.
+static void test_high_tree_shadow(PMDevice *d, uint64_t *seq) {
+    enum { W = 960, H = 600 };
+    memset(g_vox, 0, VOL_BYTES);
+    for (int x = -60; x <= 60; x++) for (int z = -60; z <= 60; z++) { put(x, 64, z, 1); put(x, 65, z, 3); }
+    for (int x = -14; x <= 14; x++) for (int z = -14; z <= 14; z++) {
+        unsigned h = (unsigned)(x * 73856093) ^ (unsigned)(z * 19349663);
+        h = (h ^ h >> 13) * 1274126177u;
+        int tall = (int)(h >> 16 & 3) - ((x + 40) % 7 < 2 || (z + 40) % 9 < 2);
+        int base = 86 + (x + 14); // from 21 to 49 blocks up
+        for (int y = 0; y < tall; y++) put(x, base + y, z, 2);
+        if (tall > 0 && h >> 20 & 1) put(x, base + tall, z, 3);
+    }
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    for (int preset = 0; preset < 3; preset++) {
+        SunCfg c = default_cfg();
+        c.div = preset ? 2 : 4; c.taps = preset == 2 ? 16 : 12; c.passes = preset == 2 ? 2 : 1; c.flags = 7; c.debug = 1;
+        set_light_elevation(&c, 50.0, 150.0);
+        const double away = 35 / (double)c.light[1];
+        float *prev = calloc((size_t)W * H, sizeof(float));
+        long n = 0, flips = 0;
+        for (int k = 0; k < 9; k++) {
+            Cam cam = { { 0.3 - c.light[0] * away, 90.3, -35.0 - c.light[2] * away }, 180, -35, 50 };
+            Frame f;
+            make_frame(&f, W, H, &cam, halton_d(k % 8 + 1, 2) - 0.5, halton_d(k % 8 + 1, 3) - 0.5);
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "high trees: sun pass");
+            for (int i = 0; i < W * H; i++) {
+                bool snow = f.depth[i] > 0.0f && f.material[i] == 3 && f.nrm[i * 3 + 1] > 0.5 && f.hit[i * 3 + 1] + g_win[1] < 66.0 && f.view[i] < 70.0;
+                float v = snow ? o.rgba[i * 4] + 1.0f : 0.0f;
+                if (v > 0.0f && prev[i] > 0.0f && fminf(v, prev[i]) < 1.9f) { n++; flips += fabsf(v - prev[i]) > 0.25f; }
+                prev[i] = v;
+            }
+            if (getenv("PM_SUN_OUT") && !k) {
+                char path[600]; snprintf(path, sizeof(path), "%s/hightree-%d.ppm", getenv("PM_SUN_OUT"), preset);
+                FILE *fp = fopen(path, "wb");
+                CHECK(fp, "cannot write %s", path);
+                if (fp) {
+                    fprintf(fp, "P6 %d %d 255\n", W, H);
+                    for (int i = 0; i < W * H; i++) for (int a = 0; a < 3; a++) fputc((int)(255 * fminf(fmaxf(o.rgba[i * 4 + a], 0), 1)), fp);
+                    fclose(fp);
+                }
+            }
+            free_out(&o); free_frame(&f);
+        }
+        printf("  %s shadow of high trees, %s: %.2f %% of the shaded pixels change per jitter step, of %ld\n", mode_name(d), preset == 0 ? "Medium" : preset == 1 ? "High" : "Ultra", 100.0 * flips / fmax(n, 1), n);
+        // Before the fix 3.78 and 5.03 %, with most of the shadow missing: its pixels' rays ended below the trees.
+        CHECK(n > 450000, "shadow of high trees: only %ld shaded pixels", n);
+        CHECK(!preset || 100.0 * flips / n < 0.6, "shadow of high trees flickers: %.2f %%", 100.0 * flips / n);
+        free(prev);
+    }
+    free_scene(&scene);
 }
 
 // Light on snow tops from step to step: on full blocks while the camera moves slowly (edges only), and on leaves, carried off the voxel grid by the wind, while the wind goes on.
@@ -4310,7 +4371,7 @@ int main(void) {
             if (getenv("PM_SUN_LONE_ONLY")) { test_lone_leaf_shadow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_ROOF_ONLY")) { test_plant_roof(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SNOW_ONLY")) { test_snow_edges(d, &seq); test_swaying_snow(d, &seq); pm_device_destroy(d); continue; }
-            if (getenv("PM_SUN_SNOWSHADE_ONLY")) { test_snow_shade(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_SNOWSHADE_ONLY")) { test_snow_shade(d, &seq); test_high_tree_shadow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_LEAFSNOW_ONLY")) { test_leaf_snow_light(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_TX_ONLY")) { test_temporal_picture(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SFLICKER_ONLY")) { test_moving_shadow_flicker(d, &seq); pm_device_destroy(d); continue; }
@@ -4359,6 +4420,7 @@ int main(void) {
             test_jitter_flicker(d, &seq);
             test_temporal_picture(d, &seq);
             test_snow_shade(d, &seq);
+            test_high_tree_shadow(d, &seq);
             test_leaf_snow_light(d, &seq);
             test_moving_shadow_flicker(d, &seq);
             build_stage();

@@ -12255,6 +12255,8 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     }
     uy = select(uy, uint4(0u), back);
     float leafReach = any(leafS && uy >= 200u) || (farOk && any(plantT)) ? 32.0 : 0.0; // (between tufts no texel may lie on the ground, so nothing tells of a canopy)
+    // Leaves this far away may be anywhere beyond it, also past the end of the pixel's ray (trees on a cliff).
+    bool highLeaf = any(leafS && uy >= 240u);
     if (any(leafS)) {
         // A nearer leaf: at least as far as the texels found it, or the pixel's own ray stops short of it and lights up the shadow.
         uint4 ly = select(uint4(0u), uy, leafS);
@@ -12298,6 +12300,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     for (int k = 0; k < steps; k++) {
         float t = min(next.x, min(next.y, next.z));
         if (t >= limit) {
+            if (highLeaf && trans >= 1.0) return vis;
             float blend = mix((1.0 - smoothstep(192.0, 240.0, bAvg)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bAvg)), 1.0, own);
             blend *= baseW;
             // Even the brightest tap can be on the wrong side of an edge, so use the clear ray itself.
