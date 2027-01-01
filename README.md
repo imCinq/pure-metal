@@ -111,8 +111,6 @@ Runs on Metal on Fabric and NeoForge, on by default. Keep DH's rendering engine 
 - **If distant terrain flickers:** turn off Anti-Aliasing in Distant Horizons' settings.
 - **If DH can't use Metal:** the game falls back to its default renderer while DH is installed, and F3 shows why. To keep Metal, remove DH.
 
-![Distant Horizons](docs/gallery/3-distant-horizons.webp)
-
 ## Troubleshooting
 
 - **Iris and other shader mods aren't supported.** Use the built-in Shaders instead.
