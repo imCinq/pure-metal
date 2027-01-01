@@ -20,18 +20,18 @@ Pure Metal is a client-side mod that makes Minecraft Java run on Apple's Metal i
 
 ## Performance
 
-![Pure Metal vs Vulkan vs OpenGL with Sodium: 365 vs 262 vs 164 FPS average, 209 vs 151 vs 105 FPS 1% low](docs/gallery/1-sodium.webp)
+![Average FPS of Pure Metal, Vulkan and OpenGL: 528, 324 and 154 with Sodium, 486, 282 and 64 without. 1% lows: 261, 236 and 96 with Sodium, 256, 213 and 46 without](docs/gallery/1-sodium.webp)
 
 Average FPS / 1% low (the frame rate of the slowest 1% of frames). Higher is better.
 
 | Setup | Pure Metal | Vulkan | OpenGL |
 | --- | --- | --- | --- |
-| Without Sodium | **357** / **224** | 246 / 107 | 68 / 46 |
-| With Sodium 0.9.4 | **365** / **209** | 262 / 151 | 164 / 105 |
+| With Sodium 0.9.4 | **528** / **261** | 324 / 236 | 154 / 96 |
+| Without Sodium | **486** / **256** | 282 / 213 | 64 / 46 |
 
-Compared with Minecraft's own Vulkan renderer, that is 39% more FPS with Sodium and 45% more without it. The 1% lows are 39% higher with Sodium and more than twice as high without it.
+Compared with Minecraft's own Vulkan renderer, that is 63% more FPS with Sodium and 72% more without it. The 1% lows are 11% higher with Sodium and 20% higher without it.
 
-*Minecraft 26.4, Pure Metal 1.3.0, MacBook Air M5, 2940x1846 fullscreen. Default settings, render distance 16, VSync off, no FPS cap, Improved Transparency off. Same seed and flight route: a 50 second warm-up, then 30 seconds measured. One run each.*
+*Minecraft 26.4.1, Pure Metal 1.5.0, MacBook Air M5 on battery, 2940x1846 fullscreen. Default settings, render distance 16, VSync off, no FPS cap, Improved Transparency off. Same seed and flight route: a 35 second warm-up, then 30 seconds measured. Median of two runs each, three for OpenGL with Sodium.*
 
 **[Benchmark your Mac](docs/BENCHMARKING.md#benchmark-your-mac)**
 
