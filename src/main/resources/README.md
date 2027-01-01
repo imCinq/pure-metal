@@ -17,7 +17,7 @@ Turn them on in Video Settings → Pure Metal → **Shaders**. You don't need Ir
 | <strong>Off</strong> | Vanilla | None |
 | <strong>Low</strong> | Atmospheric sky, color grading and ambient occlusion (AO) | Low |
 | <strong>Medium</strong> | Low, plus sun shadows, volumetric clouds with cloud shadows and shaded water | Medium |
-| <strong>High</strong> | Medium, plus sharper shadows, bloom, haze and light shafts, water and metal block reflections, underwater sun rays and caustics, indirect and colored block lighting, auroras, rainbows and wet ground | High |
+| <strong>High</strong> | Medium, plus sharper shadows, bloom, haze and light shafts, water and metal block reflections, water ripples, underwater sun rays and caustics, indirect and colored block lighting, auroras, rainbows and wet ground | High |
 | <strong>Ultra</strong> | High, plus smoother shadows, sharper water reflections and sunlight colored by stained glass | Very high |
 
 Each effect can also be changed on its own, including wind strength for plants and leaves. Works in every dimension, with and without Sodium.
@@ -51,6 +51,7 @@ _Minecraft 26.4, Pure Metal 1.3.0, MacBook Air M5, 2940x1846 fullscreen. Default
 
 *   **Fast Terrain** (macOS 15+): roughly halves GPU work per frame with no visible change.
 *   **Terrain LOD:** simplifies distant terrain at render distance 16+.
+*   **Hidden Terrain Culling:** skips terrain hidden behind hills and mountains.
 *   **Smoother Chunk Loading:** less stutter while flying and exploring without Sodium.
 
 **Optional**
@@ -62,7 +63,7 @@ _Minecraft 26.4, Pure Metal 1.3.0, MacBook Air M5, 2940x1846 fullscreen. Default
 *   **Smooth Frame Pacing:** reduces small stutters with VSync on.
 *   **Allow Tearing:** lowers input delay with VSync off. The picture may tear.
 *   **Color Space:** Display P3 gives more saturated colors on wide-gamut screens.
-*   **Metal API:** Metal 3 (default) or Metal 4 (macOS 26+). Both run at about the same speed.
+*   **Metal API:** Metal 3 (default) or Metal 4 (macOS 26+). Switch while playing, no restart needed.
 
 ## Distant Horizons
 

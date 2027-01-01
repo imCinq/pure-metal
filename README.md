@@ -46,7 +46,7 @@ Video Settings → Pure Metal → **Shaders**. You don't need Iris or a shader p
 | **Off** | Vanilla | None |
 | **Low** | Atmospheric sky, color grading and ambient occlusion (AO) | Low |
 | **Medium** | Low, plus sun shadows, volumetric clouds with cloud shadows and shaded water | Medium |
-| **High** | Medium, plus sharper shadows, bloom, haze and light shafts, water and metal block reflections, underwater sun rays and caustics, indirect and colored block lighting, auroras, rainbows and wet ground | High |
+| **High** | Medium, plus sharper shadows, bloom, haze and light shafts, water and metal block reflections, water ripples, underwater sun rays and caustics, indirect and colored block lighting, auroras, rainbows and wet ground | High |
 | **Ultra** | High, plus smoother shadows, sharper water reflections and sunlight colored by stained glass | Very high |
 
 Shaders work in every dimension and with all other Pure Metal settings, Sodium and Distant Horizons, but not with Iris or other shader mods.
@@ -57,7 +57,7 @@ Shaders work in every dimension and with all other Pure Metal settings, Sodium a
 | --- | --- |
 | **Shader Shadows** | Sun and cloud shadows, contact shadows and AO. High and Ultra add indirect light, where nearby walls and floors tint each other, and wet ground in rain |
 | **Volumetric Clouds** | 3D clouds that cast shadows. Off uses vanilla clouds |
-| **Water Effects** | Ripples, lighting and reflections. High and Ultra also reflect the land. Underwater, it adds sun rays and moving light patterns (these also need Glow and Light Shafts) |
+| **Water Effects** | Waves, lighting and reflections. High and Ultra also reflect the land, and players, mobs and boats leave ripples and splash rings. Underwater, it adds sun rays and moving light patterns (these also need Glow and Light Shafts) |
 | **Reflective Materials** | High and Ultra: iron, gold, diamond, emerald, netherite and clean copper blocks reflect the world around them |
 | **Glow and Light Shafts** | Bloom, distance haze and light shafts. Underwater, it makes the water change color with the time of day |
 | **Colored Block Lighting** | High and Ultra with Shader Shadows on: torches, lanterns, exposed ores and other light sources tint the blocks around them. 60% by default, 0% turns it off |
@@ -79,6 +79,7 @@ Shaders work in every dimension and with all other Pure Metal settings, Sodium a
 
 - **Fast Terrain** (macOS 15+): cuts the GPU work per frame roughly in half. The game looks the same. On a MacBook Air M2, FPS went from 157 to 294 with Sodium and from 86 to 154 without it, switched on and off at the same spot. It turns itself off if a resource pack or mod changes the terrain shaders, and F3 shows whether it is on.
 - **Terrain LOD:** at render distance 16+, simplifies distant terrain, leaves, plants and water. Nearby terrain and glass stay unchanged.
+- **Hidden Terrain Culling:** skips terrain hidden behind hills and mountains, with and without Sodium. About 11% more FPS when standing still with Sodium and Shaders off.
 - **Smoother chunk loading** (without Sodium): matches background chunk building to your Mac's cores and temperature, and uploads terrain between frames instead of in the middle of one. Sodium already handles both itself.
 - **Sound priority:** keeps sound playback from causing brief hitches when the CPU is busy, with and without Sodium.
 
@@ -99,7 +100,7 @@ Off by default. Draws the 3D world at fewer pixels and scales it up. Menus, chat
 - **Smooth Frame Pacing** (needs VSync): shows frames at an even pace.
 - **Allow Tearing** (VSync off): shows frames as soon as they are ready for lower input delay. May tear.
 - **Color Space:** Display P3 gives more saturated colors on wide-gamut screens. sRGB is the default.
-- **Metal API:** Metal 3 (default, recommended) or Metal 4, Apple's newer graphics API (macOS 26). Both run at about the same speed.
+- **Metal API:** Metal 3 (default, recommended) or Metal 4, Apple's newer graphics API (macOS 26). Both look the same and run at about the same speed. You can switch while playing, without restarting.
 
 ## Distant Horizons
 
