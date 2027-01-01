@@ -337,6 +337,9 @@ final class MetalPipeline implements BackendRenderPipeline {
             for (int si = 0; si < shaders.size(); si++) {
                 SpvModule shader = shaders.get(si);
                 MetalShaderTranslator.Result msl = translated.get(si);
+                if (terrain && shader.type() == ShaderType.VERTEX) {
+                    msl = MetalShaderTranslator.closeSectionGaps(msl); // before the variants below keep their copy
+                }
                 String label = info.name() + " (" + shader.name() + ") " + shader.type();
                 int constant = shader.type() != ShaderType.VERTEX
                     && msl.source().contains("function_constant(" + io.github.imcinq.puremetal.lod.LodTextureRepeat.EARLY_OUT_CONSTANT_ID + ")")

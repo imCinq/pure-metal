@@ -35,6 +35,24 @@ final class MetalShaderTranslator {
     private static final String UNPACK_POSITION = "float3(float((_packed & 255) - 7), "
         + "float(((_packed >> 8) & 255) - 7), float(((_packed >> 16) & 255) - 7))";
 
+    private static final Pattern SODIUM_POSITION = Pattern.compile(
+        "float3 position = \\(_vert_position \\+ translation\\) - ([A-Za-z_]\\w*)\\.u_CameraOffset;");
+    private static final Pattern VANILLA_POSITION = Pattern.compile(
+        "float3 pos = \\(vertexData\\.position \\+ float3\\(in\\.ChunkPosition - int3\\((\\w+)\\.CameraBlockPos\\)\\)\\) \\+ float3\\((\\w+)\\.CameraOffset\\);");
+
+    /**
+     * Relaxed math may add the camera and the section offset in any order, so the corner two sections share could round differently and leave a gap that shows
+     * the sky. Adding the block offsets as whole steps (Sodium stores 1/32768 block) gives both sides the same number before the camera is taken off.
+     */
+    static Result closeSectionGaps(final Result stage) {
+        String source = stage.source();
+        source = SODIUM_POSITION.matcher(source).replaceFirst(
+            "float3 position = (float3(int3(rint(_vert_position * 32768.0)) + int3(rint(translation)) * 32768) * 3.0517578125e-05) - $1.u_CameraOffset;");
+        source = VANILLA_POSITION.matcher(source).replaceFirst(
+            "float3 pos = (float3(int3(rint(vertexData.position * 65536.0)) + (in.ChunkPosition - int3($1.CameraBlockPos)) * 65536) * 1.52587890625e-05) + float3($2.CameraOffset);");
+        return new Result(source, stage.entryPoint());
+    }
+
     static Result optimizeTerrain(Result stage, boolean fragment) {
         String source = stage.source();
         if (fragment) {
