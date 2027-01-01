@@ -1,8 +1,10 @@
 package io.github.imcinq.puremetal.lod;
 
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.regex.Pattern;
@@ -40,20 +42,28 @@ public final class SodiumLodShape {
     private static final Pattern INCLUDE = Pattern.compile("^\\s*#\\s*include\\s*[<\"]([^>\"]+)[>\"]", Pattern.MULTILINE);
     private static final Pattern ASSIGN_POSITION = Pattern.compile("_vert_position\\s*([-+*/%&|^]|<<|>>)?=(?!=)");
     private static final Pattern ASSIGN_MATERIAL = Pattern.compile("_material_params\\s*([-+*/%&|^]|<<|>>)?=(?!=)");
-    private static volatile String sampling;
+    private static final String SAMPLING_START = "vec4 sampleNearest(";
+    /** Length and SHA-256 of the sampling functions the early-out relies on; the same in Sodium 0.9.2 to 0.9.4. */
+    private static final int SAMPLING_LENGTH = 2226;
+    private static final String SAMPLING_HASH = "4e9debb2567b7208c31fa91430a64236966da452f1b5ae0fc722b18fccf7f879";
 
     private SodiumLodShape() {}
 
-    /** The stock sampleNearest (both overloads) and sampleRGSS definitions the early-out copies; identical in Sodium 0.9.2 to 0.9.4. */
-    static String stockSampling() {
-        String text = sampling;
-        if (text == null) {
-            try (var in = SodiumLodShape.class.getResourceAsStream("/assets/puremetal/shaders/sodium_sampling_stock.glsl")) {
-                if (in == null) throw new IllegalStateException("Missing shader resource sodium_sampling_stock.glsl");
-                sampling = text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-            } catch (IOException e) { throw new IllegalStateException(e); }
+    /** Where Sodium's sampling functions (sampleNearest, both overloads, then sampleRGSS) start, or -1 unless exactly one unchanged copy is present. */
+    private static int stockSampling(String fragment) {
+        int found = -1;
+        for (int i = fragment.indexOf(SAMPLING_START); i >= 0; i = fragment.indexOf(SAMPLING_START, i + 1)) {
+            if (i + SAMPLING_LENGTH > fragment.length() || !sha256(fragment.substring(i, i + SAMPLING_LENGTH)).equals(SAMPLING_HASH)) continue;
+            if (found >= 0) return -1;
+            found = i;
         }
-        return text;
+        return found;
+    }
+
+    private static String sha256(String text) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) { throw new AssertionError(e); }
     }
 
     /**
@@ -84,9 +94,8 @@ public final class SodiumLodShape {
         if (vertex.contains("_material_params") || fragment.contains("_material_params")) return "the shader reads the material bits";
         // Fragment: one main, the exact sample expression the patch replaces, and the stock sampling functions the early-out is bit-identical to.
         if (!once(fragment, fc, MAIN) || !once(fragment, fc, SAMPLE) || fc.indexOf(SAMPLE) < fc.indexOf(MAIN)) return "fragment main or sample expression changed";
-        String stock = stockSampling();
-        int at = fragment.indexOf(stock);
-        if (count(fragment, stock) != 1 || !fc.startsWith("vec4 sampleNearest(", at) || depth(fc, at) != 0 || at > fc.indexOf(MAIN)) return "sampleRGSS or sampleNearest changed";
+        int at = stockSampling(fragment);
+        if (at < 0 || !fc.startsWith(SAMPLING_START, at) || depth(fc, at) != 0 || at > fc.indexOf(MAIN)) return "sampleRGSS or sampleNearest changed";
         if (count(fc, "uniform sampler2D u_BlockTex;") != 1 || count(fc, "in vec2 v_TexCoord;") != 1) return "block texture or texture coordinate declaration changed";
         if (count(gc, "vec2 u_TexelSize;") != 1 || count(gc, "bool u_UseRGSS;") != 1) return "u_TexelSize or u_UseRGSS declaration changed";
         return null;
