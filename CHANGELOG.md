@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.4.3
+## 1.5.0
 
 **Shaders**
 - Added a soft, slightly moving shoreline where water meets land.
