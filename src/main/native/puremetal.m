@@ -9158,7 +9158,8 @@ PM_EXPORT int pm_shaders_sky_inpass(PMDevice *d, int flags) {
 // Runs the P1 light pass over the world: `colorView` (RGBA8Unorm or RGBA16Float render target, its alpha holds the packed light) is loaded and
 // stored with only its alpha written (all channels for flags bit 0, the debug view), `depthView` (Depth32Float or Depth32Float_Stencil8, same size)
 // is read as a texture (or used as a read-only depth attachment for Early-Z when render-target usage is present). flags bit 3 (8): sky-only mode (no light
-// consumers, skips shLight allocation/write and terrain decode). Called between pm_pass_end and the pass's reopening (Load on every attachment), or standalone.
+// consumers, skips shLight allocation/write and terrain decode; without bit 1 nothing is drawn). Bit 4 (16): with bit 3, the sky alone or nothing (0), because
+// the light is decoded later this frame. Called between pm_pass_end and the pass's reopening (Load on every attachment), or standalone.
 // Returns 1 when the pass was encoded, 0 when it was skipped.
 PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthView, int flags) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
@@ -9186,6 +9187,12 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
         // block, or if the sky pipeline fails, the plain light pass runs (the caller then sees the sky as not drawn: pm_shaders_light_pass returns 1 only).
         int sky = !debug && (flags & 2) && d->shSkyValid && d->shSky.size[0] == (float)color.width && d->shSky.size[1] == (float)color.height;
         d->shSkyValid = 0;
+        // No light consumers and no sky: it was drawn before Distant Horizons' terrain. Nothing to encode, the steps after this pass still run.
+        if ((flags & 8) && !(flags & (1 | 2 | 4))) {
+            d->shSkyDrawn = 0;
+            d->shLightFresh = 0;
+            return 1;
+        }
         bool canDepthAttach = (depth.usage & MTLTextureUsageRenderTarget) != 0;
         int df = depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? 1 : 0;
         bool skyOnly = sky && !skyView && (flags & 8) != 0 && canDepthAttach;
@@ -9212,6 +9219,8 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
                 if (fastSkyPipe) fastMode = 3;
             }
         }
+
+        if ((flags & 16) && fastMode != 1) return 0;
 
         id<MTLRenderPipelineState> pipe = nil;
         if (!fastMode) {

@@ -260,6 +260,19 @@ static void test_view(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, int scene,
     assert(pm_shaders_sky_params(d, &k, (int)sizeof(k)) == 1);
     assert(pm_shaders_light_pass(d, color, depth, 2) == 1 && d->shSkyDrawn == 1);
     pm_copy_texture_to_buffer(d, color, 0, 0, 0, 0, VW, VH, rbAfter, 0, VW * 8);
+    // Distant Horizons order: the sky alone first (the packed light stays packed), then the light pass without the sky. Same image as the one pass.
+    void *early = pm_retain(make_tex(d, MTLPixelFormatRGBA16Float, VW, VH));
+    void *rbEarly = pm_buffer_create(d, n * 8), *rbSplit = pm_buffer_create(d, n * 8);
+    draw_full(d, pipe, ds, early, depth, VW, VH, clear, &k, (int)sizeof(k), &cam, (int)sizeof(cam));
+    assert(pm_shaders_light_pass(d, early, depth, 2 | 8 | 16) == 0); // nothing staged: nothing drawn
+    assert(pm_shaders_sky_params(d, &k, (int)sizeof(k)) == 1);
+    assert(pm_shaders_light_pass(d, early, depth, 2 | 8 | 16) == 1 && d->shSkyDrawn == 1);
+    assert(pm_shaders_sky_params(d, &k, (int)sizeof(k)) == 1);
+    assert(pm_shaders_light_pass(d, early, depth, 8) == 1 && d->shSkyDrawn == 0); // no light consumers: no second sky
+    pm_copy_texture_to_buffer(d, early, 0, 0, 0, 0, VW, VH, rbEarly, 0, VW * 8);
+    assert(pm_shaders_sky_params(d, &k, (int)sizeof(k)) == 1);
+    assert(pm_shaders_light_pass(d, early, depth, 0) == 1 && d->shSkyDrawn == 0);
+    pm_copy_texture_to_buffer(d, early, 0, 0, 0, 0, VW, VH, rbSplit, 0, VW * 8);
     // The sky view: the bare sky on every pixel.
     draw_full(d, pipe, ds, bare, depth, VW, VH, clear, &k, (int)sizeof(k), &cam, (int)sizeof(cam));
     assert(pm_shaders_sky_params(d, &k, (int)sizeof(k)) == 1);
@@ -271,6 +284,11 @@ static void test_view(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, int scene,
     submit_and_wait(d, seq);
     const uint16_t *before = pm_buffer_contents(rbBefore), *after = pm_buffer_contents(rbAfter), *bareP = pm_buffer_contents(rbBare);
     const float *z = pm_buffer_contents(rbDepth);
+    const uint16_t *earlyP = pm_buffer_contents(rbEarly), *splitP = pm_buffer_contents(rbSplit);
+    for (size_t i = 0; i < n; i++) {
+        CHECK(memcmp(splitP + i * 4, after + i * 4, 8) == 0, "%s: pixel %zu differs with the sky drawn first", SCENES[scene], i);
+        if (z[i] > 0.0f) CHECK(memcmp(earlyP + i * 4, before + i * 4, 8) == 0, "%s: the early sky changed ground pixel %zu", SCENES[scene], i);
+    }
     int skyPx = 0, groundPx = 0;
     float worst = 0.0f;
     for (size_t i = 0; i < n; i++) {
@@ -298,6 +316,7 @@ static void test_view(PMDevice *d, uint64_t *seq, id<MTLLibrary> lib, int scene,
         snprintf(path, sizeof(path), "%s/%s_view.png", dir, SCENES[scene]);
         write_png(path, pm_buffer_contents(rb8), VW, VH);
     }
+    pm_release(early); pm_release(rbEarly); pm_release(rbSplit);
     pm_release(color); pm_release(bare); pm_release(depth); pm_release(out8);
     pm_release(rbBefore); pm_release(rbAfter); pm_release(rbBare); pm_release(rbDepth); pm_release(rb8);
     pm_release(ds);

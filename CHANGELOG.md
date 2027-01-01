@@ -8,7 +8,7 @@
 - Shadows on nearby snow have clean edges that stay in place as you move.
 - Snow on leaves no longer flickers in the wind.
 - Reduced flicker of small sunlit and shaded spots near you with MetalFX Temporal.
-- Distant Horizons terrain no longer takes on the color of the sky or sunset while nearby terrain keeps its own (fixes [#44](https://github.com/imCinq/pure-metal/issues/44)).
+- Fixed Distant Horizons terrain taking on the color of the sky, such as blue mountains by day and orange ones at sunset (fixes [#44](https://github.com/imCinq/pure-metal/issues/44)).
 
 **Performance**
 - Pure Metal is now much faster in heavy terrain. Compared to 1.4.2 at a mountain view with 32 chunks and Shaders off:

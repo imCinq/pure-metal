@@ -121,6 +121,16 @@ public final class MetalShaders {
         return backend instanceof MetalRenderPass pass && pass.inPass(device -> MetalNative.shadersSkyInpass(device, flags) == 1);
     }
 
+    /** Draws only the staged analytic sky, in a pass of its own (no render pass open). The packed light in the color's alpha is left alone. False: nothing drawn. */
+    public static boolean skyStandalone(final GpuTextureView color, final GpuTextureView depth) {
+        MetalDevice device = MetalDevice.current;
+        if (device == null || !(color instanceof MetalTextureView c) || !(depth instanceof MetalTextureView d) || c.isClosed() || d.isClosed()) {
+            return false;
+        }
+        c.metalTexture().beforeWrite(false);
+        return MetalNative.shadersLightPass(device.handle(), c.handle(), d.handle(), 2 | 8 | 16) == 1;
+    }
+
     // Inside or above the layer, translucent terrain must already be in the
     // target when cloud transmittance is applied. The shadow map stays in P1.
     private static boolean lateClouds;

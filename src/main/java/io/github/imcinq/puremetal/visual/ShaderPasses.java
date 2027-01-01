@@ -133,6 +133,7 @@ public final class ShaderPasses {
         if (!enabled()) {
             return;
         }
+        lightPassReached = true;
         boolean packed = closeWindow();
         if (!packed && !forceLightPass()) {
             if (needsLightData()) {
@@ -160,7 +161,9 @@ public final class ShaderPasses {
         boolean needLight = packed || needsLightData();
         int flags = lightFlags() | skyFlags(skyStaged) | (!needLight && skyStaged ? 8 : 0);
         boolean done;
-        if (!needLight && skyStaged && !voxelDebug && !sun && !cloudsStaged && !waterStaged && !io.github.imcinq.puremetal.bench.PassTiming.ENABLED
+        if (skyBeforeDh && !needLight && !voxelDebug && !sun && !cloudsStaged && !waterStaged) {
+            done = true; // the sky was all there was to draw
+        } else if (!needLight && skyStaged && !skyBeforeDh && !voxelDebug && !sun && !cloudsStaged && !waterStaged && !io.github.imcinq.puremetal.bench.PassTiming.ENABLED
             && pass instanceof FrontendRenderPassAccessor inPassAccessor && MetalShaders.skyInPass(inPassAccessor.puremetal$backend(), flags)) {
             done = true;
         } else {
@@ -195,6 +198,7 @@ public final class ShaderPasses {
         if (!enabled()) {
             return;
         }
+        lightPassReached = true;
         boolean packed = closeWindow();
         if (!packed && !forceLightPass()) {
             if (needsLightData()) {
@@ -339,6 +343,8 @@ public final class ShaderPasses {
         waterUnder = false;
         skyWanted = false;
         skySuppressed = false;
+        skyBeforeDh = false;
+        lightPassReached = false;
         gradeOverworld = false;
         atmosWanted = false;
         if (!enabled()) {
@@ -467,8 +473,7 @@ public final class ShaderPasses {
             SUN_LIGHT.compute(sky.sunAngle, sky.moonAngle, sky.moonPhase.index(), rain, thunder, shadows);
             sunComputed = true;
         }
-        // LODs get only what nearby terrain gets too, or they stand out in another color (issue #44).
-        stageDhParams(camera, dhOverworld && (shadows || Shaders.haze() || Shaders.water()), shadows, rain, thunder);
+        stageDhParams(camera, dhOverworld, rain, thunder);
         captureReflections(camera, atmospheric, sunComputed && SUN_LIGHT.active, rain);
         if (!shadows || !atmospheric || !(overworldSky || aoOnly) || !lmOk) {
             return;
@@ -553,6 +558,10 @@ public final class ShaderPasses {
     /** The analytic sky replaces vanilla's sky disc and sunrise fan this frame (captureFrame), and the sky renderer did leave them out (the mixin). */
     private static boolean skyWanted;
     private static boolean skySuppressed;
+    /** The sky was already drawn this frame, under Distant Horizons' terrain: the light pass leaves it out. */
+    private static boolean skyBeforeDh;
+    /** The P1 hook ran this frame (then the sky is drawn, too late for {@link #skyBeforeDh(RenderPass)}). */
+    private static boolean lightPassReached;
     private static net.minecraft.client.renderer.fog.@Nullable FogData skyFogData;
     private static boolean warnedSky;
     private static boolean loggedSky;
@@ -910,7 +919,7 @@ public final class ShaderPasses {
 
     private static final java.nio.ByteBuffer DH_INVERSE = java.nio.ByteBuffer.allocateDirect(64).order(java.nio.ByteOrder.LITTLE_ENDIAN);
 
-    private static void stageDhParams(final CameraRenderState camera, final boolean active, final boolean relight, final double rain, final double thunder) {
+    private static void stageDhParams(final CameraRenderState camera, final boolean active, final double rain, final double thunder) {
         if (!active || camera.fogData == null || camera.fogData.color == null) {
             if (dhReady) {
                 dhReady = false;
@@ -946,12 +955,12 @@ public final class ShaderPasses {
          .putFloat((float) fogEnd);
         // 6: skyCol (sRGB zenith sky color for DH water reflection), waterOn flag (w)
         b.putFloat((float) SKY.zenith[0]).putFloat((float) SKY.zenith[1]).putFloat((float) SKY.zenith[2]).putFloat(Shaders.water() ? 1.0F : 0.0F);
-        // 7: LOD distance haze by preset: rate (per block; 0 also turns the sun glow off), cap, desaturation; sun relight flag (w)
+        // 7: LOD distance haze by preset: rate (per block), cap, desaturation
         int q = Shaders.quality();
-        float hazeRate = !Shaders.haze() ? 0.0F : q >= 3 ? 1.0F / 700.0F : q == 2 ? 1.0F / 850.0F : 1.0F / 1000.0F;
+        float hazeRate = q >= 3 ? 1.0F / 700.0F : q == 2 ? 1.0F / 850.0F : 1.0F / 1000.0F;
         float hazeCap = q >= 3 ? 0.68F : q == 2 ? 0.60F : 0.50F;
         float hazeDesat = q >= 3 ? 0.40F : q == 2 ? 0.35F : 0.30F;
-        b.putFloat(hazeRate).putFloat(hazeCap).putFloat(hazeDesat).putFloat(relight ? 1.0F : 0.0F);
+        b.putFloat(hazeRate).putFloat(hazeCap).putFloat(hazeDesat).putFloat(0.0F);
         b.flip();
         dhReady = MetalShaders.dhParams(b);
     }
@@ -1319,9 +1328,29 @@ public final class ShaderPasses {
         return ok;
     }
 
-    /** Light pass flags with the sky bits when the sky block was staged. */
+    /**
+     * Distant Horizons is about to draw its terrain into the world: draws the sky first. {@code pass}: the open world pass (classic transparency), or null when none
+     * is open (OIT). When it cannot be drawn here, the light pass draws it as it does without Distant Horizons.
+     */
+    public static void skyBeforeDh(final @Nullable RenderPass pass) {
+        if (!enabled() || skyBeforeDh || lightPassReached || !skySuppressed || SKY.viewSky) {
+            return;
+        }
+        if (pass != null) {
+            long size = pass instanceof FrontendRenderPassAccessor sized ? MetalShaders.passSize(sized.puremetal$backend()) : 0L;
+            skyBeforeDh = size != 0L && prepareSky((int)(size >>> 32), (int)(size & 0xFFFFFFFFL))
+                && MetalShaders.skyInPass(((FrontendRenderPassAccessor)pass).puremetal$backend(), 2 | 8);
+            return;
+        }
+        com.mojang.blaze3d.pipeline.RenderTarget main = Minecraft.getInstance().gameRenderer.mainRenderTarget();
+        GpuTextureView color = main.getColorTextureView();
+        GpuTextureView depth = main.getDepthTextureView();
+        skyBeforeDh = color != null && depth != null && prepareSky(depth.getWidth(0), depth.getHeight(0)) && MetalShaders.skyStandalone(color, depth);
+    }
+
+    /** Light pass flags with the sky bits when the sky block was staged and the sky is not drawn yet. */
     private static int skyFlags(final boolean staged) {
-        return staged ? 2 | (SKY.viewSky ? 4 : 0) : 0;
+        return staged && !skyBeforeDh ? 2 | (SKY.viewSky ? 4 : 0) : 0;
     }
 
     private static void noteSkyResult(final boolean staged, final boolean done) {

@@ -41,7 +41,8 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         }
         if (mixinClassName.endsWith(".compat.DistantHorizonsApiMixin") || mixinClassName.endsWith(".compat.DistantHorizonsCloudMixin")
             || mixinClassName.endsWith(".compat.DistantHorizonsChatMixin")
-            || mixinClassName.endsWith(".compat.DistantHorizonsDepthMixin")) {
+            || mixinClassName.endsWith(".compat.DistantHorizonsDepthMixin")
+            || mixinClassName.endsWith(".compat.DistantHorizonsSkyMixin")) {
             return io.github.imcinq.puremetal.backend.DistantHorizonsExperiment.enabled();
         }
         if (mixinClassName.endsWith(".perf.sodium.FluidDefaultContextMixin")) {
