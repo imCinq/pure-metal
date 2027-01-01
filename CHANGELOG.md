@@ -60,7 +60,7 @@
 - Fixed Distant Horizons terrain taking on the color of the sky, such as blue mountains by day and orange ones at sunset (fixes [#44](https://github.com/imCinq/pure-metal/issues/44)).
 - Fixed thin dark lines across distant water with Shaders on.
 - Fixed jagged pale lines in water reflections on High and Ultra.
-- Fixed missing and flickering shadows from trees high above distant ground on High and Ultra.
+- Fixed missing and flickering shadows from trees high above distant ground on Medium, High and Ultra.
 - Fixed Terrain LOD doing nothing on NeoForge without Sodium.
 - Fixed about 90 MB of memory staying in use after turning off High shaders with Metal 4.
 
