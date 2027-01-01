@@ -2,7 +2,12 @@
 
 ## 1.5.0
 
+<img src="docs/gallery/11-water-ripples-1.5.0.webp" width="400" alt="Pure Metal 1.5.0 Shaders: water ripples from a boat, a swimmer, a dive, animals, and from underwater">
+
+> Happy New Year's everybody! Hope you all have an amazing 2027 :) 
+
 **Shaders**
+- Added water ripples from players, boats and mobs, including splash rings when they fall in (High and Ultra). Ultra has higher quality waves.
 - Added a soft, slightly moving shoreline where water meets land.
 - Water gets darker and bluer the deeper you look while underwater.
 - Shadows on nearby snow have clean edges that stay in place as you move.
