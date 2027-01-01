@@ -7,6 +7,7 @@ import io.github.imcinq.puremetal.perf.GenerationCapOptions;
 import java.util.List;
 import net.minecraft.client.Options;
 import net.minecraft.client.OptionInstance;
+import net.minecraft.client.gui.components.AbstractCycleButton;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.FocusableTextWidget;
 import net.minecraft.client.gui.screens.Screen;
@@ -16,6 +17,7 @@ import net.minecraft.network.chat.Component;
 /** Pure Metal's own screen, opened from Video Settings: Resolution, Terrain, a button to the Shaders page, Display, Performance and Advanced (Sodium's pages group the same options). */
 public final class PureMetalOptionsScreen extends OptionsSubScreen {
     private OptionInstance<?>[] lodOptions = {};
+    private OptionInstance<Metal4Config.Version> metalApi;
 
     public PureMetalOptionsScreen(final Screen lastScreen, final Options options) {
         super(lastScreen, options, Component.literal("Pure Metal"));
@@ -50,9 +52,23 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         this.list.addHeader(Lang.text("puremetal.options.section.performance"));
         this.list.addSmall(io.github.imcinq.puremetal.perf.BatterySaverOptions.vanilla(), GenerationCapOptions.vanilla());
         this.list.addHeader(Lang.text("puremetal.options.section.advanced"));
-        var metalApi = ScaleOptions.vanillaMetalApi();
-        this.list.addSmall(metalApi);
-        this.lock(metalApi, !Metal4Config.supported());
+        this.metalApi = ScaleOptions.vanillaMetalApi();
+        this.list.addSmall(this.metalApi);
+        this.lock(this.metalApi, !Metal4Config.supported());
+    }
+
+    /** A switch of the Metal version happens after the click. When it fails, the button goes back to what still runs. */
+    @Override
+    @SuppressWarnings("unchecked")
+    public void tick() {
+        super.tick();
+        Metal4Config.Version now = Metal4Config.version();
+        if (this.list != null && this.metalApi != null && this.metalApi.get() != now) {
+            this.metalApi.set(now);
+            if (this.list.findOption(this.metalApi) instanceof AbstractCycleButton<?> button) {
+                ((AbstractCycleButton<Metal4Config.Version>) button).setValue(now);
+            }
+        }
     }
 
     /** Full Detail Distance shows whether Terrain LOD is on, in its label and its tooltip. */
