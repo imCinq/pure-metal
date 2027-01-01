@@ -50,6 +50,7 @@
     "lod.FluidRendererMixin",
     "lod.SectionCompilerResultsMixin",
     "lod.CompiledSectionMeshMixin",
+    "lod.CompileTaskMixin",
     "lod.LevelExtractorMixin",
     "lod.LodTextureShaderMixin",
     "lod.sodium.BlockRendererFacesMixin",

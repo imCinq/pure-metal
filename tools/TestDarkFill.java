@@ -129,7 +129,10 @@ public final class TestDarkFill {
             TerrainLod.setDarkBelowForTest(below);
             double open = 0.15 + 0.6 * random.nextDouble();
             int slope = random.nextInt(24) - 4;
+            // The sections below and above are only air in some rounds: those are never meshed.
+            boolean airBelow = round % 4 == 1, airAbove = round % 5 == 1;
             for (int x = -2; x < 18; x++) for (int y = -2; y < 18; y++) for (int z = -2; z < 18; z++) {
+                if (y < 0 && airBelow || y > 15 && airAbove) continue;
                 boolean sea = z > 11 && x < 9;
                 if (sea) w.set(x, y, z, y < 11 ? kelp : Blocks.WATER.defaultBlockState());
                 else if (random.nextDouble() > open) w.set(x, y, z, stone);
@@ -193,6 +196,7 @@ public final class TestDarkFill {
                     if (w.solid(nx, ny, nz) || !dark && !full) continue;
                     if (full) plainTotal++;
                     boolean side = nx < 0 || nx > 15 || nz < 0 || nz > 15;
+                    side |= ny < 0 && airBelow || ny > 15 && airAbove;
                     if (w.dark(nx, ny, nz, below) && !side) {
                         hiddenTotal++;
                         continue;

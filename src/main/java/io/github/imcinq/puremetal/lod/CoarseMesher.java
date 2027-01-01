@@ -114,6 +114,8 @@ public final class CoarseMesher {
     private final BakedQuad[] kelpQuads = new BakedQuad[4];
     private boolean kelpReady;
     private boolean fillDark;
+    /** Whether the layer of blocks just below and just above this section is only air: 0 not looked at yet, 1 no, 2 yes. */
+    private final byte[] airLayer = new byte[2];
     private int darkBelow;
     private final BlockPos.MutableBlockPos darkPos = new BlockPos.MutableBlockPos();
     private final BlockPos.MutableBlockPos scratch = new BlockPos.MutableBlockPos();
@@ -397,6 +399,7 @@ public final class CoarseMesher {
         }
         this.fillDark = true;
         java.util.Arrays.fill(this.darkKnown, 0L);
+        java.util.Arrays.fill(this.airLayer, (byte) 0);
         java.util.Arrays.fill(this.dark, 0L);
         for (int i = 0; i < 4096; i++) {
             BlockState s = this.states[i];
@@ -412,7 +415,7 @@ public final class CoarseMesher {
                 boolean next = false;
                 for (Direction d : DIRECTIONS) {
                     int nx = x + d.getStepX(), ny = y + d.getStepY(), nz = z + d.getStepZ();
-                    if (!isSide(nx, nz) && this.isDark(nx, ny, nz)) {
+                    if (!this.isEdge(nx, ny, nz) && this.isDark(nx, ny, nz)) {
                         next = true;
                     } else if (!this.stateAt(nx, ny, nz).isSolidRender()) {
                         open = true;
@@ -448,12 +451,37 @@ public final class CoarseMesher {
 
     /** Must this full face of the block at (x, y, z) not be drawn, because it looks into filled space? */
     public boolean hidesFace(final int x, final int y, final int z, final Direction d) {
-        return this.fillDark && !isSide(x + d.getStepX(), z + d.getStepZ()) && this.isDark(x + d.getStepX(), y + d.getStepY(), z + d.getStepZ());
+        int nx = x + d.getStepX(), ny = y + d.getStepY(), nz = z + d.getStepZ();
+        return this.fillDark && !this.isEdge(nx, ny, nz) && this.isDark(nx, ny, nz);
     }
 
     /** Is this place in the next chunk? That one may be drawn in full, so filled space never reaches across. */
     private static boolean isSide(final int x, final int z) {
         return (x | z) < 0 || x > 15 || z > 15;
+    }
+
+    /**
+     * Filled space ends here: at the next chunks, and at a section above or below that may be only air. Such a section is never meshed, so it cannot draw
+     * the faces that close its own side. One block in the layer next to this section is enough to know that it is meshed.
+     */
+    private boolean isEdge(final int x, final int y, final int z) {
+        if (isSide(x, z)) {
+            return true;
+        }
+        if (y >= 0 && y < 16) {
+            return false;
+        }
+        int side = y < 0 ? 0 : 1;
+        if (this.airLayer[side] == 0) {
+            this.airLayer[side] = 2;
+            for (int i = 0; i < 256; i++) {
+                if (!this.stateAt(i & 15, y, i >> 4).isAir()) {
+                    this.airLayer[side] = 1;
+                    break;
+                }
+            }
+        }
+        return this.airLayer[side] == 2;
     }
 
     /** Closes filled space towards everything else, always including the next chunks. */
@@ -470,7 +498,7 @@ public final class CoarseMesher {
                     }
                     for (Direction d : DIRECTIONS) {
                         int nx = x + d.getStepX(), ny = y + d.getStepY(), nz = z + d.getStepZ();
-                        if ((isSide(nx, nz) || !this.isDark(nx, ny, nz)) && !this.stateAt(nx, ny, nz).isSolidRender()) {
+                        if ((this.isEdge(nx, ny, nz) || !this.isDark(nx, ny, nz)) && !this.stateAt(nx, ny, nz).isSolidRender()) {
                             out.recordDark(d, x, y, z, quads[d.ordinal()], ARGB.as8BitChannel(this.level.cardinalLighting().byFace(d)));
                         }
                     }

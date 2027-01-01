@@ -4,6 +4,19 @@ import net.fabricmc.api.EnvType;
 import net.fabricmc.loader.impl.launch.knot.Knot;
 
 public final class TestLodMixins {
+    /** A hook whose place was not found is still added to the class: look for the call in what Mixin exported. */
+    private static void checkCalled(String type, String method, String hook) throws Exception {
+        var node = new org.objectweb.asm.tree.ClassNode();
+        new org.objectweb.asm.ClassReader(java.nio.file.Files.readAllBytes(java.nio.file.Path.of(".mixin.out/class", type.replace('.', '/') + ".class"))).accept(node, 0);
+        for (var m : node.methods) {
+            if (!m.name.equals(method)) continue;
+            for (var i : m.instructions) {
+                if (i instanceof org.objectweb.asm.tree.MethodInsnNode call && call.name.contains(hook)) return;
+            }
+        }
+        throw new AssertionError(hook + " is not called in " + type);
+    }
+
     public static void main(String[] args) throws Exception {
         ClassLoader loader = new Knot(EnvType.CLIENT).init(new String[]{"--gameDir", args[0]});
         String[] paletteArgs = Boolean.getBoolean("puremetal.disablePaletteScratch") ? new String[]{"baseline"} : new String[0];
@@ -26,6 +39,7 @@ public final class TestLodMixins {
             "net.minecraft.client.renderer.chunk.SectionCompiler",
             "net.minecraft.client.renderer.chunk.SectionCompiler$Results",
             "net.minecraft.client.renderer.chunk.CompiledSectionMesh",
+            "net.minecraft.client.renderer.chunk.SectionRenderDispatcher$RenderSection$CompileTask",
             "net.minecraft.client.renderer.extract.LevelExtractor"
         };
         if (sodium) {
@@ -67,6 +81,7 @@ public final class TestLodMixins {
             if (name.endsWith("Results") || name.endsWith("CompiledSectionMesh") || name.endsWith("RenderSection") || name.endsWith("ChunkBuildOutput")) {
                 if (!state.isAssignableFrom(target)) throw new AssertionError("LOD state missing: " + name);
             }
+            if (name.endsWith("$CompileTask")) checkCalled(name, "doTask", "puremetal$keepCoarse");
             System.out.println("PASS transformed " + name);
         }
         if (sodium) checkSodiumCondition(loader, args[0]);
