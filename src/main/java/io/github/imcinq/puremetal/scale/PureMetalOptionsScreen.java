@@ -1,61 +1,22 @@
 package io.github.imcinq.puremetal.scale;
 
 import io.github.imcinq.puremetal.Lang;
+import io.github.imcinq.puremetal.backend.Metal4Config;
 import io.github.imcinq.puremetal.lod.LodOptions;
 import io.github.imcinq.puremetal.perf.GenerationCapOptions;
-import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.client.Options;
 import net.minecraft.client.OptionInstance;
-import net.minecraft.client.gui.components.CycleButton;
+import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.FocusableTextWidget;
-import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.OptionsSubScreen;
 import net.minecraft.network.chat.Component;
 
-/** Pure Metal's own screen, opened from Video Settings: Resolution, Terrain, Visuals and Miscellaneous (Sodium's page groups the same options). */
+/** Pure Metal's own screen, opened from Video Settings: Resolution, Terrain, a button to the Shaders page, Display, Performance and Advanced (Sodium's pages group the same options). */
 public final class PureMetalOptionsScreen extends OptionsSubScreen {
-    private List<OptionInstance<Boolean>> shaderToggles = List.of();
-    private OptionInstance<Integer> windStrengthOption, colorOption;
-
     public PureMetalOptionsScreen(final Screen lastScreen, final Options options) {
         super(lastScreen, options, Component.literal("Pure Metal"));
-    }
-
-    @SuppressWarnings("unchecked")
-    private void refreshShaderControls() {
-        if (this.list == null) {
-            return;
-        }
-        if (this.colorOption != null) {
-            var w = this.list.findOption(this.colorOption);
-            if (w != null) {
-                w.active = io.github.imcinq.puremetal.visual.Shaders.coloredLightEnabled(
-                    io.github.imcinq.puremetal.visual.Shaders.preset(), io.github.imcinq.puremetal.visual.Shaders.shadows());
-            }
-        }
-        if (this.windStrengthOption != null) {
-            var w = this.list.findOption(this.windStrengthOption);
-            if (w != null) {
-                w.active = io.github.imcinq.puremetal.visual.Shaders.waveBlocked() == io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE;
-                w.setTooltip(Tooltip.create(io.github.imcinq.puremetal.visual.ShadersOptions.windStrengthTooltipWithReason()));
-            }
-        }
-        var all = io.github.imcinq.puremetal.visual.Shaders.Toggle.values();
-        for (int i = 0; i < this.shaderToggles.size() && i < all.length; i++) {
-            var toggle = all[i];
-            boolean on = io.github.imcinq.puremetal.visual.Shaders.isOn(toggle);
-            this.shaderToggles.get(i).set(on);
-            var w = this.list.findOption(this.shaderToggles.get(i));
-            if (w != null) {
-                if (w instanceof CycleButton<?> cb) {
-                    ((CycleButton<Boolean>) cb).setValue(on);
-                }
-                w.active = io.github.imcinq.puremetal.visual.Shaders.blocked(toggle) == io.github.imcinq.puremetal.visual.Shaders.Blocked.NONE;
-                w.setTooltip(Tooltip.create(io.github.imcinq.puremetal.visual.ShadersOptions.toggleTooltipWithReason(toggle)));
-            }
-        }
     }
 
     @Override
@@ -75,38 +36,27 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         for (var option : LodOptions.vanilla()) {
             this.list.addBig(option);
         }
-        this.list.addHeader(Lang.text("puremetal.options.section.visuals"));
-        var shaders = io.github.imcinq.puremetal.visual.ShadersOptions.vanilla(this::refreshShaderControls);
-        this.list.addSmall(shaders);
-        if (io.github.imcinq.puremetal.visual.Shaders.forced()) {
-            var shadersWidget = this.list.findOption(shaders);
-            if (shadersWidget != null) {
-                shadersWidget.active = false;
-            }
-        }
-        var toggles = new ArrayList<OptionInstance<Boolean>>();
-        for (var toggle : io.github.imcinq.puremetal.visual.Shaders.Toggle.values()) {
-            toggles.add(io.github.imcinq.puremetal.visual.ShadersOptions.toggleVanilla(toggle, this::refreshShaderControls));
-        }
-        this.shaderToggles = toggles;
-        this.list.addSmall(toggles.get(0), toggles.get(1));
-        this.list.addSmall(toggles.get(2), toggles.get(3));
-        var windStrength = io.github.imcinq.puremetal.visual.ShadersOptions.windStrengthVanilla();
-        this.windStrengthOption = windStrength;
-        this.colorOption = io.github.imcinq.puremetal.visual.ShadersOptions.colorVanilla();
-        this.list.addSmall(toggles.get(4), windStrength);
-        this.list.addSmall(this.colorOption, ScaleOptions.vanillaColorSpace());
-        this.refreshShaderControls();
-        this.list.addHeader(Lang.text("puremetal.options.section.misc"));
-        this.list.addSmall(GenerationCapOptions.vanilla(), io.github.imcinq.puremetal.perf.BatterySaverOptions.vanilla());
+        this.list.addHeader(Lang.text("puremetal.options.shaders"));
+        this.list.addSmall(List.of(Button.builder(Lang.text("puremetal.options.shaders.button"),
+            button -> this.minecraft.gui.setScreen(new PureMetalShadersScreen(this, this.options))).width(this.list.getRowWidth()).build()));
+        this.list.addHeader(Lang.text("puremetal.options.section.display"));
         var hdr = io.github.imcinq.puremetal.perf.HdrHighlightsOptions.vanilla();
-        this.list.addSmall(hdr, io.github.imcinq.puremetal.perf.FramePacingOptions.vanilla());
-        if (io.github.imcinq.puremetal.perf.HdrHighlights.forced()) {
-            var widget = this.list.findOption(hdr);
-            if (widget != null) {
-                widget.active = false;
-            }
+        this.list.addSmall(hdr, ScaleOptions.vanillaColorSpace());
+        this.lock(hdr, io.github.imcinq.puremetal.perf.HdrHighlights.forced());
+        this.list.addSmall(io.github.imcinq.puremetal.perf.FramePacingOptions.vanilla(), io.github.imcinq.puremetal.perf.AllowTearingOptions.vanilla());
+        this.list.addHeader(Lang.text("puremetal.options.section.performance"));
+        this.list.addSmall(io.github.imcinq.puremetal.perf.BatterySaverOptions.vanilla(), GenerationCapOptions.vanilla());
+        this.list.addHeader(Lang.text("puremetal.options.section.advanced"));
+        var metalApi = ScaleOptions.vanillaMetalApi();
+        this.list.addSmall(metalApi);
+        this.lock(metalApi, !Metal4Config.supported());
+    }
+
+    /** Greys an option out when it cannot be changed here. */
+    private void lock(final OptionInstance<?> option, final boolean locked) {
+        var widget = locked ? this.list.findOption(option) : null;
+        if (widget != null) {
+            widget.active = false;
         }
-        this.list.addSmall(io.github.imcinq.puremetal.perf.AllowTearingOptions.vanilla(), ScaleOptions.vanillaMetal4());
     }
 }

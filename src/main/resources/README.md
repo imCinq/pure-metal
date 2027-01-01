@@ -10,7 +10,7 @@ By default the game looks like vanilla and runs much faster than on OpenGL. Ther
 
 ![Cherry blossoms at sunset with Pure Metal shaders](https://raw.githubusercontent.com/imCinq/pure-metal/main/src/main/resources/assets/puremetal/gallery/pure-metal-shaders-sakura-2mb.jpg)
 
-Turn them on in Video Settings → **Shaders**. You don't need Iris or a shader pack.
+Turn them on in Video Settings → Pure Metal → **Shaders**. You don't need Iris or a shader pack.
 
 | Preset | Effects | FPS cost |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------- | -------- |
@@ -62,7 +62,7 @@ _Minecraft 26.4, Pure Metal 1.3.0, MacBook Air M5, 2940x1846 fullscreen. Default
 *   **Smooth Frame Pacing:** reduces small stutters with VSync on.
 *   **Allow Tearing:** lowers input delay with VSync off. The picture may tear.
 *   **Color Space:** Display P3 gives more saturated colors on wide-gamut screens.
-*   **Metal 4** (macOS 26+): uses Apple's newer graphics API, at about the same speed as Metal 3.
+*   **Metal API:** Metal 3 (default) or Metal 4 (macOS 26+). Both run at about the same speed.
 
 ## Distant Horizons
 

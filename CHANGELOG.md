@@ -44,8 +44,10 @@
 - Improved Auto Render Scale.
   - Lowers Render Scale faster when FPS drops below your target.
   - Returns to full quality sooner when your GPU can handle it.
-- Color Space has moved from Experimental to Visuals.
-- Metal 4 is no longer experimental and has moved to Miscellaneous. Still off by default.
+- Shaders now has its own settings page.
+- Settings are now grouped into Display, Performance and Advanced instead of Miscellaneous and Experimental.
+- Metal 4 is no longer experimental. Pick Metal 3 or Metal 4 with the new Metal API option.
+  - Metal 3 is still the default.
 
 **Fixes**
 - Fixed thin dark lines across distant water with Shaders on.

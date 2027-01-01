@@ -6,6 +6,12 @@ import org.jspecify.annotations.Nullable;
 
 /** Whether shaders compile through Metal 4 (macOS 26+): config/puremetal.properties, overridden by -Dpuremetal.metal4=true|false. */
 public final class Metal4Config {
+    /** The choices the settings screens show. */
+    public enum Version {
+        METAL_3,
+        METAL_4
+    }
+
     private static boolean enabled;
 
     static {
@@ -20,6 +26,15 @@ public final class Metal4Config {
 
     public static boolean enabled() {
         return enabled;
+    }
+
+    /** The saved choice, or Metal 3 where Metal 4 cannot run. */
+    public static Version version() {
+        return enabled && supported() ? Version.METAL_4 : Version.METAL_3;
+    }
+
+    public static void setVersion(final Version value) {
+        setEnabled(value == Version.METAL_4);
     }
 
     /** Whether this Mac can run Metal 4 at all: macOS 26 or newer on Apple silicon. Cheap enough for the settings screens. */

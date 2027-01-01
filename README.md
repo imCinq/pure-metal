@@ -37,7 +37,7 @@ Compared with Minecraft's own Vulkan renderer, that is 39% more FPS with Sodium 
 
 ## Shaders
 
-Video Settings → **Shaders**. You don't need Iris or a shader pack, and you can switch presets without restarting.
+Video Settings → Pure Metal → **Shaders**. You don't need Iris or a shader pack, and you can switch presets without restarting.
 
 ![Pure Metal Shaders: cherry grove at sunset with light shafts](docs/gallery/0-shaders-cherry.webp)
 
@@ -99,7 +99,7 @@ Off by default. Draws the 3D world at fewer pixels and scales it up. Menus, chat
 - **Smooth Frame Pacing** (needs VSync): shows frames at an even pace.
 - **Allow Tearing** (VSync off): shows frames as soon as they are ready for lower input delay. May tear.
 - **Color Space:** Display P3 gives more saturated colors on wide-gamut screens. sRGB is the default.
-- **Metal 4** (macOS 26): uses Apple's newer graphics API. About the same speed as Metal 3. Metal 3 stays the recommended mode.
+- **Metal API:** Metal 3 (default, recommended) or Metal 4, Apple's newer graphics API (macOS 26). Both run at about the same speed.
 
 ## Distant Horizons
 

@@ -34,13 +34,17 @@ public final class ScaleOptions {
         return Lang.text("puremetal.options.autoRenderScale.tooltip");
     }
 
-    public static Component metal4Name() {
-        return Lang.text("puremetal.options.metal4");
+    public static Component metalApiName() {
+        return Lang.text("puremetal.options.metalApi");
     }
 
-    public static Component metal4Tooltip() {
-        return Lang.statusTooltip(Lang.text("puremetal.options.metal4.tooltip"),
-            Metal4Config.supported() ? null : Lang.text("puremetal.options.metal4.unsupported"));
+    public static Component metalApiLabel(final Metal4Config.Version value) {
+        return Lang.text("puremetal.options.metalApi." + value.name().toLowerCase(Locale.ROOT));
+    }
+
+    public static Component metalApiTooltip() {
+        return Lang.statusTooltip(Lang.text("puremetal.options.metalApi.tooltip"),
+            Metal4Config.supported() ? null : Lang.text("puremetal.options.metalApi.unsupported"));
     }
 
     public static Component upscalerName() {
@@ -241,20 +245,20 @@ public final class ScaleOptions {
     }
 
     /** Built on each call so the initial value is read from the live Metal 4 config. */
-    public static OptionInstance<Boolean> vanillaMetal4() {
+    public static OptionInstance<Metal4Config.Version> vanillaMetalApi() {
         return Lang.withCaption(new OptionInstance<>(
-            "puremetal.options.metal4",
-            value -> Tooltip.create(metal4Tooltip()),
-            (caption, value) -> value ? CommonComponents.OPTION_ON : CommonComponents.OPTION_OFF,
-            Metal4Config.supported() ? OptionInstance.BOOLEAN_VALUES : new LockedBooleanValues(),
-            Metal4Config.enabled(),
-            Metal4Config::setEnabled
-        ), metal4Name());
+            "puremetal.options.metalApi",
+            value -> Tooltip.create(metalApiTooltip()),
+            (caption, value) -> metalApiLabel(value),
+            new OptionInstance.Enum<>(List.of(Metal4Config.Version.values()), enumCodec(Metal4Config.Version.class)),
+            Metal4Config.version(),
+            Metal4Config::setVersion
+        ), metalApiName());
     }
 
     /**
      * The vanilla boolean value set with its button left inactive: the option stays visible and keeps reading and writing its saved value,
-     * but cannot be clicked: Metal 4 on a Mac without it, Allow Tearing while -Dpuremetal.allowTearing decides instead.
+     * but cannot be clicked: Allow Tearing while -Dpuremetal.allowTearing decides instead.
      */
     public record LockedBooleanValues(OptionInstance.ValueSet<Boolean> values) implements OptionInstance.ValueSet<Boolean> {
         public LockedBooleanValues() {
