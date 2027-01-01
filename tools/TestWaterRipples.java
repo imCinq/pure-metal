@@ -101,6 +101,19 @@ public final class TestWaterRipples {
             check(q + "behind the bank", slope(w, 12.0, 0.0, 0.0, 10.0), 0.0, 0.0);
             check(q + "in front of the bank", slope(w, 1.0, 3.0, 0.0, 0.9), 0.005, WaterRipples.SLOPE_MAX);
 
+            // A small pool comes to rest, also when its water ends up a little off its level.
+            w.reset(-32, -32);
+            for (int i = 0; i < 64 * 64; i++) {
+                w.columns[i] = (i & 63) >> 1 == 16 && i >> 7 == 16 ? 62.9F : WaterRipples.DRY;
+            }
+            w.columnsChanged = true;
+            w.step();
+            w.push(1.0, 1.0, 0.4, 0.3);
+            for (steps = 0; w.writeSlopes() && steps < 3600; steps++) {
+                w.step();
+            }
+            check(q + "seconds until a small pool is still", steps * WaterRipples.STEP, 0.1, 30.0);
+
             // The pool under a waterfall keeps still.
             w.reset(-32, -32);
             for (int z = 0; z < 64; z++) {

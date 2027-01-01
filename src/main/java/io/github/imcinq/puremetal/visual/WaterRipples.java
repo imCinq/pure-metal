@@ -196,7 +196,7 @@ public final class WaterRipples {
                 // A neighbor on land stands as high as the water here, or every bank would be a step.
                 float c = h[i], gx = (h[i + 1] - h[i - 1] + (w[i - 1] - w[i + 1]) * c) * half, gz = (h[i + n] - h[i - n] + (w[i - n] - w[i + n]) * c) * half;
                 float g = gx * gx + gz * gz, soft = (float)(1.0 / Math.sqrt(1.0F + g * limit)) * w[i];
-                most = Math.max(most, g);
+                most = Math.max(most, g * w[i]); // land shows no waves: water at rest a little off its level must not count there
                 row[2 * x] = Float.floatToFloat16(gx * soft);
                 row[2 * x + 1] = Float.floatToFloat16(gz * soft);
             }
