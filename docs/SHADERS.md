@@ -718,8 +718,8 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
 Swimming players, mobs and boats leave rings and wakes (`Shaders.waterRipples()`, with Water Effects; `-Dpuremetal.shadersRipples=false` turns them off).
 
 - **Waves** (`WaterRipples`, no Minecraft classes): the wave equation on a 64 x 64 block field around the camera, 60 steps a second, 4 cells per block on High and 8 on
-  Ultra. A body lifts the water where it was and lowers it where it is, so rings, wakes and entry splashes need no special cases; strokes add rings to slow
-  swimmers. Waves run 2 blocks per second: a boat is faster and draws a V. Banks reflect, the border absorbs.
+  Ultra. A body lifts the water where it was and lowers it where it is, so rings and wakes need no special cases; strokes add rings to slow swimmers and to
+  whoever treads water, and falling in punches a dent that closes at once (a ring by the speed of the fall). Waves run 2 blocks per second: a boat is faster and draws a V. Banks reflect, the border absorbs.
 - **Feed** (`WaterRippleFeed`): entities at the surface, and the water height per column closest to the camera's height (224 columns per update). The steps run on
   their own thread, and only while something moves in the water or waves are left.
 - **Shading**: `pm_shaders_water_ripples` uploads the slopes (RG16Float, four textures in turn). `wa_ripples` adds them to the wave slope, so reflection, refraction

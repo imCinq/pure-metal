@@ -16939,6 +16939,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             float f3 = saturate((lmin3 * invFpu - 3.0) * (1.0 / 3.0));
             // Same calm ripple amplitude across still/flow transitions for seamless continuity.
             float ampU = (w.wave.x == 0.0 && w.wave.y == 0.0 ? 0.0 : 0.32) * (1.0 + w.wave.w * w.moonCol.w);
+            float2 ripU = float2(0.0);
             float3 G = float3(0.0);
             if (f2 > 0.0 || f3 > 0.0) {
                 // Local plane ray-intersection derivatives for exact 3D footprint gradients on any face orientation.
@@ -16962,7 +16963,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                 tw /= max(tw.x + tw.y + tw.z, 1e-6);
                 if (tw.y > 0.005) {
                     float2 sl = wa_under_plane_sl(w, tile, X.xz, dx3.xz, dy3.xz, f2, f3, ampU);
-                    if (ceilU) sl += 0.6 * wa_ripples(ripT, rp, P.xz, max(abs(dx3.x) + abs(dy3.x), abs(dx3.z) + abs(dy3.z)));
+                    if (ceilU) ripU = wa_ripples(ripT, rp, P.xz, max(abs(dx3.x) + abs(dy3.x), abs(dx3.z) + abs(dy3.z)));
                     G += float3(sl.x, 0.0, sl.y) * tw.y;
                 }
                 if (tw.x > 0.005) {
@@ -16978,6 +16979,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             // Only the underside has a critical angle. Damping a sheet here
             // erased its ripple texture as the camera turned past a corner.
             if (ceilU) G *= mix(0.18, 1.0, smoothstep(0.10, 0.24, abs(dot(Ng, V) + 0.661)));
+            G += float3(ripU.x, 0.0, ripU.y); // rings bend the rim of the window as well
             float3 Nd = normalize(Ng + G);
             float ci = -dot(Nd, V);
             if (ci < 0.02) {
@@ -17150,6 +17152,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             // Modulate transmitted light too: at night the reflection alone
             // contributes almost no visible detail against lit terrain.
             if (wallView) Lair *= 1.0 + 0.50 * rip;
+            // A ring is a lens: its slopes brighten and darken the daylight coming through, or it would not show against an even sky.
+            if (ceilU) Lair *= clamp(1.0 + 1.5 * dot(ripU, float2(0.8, 0.6)), 0.6, 1.6);
             rgb = Lair * (1.0 - F) + Lwater * F;
             // Add diffuse daylight on sky-backed sides. A per-channel floor erased
             // the reflected gradient. Fade the fill out over bright highlights.

@@ -33,10 +33,14 @@ final class WaterRippleFeed {
     private static final int COLUMNS = 224;
     /** How far over and under the camera the surface of a column is searched. */
     private static final int UP = 24, DOWN = 40;
+    /** Falling in faster than this (blocks per second) splashes. */
+    private static final double SPLASH_SPEED = 3.0;
     private static final double REACH = SPAN * 0.5;
 
     private static final class Track {
-        double x, z, amount, phase;
+        double x, y, z, amount, phase;
+        /** A dive: where it hit the water and how deep the dent still is. */
+        double splashX, splashZ, splash;
         int seen;
     }
 
@@ -137,7 +141,7 @@ final class WaterRippleFeed {
             }
             double amount = depth(level, p, e.getBbHeight());
             double width = e.getBbWidth();
-            amount *= boat ? 0.70 : Math.max(0.04, Math.min(0.50, 0.14 + 0.60 * (width - 0.6)));
+            amount *= boat ? 0.70 : Math.max(0.04, Math.min(0.50, 0.14 + 0.90 * (width - 0.6)));
             Track t = TRACKS.get(e.getId());
             boolean known = t != null && t.seen == round - 1 && Math.abs(p.x - t.x) < 4.0 && Math.abs(p.z - t.z) < 4.0;
             if (!known) {
@@ -146,12 +150,33 @@ final class WaterRippleFeed {
                     TRACKS.put(e.getId(), t);
                 }
                 t.x = p.x;
+                t.y = p.y;
                 t.z = p.z;
                 t.amount = amount;
+                t.splash = 0.0;
+                t.phase = e.getId() * 2.4; // a herd does not paddle in step
+            }
+            double seconds = steps * WaterRipples.STEP;
+            double fall = (t.y - p.y) / seconds;
+            boolean hit = known && t.amount == 0.0 && amount > 0.0 && fall > SPLASH_SPEED;
+            if (hit || t.splash > 0.0) {
+                // Falling in punches a dent that closes again at once: a strong ring, the higher the fall the stronger.
+                double to = hit ? Math.min(1.4, 0.07 * fall) * Math.min(1.5, Math.max(0.4, width)) : t.splash < 0.01 ? 0.0 : t.splash * Math.exp(-seconds / 0.15);
+                if (hit) {
+                    t.splashX = p.x;
+                    t.splashZ = p.z;
+                    t.splash = 0.0;
+                }
+                if (pushes == null) {
+                    pushes = new java.util.ArrayList<>();
+                }
+                pushes.add(new Push(t.splashX, t.splashZ, t.splash, t.splashX, t.splashZ, to, Math.max(0.35, Math.min(1.5, width))));
+                t.splash = to;
             }
             double speed = Math.min(Math.hypot(p.x - t.x, p.z - t.z) / (steps * WaterRipples.STEP), 1.0);
             t.phase = (t.phase + steps * WaterRipples.STEP * 1.6 * 2.0 * Math.PI) % (2.0 * Math.PI);
-            amount *= 1.0 + (boat ? 0.20 : 0.35) * speed * Math.sin(t.phase); // strokes: even a slow swimmer leaves rings
+            // Strokes: even a slow swimmer leaves rings, and whoever cannot stand here treads water.
+            amount *= 1.0 + (boat ? 0.20 * speed : 0.55 * Math.max(speed, e.onGround() ? 0.0 : 0.7)) * Math.sin(t.phase);
             if (known && (amount != 0.0 || t.amount != 0.0) && (Math.abs(amount - t.amount) > 1.0E-4 || Math.abs(p.x - t.x) + Math.abs(p.z - t.z) > 1.0E-4)) {
                 if (pushes == null) {
                     pushes = new java.util.ArrayList<>();
@@ -159,6 +184,7 @@ final class WaterRippleFeed {
                 pushes.add(new Push(t.x, t.z, t.amount, p.x, p.z, amount, Math.max(0.2, Math.min(1.5, width * (boat ? 0.40 : 0.50)))));
             }
             t.x = p.x;
+            t.y = p.y;
             t.z = p.z;
             t.amount = amount;
             t.seen = round;

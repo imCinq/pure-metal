@@ -77,6 +77,18 @@ public final class TestWaterRipples {
             check(q + "and back", w.heightAt(5.3, 1.9) - here, 0.0, 0.0);
             check(q + "unknown columns after the move", Float.isNaN(w.columns[0]) ? 1 : 0, 1, 1);
 
+            // A dive: a dent that closes at once sends out a ring.
+            w.reset(-32, -32);
+            double dent = 0.0;
+            for (int i = 0; i < 120; i++) {
+                double to = i == 0 ? 0.6 : dent * Math.exp(-WaterRipples.STEP / 0.15);
+                w.step();
+                w.push(0.0, 0.0, 0.42, dent);
+                w.push(0.0, 0.0, 0.42, -to);
+                dent = to;
+            }
+            check(q + "ring of a dive after two seconds", slope(w, 0.0, 0.0, 2.5, 6.0), 0.05, WaterRipples.SLOPE_MAX);
+
             // Land from x = 2 on: nothing gets through, no step at the bank.
             w.reset(-32, -32);
             for (int z = 0; z < 64; z++) {
