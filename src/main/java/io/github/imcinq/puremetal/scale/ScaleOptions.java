@@ -39,7 +39,7 @@ public final class ScaleOptions {
     }
 
     public static Component metal4Tooltip() {
-        return Lang.experimentalTooltip(Lang.text("puremetal.options.metal4.tooltip"),
+        return Lang.statusTooltip(Lang.text("puremetal.options.metal4.tooltip"),
             Metal4Config.supported() ? null : Lang.text("puremetal.options.metal4.unsupported"));
     }
 

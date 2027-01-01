@@ -30,16 +30,9 @@ public final class Lang {
         return Component.translatableWithFallback(key, english().getOrDefault(key, key), args);
     }
 
-    /**
-     * The one layout every Experimental option uses: its description, then why it has no effect right now (if it has none),
-     * then "Experimental." on the last line.
-     */
-    public static Component experimentalTooltip(final Component description, final Component status) {
-        net.minecraft.network.chat.MutableComponent out = Component.empty().append(description).append("\n\n");
-        if (status != null) {
-            out.append(status).append("\n\n");
-        }
-        return out.append(text("puremetal.options.experimental"));
+    /** An option's description, then why it has no effect right now (status, null when it can act). */
+    public static Component statusTooltip(final Component description, final Component status) {
+        return status == null ? description : Component.empty().append(description).append("\n\n").append(status);
     }
 
     /**

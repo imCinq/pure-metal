@@ -14,7 +14,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.OptionsSubScreen;
 import net.minecraft.network.chat.Component;
 
-/** Pure Metal's own screen, opened from Video Settings: Resolution, Terrain, Visuals, Miscellaneous and Experimental (Sodium's page groups the same options). */
+/** Pure Metal's own screen, opened from Video Settings: Resolution, Terrain, Visuals and Miscellaneous (Sodium's page groups the same options). */
 public final class PureMetalOptionsScreen extends OptionsSubScreen {
     private List<OptionInstance<Boolean>> shaderToggles = List.of();
     private OptionInstance<Integer> windStrengthOption, colorOption;
@@ -107,8 +107,6 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
                 widget.active = false;
             }
         }
-        this.list.addSmall(io.github.imcinq.puremetal.perf.AllowTearingOptions.vanilla());
-        this.list.addHeader(Lang.text("puremetal.options.section.experimental"));
-        this.list.addSmall(ScaleOptions.vanillaMetal4());
+        this.list.addSmall(io.github.imcinq.puremetal.perf.AllowTearingOptions.vanilla(), ScaleOptions.vanillaMetal4());
     }
 }

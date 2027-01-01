@@ -62,7 +62,7 @@ _Minecraft 26.4, Pure Metal 1.3.0, MacBook Air M5, 2940x1846 fullscreen. Default
 *   **Smooth Frame Pacing:** reduces small stutters with VSync on.
 *   **Allow Tearing:** lowers input delay with VSync off. The picture may tear.
 *   **Color Space:** Display P3 gives more saturated colors on wide-gamut screens.
-*   **Experimental:** Metal 4 (macOS 26+).
+*   **Metal 4** (macOS 26+): uses Apple's newer graphics API, at about the same speed as Metal 3.
 
 ## Distant Horizons
 

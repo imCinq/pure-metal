@@ -147,9 +147,7 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         .setEnabledProvider(state -> !io.github.imcinq.puremetal.perf.FramePacing.tearingForced(), ConfigState.UPDATE_ON_REBUILD)
                         .setStorageHandler(() -> {
                         })
-                        .setBinding(io.github.imcinq.puremetal.perf.FramePacing::setTearingEnabled, io.github.imcinq.puremetal.perf.FramePacing::tearingEnabled)))
-                .addOptionGroup(builder.createOptionGroup()
-                    .setName(Lang.text("puremetal.options.section.experimental"))
+                        .setBinding(io.github.imcinq.puremetal.perf.FramePacing::setTearingEnabled, io.github.imcinq.puremetal.perf.FramePacing::tearingEnabled))
                     .addOption(metal4Option(builder))));
     }
 
