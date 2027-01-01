@@ -19169,6 +19169,14 @@ float at_near_haze(float dist) {
     float valley = smoothstep(24.0, 48.0, dist) * (1.0 - smoothstep(112.0, 160.0, dist));
     return haze * (1.0 - 0.08 * valley);
 }
+// Distant Horizons blended this share of a nearby pixel into its own terrain, which has the haze already (Overworld dim2: y fade start, w 1 / fade length,
+// negative when it blended twice, 0 without a fade). What is left to haze.
+float at_dh_left(float dist, constant AtP &p) {
+    if (p.dim2.w == 0.0) return 1.0;
+    float t = saturate((dist - p.dim2.y) * abs(p.dim2.w));
+    float left = 1.0 - t * t * (3.0 - 2.0 * t);
+    return p.dim2.w < 0.0 ? left * left : left;
+}
 float at_vfog_pre(float3 P, float dist, constant AtP &p, float2 fogInv) {
     float cyl = max(length(P.xz), abs(P.y));
     float e = saturate((dist - p.fog.x) * fogInv.x);
@@ -19427,7 +19435,7 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
                 if (vis > 0.0) {
                     float od = ex.fogInv.z > 0.0 ? at_od_pre(ex.fogInv.z, p.haze.y, P.y, dist) : 0.0;
                     if (ex.fogInv.w > 0.0) od += at_od_pre(ex.fogInv.w, p.haze.w, P.y, dist);
-                    half a = half(min((1.0 - exp2(-od * 1.44269504f)) * (1.0 - vf) * vis * at_near_haze(dist), 0.97));
+                    half a = half(min((1.0 - exp2(-od * 1.44269504f)) * (1.0 - vf) * vis * at_near_haze(dist) * at_dh_left(dist, p), 0.97));
                     half3 H = half3(p.hazeCol.rgb + p.glow.rgb * at_lobe(cosS, p.glow.w));
                     c = mix(c, H, a);
                 }
@@ -19499,7 +19507,7 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
             if (mode == 0u) {
                 float vis = p.cam.w;
                 if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) vis = smoothstep(3.0, 13.0, float(ld.x)); }
-                a *= (1.0 - vf) * vis * at_near_haze(dist);
+                a *= (1.0 - vf) * vis * at_near_haze(dist) * at_dh_left(dist, p);
                 H += p.glow.rgb * at_lobe(dot(dir, p.sun.xyz), p.glow.w);
             } else if (mode == 1u) {
                 a *= 1.0 - vf * vf;

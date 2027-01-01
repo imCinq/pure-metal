@@ -345,6 +345,7 @@ public final class ShaderPasses {
         skySuppressed = false;
         skyBeforeDh = false;
         lightPassReached = false;
+        dhFades = 0;
         gradeOverworld = false;
         atmosWanted = false;
         if (!enabled()) {
@@ -913,6 +914,17 @@ public final class ShaderPasses {
         dhTerrainNanos = System.nanoTime();
     }
 
+    private static float dhFadeStart;
+    private static float dhFadeEnd;
+    private static int dhFades;
+
+    /** Distant Horizons blends nearby chunks into its terrain between these distances now (once or twice a frame, its fade mode). */
+    public static void noteDhFade(final float start, final float end) {
+        dhFadeStart = start;
+        dhFadeEnd = end;
+        dhFades++;
+    }
+
     private static volatile boolean dhReady;
     private static java.nio.@Nullable ByteBuffer dhBlock;
 
@@ -1045,6 +1057,9 @@ public final class ShaderPasses {
         m.height = color.getHeight(0);
         m.projectionY = LEVEL_PROJECTION[5];
         m.seconds = animatedSeconds();
+        m.fadeStart = dhFadeStart;
+        m.fadeEnd = dhFadeEnd;
+        m.fades = dhReady ? dhFades : 0;
         java.nio.ByteBuffer block = atmosBlock;
         if (block == null) {
             block = java.nio.ByteBuffer.allocateDirect(AtmosModel.PARAM_BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN);

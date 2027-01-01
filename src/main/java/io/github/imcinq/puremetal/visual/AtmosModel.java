@@ -132,6 +132,10 @@ public final class AtmosModel {
     public double sunElevation;
     /** 0..1: how much the Overworld haze is the one shared with Distant Horizons' terrain ({@link #LOD_HAZE_DENSITY}, no ground mist). */
     public double lodLink;
+    /** Distant Horizons blended nearby chunks into its already hazed terrain from fadeStart to fadeEnd blocks, this many times this frame (0: not). */
+    public double fadeStart;
+    public double fadeEnd;
+    public int fades;
 
     public static double smoothstep(final double a, final double b, final double x) {
         return SunModel.smoothstep(a, b, x);
@@ -290,6 +294,10 @@ public final class AtmosModel {
                 invHeight = 1.0 / HAZE_HEIGHT;
                 overworldGlow(glow);
                 dim2[0] = MIST_BASE;
+                if (fades > 0 && fadeEnd > fadeStart) {
+                    dim2[1] = fadeStart;
+                    dim2[3] = (fades > 1 ? -1.0 : 1.0) / (fadeEnd - fadeStart); // negative: blended twice
+                }
                 int level = Math.max(HAZE_CURRENT, Math.min(HAZE_STRONGEST, hazeLevel));
                 if (level != HAZE_CURRENT) {
                     density *= HAZE_LEVEL_DENSITY[level];
