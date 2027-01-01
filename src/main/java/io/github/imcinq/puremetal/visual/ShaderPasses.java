@@ -892,6 +892,10 @@ public final class ShaderPasses {
             underwaterStaged = false;
             MetalVoxels.stageUnderwater(null, false, 0, 0, 0.0F, 0.0F, 0.0F);
         }
+        if (dhHazeDimension != level.dimension()) {
+            resetDhHaze();
+            dhHazeDimension = level.dimension();
+        }
         long now = System.nanoTime();
         boolean lods = dhTerrainSeen && now - dhTerrainNanos < DH_TERRAIN_KEEP_NANOS;
         // About a second to change over, so terrain that starts or stops loading does not make the haze jump.
@@ -908,6 +912,15 @@ public final class ShaderPasses {
     private static boolean dhTerrainSeen;
     private static long dhTerrainNanos;
     private static long lodLinkNanos;
+    private static net.minecraft.resources.@Nullable ResourceKey<net.minecraft.world.level.Level> dhHazeDimension;
+
+    /** Another world or dimension: its haze starts without Distant Horizons terrain. */
+    private static void resetDhHaze() {
+        dhTerrainSeen = false;
+        if (atmos != null) {
+            atmos.lodLink = 0.0;
+        }
+    }
 
     /** Distant Horizons terrain is drawn with Pure Metal's shading this frame. */
     public static void noteDhTerrain() {
@@ -1618,6 +1631,7 @@ public final class ShaderPasses {
     public static void releaseLight() {
         MetalShaders.cancelLateClouds();
         WaveSprites.clear();
+        resetDhHaze();
         releaseAtmos(); // independent of the light texture: the atmosphere can run without P1 (its targets are not tied to it)
         if (dhReady) {
             dhReady = false;
