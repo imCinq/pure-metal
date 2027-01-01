@@ -8,7 +8,6 @@
 - Shadows on nearby snow have clean edges that stay in place as you move.
 - Snow on leaves no longer flickers in the wind.
 - Reduced flicker of small sunlit and shaded spots near you with MetalFX Temporal.
-- Fixed Distant Horizons terrain taking on the color of the sky, such as blue mountains by day and orange ones at sunset (fixes [#44](https://github.com/imCinq/pure-metal/issues/44)).
 - Nearby terrain is less foggy with Distant Horizons and now matches the terrain behind it (with Glow and Light Shafts on).
 
 **Performance**
@@ -52,6 +51,7 @@
 - Color Space is no longer experimental and is now under Display.
 
 **Fixes**
+- Fixed Distant Horizons terrain taking on the color of the sky, such as blue mountains by day and orange ones at sunset (fixes [#44](https://github.com/imCinq/pure-metal/issues/44)).
 - Fixed thin dark lines across distant water with Shaders on.
 - Fixed jagged pale lines in water reflections on High and Ultra.
 - Fixed about 90 MB of memory staying in use after turning off High shaders with Metal 4.
