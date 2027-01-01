@@ -99,7 +99,7 @@ Off by default. Draws the 3D world at fewer pixels and scales it up. Menus, chat
 - **Smooth Frame Pacing** (needs VSync): shows frames at an even pace.
 - **Allow Tearing** (VSync off): shows frames as soon as they are ready for lower input delay. May tear.
 - **Color Space:** Display P3 gives more saturated colors on wide-gamut screens. sRGB is the default.
-- **Metal 4** (macOS 26): uses Apple's newer graphics API. About the same speed as Metal 3, sometimes slightly slower. Metal 3 stays the recommended mode.
+- **Metal 4** (macOS 26): uses Apple's newer graphics API. About the same speed as Metal 3. Metal 3 stays the recommended mode.
 
 ## Distant Horizons
 

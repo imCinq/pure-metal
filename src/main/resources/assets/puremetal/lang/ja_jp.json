@@ -61,7 +61,7 @@
   "puremetal.options.outputSize.tooltip": "半分: MetalFX が画面の半分のサイズで映像を再構築し、引き伸ばします。最も速いですが、やや柔らかくなります。\nフル: MetalFX が画面のフルサイズで映像を再構築します。はるかに鮮明ですが、GPU 時間が多くかかります。シェーダーがオンのときに最適で、オフだとアップスケーリングなしより遅くなることがあります。\n\nフルでは、レンダースケール 100% でもギザギザのエッジを滑らかにできます。",
   "puremetal.options.upscaler.tooltip": "バイリニア: 最も速く、最も柔らかい。\nMetalFX Spatial: より鮮明。GPU 負荷はわずか。\nMetalFX Temporal: 最も鮮明で安定した映像。GPU 負荷は最大。",
   "puremetal.options.metal4": "Metal 4",
-  "puremetal.options.metal4.tooltip": "Metal 3 の代わりに、Apple の新しいグラフィックス API である Metal 4 を使用します。\n\n速度は Metal 3 とほぼ同じですが、わずかに遅くなることがあります。macOS 26 と M1 以降が必要です。変更後はゲームを再起動してください。",
+  "puremetal.options.metal4.tooltip": "Metal 3 の代わりに、Apple の新しいグラフィックス API である Metal 4 を使用します。\n\n速度は Metal 3 とほぼ同じです。macOS 26 と M1 以降が必要です。変更後はゲームを再起動してください。",
   "puremetal.options.metal4.unsupported": "この Mac では効果がありません: Apple シリコン搭載の macOS 26 以降が必要です。",
   "puremetal.metalOff.note": "前回の起動時に Metal がオフになりました: %s は%s。%s",
   "puremetal.metalOff.reason.opengl": "OpenGL で直接描画しています",
