@@ -12219,6 +12219,8 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     // plant taps. Both cases must trace far enough to see the same blocker.
     float fullRay = s.res.x == 4.0 ? (any(plantT) ? 1.0 : max(own, reachWeight)) : 0.0;
     // (snow on leaves: the full ray follows the leaves in the wind, and the snow flickered with them)
+    // Under leaves this high the filtered shadow is the steadier one, as on High below: the pixel's own ray drew every leaf block with a hard, grainy edge.
+    if (fullRay > 0.0 && any(leafS && uint4(u0.y, u1.y, u2.y, u3.y) >= 240u)) return vis;
     if (fullRay > 0.0 && !onLeaves && !any(uw >= 16u)) {
         float3 glass = 1.0;
         bool sawGlass = false;

@@ -3962,8 +3962,8 @@ static void test_high_tree_shadow(PMDevice *d, uint64_t *seq) {
         printf("    lit inside the shadow: %.3f %% of %ld\n", 100.0 * deepLit / fmax(deepN, 1), deepN);
         // Before the fix 3.78 and 5.03 %, with most of the shadow missing: its pixels' rays ended below the trees.
         CHECK(n > 450000, "shadow of high trees: only %ld shaded pixels", n);
-        CHECK(!preset || 100.0 * flips / n < 0.2, "shadow of high trees flickers: %.2f %%", 100.0 * flips / n); // (0.28 and 0.31 % with grainy patches where the rays ended among the leaves)
-        CHECK(deepN > 50000 && (!preset || deepLit * 2000 < deepN), "shadow of high trees: %ld of %ld pixels inside are lit", deepLit, deepN);
+        CHECK(100.0 * flips / n < 0.2, "shadow of high trees flickers: %.2f %%", 100.0 * flips / n); // (0.28 and 0.31 % with grainy patches where the rays ended among the leaves; Medium 2.92 %)
+        CHECK(deepN > 50000 && deepLit * 2000 < deepN, "shadow of high trees: %ld of %ld pixels inside are lit", deepLit, deepN);
         free(prev);
     }
     free_scene(&scene);
