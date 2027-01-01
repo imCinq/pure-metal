@@ -110,6 +110,11 @@ public final class TestHiddenSodium {
             call(null, "store", world, 3, SECTION, -7, rock, made);
             call(null, "settle", world, System.nanoTime() + 2_000_000_000L);
             Body.check(solid(world, 3, -7), "New ground never counts");
+            // Without a frame that asks, the next mesh empties the queue.
+            call(null, "store", world, 7, SECTION, -7, rock, HiddenTerrain.stamp());
+            Thread.sleep(1100L);
+            HiddenTerrain.stamp();
+            Body.check(solid(world, 7, -7) && ((java.util.Collection<?>) Body.field(HiddenTerrain.class, "PENDING").get(null)).isEmpty(), "New ground piles up while no frame asks");
             HiddenTerrain.emptied(null, 3, SECTION - 4, -7);
             Body.check(!solid(world, 3, -7) && removed.get() == 2, "Ground still there after the section turned to air");
             call(null, "store", world, 3, SECTION, -7, rock, made);

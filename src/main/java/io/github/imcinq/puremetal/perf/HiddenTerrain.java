@@ -209,8 +209,8 @@ public final class HiddenTerrain {
         if (changed) (removed ? w.removed : w.added).incrementAndGet();
     }
 
-    /** Render thread: counts the solid blocks whose wait is over, unless their section was meshed again since. */
-    private static void settle(World w, long now) {
+    /** Counts the solid blocks whose wait is over, unless their section was meshed again since. */
+    private static synchronized void settle(World w, long now) {
         Pending p;
         while ((p = PENDING.peek()) != null && now - p.due >= 0L) {
             PENDING.poll();
@@ -395,6 +395,9 @@ public final class HiddenTerrain {
 
     /** Render thread: a number for what the blocks look like now. A mesh made from an older copy must not bring back ground that is gone. */
     public static long stamp() {
+        // Here too: with some options no frame asks for hidden terrain, and what waits would pile up.
+        World w = world;
+        if (w != null && !PENDING.isEmpty()) settle(w, System.nanoTime());
         return STAMP.incrementAndGet();
     }
 
