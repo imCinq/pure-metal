@@ -50,6 +50,8 @@ public final class AtmosModel {
     /** Stronger levels: share of the clear daylight haze tinted toward {@link #HAZE_BLUE} (x the fog color's luminance). */
     private static final double[] HAZE_LEVEL_TINT = {0.0, 0.55, 0.65};
     private static final double[] HAZE_BLUE = {0.58, 0.80, 1.25};
+    /** Haze density per block while Distant Horizons draws terrain, the same at every height: nearby chunks and LODs share it, so their border does not show. */
+    public static final double LOD_HAZE_DENSITY = 1.0 / 1400.0;
     /** Ground mist on clear mornings: density per block at {@link #MIST_BASE}, scale height. */
     public static final double MIST_DENSITY = 0.018;
     public static final double MIST_BASE = 62.0;
@@ -128,6 +130,8 @@ public final class AtmosModel {
     // ---- outputs (compute) ----
     public final double[] sunColor = new double[3];
     public double sunElevation;
+    /** 0..1: how much the Overworld haze is the one shared with Distant Horizons' terrain ({@link #LOD_HAZE_DENSITY}, no ground mist). */
+    public double lodLink;
 
     public static double smoothstep(final double a, final double b, final double x) {
         return SunModel.smoothstep(a, b, x);
@@ -181,6 +185,31 @@ public final class AtmosModel {
         double e = sunElevation;
         double morning = smoothstep(0.0, 0.25, sunDir[0]);
         return smoothstep(-8.0, 0.0, e) * (1.0 - smoothstep(8.0, 22.0, e)) * morning * (1.0 - rain);
+    }
+
+    /** The haze density shared with Distant Horizons' terrain, with the weather. */
+    public double lodHazeDensity() {
+        return LOD_HAZE_DENSITY * (1.0 + HAZE_RAIN * clamp(rain, 0.0, 1.0) + HAZE_THUNDER * clamp(thunder, 0.0, 1.0));
+    }
+
+    /** The Overworld haze color. Clear daylight: tinted toward a sky blue of the same luminance; rain, thunder and a low or set sun keep the fog color (grey, warm). */
+    public void overworldHazeColor(final double[] out) {
+        int level = Math.max(HAZE_CURRENT, Math.min(HAZE_STRONGEST, hazeLevel));
+        double day = smoothstep(4.0, 20.0, sunElevation) * (1.0 - clamp(rain, 0.0, 1.0)) * (1.0 - clamp(thunder, 0.0, 1.0));
+        double t = HAZE_LEVEL_TINT[level] * day;
+        double r = clamp(fogColor[0], 0.0, 4.0), g = clamp(fogColor[1], 0.0, 4.0), b = clamp(fogColor[2], 0.0, 4.0);
+        double lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        out[0] = r + (lum * HAZE_BLUE[0] - r) * t;
+        out[1] = g + (lum * HAZE_BLUE[1] - g) * t;
+        out[2] = b + (lum * HAZE_BLUE[2] - b) * t;
+    }
+
+    /** The color the Overworld haze gains looking straight at the sun. */
+    public void overworldGlow(final double[] out) {
+        double g = GLOW_STRENGTH * (1.0 - 0.8 * clamp(rain, 0.0, 1.0));
+        for (int i = 0; i < 3; i++) {
+            out[i] = sunColor[i] * g;
+        }
     }
 
     /** Writes PMAtmosParams. False (nothing usable written) when a value is not finite. */
@@ -259,26 +288,20 @@ public final class AtmosModel {
             default -> {
                 density = HAZE_DENSITY * (1.0 + HAZE_RAIN * rr + HAZE_THUNDER * th);
                 invHeight = 1.0 / HAZE_HEIGHT;
-                double g = GLOW_STRENGTH * (1.0 - 0.8 * rr);
-                for (int i = 0; i < 3; i++) {
-                    glow[i] = sunColor[i] * g;
-                }
+                overworldGlow(glow);
                 dim2[0] = MIST_BASE;
                 int level = Math.max(HAZE_CURRENT, Math.min(HAZE_STRONGEST, hazeLevel));
                 if (level != HAZE_CURRENT) {
                     density *= HAZE_LEVEL_DENSITY[level];
                     invHeight = 1.0 / HAZE_LEVEL_HEIGHT[level];
-                    // Clear daylight: tint toward a sky blue of the same luminance; rain, thunder and a low or set sun keep the fog color (grey, warm).
-                    double day = smoothstep(4.0, 20.0, sunElevation) * (1.0 - rr) * (1.0 - th);
-                    double t = HAZE_LEVEL_TINT[level] * day;
-                    double lum = 0.2126 * fc[0] + 0.7152 * fc[1] + 0.0722 * fc[2];
-                    for (int i = 0; i < 3; i++) {
-                        hazeColor[i] = fc[i] + (lum * HAZE_BLUE[i] - fc[i]) * t;
-                    }
                 }
+                overworldHazeColor(hazeColor);
+                double link = clamp(lodLink, 0.0, 1.0);
+                density += (lodHazeDensity() - density) * link;
+                invHeight *= 1.0 - link;
             }
         }
-        double mist = mist();
+        double mist = mist() * (1.0 - clamp(lodLink, 0.0, 1.0));
         if (mode == MODE_UNDERWATER) {
             // Camera x and z, wrapped to the period of the light pattern.
             o = vec4(out, o, camX - Math.floor(camX / 256.0) * 256.0, camZ - Math.floor(camZ / 256.0) * 256.0, waterLowSun(sunDir[1]), sheetSunScale);

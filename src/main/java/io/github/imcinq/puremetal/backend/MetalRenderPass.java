@@ -468,6 +468,7 @@ final class MetalRenderPass implements RenderPassBackend {
             long dh = metalPipeline.dhState(this.depthFormat, this.colorHdr);
             if (dh != 0L && MetalNative.passBindDh(this.device) == 1) {
                 state = dh;
+                io.github.imcinq.puremetal.visual.ShaderPasses.noteDhTerrain();
             }
         }
         if (state == 0L) {

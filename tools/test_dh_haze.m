@@ -102,6 +102,35 @@ int main(int argc, char **argv) {
         printf("farT dist1500 r=%.4f (without glow %.4f)\n", o[0], r);
         CHECK(o[0] > r + 0.05f, "far sun glow should be visible at 1500 blocks with fog end 1e6");
 
+        // Linked haze: what the atmosphere pass gives nearby chunks (1 - exp(-density x distance) toward fog color + glow), no start distance, no desaturation.
+        p[3] = 0.0f; p[28] = 1.0f / 1400.0f; p[29] = 0.85f; p[30] = 0.0f; p[31] = 1.0f;
+        float at[2] = {128.0f, 1000.0f};
+        for (int i = 0; i < 2; i++) {
+            p[0] = 0.0f; p[1] = 1.0f; // the sun straight up, the view level
+            float view[9] = {at[i], 0.0f, 0.0f};
+            memcpy(paramb.contents, p, sizeof(p));
+            memcpy(wposb.contents, view, sizeof(view));
+            cb = [q commandBuffer];
+            e = [cb computeCommandEncoder];
+            [e setComputePipelineState:ps];
+            [e setBuffer:outb offset:0 atIndex:0];
+            [e setBuffer:fragb offset:0 atIndex:1];
+            [e setBuffer:wposb offset:0 atIndex:2];
+            [e setBuffer:nidxb offset:0 atIndex:3];
+            [e setBuffer:waterb offset:0 atIndex:4];
+            [e setBuffer:paramb offset:0 atIndex:27];
+            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            float amount = 1.0f - expf(-at[i] / 1400.0f), lobe = powf(0.28f / sqrtf(1.0f + 0.72f * 0.72f), 3.0f);
+            for (int c = 0; c < 3; c++) {
+                float want = frag[c] + (p[12 + c] + p[16 + c] * lobe - frag[c]) * amount;
+                CHECK(fabsf(o[c] - want) < 0.002f, "linked haze at %.0f channel %d: %.4f, expected %.4f", at[i], c, o[c], want);
+            }
+            printf("linked haze at %.0f blocks: %.1f %%\n", at[i], amount * 100.0f);
+        }
+
         printf("PASS DH haze applies at block distance and far glow works with vanilla fog off\n");
     }
     return 0;

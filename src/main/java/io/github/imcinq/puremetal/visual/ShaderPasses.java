@@ -890,8 +890,27 @@ public final class ShaderPasses {
             underwaterStaged = false;
             MetalVoxels.stageUnderwater(null, false, 0, 0, 0.0F, 0.0F, 0.0F);
         }
+        long now = System.nanoTime();
+        boolean lods = dhTerrainSeen && now - dhTerrainNanos < DH_TERRAIN_KEEP_NANOS;
+        // About a second to change over, so terrain that starts or stops loading does not make the haze jump.
+        double step = Math.max(0.0, Math.min(0.1, (now - lodLinkNanos) * 1.0e-9));
+        lodLinkNanos = now;
+        m.lodLink = lods ? Math.min(1.0, m.lodLink + step) : Math.max(0.0, m.lodLink - step);
         m.compute();
         atmosWanted = flags != 0;
+    }
+
+    /** Distant Horizons drew terrain this recently: nearby chunks use the haze they share with it (not per frame, or looking at the ground would change it). */
+    private static final long DH_TERRAIN_KEEP_NANOS = 10_000_000_000L;
+    private static final double[] LOD_HAZE = new double[3];
+    private static boolean dhTerrainSeen;
+    private static long dhTerrainNanos;
+    private static long lodLinkNanos;
+
+    /** Distant Horizons terrain is drawn with Pure Metal's shading this frame. */
+    public static void noteDhTerrain() {
+        dhTerrainSeen = true;
+        dhTerrainNanos = System.nanoTime();
     }
 
     private static volatile boolean dhReady;
@@ -941,11 +960,25 @@ public final class ShaderPasses {
         b.putFloat((float) SUN_LIGHT.ambient[0]).putFloat((float) SUN_LIGHT.ambient[1]).putFloat((float) SUN_LIGHT.ambient[2]).putFloat((float) SUN_LIGHT.bounce);
         // 3: horizonCol (sRGB vanilla fog / horizon sky color), clearness (w)
         double rr = Math.max(0.0, Math.min(1.0, rain));
-        b.putFloat(camera.fogData.color.x()).putFloat(camera.fogData.color.y()).putFloat(camera.fogData.color.z()).putFloat((float) (1.0 - 0.7 * rr));
+        // With the haze on for nearby chunks, the LODs get the same one: color, density and glow come from its model.
+        AtmosModel near = atmosWanted && Shaders.haze() && atmos != null && atmos.mode == AtmosModel.MODE_OVERWORLD ? atmos : null;
+        if (near != null) {
+            near.overworldHazeColor(LOD_HAZE);
+            b.putFloat((float) LOD_HAZE[0]).putFloat((float) LOD_HAZE[1]).putFloat((float) LOD_HAZE[2]);
+        } else {
+            b.putFloat(camera.fogData.color.x()).putFloat(camera.fogData.color.y()).putFloat(camera.fogData.color.z());
+        }
+        b.putFloat((float) (1.0 - 0.7 * rr));
         // 4: glowCol (sun forward glow), invFogEnd (w)
         double gs = AtmosModel.GLOW_STRENGTH * (1.0 - 0.8 * rr);
         double fogEnd = Math.max(camera.fogData.renderDistanceEnd, 64.0);
-        b.putFloat((float) (SUN_LIGHT.color[0] * gs)).putFloat((float) (SUN_LIGHT.color[1] * gs)).putFloat((float) (SUN_LIGHT.color[2] * gs)).putFloat((float) (1.0 / fogEnd));
+        if (near != null) {
+            near.overworldGlow(LOD_HAZE);
+            b.putFloat((float) LOD_HAZE[0]).putFloat((float) LOD_HAZE[1]).putFloat((float) LOD_HAZE[2]);
+        } else {
+            b.putFloat((float) (SUN_LIGHT.color[0] * gs)).putFloat((float) (SUN_LIGHT.color[1] * gs)).putFloat((float) (SUN_LIGHT.color[2] * gs));
+        }
+        b.putFloat((float) (1.0 / fogEnd));
         // 5: camX (wrapped), camZ (wrapped), animated time (s), fogEnd
         double cx = camera.pos.x;
         double cz = camera.pos.z;
@@ -960,7 +993,11 @@ public final class ShaderPasses {
         float hazeRate = q >= 3 ? 1.0F / 700.0F : q == 2 ? 1.0F / 850.0F : 1.0F / 1000.0F;
         float hazeCap = q >= 3 ? 0.68F : q == 2 ? 0.60F : 0.50F;
         float hazeDesat = q >= 3 ? 0.40F : q == 2 ? 0.35F : 0.30F;
-        b.putFloat(hazeRate).putFloat(hazeCap).putFloat(hazeDesat).putFloat(0.0F);
+        if (near != null) {
+            b.putFloat((float) near.lodHazeDensity()).putFloat(0.85F).putFloat(0.0F).putFloat(1.0F);
+        } else {
+            b.putFloat(hazeRate).putFloat(hazeCap).putFloat(hazeDesat).putFloat(0.0F);
+        }
         b.flip();
         dhReady = MetalShaders.dhParams(b);
     }
