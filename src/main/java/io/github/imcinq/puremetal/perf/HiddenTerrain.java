@@ -95,7 +95,7 @@ public final class HiddenTerrain {
     private record Answer(World world, double x, double y, double z, double margin, int chunkX, int chunkZ, int[] shown, int removed) {
     }
 
-    /** Blocks that turned solid in ground that was known already. They count once their mesh had time to get to the screen. */
+    /** Blocks that turned solid, or whose chunk just came. They count once their mesh had time to get to the screen: until then it shows what was there before. */
     private record Pending(Column column, int section, long[] cells, long stamp, long due) {
     }
 
@@ -197,10 +197,8 @@ public final class HiddenTerrain {
                 }
                 int k = i * WORDS + word;
                 long old = column.solid[k], had = old >>> shift & 255L;
-                if (!first) {
-                    later |= (bits & ~had) != 0L;
-                    bits &= had;
-                }
+                later |= (bits & ~had) != 0L;
+                bits &= had;
                 changed |= had != bits;
                 removed |= (had & ~bits) != 0L;
                 column.solid[k] = old & ~(255L << shift) | bits << shift;

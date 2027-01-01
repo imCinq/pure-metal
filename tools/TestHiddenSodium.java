@@ -91,6 +91,8 @@ public final class TestHiddenSodium {
 
             long old = HiddenTerrain.stamp(), now = HiddenTerrain.stamp();
             call(null, "store", world, 3, SECTION, -7, rock, old);
+            Body.check(!solid(world, 3, -7), "The first ground of a chunk counts before its mesh can be on the screen");
+            call(null, "settle", world, System.nanoTime() + 2_000_000_000L);
             Body.check(solid(world, 3, -7), "Ground not recorded");
             call(null, "store", world, 3, SECTION, -7, air, now);
             Body.check(!solid(world, 3, -7) && removed.get() == 1, "Ground still there after a new mesh");
