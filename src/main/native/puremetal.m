@@ -12198,6 +12198,10 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     float reachWeight = sun_coarse_reach_weight(s);
     bool lowSun = reachWeight > 0.0 && !any(uz >= 128u);
     bool farOk = lowSun || c0.w >= 26.0 || onLeaves; // swaying leaf shadows have nearly come to rest there (sun_shadow)
+    // Snow up close: the short ray below ends under a tree or a high roof, and lit a patch of every block in their shadow. Leaf shadows keep the filtered edge,
+    // and what the texels know about distant blockers counts as it does far away.
+    bool nearLeaf = layer && !farOk && any(uz >= 128u);
+    farOk = farOk || (layer && !nearLeaf);
     bool4 leafS = farOk && uz >= 128u;
     if (farOk) uz &= 127u;
     bool4 plantT = uz == 102u; // a grass tuft texel: skipped, not cancelling
@@ -12221,6 +12225,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
         float value = sun_shadow(p, s, vol, coarse, hmap, hmap4, vb + n * plane, n, s.light.xyz, c0.w, false, false, wind, glass, sawGlass).x;
         return mix(vis, value, fullRay);
     }
+    if (nearLeaf) return vis;
     float4 plantW = select(float4(0.0), bw, plantT);
     float nonPlant = 1.0 - (plantW.x + plantW.y + plantW.z + plantW.w);
     if (nonPlant <= 1.0e-3 && own <= 0.0) return vis;

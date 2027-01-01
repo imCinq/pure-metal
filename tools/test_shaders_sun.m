@@ -3824,6 +3824,66 @@ static void test_temporal_picture(PMDevice *d, uint64_t *seq) {
         CHECK(sum <= limit[snow][div == 2], "sunlit patches near the camera flicker with MetalFX Temporal: %.4f %%", sum);
     }
 }
+// Snow close to the camera under things high above it: a tree with snow on it, a tree top, and a roof farther up than a shadow texel's distance can tell.
+// Deep inside their shadow no pixel may be lit. PM_SUN_SNOWSHADE_ONLY=1 runs only this, PM_SUN_OUT writes the pictures.
+static void test_snow_shade(PMDevice *d, uint64_t *seq) {
+    enum { W = 960, H = 600 };
+    const char *kinds[3] = { "under a snowy tree", "under leaves", "under a high roof" };
+    for (int kind = 0; kind < 3; kind++) {
+        memset(g_vox, 0, VOL_BYTES);
+        for (int x = -40; x <= 40; x++) for (int z = -40; z <= 40; z++) { put(x, 64, z, 1); put(x, 65, z, 3); }
+        const int base = kind == 2 ? 90 : 76;
+        for (int y = base; y < base + 3; y++) for (int x = -6; x <= 6; x++) for (int z = -6; z <= 6; z++) put(x, y, z, kind == 2 ? 1 : 2);
+        if (!kind) for (int x = -6; x <= 6; x++) for (int z = -6; z <= 6; z++) put(x, base + 3, z, 3);
+        finish_scene();
+        fill_heightmap();
+        Scene scene = upload_scene(d, seq);
+        for (int preset = 0; preset < 3; preset++) for (int j = 0; j < 2; j++) {
+            SunCfg c = default_cfg();
+            c.div = preset ? 2 : 4; c.taps = preset == 2 ? 16 : 12; c.passes = preset == 2 ? 2 : 1; c.flags = 7; c.debug = 1;
+            set_light_elevation(&c, 50.0, 150.0);
+            // Looks at the middle of the shadow.
+            const double away = (base - 65) / (double)c.light[1];
+            Cam cam = { { 0.3 - c.light[0] * away, 72.3, -9.0 - c.light[2] * away }, 180, -38, 70 };
+            Frame f;
+            make_frame(&f, W, H, &cam, j ? halton_d(3, 2) - 0.5 : 0, j ? halton_d(3, 3) - 0.5 : 0);
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "snow shade: sun pass");
+            long n = 0, lit = 0;
+            const double L[3] = { c.light[0], c.light[1], c.light[2] };
+            for (int i = 0; i < W * H; i++) {
+                if (f.depth[i] <= 0.0f || f.material[i] != 3 || f.nrm[i * 3 + 1] < 0.5 || f.view[i] > 25.0) continue;
+                // The sun's ray goes through the whole height of what is above, well inside its sides.
+                bool deep = true;
+                for (int k = 0; k < 2; k++) for (int a = 0; a < 3; a += 2) {
+                    const double at = f.hit[i * 3 + a] + g_win[a] + L[a] * (base + 3 * k - g_win[1] - f.hit[i * 3 + 1]) / L[1];
+                    deep = deep && at > -5.0 && at < 6.0;
+                }
+                if (!deep) continue;
+                n++;
+                lit += o.rgba[i * 4] > 0.6f;
+            }
+            printf("  %s snow %s, %s%s: %.3f %% of the shaded pixels are lit, of %ld\n", mode_name(d), kinds[kind], preset == 0 ? "Medium" : preset == 1 ? "High" : "Ultra", j ? ", jitter" : "", 100.0 * lit / fmax(n, 1), n);
+            CHECK(n > 20000, "snow shade: only %ld pixels in the shadow", n);
+            // (a little sun gets through the leaves themselves; before the fix 22 %)
+            CHECK(lit * 500 < n, "snow %s: %.3f %% of the shaded pixels are lit", kinds[kind], 100.0 * lit / n);
+            if (getenv("PM_SUN_OUT")) {
+                char path[600]; snprintf(path, sizeof(path), "%s/snowshade-%d-%d-%d.ppm", getenv("PM_SUN_OUT"), kind, preset, j);
+                FILE *fp = fopen(path, "wb");
+                CHECK(fp, "cannot write %s", path);
+                if (fp) {
+                    fprintf(fp, "P6 %d %d 255\n", W, H);
+                    for (int i = 0; i < W * H; i++) for (int a = 0; a < 3; a++) fputc((int)(255 * fminf(fmaxf(o.rgba[i * 4 + a], 0), 1)), fp);
+                    fclose(fp);
+                }
+            }
+            free_out(&o); free_frame(&f);
+        }
+        free_scene(&scene);
+    }
+}
+
 // Light on snow tops from step to step: on full blocks while the camera moves slowly (edges only), and on leaves, carried off the voxel grid by the wind, while the wind goes on.
 // Before: 1.88 % (Medium) and 1.80 % (High) moving; on leaves 0.145 and 0.105 %, with the MetalFX jitter 0.342 and 0.236 %. PM_SUN_LEAFSNOW_ONLY=1 runs only this.
 static void test_leaf_snow_light(PMDevice *d, uint64_t *seq) {
@@ -4250,6 +4310,7 @@ int main(void) {
             if (getenv("PM_SUN_LONE_ONLY")) { test_lone_leaf_shadow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_ROOF_ONLY")) { test_plant_roof(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SNOW_ONLY")) { test_snow_edges(d, &seq); test_swaying_snow(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_SNOWSHADE_ONLY")) { test_snow_shade(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_LEAFSNOW_ONLY")) { test_leaf_snow_light(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_TX_ONLY")) { test_temporal_picture(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SFLICKER_ONLY")) { test_moving_shadow_flicker(d, &seq); pm_device_destroy(d); continue; }
@@ -4297,6 +4358,7 @@ int main(void) {
             test_far_terraces(d, &seq);
             test_jitter_flicker(d, &seq);
             test_temporal_picture(d, &seq);
+            test_snow_shade(d, &seq);
             test_leaf_snow_light(d, &seq);
             test_moving_shadow_flicker(d, &seq);
             build_stage();
