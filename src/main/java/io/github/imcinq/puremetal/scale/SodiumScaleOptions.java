@@ -94,7 +94,16 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.REFLECTIVE, "shaders_reflective"))
                     .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.GLOW, "shaders_glow"))
                     .addOption(windStrengthOption(builder))
-                    .addOption(coloredLightOption(builder)))
+                    .addOption(coloredLightOption(builder))
+                    .addOption(builder.createEnumOption(id("color_space"), ScaleConfig.ColorSpace.class)
+                        .setName(ScaleOptions.colorSpaceName())
+                        .setTooltip(value -> ScaleOptions.colorSpaceTooltip())
+                        .setImpact(OptionImpact.LOW)
+                        .setElementNameProvider(ScaleOptions::colorSpaceLabel)
+                        .setDefaultValue(ScaleConfig.ColorSpace.SRGB)
+                        .setStorageHandler(() -> {
+                        })
+                        .setBinding(ScaleConfig::setColorSpace, ScaleConfig::colorSpace)))
                 .addOptionGroup(builder.createOptionGroup()
                     .setName(Lang.text("puremetal.options.section.misc"))
                     .addOption(builder.createBooleanOption(id("generation_fps_cap"))
@@ -129,19 +138,7 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         .setDefaultValue(false)
                         .setStorageHandler(() -> {
                         })
-                        .setBinding(io.github.imcinq.puremetal.perf.FramePacing::setEnabled, io.github.imcinq.puremetal.perf.FramePacing::enabled)))
-                .addOptionGroup(builder.createOptionGroup()
-                    .setName(Lang.text("puremetal.options.section.experimental"))
-                    .addOption(builder.createEnumOption(id("color_space"), ScaleConfig.ColorSpace.class)
-                        .setName(ScaleOptions.colorSpaceName())
-                        .setTooltip(value -> ScaleOptions.colorSpaceTooltip())
-                        .setImpact(OptionImpact.LOW)
-                        .setElementNameProvider(ScaleOptions::colorSpaceLabel)
-                        .setDefaultValue(ScaleConfig.ColorSpace.SRGB)
-                        .setStorageHandler(() -> {
-                        })
-                        .setBinding(ScaleConfig::setColorSpace, ScaleConfig::colorSpace))
-                    .addOption(metal4Option(builder))
+                        .setBinding(io.github.imcinq.puremetal.perf.FramePacing::setEnabled, io.github.imcinq.puremetal.perf.FramePacing::enabled))
                     .addOption(builder.createBooleanOption(id("allow_tearing"))
                         .setName(io.github.imcinq.puremetal.perf.AllowTearingOptions.name())
                         .setTooltip(value -> io.github.imcinq.puremetal.perf.AllowTearingOptions.tooltip())
@@ -150,7 +147,10 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         .setEnabledProvider(state -> !io.github.imcinq.puremetal.perf.FramePacing.tearingForced(), ConfigState.UPDATE_ON_REBUILD)
                         .setStorageHandler(() -> {
                         })
-                        .setBinding(io.github.imcinq.puremetal.perf.FramePacing::setTearingEnabled, io.github.imcinq.puremetal.perf.FramePacing::tearingEnabled))));
+                        .setBinding(io.github.imcinq.puremetal.perf.FramePacing::setTearingEnabled, io.github.imcinq.puremetal.perf.FramePacing::tearingEnabled)))
+                .addOptionGroup(builder.createOptionGroup()
+                    .setName(Lang.text("puremetal.options.section.experimental"))
+                    .addOption(metal4Option(builder))));
     }
 
     /**

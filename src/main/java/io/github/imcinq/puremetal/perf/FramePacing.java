@@ -18,7 +18,7 @@ import net.minecraft.client.Minecraft;
  * Off by default; toggled in Pure Metal's settings (stored as smoothFramePacing in config/puremetal.properties),
  * or forced at startup with -Dpuremetal.smoothFramePacing=true|false.
  *
- * Also holds Allow Tearing (off by default and experimental, stored as allowTearing): with VSync off, each frame is shown
+ * Also holds Allow Tearing (off by default, stored as allowTearing): with VSync off, each frame is shown
  * as soon as it is ready instead of at the next refresh, which may tear.
  * -Dpuremetal.allowTearing=true|false decides that for the whole session instead.
  */

@@ -44,6 +44,7 @@
 - Improved Auto Render Scale.
   - Lowers Render Scale faster when FPS drops below your target.
   - Returns to full quality sooner when your GPU can handle it.
+- Color Space has moved from Experimental to Visuals.
 
 **Fixes**
 - Fixed thin dark lines across distant water with Shaders on.

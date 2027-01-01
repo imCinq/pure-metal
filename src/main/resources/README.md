@@ -60,7 +60,9 @@ _Minecraft 26.4, Pure Metal 1.3.0, MacBook Air M5, 2940x1846 fullscreen. Default
 *   **Battery Saver:** caps FPS at 60, dropping to 30 when your Mac runs hot.
 *   **Faster World Generation:** builds nearby chunks faster in singleplayer by capping FPS while they load.
 *   **Smooth Frame Pacing:** reduces small stutters with VSync on.
-*   **Experimental:** Metal 4 (macOS 26+), Display P3 colors, Allow Tearing.
+*   **Allow Tearing:** lowers input delay with VSync off. The picture may tear.
+*   **Color Space:** Display P3 gives more saturated colors on wide-gamut screens.
+*   **Experimental:** Metal 4 (macOS 26+).
 
 ## Distant Horizons
 

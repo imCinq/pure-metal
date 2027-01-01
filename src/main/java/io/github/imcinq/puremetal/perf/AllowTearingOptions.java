@@ -18,7 +18,9 @@ public final class AllowTearingOptions {
     }
 
     public static Component tooltip() {
-        return Lang.experimentalTooltip(Lang.text("puremetal.options.allowTearing.tooltip"), status());
+        Component description = Lang.text("puremetal.options.allowTearing.tooltip");
+        Component status = status();
+        return status == null ? description : Component.empty().append(description).append("\n\n").append(status);
     }
 
     /** Why the option does nothing right now, or null when it can act. */

@@ -97,12 +97,12 @@ Off by default. Draws the 3D world at fewer pixels and scales it up. Menus, chat
 - **Battery Saver:** caps FPS at 60, dropping to 30 when your Mac runs hot. A lower Max FPS you set is kept.
 - **Faster World Generation** (singleplayer): caps FPS while nearby chunks are still loading, so they build faster.
 - **Smooth Frame Pacing** (needs VSync): shows frames at an even pace.
+- **Allow Tearing** (VSync off): shows frames as soon as they are ready for lower input delay. May tear.
+- **Color Space:** Display P3 gives more saturated colors on wide-gamut screens. sRGB is the default.
 
 ### Experimental
 
 - **Metal 4** (macOS 26): about as fast as Metal 3 with shaders off. Metal 3 stays the recommended mode.
-- **Color Space:** Display P3 gives more saturated colors on wide-gamut screens. sRGB is the default.
-- **Allow Tearing** (VSync off): shows frames as soon as they are ready for lower input delay. May tear.
 
 ## Distant Horizons
 

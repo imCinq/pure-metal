@@ -226,7 +226,7 @@ public final class ScaleOptions {
     }
 
     public static Component colorSpaceTooltip() {
-        return Lang.experimentalTooltip(Lang.text("puremetal.options.colorSpace.tooltip"), null);
+        return Lang.text("puremetal.options.colorSpace.tooltip");
     }
 
     public static OptionInstance<ScaleConfig.ColorSpace> vanillaColorSpace() {

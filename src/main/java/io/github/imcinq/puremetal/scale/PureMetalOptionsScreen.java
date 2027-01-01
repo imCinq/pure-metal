@@ -95,7 +95,7 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         this.windStrengthOption = windStrength;
         this.colorOption = io.github.imcinq.puremetal.visual.ShadersOptions.colorVanilla();
         this.list.addSmall(toggles.get(4), windStrength);
-        this.list.addSmall(this.colorOption);
+        this.list.addSmall(this.colorOption, ScaleOptions.vanillaColorSpace());
         this.refreshShaderControls();
         this.list.addHeader(Lang.text("puremetal.options.section.misc"));
         this.list.addSmall(GenerationCapOptions.vanilla(), io.github.imcinq.puremetal.perf.BatterySaverOptions.vanilla());
@@ -107,8 +107,8 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
                 widget.active = false;
             }
         }
+        this.list.addSmall(io.github.imcinq.puremetal.perf.AllowTearingOptions.vanilla());
         this.list.addHeader(Lang.text("puremetal.options.section.experimental"));
-        this.list.addBig(ScaleOptions.vanillaColorSpace());
-        this.list.addSmall(ScaleOptions.vanillaMetal4(), io.github.imcinq.puremetal.perf.AllowTearingOptions.vanilla());
+        this.list.addSmall(ScaleOptions.vanillaMetal4());
     }
 }
