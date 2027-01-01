@@ -79,7 +79,9 @@ public final class AutoScale {
     private static long lastFrameNs;
     /** Set after a step up: the next evaluation compares its GPU time with beforeMs. */
     private static boolean checkingUp;
+    /** Until upBlockUntilNs no step up goes to upBlockStep or a larger image; the steps below it stay open. */
     private static long upBlockUntilNs;
+    private static int upBlockStep;
     private static long upBlockNs = UP_BLOCK_MIN_NS;
     private static boolean active;
     private static int settle;
@@ -212,9 +214,13 @@ public final class AutoScale {
                     learn(gpuMs, pixels(step), beforeMs, pixels(beforeStep));
                 }
                 if (gpuMs > budgetMs) {
+                    if (step != upBlockStep) {
+                        upBlockNs = UP_BLOCK_MIN_NS; // the wait grew for another step
+                    }
+                    upBlockStep = step;
                     upBlockUntilNs = now + upBlockNs;
                     upBlockNs = Math.min(upBlockNs * 2L, BLOCK_MAX_NS);
-                } else {
+                } else if (step <= upBlockStep) {
                     upBlockNs = UP_BLOCK_MIN_NS;
                 }
             }
@@ -240,7 +246,7 @@ public final class AutoScale {
                     beforeCapped = capped;
                     beforeStep = step;
                 }
-            } else if (step > 0 && now - lastChangeNs >= UP_COOLDOWN_NS && (upBlockUntilNs == 0L || now - upBlockUntilNs >= 0L)) {
+            } else if (step > 0 && now - lastChangeNs >= UP_COOLDOWN_NS && (upBlockUntilNs == 0L || step - 1 > upBlockStep || now - upBlockUntilNs >= 0L)) {
                 int up = step - 1;
                 double fixed = fixedCost < 0.0 ? DEFAULT_FIXED_COST : fixedCost;
                 double upMs = gpuMs * (fixed + pixels(up)) / (fixed + pixels(step));
