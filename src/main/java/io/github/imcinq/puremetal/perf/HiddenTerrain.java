@@ -4,6 +4,7 @@ import io.github.imcinq.puremetal.MixinHooks;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -74,6 +75,8 @@ public final class HiddenTerrain {
         /** Of the blocks each section was last recorded from. */
         final long[] stamps = new long[MAX_SECTIONS];
         volatile int known;
+        /** Its chunk left with known ground: the answers still count on that ground. */
+        boolean left;
 
         Column(int x, int z, long stamp) {
             this.x = x;
@@ -92,6 +95,12 @@ public final class HiddenTerrain {
     private record Answer(World world, double x, double y, double z, double margin, int chunkX, int chunkZ, int[] shown, int removed) {
     }
 
+    /** Blocks that turned solid in ground that was known already. They count once their mesh had time to get to the screen. */
+    private record Pending(Column column, int section, long[] cells, long stamp, long due) {
+    }
+
+    private static final long PENDING_NANOS = 1_000_000_000L;
+    private static final ConcurrentLinkedQueue<Pending> PENDING = new ConcurrentLinkedQueue<>();
     private static final AtomicLong STAMP = new AtomicLong();
     private static volatile @Nullable World world;
     /** The newest answer and the one before it: either will do while the camera is within its margin. */
@@ -174,11 +183,12 @@ public final class HiddenTerrain {
             if (w.columns.compareAndSet(slot, column, fresh)) column = fresh;
             else column = w.columns.get(slot);
         }
-        boolean removed = false, changed;
+        boolean removed = false, changed, later = false;
         synchronized (column) {
             if (stamp < column.stamps[sy]) return; // made before what is known now
             column.stamps[sy] = stamp;
-            changed = (column.known >>> sy & 1) == 0;
+            boolean first = (column.known >>> sy & 1) == 0;
+            changed = first;
             int word = sy >> 3, shift = (sy & 7) * 8;
             for (int i = 0; i < 64; i++) {
                 long bits = 0L;
@@ -186,14 +196,37 @@ public final class HiddenTerrain {
                     for (int y = 0; y < 8; y++) bits |= (cells[y] >>> i & 1L) << y;
                 }
                 int k = i * WORDS + word;
-                long old = column.solid[k];
-                changed |= (old >>> shift & 255L) != bits;
-                removed |= ((old >>> shift & 255L) & ~bits) != 0L;
+                long old = column.solid[k], had = old >>> shift & 255L;
+                if (!first) {
+                    later |= (bits & ~had) != 0L;
+                    bits &= had;
+                }
+                changed |= had != bits;
+                removed |= (had & ~bits) != 0L;
                 column.solid[k] = old & ~(255L << shift) | bits << shift;
             }
             column.known |= 1 << sy;
         }
+        if (later) PENDING.add(new Pending(column, sy, cells, stamp, System.nanoTime() + PENDING_NANOS));
         if (changed) (removed ? w.removed : w.added).incrementAndGet();
+    }
+
+    /** Render thread: counts the solid blocks whose wait is over, unless their section was meshed again since. */
+    private static void settle(World w, long now) {
+        Pending p;
+        while ((p = PENDING.peek()) != null && now - p.due >= 0L) {
+            PENDING.poll();
+            int word = p.section >> 3, shift = (p.section & 7) * 8;
+            synchronized (p.column) {
+                if (p.column.stamps[p.section] != p.stamp) continue;
+                for (int i = 0; i < 64; i++) {
+                    long bits = 0L;
+                    for (int y = 0; y < 8; y++) bits |= (p.cells[y] >>> i & 1L) << y;
+                    p.column.solid[i * WORDS + word] |= bits << shift;
+                }
+            }
+            w.added.incrementAndGet();
+        }
     }
 
     /** Render thread, before the draws of a frame are collected. */
@@ -216,6 +249,7 @@ public final class HiddenTerrain {
             level = now;
             current = null;
             askedAt = 0L;
+            PENDING.clear();
             World next = now == null || now.getHeight() > MAX_SECTIONS * 16 ? null
                 : new World(now.getLightEngine(), now.getMinY() >> 4, new AtomicReferenceArray<>(STORE * STORE), new AtomicInteger(), new AtomicInteger());
             synchronized (LOCK) {
@@ -242,6 +276,7 @@ public final class HiddenTerrain {
             oldZ = cam.z;
             oldAt = time;
         }
+        settle(w, time);
         int added = w.added.get(), removed = w.removed.get();
         double took = slowWorkNs * 1e-9, speed = Math.sqrt(speedX * speedX + speedY * speedY + speedZ * speedZ);
         if (speed > 100.0) speed = 0.0; // a teleport, not a flight
@@ -381,8 +416,10 @@ public final class HiddenTerrain {
         Column old = w.columns.get(slot);
         if (!arrived && old != null && (old.x != cx || old.z != cz)) return; // the place belongs to a chunk nearer to the player by now
         // Stamped, also when nothing was known yet, so that a mesh still being made from the old blocks is not believed either.
-        old = w.columns.getAndSet(slot, new Column(cx, cz, stamp()));
-        if (old == null || old.x != cx || old.z != cz || old.known == 0) return;
+        Column fresh = new Column(cx, cz, stamp());
+        fresh.left = !arrived && old != null && (old.known != 0 || old.left);
+        old = w.columns.getAndSet(slot, fresh);
+        if (old == null || old.x != cx || old.z != cz || old.known == 0 && !old.left) return;
         // A chunk that left is mostly far behind the player: a new answer soon is enough. One replaced in place may show what is behind it at once.
         (arrived ? w.removed : w.added).incrementAndGet();
     }

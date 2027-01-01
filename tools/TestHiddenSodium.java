@@ -97,8 +97,17 @@ public final class TestHiddenSodium {
             call(null, "store", world, 3, SECTION, -7, rock, old);
             Body.check(!solid(world, 3, -7), "A mesh of older blocks brought ground back");
 
+            // New ground waits for its mesh, and does not come when the section changed again meanwhile.
+            call(null, "store", world, 3, SECTION, -7, rock, HiddenTerrain.stamp());
+            Body.check(!solid(world, 3, -7), "New ground counts before its mesh can be on the screen");
+            call(null, "store", world, 3, SECTION, -7, air, HiddenTerrain.stamp());
+            call(null, "settle", world, System.nanoTime() + 2_000_000_000L);
+            Body.check(!solid(world, 3, -7) && removed.get() == 1, "Ground that was waiting came although it is gone again");
+
             long made = HiddenTerrain.stamp();
             call(null, "store", world, 3, SECTION, -7, rock, made);
+            call(null, "settle", world, System.nanoTime() + 2_000_000_000L);
+            Body.check(solid(world, 3, -7), "New ground never counts");
             HiddenTerrain.emptied(null, 3, SECTION - 4, -7);
             Body.check(!solid(world, 3, -7) && removed.get() == 2, "Ground still there after the section turned to air");
             call(null, "store", world, 3, SECTION, -7, rock, made);
@@ -107,6 +116,7 @@ public final class TestHiddenSodium {
             for (boolean arrived : new boolean[]{false, true}) {
                 made = HiddenTerrain.stamp();
                 call(null, "store", world, 3, SECTION, -7, rock, made);
+                call(null, "settle", world, System.nanoTime() + 2_000_000_000L);
                 Body.check(solid(world, 3, -7), "Ground not recorded again");
                 HiddenTerrain.chunk(null, 4, -7, arrived);
                 Body.check(solid(world, 3, -7), "Another chunk took this one's ground");
@@ -117,6 +127,13 @@ public final class TestHiddenSodium {
             }
             Body.check(removed.get() == 3, "A replaced chunk has to void the answers, one that left not: " + removed.get());
 
+            // Sent away and back at once, before anything of it was meshed again.
+            call(null, "store", world, 5, SECTION, -7, rock, HiddenTerrain.stamp());
+            HiddenTerrain.chunk(null, 5, -7, false);
+            Body.check(removed.get() == 3, "A chunk that left voided the answers");
+            HiddenTerrain.chunk(null, 5, -7, true);
+            Body.check(removed.get() == 4, "A chunk that came back at once has to void the answers");
+
             // The same while nothing is known about the chunk yet: its first mesh is still being made.
             for (int way = 0; way < 3; way++) {
                 int x = 20 + way;
@@ -126,11 +143,12 @@ public final class TestHiddenSodium {
                 call(null, "store", world, x, SECTION, 9, rock, made);
                 Body.check(!solid(world, x, 9), "The first mesh brought back ground that was gone, case " + way);
                 call(null, "store", world, x, SECTION, 9, rock, HiddenTerrain.stamp());
+                call(null, "settle", world, System.nanoTime() + 2_000_000_000L);
                 Body.check(solid(world, x, 9), "Newer ground not recorded, case " + way);
             }
             HiddenTerrain.chunk(null, 20 + 128, 9, false);
             Body.check(solid(world, 20, 9), "A far chunk that left took the place of a near one");
-            Body.check(removed.get() == 3, "Chunks without known ground must not void the answers: " + removed.get());
+            Body.check(removed.get() == 4, "Chunks without known ground must not void the answers: " + removed.get());
 
             // Nothing may keep a world that was left, also when an answer for it is still being searched.
             Object answer = Body.make("Answer", world, 0.0, 0.0, 0.0, 1.0, 0, 0, new int[67 * 67], 0);
