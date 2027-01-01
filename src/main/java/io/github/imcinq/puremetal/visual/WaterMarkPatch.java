@@ -38,7 +38,11 @@ public final class WaterMarkPatch {
 
     private static final String HELPER = """
         struct PmWaterInfo { float4 still; float4 flow; float4 over; uint4 size; };
-        static inline bool pm_wm_in(float2 uv, float4 r) { return uv.x >= r.x && uv.y >= r.y && uv.x <= r.z && uv.y <= r.w; }
+        // With a small margin (1/16 texel of a 16 pixel sprite): on a pixel row exactly along a face edge, rounding puts the coordinate just outside the sprite.
+        static inline bool pm_wm_in(float2 uv, float4 r) {
+            float2 e = (r.zw - r.xy) * (1.0 / 256.0);
+            return all(uv >= r.xy - e) && all(uv <= r.zw + e);
+        }
         static inline uint pm_wm_pack_oct(float3 n) {
             float s = abs(n.x) + abs(n.y) + abs(n.z);
             float2 o = s > 1e-12 ? n.xz / s : float2(0.0);

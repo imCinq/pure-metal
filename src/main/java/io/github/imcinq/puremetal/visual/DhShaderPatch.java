@@ -29,7 +29,7 @@ public final class DhShaderPatch {
             float4 glowCol;  // xyz: sun forward glow color, w: invFogEnd
             float4 cam;      // x: camX (wrapped), y: camZ (wrapped), z: animated time (s), w: fogEnd
             float4 skyCol;   // xyz: zenith sky color (sRGB) for DH water reflection, w: exposureMax
-            float4 haze;     // x: haze rate (per block), y: haze cap, z: desaturation (all by Shaders preset), w: unused
+            float4 haze;     // x: haze rate (per block), y: haze cap, z: desaturation (all by Shaders preset), w: 1 = the same haze as nearby chunks (x from the camera, y a plain limit, glow in the haze color)
         };
         static inline float3 pm_dh_knee(float3 xs) {
             return select(xs, 1.0 + (xs - 1.0) / (1.0 + (xs - 1.0)), xs > 1.0);
@@ -105,7 +105,13 @@ public final class DhShaderPatch {
             }
             // Aerial perspective: LODs fade toward the horizon color and lose some saturation with distance, so they
             // blend with the near terrain and the sky instead of looking flat and sharp. Measured in blocks from the camera.
-            float hzD = max(dist - 96.0, 0.0); // blocks, not the fog end: with DH the fog end can sit at the LOD edge
+            bool linked = p.haze.w > 0.5;
+            if (linked) {
+                // The atmosphere pass's own Overworld haze, so the border to Minecraft's chunks does not show.
+                float ln = 0.28 * rsqrt(max(1.0 + 0.72 * 0.72 - 2.0 * 0.72 * dot(dir, p.sunDir.xyz), 1e-6));
+                col = mix(col, p.hazeCol.rgb + p.glowCol.rgb * (ln * ln * ln), min(1.0 - exp(-dist * p.haze.x), p.haze.y));
+            }
+            float hzD = linked ? 0.0 : max(dist - 96.0, 0.0); // blocks, not the fog end: with DH the fog end can sit at the LOD edge
             float hz = (1.0 - exp(-hzD * p.haze.x)) * min(p.haze.y * mix(1.25, 1.0, p.hazeCol.w), 0.85);
             if (hz > 0.001) {
                 float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
@@ -113,7 +119,7 @@ public final class DhShaderPatch {
                 col = mix(col, p.hazeCol.rgb, hz);
             }
             // Subtle warm sun forward-scatter at long distance (DH's own fog pass handles base distance fog).
-            float farT = saturate((dist - 96.0) * p.haze.x * 0.45);
+            float farT = linked ? 0.0 : saturate((dist - 96.0) * p.haze.x * 0.45);
             if (farT > 0.001) {
                 float cosS = dot(dir, p.sunDir.xyz);
                 float g = 0.72;

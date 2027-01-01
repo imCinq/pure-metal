@@ -3,8 +3,12 @@ package io.github.imcinq.puremetal.mixin.lod.sodium;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.llamalad7.mixinextras.sugar.Local;
 import io.github.imcinq.puremetal.lod.CoarseMesher;
+import io.github.imcinq.puremetal.lod.FaceGrid;
 import io.github.imcinq.puremetal.lod.LodState;
+import io.github.imcinq.puremetal.lod.LodTextureRepeat;
+import io.github.imcinq.puremetal.lod.TerrainLod;
 import io.github.imcinq.puremetal.lod.sodium.SodiumEmitter;
+import io.github.imcinq.puremetal.lod.sodium.SodiumFaceMerger;
 import io.github.imcinq.puremetal.MixinHooks;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildBuffers;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildContext;
@@ -44,11 +48,35 @@ public abstract class ChunkBuilderMeshingTaskMixin {
         if (!MixinHooks.sodiumLodReady()) return;
         SectionPos origin = this.renderContext.getOrigin();
         Minecraft mc = Minecraft.getInstance();
-        CoarseMesher.begin(
+        CoarseMesher mesher = CoarseMesher.begin(
             context.cache.getWorldSlice(), origin.x(), origin.y(), origin.z(),
             mc.options.ambientOcclusion().get(), context.cache.getBlockModels(), mc.getBlockColors(),
-            MixinHooks.sodiumWaterReady() ? mc.getModelManager().getFluidStateModelSet() : null
+            MixinHooks.sodiumWaterReady() ? mc.getModelManager().getFluidStateModelSet() : null,
+            FaceGrid.ENABLED && MixinHooks.sodiumFacesReady() && LodTextureRepeat.ready(true)
         );
+        if (MixinHooks.sodiumFacesReady()) {
+            // Also without a merger: a section that was given up halfway leaves its own behind.
+            SodiumFaceMerger.attach(context, mesher != null && mesher.mergesFaces() ? SodiumFaceMerger.start(context.buffers, mesher) : null);
+        }
+    }
+
+    /** The section's blocks are done and its meshes not built yet: write what was kept back. */
+    @Inject(
+        method = EXECUTE, require = 0,
+        at = @At(value = "INVOKE", target = "Lnet/caffeinemc/mods/sodium/client/render/chunk/compile/pipeline/BlockRenderer;release()V")
+    )
+    private void puremetal$flushFaces(
+        final ChunkBuildContext context, final CancellationToken token, final CallbackInfoReturnable<ChunkBuildOutput> cir,
+        @Local final TranslucentGeometryCollector collector
+    ) {
+        CoarseMesher mesher = CoarseMesher.current();
+        if (mesher != null && mesher.mergesFaces()) {
+            SodiumFaceMerger.attach(context, null);
+            SodiumFaceMerger.current().finish();
+            SodiumEmitter emitter = SodiumEmitter.of(context.buffers, collector);
+            mesher.emitColumns(emitter);
+            mesher.emitMergedWater(emitter, true);
+        }
     }
 
     @WrapWithCondition(
@@ -104,7 +132,11 @@ public abstract class ChunkBuilderMeshingTaskMixin {
     private void puremetal$endLod(final ChunkBuildContext context, final CancellationToken token, final CallbackInfoReturnable<ChunkBuildOutput> cir) {
         byte state = CoarseMesher.end();
         SodiumEmitter.end();
-        if (cir.getReturnValue() instanceof LodState lod) {
+        ChunkBuildOutput output = cir.getReturnValue();
+        if (state == TerrainLod.FULL && output != null && output.meshes.isEmpty()) {
+            state = TerrainLod.NONE;
+        }
+        if ((Object) output instanceof LodState lod) {
             lod.puremetal$setLodState(state);
         }
     }

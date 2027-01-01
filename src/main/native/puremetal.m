@@ -16,6 +16,7 @@
 #include <string.h>
 #include <math.h>
 #include "present_credits.h"
+#include "present_hold.h"
 
 #define PM_EXPORT __attribute__((visibility("default")))
 
@@ -113,8 +114,9 @@ PM_EXPORT void pm_enc_take(uint64_t *out) {
 #define PM_VERTEX_BUFFER_BASE 16
 #define PM_MAX_VERTEX_SLOTS 31 // Metal's vertex layout and attribute tables each have 31 entries
 
-// The device running the Metal 4 command model, or NULL. Metal 4 does not retain what a command buffer uses, so every retain and
-// release of a buffer, texture, pipeline or sampler is routed through m4_retained / m4_released (below).
+// The device that can run the Metal 4 command model (macOS 26+), or NULL. Metal 4 does not retain what a command buffer uses, so every
+// retain and release of a buffer, texture, pipeline or sampler is routed through m4_retained / m4_released (below). On Metal 3 they only
+// count the handles of each buffer and texture, so a running game can switch to Metal 4 and make all of them resident.
 static struct PMDevice *g_m4Device;
 static void m4_retained(id obj);
 static bool m4_released(void *object);
@@ -328,6 +330,15 @@ static MTLPrimitiveTopologyClass topology_class(int c) {
 #define PM_DONE_RING 64
 #define PM_M4_CHUNKS 64
 #define PM_M4_CHUNK_BYTES (1u << 20)
+// Seconds without growth before a frame slot gives back memory that only a heavy frame needed.
+#define PM_M4_TRIM_SECONDS 5.0
+typedef struct {
+    uint64_t size, needed; // largest size seen since the allocator was created, and what the one before it settled at
+    double grown, next;    // when it last grew, and the earliest time of the next replacement
+    double wait;
+    uint32_t uses;
+    bool fresh;            // replaced, not settled yet
+} PMM4Trim;
 #define PM_M4_SIGNALS 8
 #define PM_M4_HAZARDS 64
 // Barrier tracking (frame command buffer): resources with a recorded access since the last epoch. A new epoch starts when the
@@ -755,6 +766,7 @@ typedef struct PMDevice {
     struct PMAsyncPipeJob *shWaterJob[60]; // specialized variants built off the render thread
     void *shWaterMark, *shWaterSnapC, *shWaterSnapD, *shWaterHiz, *shWaterHiz2, *shWaterHizView[14], *shWaterHemi, *shWaterTile;
     int shWaterHizLevels, shWaterTileFailed;
+    void *shRip[4]; int shRipCur, shRipSize; float shRipP[4]; // pm_shaders_water_ripples
     void *shUwRoof[4]; int shUwRoofCur; int32_t shUwBlock[4]; float shUwFrac[4]; // pm_shaders_underwater
     int shWaterHemiDrawn; // the hemisphere map holds a drawn sky (a recent frame's: the reflective materials read it before this frame's is drawn)
     // Reflective Materials (High and Ultra): one pipeline per world color format, built on a worker, and the world color snapshot the reflections read.
@@ -845,7 +857,7 @@ typedef struct PMDevice {
     void *byteCopyPipeline, *byteMovePipeline; // id<MTLComputePipelineState>, lazy compute kernels for unaligned copies
     _Atomic int mtl4On, mtl4Warned, cbWarned; // cbWarned: no frame command buffer could be created (logged once)
     bool m4Pipelines;
-    // Metal 4 command model, decided once in pm_device_create (opt-in). With m4 set, the command buffer, render and blit slots above hold
+    // Metal 4 command model (opt-in), chosen in pm_device_create and changed between two submits by pm_metal4_switch. With m4 set, the command buffer, render and blit slots above hold
     // MTL4CommandBuffer / MTL4RenderCommandEncoder / MTL4ComputeCommandEncoder objects (blits run on the compute encoder). Code both
     // paths share only sends them selectors both protocols declare; everything else branches on m4.
     int m4;
@@ -862,17 +874,18 @@ typedef struct PMDevice {
     void *m4FrameEvent;      // id<MTLSharedEvent>, signaled with the frame number once the frame's command buffer has finished
     void *m4CompletionQueue; // dispatch_queue_t (serial), retained
     void *m4CompletionListener; // MTLSharedEventListener for m4FrameEvent, retained
-    int64_t m4IndexBase;     // submit index - frame number, fixed once: the timeline counts frames, Java waits on submit indexes
+    int64_t m4IndexBase;     // submit index - frame number, fixed while on Metal 4: the timeline counts frames, Java waits on submit indexes
     bool m4IndexKnown;
     bool m4EventCompletion;  // A/B switch (-Dpuremetal.m4EventCompletion=false): completion comes only from the commit feedback
     // One allocator and reusable command buffer per frame slot (frame m4Seq uses slot m4Seq % PM_M4_FRAMES), reset when the slot's
     // previous frame has finished; the early-upload command buffer has its own because both are recorded at once.
     void *m4Alloc[PM_M4_FRAMES], *m4UploadAlloc[PM_M4_FRAMES];
     void *m4Cb[PM_M4_FRAMES], *m4UploadCb[PM_M4_FRAMES];
+    PMM4Trim m4AllocTrim[PM_M4_FRAMES], m4UploadTrim[PM_M4_FRAMES]; // when to replace an allocator that a heavy frame left large
     void *m4PresentAlloc[PM_PRESENT_SLOTS], *m4PresentCb[PM_PRESENT_SLOTS]; // per present slot, reset when the slot is reused
     void *m4PresentConst[PM_PRESENT_SLOTS];                                  // id<MTLBuffer>, the present pass's constant
     void *m4Scratch;         // id<MTLBuffer>, target of the fence encoder's fill
-    _Atomic uint64_t m4Seq;  // frame being recorded, from 1; advanced by every pm_submit (the present thread reads it under m4Lock)
+    _Atomic uint64_t m4Seq;  // frame being recorded, from 1; advanced by every Metal 4 pm_submit (the present thread reads it under m4Lock)
     uint64_t m4UploadWait;   // event value the next frame command buffer waits for: signaled behind the early uploads
     uint64_t m4Armed, m4UploadArmed; // frame whose allocator has been reset
     _Atomic uint64_t m4Done; // newest frame the GPU has finished (a prefix: every frame <= it has finished)
@@ -881,6 +894,8 @@ typedef struct PMDevice {
     // Inline constants (setBytes has no Metal 4 counterpart): bump-allocated from shared chunks, per frame slot.
     void *m4Chunks[PM_M4_FRAMES][PM_M4_CHUNKS];
     int m4ChunkCount[PM_M4_FRAMES], m4ChunkCur;
+    int m4ChunkPeak[PM_M4_FRAMES];       // most chunks one frame of the slot used since m4ChunkSince
+    double m4ChunkSince[PM_M4_FRAMES];
     uint32_t m4ChunkUsed;
     uint64_t m4ChunkSeq;
     // The active shared chunk stays mapped. Each nonempty allocation is immutable until its frame slot is recycled.
@@ -964,6 +979,7 @@ typedef struct PMDevice {
     // 29..34. Then the time blocked in the surface's vsyncDepth/slotsFree semaphore waits and how many of those waits blocked: 35, 36.
     _Atomic uint64_t encCounts[6];
     _Atomic uint64_t surfaceWaitNs, surfaceWaitCount; // blocked only: the uncontended attempt is not counted
+    atomic_int presentHoldOff; // 1 = finished frames never wait for a newer one before they are presented (present_hold.h)
     _Atomic uint64_t drawableWaitMaxNs, layerConfigureMaxNs; // frame-trace only; consumed once per reporting interval
     // pm_release deferrals (a Metal 4 command buffer does not retain what it uses) and how many handles of each tracked allocation exist.
     pthread_mutex_t m4Lock;
@@ -1103,6 +1119,11 @@ static inline bool m4_reflected_stages(const PMDevice *d) {
     return d->m4PreciseBarriers || (d->m4 && d->m4PassFences && d->m4ReflectedStages && !d->m4FullBarriers);
 }
 
+// Whether new pipelines get the mask. Also on Metal 3 when the game could switch to Metal 4 later, which keeps its pipelines.
+static inline bool m4_attach_stages(const PMDevice *d) {
+    return d->m4PreciseBarriers || (d->m4Tracked && d->m4PassFences && d->m4ReflectedStages && !d->m4FullBarriers);
+}
+
 // The pipeline reflection names the slots each stage actually reads (MTLBinding.index, .used),
 // which is what lets pm_pass_bind register a texture the fragment shader alone samples for MTLStageFragment only. Buffers and
 // textures have separate index spaces in the reflection, just as in the argument table. The mask lives on the pipeline state as
@@ -1238,7 +1259,7 @@ static id<MTLRenderPipelineState> pm_new_render_pipeline(PMDevice *d, MTLRenderP
                 }
                 NSError *e4 = nil;
                 // Ask for the binding reflection the masks on the pipeline are built from.
-                if (m4_reflected_stages(d)) {
+                if (m4_attach_stages(d)) {
                     MTL4PipelineOptions *opts = [MTL4PipelineOptions new];
                     opts.shaderReflection = MTL4ShaderReflectionBindingInfo;
                     rd.options = opts;
@@ -1246,14 +1267,14 @@ static id<MTLRenderPipelineState> pm_new_render_pipeline(PMDevice *d, MTLRenderP
                 id<MTLRenderPipelineState> state = [PM_OBJ(id<MTL4Compiler>, d->mtl4Compiler) newRenderPipelineStateWithDescriptor:rd
                                                                                                                compilerTaskOptions:nil error:&e4];
                 if (state) {
-                    if (m4_reflected_stages(d) && state.reflection) pm_pipeline_attach_mask(state, state.reflection);
+                    if (m4_attach_stages(d) && state.reflection) pm_pipeline_attach_mask(state, state.reflection);
                     return state;
                 }
                 pm_mtl4_failed(d, @"render pipeline", e4);
             }
         }
     }
-    if (m4_reflected_stages(d)) {
+    if (m4_attach_stages(d)) {
         // Metal 3 fallback with the same reflection, so the masks do not depend on which path built the pipeline.
         MTLAutoreleasedRenderPipelineReflection reflection = nil;
         id<MTLRenderPipelineState> state = [DEV_MTL(d) newRenderPipelineStateWithDescriptor:p options:MTLPipelineOptionBindingInfo
@@ -1334,7 +1355,7 @@ PM_EXPORT int pm_metal4_enable(PMDevice *d, int enable, char *reason, int cap) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Metal 4 command model (opt-in, decided once in pm_device_create). Commands go through an MTL4CommandQueue with one
+// Metal 4 command model (opt-in, chosen in pm_device_create and by pm_metal4_switch). Commands go through an MTL4CommandQueue with one
 // MTL4CommandAllocator per frame slot, bindings through MTL4ArgumentTables and residency through one MTLResidencySet that holds
 // every buffer and root texture. Metal 4 tracks no hazards and retains nothing a command buffer uses, so this section also owns:
 //  - barriers: an encoder waits for the stages that last wrote (or, for a write, read) a resource it touches, tracked per buffer /
@@ -1381,8 +1402,20 @@ static int pm_kind(id obj) {
     return kind;
 }
 
-// Every pm_retain of a buffer or texture counts one handle; the first one puts a root allocation (not a view, not a texel buffer's
-// texture, which share their parent's memory) into the residency set, committed before the next command buffer.
+// Puts a root allocation (not a view, not a texel buffer's texture, which share their parent's memory) into the residency set. Held
+// under m4Lock.
+API_AVAILABLE(macos(26.0))
+static void m4_make_resident(PMDevice *d, id obj) {
+    if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
+        id<MTLTexture> t = (id<MTLTexture>)obj;
+        if (t.parentTexture || t.buffer || t.storageMode == MTLStorageModeMemoryless) return; // memoryless: tile memory only, nothing to keep resident
+    }
+    [PM_OBJ(id<MTLResidencySet>, d->m4Residency) addAllocation:(id<MTLAllocation>)obj];
+    d->m4Dirty = 1;
+}
+
+// Every pm_retain of a buffer or texture counts one handle; on Metal 4 the first one makes it resident, committed before the next
+// command buffer.
 static void m4_retained(id obj) {
     PMDevice *d = g_m4Device;
     if (!d || pm_kind(obj) != 1) return;
@@ -1390,23 +1423,14 @@ static void m4_retained(id obj) {
         pthread_mutex_lock(&d->m4Lock);
         uintptr_t handles = (uintptr_t)CFDictionaryGetValue(d->m4Tracked, (__bridge const void *)obj);
         CFDictionarySetValue(d->m4Tracked, (__bridge const void *)obj, (const void *)(handles + 1));
-        if (handles == 0) {
-            bool root = true;
-            if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
-                id<MTLTexture> t = (id<MTLTexture>)obj;
-                root = !t.parentTexture && !t.buffer && t.storageMode != MTLStorageModeMemoryless; // tile memory only: nothing to keep resident
-            }
-            if (root) {
-                [PM_OBJ(id<MTLResidencySet>, d->m4Residency) addAllocation:(id<MTLAllocation>)obj];
-                d->m4Dirty = 1;
-            }
-        }
+        if (handles == 0 && d->m4) m4_make_resident(d, obj);
         pthread_mutex_unlock(&d->m4Lock);
     }
 }
 
 // Returns true when the object must not be released now: it is parked until the frame being recorded has finished on the GPU
-// (m4_sync frees it). Other handles of the same allocation, and objects no command can reference, are released at once.
+// (m4_sync frees it). Other handles of the same allocation, and objects no command can reference, are released at once, and so is
+// everything on Metal 3, whose command buffers retain what they use.
 static bool m4_released(void *object) {
     PMDevice *d = g_m4Device;
     int kind = d ? pm_kind((__bridge id)object) : 0;
@@ -1420,6 +1444,10 @@ static bool m4_released(void *object) {
             return false;
         }
         CFDictionaryRemoveValue(d->m4Tracked, object);
+    }
+    if (!d->m4) {
+        pthread_mutex_unlock(&d->m4Lock);
+        return false;
     }
     if (d->m4GraveCount == d->m4GraveCap) {
         d->m4GraveCap = d->m4GraveCap ? d->m4GraveCap * 2 : 256;
@@ -1529,6 +1557,39 @@ static bool m4_slot_ready(PMDevice *d) {
     return false;
 }
 
+// A command allocator keeps the memory of the heaviest frame it ever recorded: reset only makes it reusable. After a world load or a chunk
+// rebuild that is many times what a normal frame needs, so once an allocator has stopped growing it is replaced by a new one (about 0.02 ms).
+// The caller has made sure the GPU is done with it. If the new one settles at a similar size, the next attempt waits twice as long.
+API_AVAILABLE(macos(26.0))
+static void m4_trim_allocator(PMDevice *d, void **slot, PMM4Trim *t) {
+    if (++t->uses & 31) return;
+    uint64_t size = [PM_OBJ(id<MTL4CommandAllocator>, *slot) allocatedSize];
+    double now = CACurrentMediaTime();
+    if (size > t->size) {
+        t->size = size;
+        t->grown = now;
+        return;
+    }
+    if (now - t->grown < PM_M4_TRIM_SECONDS) return;
+    if (t->fresh) {
+        t->fresh = false;
+        bool helped = size < t->needed / 2;
+        t->needed = size;
+        t->wait = helped ? 30.0 : fmin(fmax(t->wait, 30.0) * 2.0, 960.0);
+        t->next = now + t->wait;
+        return;
+    }
+    if (size <= 1u << 20 || (now < t->next && size <= t->needed * 2 + (1u << 20))) return;
+    id<MTL4CommandAllocator> alloc = [DEV_MTL(d) newCommandAllocator];
+    if (!alloc) return;
+    pm_release(*slot);
+    *slot = pm_retain(alloc);
+    t->needed = size;
+    t->size = 0;
+    t->grown = now;
+    t->fresh = true;
+}
+
 // Begins the frame's command buffer (or the early-upload one) on this frame slot's allocator, reset once per frame.
 API_AVAILABLE(macos(26.0))
 static id<MTL4CommandBuffer> m4_begin_cb(PMDevice *d, bool upload) {
@@ -1536,7 +1597,9 @@ static id<MTL4CommandBuffer> m4_begin_cb(PMDevice *d, bool upload) {
     int slot = (int)(d->m4Seq % PM_M4_FRAMES);
     if (!upload) d->m4Track.started = false; // the frame's first encoder prepares the tracker
     uint64_t *armed = upload ? &d->m4UploadArmed : &d->m4Armed;
-    id<MTL4CommandAllocator> alloc = PM_OBJ(id<MTL4CommandAllocator>, upload ? d->m4UploadAlloc[slot] : d->m4Alloc[slot]);
+    void **allocSlot = upload ? &d->m4UploadAlloc[slot] : &d->m4Alloc[slot];
+    if (*armed != d->m4Seq) m4_trim_allocator(d, allocSlot, upload ? &d->m4UploadTrim[slot] : &d->m4AllocTrim[slot]);
+    id<MTL4CommandAllocator> alloc = PM_OBJ(id<MTL4CommandAllocator>, *allocSlot);
     if (*armed != d->m4Seq) {
         [alloc reset];
         *armed = d->m4Seq;
@@ -2586,6 +2649,18 @@ static MTLGPUAddress m4_inline(PMDevice *d, const void *data, NSUInteger length,
     if (length > PM_M4_CHUNK_BYTES) { set_error(d, @"inline constant is larger than an inline constant buffer"); return 0; }
     int slot = (int)(d->m4Seq % PM_M4_FRAMES);
     if (d->m4ChunkSeq != d->m4Seq) {
+        // The slot's previous frame has finished: give back the chunks no frame of the last seconds reached.
+        double now = CACurrentMediaTime();
+        if (now - d->m4ChunkSince[slot] >= PM_M4_TRIM_SECONDS) {
+            int keep = d->m4ChunkPeak[slot] > 1 ? d->m4ChunkPeak[slot] : 1;
+            while (d->m4ChunkCount[slot] > keep) {
+                int last = --d->m4ChunkCount[slot];
+                pm_release(d->m4Chunks[slot][last]);
+                d->m4Chunks[slot][last] = NULL;
+            }
+            d->m4ChunkPeak[slot] = 0;
+            d->m4ChunkSince[slot] = now;
+        }
         d->m4ChunkSeq = d->m4Seq;
         d->m4ChunkCur = -1;
         d->m4ChunkUsed = 0;
@@ -2602,6 +2677,7 @@ static MTLGPUAddress m4_inline(PMDevice *d, const void *data, NSUInteger length,
             d->m4ChunkCount[slot] = next + 1;
         }
         d->m4ChunkCur = next;
+        if (next + 1 > d->m4ChunkPeak[slot]) d->m4ChunkPeak[slot] = next + 1;
         offset = 0;
     }
     if (!d->m4SingleCopy || !offset) {
@@ -2827,7 +2903,7 @@ static id<MTL4ArgumentTable> m4_new_table(id<MTLDevice> device, NSString *label,
 }
 
 // Creates the Metal 4 queues, allocators, residency set and tables. Nothing is stored in the device unless all of it exists, so a
-// failure leaves the device on Metal 3 for the session; `why` says what failed.
+// failure leaves the device on Metal 3; `why` says what failed. m4_enter makes them the active command model.
 API_AVAILABLE(macos(26.0))
 static bool m4_setup(PMDevice *d, id<MTLDevice> device, NSString **why) {
     if (![device supportsFamily:MTLGPUFamilyApple7]) { *why = @"this GPU is older than Apple7"; return false; }
@@ -2876,8 +2952,6 @@ static bool m4_setup(PMDevice *d, id<MTLDevice> device, NSString **why) {
     [queue addResidencySet:residency];
     [presentQueue addResidencySet:residency];
     d->m4Track = (PMM4Track){ .uses = uses, .gen = 1 };
-    pthread_mutex_init(&d->m4Lock, NULL);
-    d->m4Tracked = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
     d->m4Queue = pm_retain(queue);
     d->m4PresentQueue = pm_retain(presentQueue);
     d->m4Residency = pm_retain(residency);
@@ -2885,6 +2959,31 @@ static bool m4_setup(PMDevice *d, id<MTLDevice> device, NSString **why) {
     d->m4FrameEvent = pm_retain(frameEvent);
     d->m4CompletionQueue = (__bridge_retained void *)completionQueue;
     d->m4CompletionListener = pm_retain(completionListener);
+    d->m4Table = pm_retain(table);
+    d->m4PresentTable = pm_retain(presentTable);
+    for (int i = 0; i < PM_M4_FRAMES; i++) {
+        d->m4Alloc[i] = pm_retain(allocs[i]);
+        d->m4UploadAlloc[i] = pm_retain(uploadAllocs[i]);
+        d->m4Cb[i] = pm_retain(cbs[i]);
+        d->m4UploadCb[i] = pm_retain(uploadCbs[i]);
+    }
+    for (int i = 0; i < PM_PRESENT_SLOTS; i++) {
+        d->m4PresentAlloc[i] = pm_retain(presentAllocs[i]);
+        d->m4PresentCb[i] = pm_retain(presentCbs[i]);
+    }
+    d->m4TsFreq = [device respondsToSelector:@selector(queryTimestampFrequency)] ? [device queryTimestampFrequency] : 0;
+    // With profiling off nothing writes these, but they must already mean "no span open": a close (which every frame runs) must
+    // find nothing to write into a heap that does not exist.
+    d->m4TsOpen = -1;
+    d->m4TsPass = -1;
+    for (int i = 0; i < PM_PRESENT_SLOTS; i++) d->m4PresentConst[i] = pm_retain(presentConst[i]);
+    return true;
+}
+
+// Starts counting buffer and texture handles and sets the defaults of the Metal 4 options (pm_set_option). Once, before any resource exists.
+static void m4_track_start(PMDevice *d) {
+    pthread_mutex_init(&d->m4Lock, NULL);
+    d->m4Tracked = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
     d->m4EventCompletion = true;
     d->m4EarlyUploads = true;
     d->m4RetireCompleted = true;
@@ -2898,29 +2997,31 @@ static bool m4_setup(PMDevice *d, id<MTLDevice> device, NSString **why) {
     d->m4SingleCopy = true;
     d->m4TrackedUploads = false; // -Dpuremetal.m4TrackedUploads: the early-upload encoder tracks its copies instead of waiting for the queue
     d->m4TileSize = 0;           // -Dpuremetal.m4TileSize: 0 lets Metal pick the tile size, as the Metal 3 path does
-    d->m4Table = pm_retain(table);
-    d->m4PresentTable = pm_retain(presentTable);
-    for (int i = 0; i < PM_M4_FRAMES; i++) {
-        d->m4Alloc[i] = pm_retain(allocs[i]);
-        d->m4UploadAlloc[i] = pm_retain(uploadAllocs[i]);
-        d->m4Cb[i] = pm_retain(cbs[i]);
-        d->m4UploadCb[i] = pm_retain(uploadCbs[i]);
-    }
-    for (int i = 0; i < PM_PRESENT_SLOTS; i++) {
-        d->m4PresentAlloc[i] = pm_retain(presentAllocs[i]);
-        d->m4PresentCb[i] = pm_retain(presentCbs[i]);
-    }
     d->m4Seq = 1;
-    d->m4TsFreq = [device respondsToSelector:@selector(queryTimestampFrequency)] ? [device queryTimestampFrequency] : 0;
-    // With profiling off nothing writes these, but they must already mean "no span open": a close (which every frame runs) must
-    // find nothing to write into a heap that does not exist.
-    d->m4TsOpen = -1;
-    d->m4TsPass = -1;
-    d->m4 = 1;
     g_m4Device = d;
-    // From here on pm_retain tracks buffers: these join the residency set.
-    for (int i = 0; i < PM_PRESENT_SLOTS; i++) d->m4PresentConst[i] = pm_retain(presentConst[i]);
-    return true;
+}
+
+API_AVAILABLE(macos(26.0))
+static void m4_make_tracked_resident(const void *obj, const void *handles, void *d) {
+    m4_make_resident(d, (__bridge id)obj);
+}
+
+// Makes Metal 4 the active command model, with every buffer and texture that already exists resident. m4_setup has succeeded and no
+// work of the other model is left. Other threads may be creating and releasing resources meanwhile, hence the lock.
+API_AVAILABLE(macos(26.0))
+static void m4_enter(PMDevice *d) {
+    pthread_mutex_lock(&d->m4Lock);
+    CFDictionaryApplyFunction(d->m4Tracked, m4_make_tracked_resident, d);
+    if (d->m4Dirty) {
+        [PM_OBJ(id<MTLResidencySet>, d->m4Residency) commit];
+        d->m4Dirty = 0;
+    }
+    // Frame numbers go on across switches; the submit index Java waits on moved without them, so the first frame maps it again.
+    atomic_store(&d->m4Done, atomic_load(&d->m4Seq) - 1);
+    memset(d->m4DoneMark, 0, sizeof(d->m4DoneMark));
+    d->m4IndexKnown = false;
+    d->m4 = 1;
+    pthread_mutex_unlock(&d->m4Lock);
 }
 
 // 1 when the Metal 4 command model is active; reason says why it is not (empty when it was not asked for).
@@ -2932,42 +3033,70 @@ PM_EXPORT int pm_metal4_encoding(PMDevice *d, char *reason, int cap) {
     return d->m4;
 }
 
-// Frees what m4_setup created, after the GPU has drained.
+// Back to Metal 3: frees what m4_setup and the frames since created, after the GPU has drained. m4_setup can run again afterwards.
 API_AVAILABLE(macos(26.0))
-static void m4_teardown(PMDevice *d) {
+static void m4_leave(PMDevice *d) {
+    pthread_mutex_lock(&d->m4Lock);
+    d->m4 = 0; // from here on releases are immediate again, so nothing new is parked behind m4_sync
+    pthread_mutex_unlock(&d->m4Lock);
     m4_sync(d, true);
-    g_m4Device = NULL;
+    #define PM_DROP(slot) do { pm_release(slot); (slot) = NULL; } while (0)
     for (int i = 0; i < PM_M4_FRAMES; i++) {
-        for (int c = 0; c < d->m4ChunkCount[i]; c++) pm_release(d->m4Chunks[i][c]);
-        for (int j = 0; j < PM_M4_PASS_FENCES; j++) pm_release(d->m4PassFence[i][j]);
-        pm_release(d->m4Alloc[i]);
-        pm_release(d->m4UploadFence[i]);
-        pm_release(d->m4UploadAlloc[i]);
-        pm_release(d->m4Cb[i]);
-        pm_release(d->m4UploadCb[i]);
-        pm_release(d->m4TsHeap[i]);
-        pm_release(d->m4QHeap[i]);
+        for (int c = 0; c < d->m4ChunkCount[i]; c++) PM_DROP(d->m4Chunks[i][c]);
+        for (int j = 0; j < PM_M4_PASS_FENCES; j++) PM_DROP(d->m4PassFence[i][j]);
+        PM_DROP(d->m4Alloc[i]);
+        PM_DROP(d->m4UploadFence[i]);
+        PM_DROP(d->m4UploadAlloc[i]);
+        PM_DROP(d->m4Cb[i]);
+        PM_DROP(d->m4UploadCb[i]);
+        PM_DROP(d->m4TsHeap[i]);
+        PM_DROP(d->m4QHeap[i]);
+        atomic_store(&d->m4TsBusy[i], 0);
+        atomic_store(&d->m4QBusy[i], 0);
     }
     for (int i = 0; i < PM_PRESENT_SLOTS; i++) {
-        pm_release(d->m4PresentAlloc[i]);
-        pm_release(d->m4PresentCb[i]);
-        pm_release(d->m4PresentConst[i]);
+        PM_DROP(d->m4PresentAlloc[i]);
+        PM_DROP(d->m4PresentCb[i]);
+        PM_DROP(d->m4PresentConst[i]);
     }
-    pm_release(d->m4Scratch);
-    pm_release(d->m4Table);
-    pm_release(d->m4PresentTable);
-    pm_release(d->m4Event);
-    pm_release(d->m4FrameEvent);
-    pm_release(d->m4CompletionListener);
+    PM_DROP(d->m4Scratch);
+    PM_DROP(d->m4Table);
+    PM_DROP(d->m4PresentTable);
+    PM_DROP(d->m4Event);
+    PM_DROP(d->m4FrameEvent);
+    PM_DROP(d->m4CompletionListener);
     CFRelease(d->m4CompletionQueue);
-    pm_release(d->m4Residency);
-    pm_release(d->m4Queue);
-    pm_release(d->m4PresentQueue);
+    d->m4CompletionQueue = NULL;
+    [PM_OBJ(id<MTL4CommandQueue>, d->m4Queue) removeResidencySet:PM_OBJ(id<MTLResidencySet>, d->m4Residency)];
+    [PM_OBJ(id<MTL4CommandQueue>, d->m4PresentQueue) removeResidencySet:PM_OBJ(id<MTLResidencySet>, d->m4Residency)];
+    PM_DROP(d->m4Residency);
+    PM_DROP(d->m4Queue);
+    PM_DROP(d->m4PresentQueue);
+    #undef PM_DROP
     free(d->m4Grave);
+    d->m4Grave = NULL;
+    d->m4GraveCount = d->m4GraveCap = d->m4Dirty = 0;
     free(d->m4Track.uses);
-    d->m4Track.uses = NULL;
-    CFRelease(d->m4Tracked);
-    pthread_mutex_destroy(&d->m4Lock);
+    memset(&d->m4Track, 0, sizeof(d->m4Track));
+    memset(&d->m4Cache, 0, sizeof(d->m4Cache));
+    memset(d->m4AllocTrim, 0, sizeof(d->m4AllocTrim));
+    memset(d->m4UploadTrim, 0, sizeof(d->m4UploadTrim));
+    memset(d->m4ChunkCount, 0, sizeof(d->m4ChunkCount));
+    memset(d->m4ChunkPeak, 0, sizeof(d->m4ChunkPeak));
+    memset(d->m4ChunkSince, 0, sizeof(d->m4ChunkSince));
+    memset(d->m4QUsed, 0, sizeof(d->m4QUsed));
+    memset(d->m4FenceLastWait, 0, sizeof(d->m4FenceLastWait));
+    memset(d->m4FencedPass, 0, sizeof(d->m4FencedPass));
+    d->m4ChunkSeq = d->m4UploadFenceFrame = d->m4Armed = d->m4UploadArmed = 0;
+    d->m4ChunkContents = NULL;
+    d->m4EventValue = d->m4UploadWait = 0;
+    d->m4PassEncoder = NULL;
+    d->m4PassFenceCount = 0;
+    d->m4PassNeedsFence = d->m4PassVertexReader = d->m4UploadOrderAll = d->m4UploadNeedsFull = d->m4QInitFailed = false;
+    d->m4UploadOrdered = 0;
+    d->m4SignalCount = 0;
+    d->m4Profile = 0;
+    d->inlineValid = 0;
 }
 
 // Developer-only stage-boundary timestamps. Do not split or serialize encoders to collect samples.
@@ -3629,11 +3758,14 @@ PM_EXPORT PMDevice *pm_device_create(int debugLabels, int metal4) {
         memset(d->doneMark, 0, sizeof(d->doneMark));
         atomic_store(&d->m4Done, 0);
         memset(d->m4DoneMark, 0, sizeof(d->m4DoneMark));
+        if (@available(macOS 26.0, *)) {
+            if ([device supportsFamily:MTLGPUFamilyApple7]) m4_track_start(d);
+        }
         if (metal4) {
             NSString *why = @"needs macOS 26 or newer";
             if (@available(macOS 26.0, *)) {
-                why = nil;
-                m4_setup(d, device, &why);
+                why = @"this GPU is older than Apple7";
+                if (d->m4Tracked && m4_setup(d, device, &why)) m4_enter(d);
             }
             if (!d->m4) snprintf(d->m4Reason, sizeof(d->m4Reason), "%s", why ? why.UTF8String : "setup failed");
         }
@@ -3659,6 +3791,7 @@ PM_EXPORT PMDevice *pm_device_create(int debugLabels, int metal4) {
 // (set once at startup, before any frame).
 PM_EXPORT void pm_set_option(PMDevice *d, int which, int value) {
     if (which == 0) d->foldDepthClears = value != 0;
+    if (which == 21) atomic_store(&d->presentHoldOff, value == 0);
     if (which == 1) d->m4FullBarriers = value != 0;
     if (which == 2) d->m4FrameFence = value != 0;
     if (which == 3) d->m4EventCompletion = value != 0;
@@ -4635,7 +4768,7 @@ PM_EXPORT void pm_submit(PMDevice *d, uint64_t index) {
             submit_finished(d, index);
             // With the completion timeline the listener owns m4Done, because the shared event's value is a finished prefix. Without it
             // the feedback is all there is, and it is a prefix there too (the commit feedbacks are unordered like these).
-            if (!d->m4EventCompletion || !d->m4FrameEvent) {
+            if (d->m4 && (!d->m4EventCompletion || !d->m4FrameEvent)) {
                 done_mark(d->m4DoneMark, &d->m4Done, frame);
                 done_advance(d->m4DoneMark, &d->m4Done);
             }
@@ -4912,6 +5045,7 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
         pm_release(d->shWaterTile);
         d->shWaterTile = NULL;
         for (int i = 0; i < 4; i++) { pm_release(d->shUwRoof[i]); d->shUwRoof[i] = NULL; }
+        for (int i = 0; i < 4; i++) { pm_release(d->shRip[i]); d->shRip[i] = NULL; }
         d->shUwBlock[3] = 0;
         for (int f = 0; f < 60; f++) {
             pm_release(d->shWaterPipe[f]); d->shWaterPipe[f] = NULL;
@@ -4969,7 +5103,12 @@ PM_EXPORT void pm_device_destroy(PMDevice *d) {
             pm_release(d->probeSlots[i].results);
             pm_release(d->probeSlots[i].samples);
         }
-        PM_IF_M4(d) m4_teardown(d);
+        PM_IF_M4(d) m4_leave(d);
+        if (d->m4Tracked) {
+            if (g_m4Device == d) g_m4Device = NULL;
+            CFRelease(d->m4Tracked);
+            pthread_mutex_destroy(&d->m4Lock);
+        }
         pm_release(d->queue);
         pm_release(d->device);
         pthread_mutex_destroy(&d->lock);
@@ -5076,7 +5215,7 @@ PM_EXPORT void *pm_sampler_create(PMDevice *d, int addressU, int addressV, int m
         desc.lodMaxClamp = maxLod;
         // Applies to explicit level() and gradient2d() sampling too, which is how terrain samples.
         if (@available(macOS 26.0, *)) desc.lodBias = lodBias;
-        desc.supportArgumentBuffers = d->m4 != 0; // argument tables bind samplers by resource ID
+        desc.supportArgumentBuffers = d->m4Tracked != NULL; // Metal 4 argument tables bind samplers by resource ID
         return pm_retain([DEV_MTL(d) newSamplerStateWithDescriptor:desc]);
     }
 }
@@ -6837,13 +6976,19 @@ PM_EXPORT void pm_pass_draw_indexed_indirect(PMDevice *d, int prim, void *args, 
         PM_ENC_COUNT(PM_ENC_DRAWS, drawCount);
         // The draw arguments are fetched for the draw as a whole, not by a shader stage: keep both stages.
         PM_IF_M4(d) m4_read(d, e, args, MTLStageVertex | MTLStageFragment);
-        for (int i = 0; i < drawCount; i++) {
-            PM_IF_M4(d) {
-                [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:p indexType:d->indexType indexBuffer:d->indexAddress
-                                                     indexBufferLength:d->indexLength
-                                                        indirectBuffer:b.gpuAddress + offset + (uint64_t)i * 20];
-                continue;
+        PM_IF_M4(d) {
+            // The entire batch uses the same buffers and index format.
+            MTLIndexType type = d->indexType;
+            MTLGPUAddress commands = b.gpuAddress + offset;
+            MTLGPUAddress indices = d->indexAddress;
+            NSUInteger length = d->indexLength;
+            for (int i = 0; i < drawCount; i++) {
+                [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:p indexType:type indexBuffer:indices
+                                                     indexBufferLength:length indirectBuffer:commands + (uint64_t)i * 20];
             }
+            return;
+        }
+        for (int i = 0; i < drawCount; i++) {
             [e drawIndexedPrimitives:p indexType:d->indexType indexBuffer:PM_OBJ(id<MTLBuffer>, d->indexBuffer) indexBufferOffset:0
                       indirectBuffer:b indirectBufferOffset:(NSUInteger)(offset + (uint64_t)i * 20)];
         }
@@ -6890,7 +7035,7 @@ typedef struct PMShownContext PMShownContext;
 typedef struct PMSurface {
     void *layer;           // CAMetalLayer, borrowed from SDL's view
     PMDevice *device;
-    PMShownContext *shownContext; // Metal 4 presented handlers can outlive the surface.
+    PMShownContext *shownContext; // Presented handlers can outlive the surface.
     void *dispatch;        // dispatch_queue_t (serial) the listener runs on, retained
     void *listener;        // MTLSharedEventListener, retained
     void *event;           // id<MTLSharedEvent>, retained
@@ -6900,7 +7045,7 @@ typedef struct PMSurface {
     _Atomic uint64_t targetSize; // packed drawable width/height, read by GPU completion callbacks
     uint64_t eventValue;   // last value signalled (render thread)
     int vsync;             // render thread
-    int allowTearing;      // render thread, with vsync off: 1 never syncs, 0 always does, -1 (High Refresh Boost) syncs below 200 Hz
+    int allowTearing;      // render thread, with vsync off: 1 never syncs, 0 always does
     // Layer settings requested by pm_surface_configure / pm_surface_set_hdr, applied on the present queue before the next drawable
     // is taken (the layer must not change while that queue is inside nextDrawable, and the render thread must not wait for it).
     pthread_mutex_t cfgLock;
@@ -6937,6 +7082,8 @@ typedef struct PMSurface {
     PMPresentCredits shown;   // two generation-tagged presentation credits
     int waitingSlot;          // finished frame waiting for the screen, or -1 (present dispatch queue only)
     double lastPresent;       // CACurrentMediaTime() of the last present (present dispatch queue only)
+    double holdUntil;         // finished frames wait until then for a newer one, 0 = no hold (present dispatch queue only)
+    PMPresentHold hold;       // present dispatch queue only
     atomic_int onScreenPending;  // presented drawables whose presented handler has not run yet
     atomic_int presentsPending;  // present command buffers whose completion handler has not finished
     // Dev stats, read and reset by pm_surface_take_stats: [0] skipped (a newer frame was ready), [1] dropped (no free
@@ -6946,6 +7093,7 @@ typedef struct PMSurface {
     // [8] shown frames compared (both need the refresh rate from pm_surface_set_pacing).
     atomic_uint_fast64_t stats[9];
     atomic_int statsEnabled;
+    atomic_uint_fast64_t shownTotal; // frames that reached the screen since creation, never reset (F3 line)
     // Protected by cfgLock so the present thread snapshots a coherent (enabled, refreshNs, pacingIntervalNs,
     // expectedIntervalNs, gen) state and presented handlers only compare timestamps from the active generation.
     PMPacingState pacingState;
@@ -7415,7 +7563,7 @@ static int ensure_upscale_pipeline(PMDevice *d, MTLPixelFormat format) {
         sd.magFilter = MTLSamplerMinMagFilterLinear;
         sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
         sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
-        sd.supportArgumentBuffers = d->m4 != 0;
+        sd.supportArgumentBuffers = d->m4Tracked != NULL;
         id<MTLSamplerState> sampler = [DEV_MTL(d) newSamplerStateWithDescriptor:sd];
         if (!sampler) { set_error(d, @"could not create the upscale sampler"); return 0; }
         d->upscaleSampler = pm_retain(sampler);
@@ -9086,7 +9234,8 @@ PM_EXPORT int pm_shaders_sky_inpass(PMDevice *d, int flags) {
 // Runs the P1 light pass over the world: `colorView` (RGBA8Unorm or RGBA16Float render target, its alpha holds the packed light) is loaded and
 // stored with only its alpha written (all channels for flags bit 0, the debug view), `depthView` (Depth32Float or Depth32Float_Stencil8, same size)
 // is read as a texture (or used as a read-only depth attachment for Early-Z when render-target usage is present). flags bit 3 (8): sky-only mode (no light
-// consumers, skips shLight allocation/write and terrain decode). Called between pm_pass_end and the pass's reopening (Load on every attachment), or standalone.
+// consumers, skips shLight allocation/write and terrain decode; without bit 1 nothing is drawn). Bit 4 (16): with bit 3, the sky alone or nothing (0), because
+// the light is decoded later this frame. Called between pm_pass_end and the pass's reopening (Load on every attachment), or standalone.
 // Returns 1 when the pass was encoded, 0 when it was skipped.
 PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthView, int flags) {
     PM_ENC_SCOPE(PM_ENC_UPSCALE);
@@ -9114,6 +9263,12 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
         // block, or if the sky pipeline fails, the plain light pass runs (the caller then sees the sky as not drawn: pm_shaders_light_pass returns 1 only).
         int sky = !debug && (flags & 2) && d->shSkyValid && d->shSky.size[0] == (float)color.width && d->shSky.size[1] == (float)color.height;
         d->shSkyValid = 0;
+        // No light consumers and no sky: it was drawn before Distant Horizons' terrain. Nothing to encode, the steps after this pass still run.
+        if ((flags & 8) && !(flags & (1 | 2 | 4))) {
+            d->shSkyDrawn = 0;
+            d->shLightFresh = 0;
+            return 1;
+        }
         bool canDepthAttach = (depth.usage & MTLTextureUsageRenderTarget) != 0;
         int df = depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? 1 : 0;
         bool skyOnly = sky && !skyView && (flags & 8) != 0 && canDepthAttach;
@@ -9140,6 +9295,8 @@ PM_EXPORT int pm_shaders_light_pass(PMDevice *d, void *colorView, void *depthVie
                 if (fastSkyPipe) fastMode = 3;
             }
         }
+
+        if ((flags & 16) && fastMode != 1) return 0;
 
         id<MTLRenderPipelineState> pipe = nil;
         if (!fastMode) {
@@ -12004,17 +12161,21 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
                       texture2d<uint, access::read> pk, int2 f, Surf c0, float3 vb, float3 n, float vis, texture3d<uint, access::read> coarse, constant SunWind &wind) {
     // Only pixels on the block plane itself: a wider tolerance let pixels at block corners retrace from the neighbouring face
     // and drew thin lit lines along the edges of shaded faces.
+    bool layer = false, onLeaves = false;
     float plane = dot(round(vb) - vb, n);
     float planeTol = 0.003 + 0.0001 * max(c0.w - 32.0, 0.0);
     if (abs(plane) >= planeTol) {
-        // Far away a snow layer's top (and a slab's) counts too: it lies an eighth step above the block plane, and left out whole snow fields took the light of
-        // whatever the coarse texels hit, another mix every frame.
-        if (n.y < 0.5 || c0.w < 26.0) return vis;
+        // A snow layer's top (and a slab's) counts too: it lies an eighth step above the block plane, and left out whole snow fields took the light of
+        // whatever the coarse texels hit: shadow edges in steps as wide as a texel that moved with the camera, another mix every frame far away.
+        if (n.y < 0.5) return vis;
         plane = round(vb.y * 8.0) * 0.125 - vb.y;
-        if (abs(plane) >= planeTol) return vis;
         uint top = sun_probe(p, vol, vb - float3(0.0, 0.06, 0.0));
+        // Snow on leaves sways with them, up to 0.02 up and down: its light is that of its place at rest.
+        onLeaves = c0.w < 72.0 && abs(plane) < 0.03 && top >= 3u && top <= 10u && sun_is_leaf(sun_probe(p, vol, vb - float3(0.0, 1.0, 0.0)));
+        if (abs(plane) >= planeTol && !onLeaves) return vis;
         // (there only a snow layer: the heightmap skips it, while a slab in it looks like a full block that would shade its own top)
         if (top == 255u ? abs(vb.y - floor(vb.y) - 0.125) > planeTol : (top < 3u || top > 10u)) return vis;
+        layer = c0.w < 26.0 || s.jit.x != 0.0 || s.jit.y != 0.0;
     }
     float2 hp = float2(f) / s.res.x;
     int2 h0 = int2(floor(hp));
@@ -12036,7 +12197,11 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     // on the coarse grid jumped with the camera. Nearer their texels (bit 7) keep the soft filtered edge.
     float reachWeight = sun_coarse_reach_weight(s);
     bool lowSun = reachWeight > 0.0 && !any(uz >= 128u);
-    bool farOk = lowSun || c0.w >= 26.0; // swaying leaf shadows have nearly come to rest there (sun_shadow)
+    bool farOk = lowSun || c0.w >= 26.0 || onLeaves; // swaying leaf shadows have nearly come to rest there (sun_shadow)
+    // Snow up close: the short ray below ends under a tree or a high roof, and lit a patch of every block in their shadow. Leaf shadows keep the filtered edge,
+    // and what the texels know about distant blockers counts as it does far away.
+    bool nearLeaf = layer && !farOk && any(uz >= 128u);
+    farOk = farOk || (layer && !nearLeaf);
     bool4 leafS = farOk && uz >= 128u;
     if (farOk) uz &= 127u;
     bool4 plantT = uz == 102u; // a grass tuft texel: skipped, not cancelling
@@ -12045,6 +12210,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     // blockerless back facing samples of a shaded corner, and the short retrace relit the crease (thin lit lines on block edges).
     // Far away a block is as small as a texel, so what the texels around a pixel hit changes with every step of the camera. There the pixel's own ray decides alone.
     float own = max(lowSun ? reachWeight : 0.0, smoothstep(26.0, 34.0, c0.w));
+    if (layer) own = 1.0;
     bool mixed = any(uz >= 128u) || !all(solidT || plantT);
     if (mixed && own <= 0.0) return vis;
     uint4 uw = uint4(u0.w, u1.w, u2.w, u3.w);
@@ -12052,12 +12218,16 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     // At distance the jittered grid can alternate between zero and several
     // plant taps. Both cases must trace far enough to see the same blocker.
     float fullRay = s.res.x == 4.0 ? (any(plantT) ? 1.0 : max(own, reachWeight)) : 0.0;
-    if (fullRay > 0.0 && !any(uw >= 16u)) {
+    // (snow on leaves: the full ray follows the leaves in the wind, and the snow flickered with them)
+    // Under leaves this high the filtered shadow is the steadier one, as on High below: the pixel's own ray drew every leaf block with a hard, grainy edge.
+    if (fullRay > 0.0 && any(leafS && uint4(u0.y, u1.y, u2.y, u3.y) >= 240u)) return vis;
+    if (fullRay > 0.0 && !onLeaves && !any(uw >= 16u)) {
         float3 glass = 1.0;
         bool sawGlass = false;
         float value = sun_shadow(p, s, vol, coarse, hmap, hmap4, vb + n * plane, n, s.light.xyz, c0.w, false, false, wind, glass, sawGlass).x;
         return mix(vis, value, fullRay);
     }
+    if (nearLeaf) return vis;
     float4 plantW = select(float4(0.0), bw, plantT);
     float nonPlant = 1.0 - (plantW.x + plantW.y + plantW.z + plantW.w);
     if (nonPlant <= 1.0e-3 && own <= 0.0) return vis;
@@ -12087,6 +12257,8 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     }
     uy = select(uy, uint4(0u), back);
     float leafReach = any(leafS && uy >= 200u) || (farOk && any(plantT)) ? 32.0 : 0.0; // (between tufts no texel may lie on the ground, so nothing tells of a canopy)
+    // Leaves this far away may be anywhere beyond it, also past the end of the pixel's ray (trees on a cliff).
+    bool highLeaf = any(leafS && uy >= 240u);
     if (any(leafS)) {
         // A nearer leaf: at least as far as the texels found it, or the pixel's own ray stops short of it and lights up the shadow.
         uint4 ly = select(uint4(0u), uy, leafS);
@@ -12130,10 +12302,11 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     for (int k = 0; k < steps; k++) {
         float t = min(next.x, min(next.y, next.z));
         if (t >= limit) {
+            if (highLeaf) return vis; // (ended below the leaves or among them)
             float blend = mix((1.0 - smoothstep(192.0, 240.0, bAvg)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bAvg)), 1.0, own);
             blend *= baseW;
             // Even the brightest tap can be on the wrong side of an edge, so use the clear ray itself.
-            if (any(leafS) || trans < 1.0) blend *= smoothstep(26.0, 34.0, c0.w);
+            if ((any(leafS) || trans < 1.0) && !onLeaves) blend *= smoothstep(26.0, 34.0, c0.w);
             // A thin riser can share all four taps with the terrace behind it.
             // Recover distant shadowing along the riser's own ray.
             if (lowSun && n.y == 0.0 && c0.w < 26.0 && s.hMin.y != 0)
@@ -12713,7 +12886,7 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
     }
     if (bandT > 0.0 && leafPix) tFar = bandT;
     if (sun_half_c == 1u) {
-        g.a = uint2(as_type<uint>(vis), face | (leafPix ? 8u : 0u) | (refineCand || c0.w >= 26.0 ? 16u : 0u) | (vbUp ? 32u : 0u) | (tFar > 0.0 ? 64u : 0u) | 128u);
+        g.a = uint2(as_type<uint>(vis), face | (leafPix ? 8u : 0u) | (refineCand || c0.w >= 26.0 || (s.jit.x != 0.0 || s.jit.y != 0.0) ? 16u : 0u) | (vbUp ? 32u : 0u) | (tFar > 0.0 ? 64u : 0u) | 128u);
         if (sun_glass_c) {
             uint3 t = uint3(saturate(transmission) * float3(2097151.0, 2097151.0, 4194303.0) + 0.5);
             g.b = uint2(t.x | (t.z << 21), t.y | ((t.z >> 11) << 21));
@@ -12728,6 +12901,26 @@ inline float4 sun_relight(SunRelightV in, float4 dst, texture2d<float, access::r
         if (err[ax] < 0.0005 && face != exactFace && sun_probe(p, vol, vb - sun_face_n(exactFace) * 0.002) == 1u) {
             face = exactFace;
             refineCand = true;
+        }
+    }
+    // At a step a snow top can borrow a wall's shade correction, or look like
+    // foliage beyond the voxels when neither vertical neighbour hits the layer.
+    // Require a better fit to the thin layer's plane than to either wall.
+    if (has && (face != 2u || leafPix) && c0.w >= 26.0 && c0.p.y < 0.0) {
+        float snowErr = abs(fract(vb.y) - 0.125);
+        float2 wall = abs(vb.xz - round(vb.xz));
+        if (snowErr < min(0.0005, min(wall.x, wall.y))) {
+            uint id = sun_probe(p, vol, vb - float3(0.0, 0.06, 0.0));
+            int2 b = int2(floor(vb.xz)) + p.winMin.xz;
+            bool rigidSnow = id == 3u && (c0.w >= 72.0 || !sun_is_leaf(sun_probe(p, vol, vb - float3(0.0, 1.0, 0.0))));
+            // The heightmap skips the layer and stores the ground height plus one.
+            if (rigidSnow || (id == 255u && s.hMin.y != 0 && all(uint2(b - s.hMin.xz) < 512u) &&
+                (hmap.read(uint2(b) & 511u).x & 0x7fffu) == uint(floor(vb.y) + 1.0))) {
+                face = 2u;
+                leafPix = false;
+                tFar = 0.0;
+                refineCand = true;
+            }
         }
     }
     if (!aoCave && has && !leafPix && face < 6u && (flags & 1u) != 0u && ld.x > 4u) {
@@ -13133,7 +13326,10 @@ fragment SunHalf pm_sh_sun_relight_q_fs(SunRelightV in [[stage_in]], texture2d<f
     bool refine = !same || (u[0].x > 0u && u[0].x < 255u);
     if (!refine && c0.w >= 26.0)
         refine = (u[0].x > 0u && u[0].x < 255u) || sum < 0.5 || c0.w >= 96.0 || c0.w * length(c0.p) > 0.2 * s.pen.y * max(abs(cp), 1.0e-3);
-    if (refine && same && (flag & 8u) == 0u && face < 6u && c0.w >= 34.0) {
+    // MetalFX Temporal: the texels move with the jitter, so in some of its steps all four miss a small shadow beside the pixel and in others not. Look for one up close too.
+    bool nearJit = (s.jit.x != 0.0 || s.jit.y != 0.0) && c0.w < 26.0 && !refine && lo >= 128u;
+    if (nearJit && (flag & 8u) == 0u && face < 6u) refine = true;
+    if (refine && same && (flag & 8u) == 0u && face < 6u && (c0.w >= 34.0 || nearJit)) {
         if (lo >= 128u) {
             // Four sunlit texels: what can have slipped between them is a block right beside the pixel. Its own ray only has to run where there is one.
             float3 L = s.light.xyz, o = vb + sun_face_n(face) * 0.002;
@@ -13145,7 +13341,7 @@ fragment SunHalf pm_sh_sun_relight_q_fs(SunRelightV in [[stage_in]], texture2d<f
                 if (next.x <= t) { q.x += st.x; next.x += dt.x; } else if (next.y <= t) { q.y += st.y; next.y += dt.y; } else { q.z += st.z; next.z += dt.z; }
                 uint id = sun_probe(p, vol, q);
                 if (id == 255u) id = o.y + L.y * t < float(hmap.read(as_type<uint2>(int2(floor(q.xz)) + p.winMin.xz) & 511u).x & 0x7fffu) - 1.2 ? 1u : 0u;
-                if (id != 0u && id != 26u && id != 27u) refine = true;
+                if (id != 0u && id != 26u && id != 27u && !(nearJit && id == 3u)) refine = true; // (up close not a field of single snow layers)
             }
         } else if (hi < 128u && all((uint4(u[0].z, u[1].z, u[2].z, u[3].z) & 79u) == (64u | face))) refine = false; // four dark texels of this very face
     }
@@ -16394,6 +16590,22 @@ float2 wa_swells(constant WaterP &w, texture2d<float> tile, float2 x, float2 gx,
     }
     return slope;
 }
+// The ripples of swimmers and boats (WaterRipples): the slope at a camera relative x z. rp: the field's corner, 1 / its width, 0 none, 1 High (bilinear), 2 Ultra
+// (cubic: four bilinear taps, no creases in the mirror image up close). fp: blocks per pixel; rings that would get under a few pixels fade out.
+float2 wa_ripples(texture2d<float> t, constant float4 &rp, float2 x, float fp) {
+    if (rp.w < 0.5) return float2(0.0);
+    float2 uv = (x - rp.xy) * rp.z;
+    float fade = 1.0 - smoothstep(0.2, 0.7, fp);
+    if (fade <= 0.0 || any(uv <= 0.0) || any(uv >= 1.0)) return float2(0.0);
+    if (rp.w < 1.5) return t.sample(wa_lin, uv, level(0.0)).xy * fade;
+    float n = float(t.get_width());
+    float2 g = uv * n - 0.5, i = floor(g), f = g - i, r = 1.0 - f;
+    float2 w0 = r * r * r, w3 = f * f * f, w1 = 3.0 * w3 - 6.0 * f * f + 4.0, a = w0 + w1, b = 6.0 - a;
+    float2 p0 = (i - 0.5 + w1 / a) / n, p1 = (i + 1.5 + w3 / b) / n;
+    float2 s = (t.sample(wa_lin, p0, level(0.0)).xy * a.x + t.sample(wa_lin, float2(p1.x, p0.y), level(0.0)).xy * b.x) * a.y
+             + (t.sample(wa_lin, float2(p0.x, p1.y), level(0.0)).xy * a.x + t.sample(wa_lin, p1, level(0.0)).xy * b.x) * b.y;
+    return s * (fade / 36.0);
+}
 float wa_ggx(float ndh, float a2) { float d = ndh * ndh * (a2 - 1.0) + 1.0; return a2 / max(3.14159265 * d * d, 1e-8); }
 float wa_vis(float ndl, float ndv, float a) { float k = a * 0.5; return 0.25 / max((ndl * (1.0 - k) + k) * (ndv * (1.0 - k) + k), 1e-4); }
 // Screen space reflection (High) against the snapshot depth through the Hi-Z max pyramid: the reflected ray in screen space (pixels and NDC z, linear in the screen),
@@ -16467,7 +16679,7 @@ float4 wa_ssr(constant WaterP &w, uint levels, texture2d<float, access::read> sn
     float t = 1.5, tPrev = 0.0;
     // Starting three levels up skips the empty space over the water in a few steps (a fifth to a quarter off the whole water pass, about 0.1 % of the pixels differ).
     int level = min(minLevel + 3, maxLevel);
-    bool hit = false;
+    bool hit = false, ahead = false;
     float hitT = 0.0;
     for (int it = 0; it < maxIt && t < nLoop; it++) {
         float3 p = s0 + st * t;
@@ -16502,10 +16714,22 @@ float4 wa_ssr(constant WaterP &w, uint levels, texture2d<float, access::read> sn
     // At a wall step the nearer face can keep every parent cell occupied. The march then
     // runs out of steps beside the wall. Bracket a local crossing for the same refinement.
     if (!hit) {
-        if (contact <= 0.0 || t >= nLoop) return float4(0.0);
+        if (t >= nLoop) return float4(0.0);
         float3 end = s0 + st * t;
         if (any(end.xy < 0.0) || any(end.xy >= w.size.xy)) return float4(0.0);
-        hitT = min(n, t + 0.35 * w.size.y);
+        // The sky here drew ragged pale lines between the steps of a bank. Only for these few rays: look on along the ray in growing steps for the wall they
+        // were about to meet; the refinement and the checks below decide.
+        float a = t, free = tPrev, stepT = max(2.0, w.size.y * (1.0 / 400.0));
+        for (int i = 0; i < 20 && !ahead && a < nLoop; i++) {
+            a = min(a + stepT, nLoop);
+            stepT *= 1.18;
+            float3 p = s0 + st * a;
+            ahead = p.z < snapD.read(uint2(clamp(p.xy, float2(0.0), w.size.xy - 1.0))).x;
+            if (!ahead) free = a;
+        }
+        if (!ahead && contact <= 0.0) return float4(0.0);
+        hitT = ahead ? a : min(n, t + 0.35 * w.size.y);
+        if (ahead) tPrev = free;
     }
     // bisection between the last free sample and the hit
     float lo = tPrev, hi = hitT;
@@ -16523,7 +16747,7 @@ float4 wa_ssr(constant WaterP &w, uint levels, texture2d<float, access::read> sn
         if (!(ph.z < zs)) return float4(0.0);
         float2 ndc = ph.xy * w.size.zw * 2.0 - 1.0;
         float3 wall = wa_unproject(w, ndc, zs);
-        if (wall.y < P.y || length(wall - P) > 3.0 || length(wa_unproject(w, ndc, ph.z)) - length(wall) > 0.6 + 0.03 * length(wall)) return float4(0.0);
+        if (wall.y < P.y || (!ahead && length(wall - P) > 3.0) || length(wa_unproject(w, ndc, ph.z)) - length(wall) > 0.6 + 0.03 * length(wall)) return float4(0.0);
     }
     uint2 q = uint2(clamp(ph.xy, float2(0.0), w.size.xy - 1.0));
     float4 col = float4(snapC.read(q));
@@ -16562,12 +16786,89 @@ float2 wa_under_plane_sl(constant WaterP &w, texture2d<float> tile, float2 pos, 
     }
     return sl;
 }
+// Whether a bank fills the block cell next to this water (q: a point just inside that cell, y0: the block level of the water, both in world space). The opaque
+// scene in front of q has to lie on a face or the top of that very cell, so falling water (not opaque), open water, boats and swimmers do not count.
+// 0: open, 1: a bank, 2: something else is in front or it is off the screen.
+int wa_bank(constant WaterP &w, texture2d<float, access::read> snapD, float2 q, float y0, float tol) {
+    float3 Q = float3(q.x - w.cam.x, y0 + 0.93 - w.cam.y, q.y - w.cam.z);
+    float4 h = w.vp * float4(Q, 1.0);
+    if (!(h.w > 0.05)) return 2;
+    float2 uv = h.xy / h.w * 0.5 + 0.5;
+    if (any(uv < 0.0) || any(uv >= 1.0)) return 2;
+    uint2 at = uint2(uv * w.size.xy);
+    float z = snapD.read(at).x;
+    // Open water ends here, on one read: the scene is behind q (reverse Z, w is the distance along the view).
+    if (!(z * (h.w + 0.06) > h.z) || z > 1.0) return 0;
+    float3 S = wa_unproject(w, (float2(at) + 0.5) * w.size.zw * 2.0 - 1.0, z);
+    if (length(S) > length(Q) + 0.02 + tol) return 0;
+    float2 c = S.xz + w.cam.xz - floor(q);
+    float y = S.y + w.cam.y - y0;
+    if (any(c < -tol) || any(c > 1.0 + tol) || y < 0.55 || y > 3.2) return 2;
+    float2 e = min(abs(c), abs(c - 1.0));
+    float t = abs(y - round(y));
+    // whole blocks, and farmland and paths a sixteenth lower
+    return min(e.x, e.y) < tol || t < tol || abs(t - 0.0625) < tol ? 1 : 2;
+}
+// Two looks into the same cell: one has to find the bank and the other must not find it open.
+bool wa_bank2(constant WaterP &w, texture2d<float, access::read> snapD, float2 qa, float2 qb, float y0, float tol) {
+    int a = wa_bank(w, snapD, qa, y0, tol);
+    if (a == 0) return false;
+    int b = wa_bank(w, snapD, qb, y0, tol);
+    return b != 0 && (a == 1 || b == 1);
+}
+// One pass of the line at x (world): only sides where want is true. wd: the width, wide: with the pixel's size.
+float wa_bank_line(constant WaterP &w, texture2d<float, access::read> snapD, float2 x, bool2 want, bool corner, float y0, float wd, float2 wide, float fade, float tol) {
+    float2 c = floor(x), f = x - c, e = min(f, 1.0 - f), sgn = select(float2(-1.0), float2(1.0), f > 0.5);
+    float2 thin = wd / wide;
+    thin *= thin; // under a pixel wide it fades out instead of breaking into dashes
+    // How strong the line would be here: only where it shows is the screen looked at.
+    float2 l = saturate((1.0 - smoothstep(float2(0.0), wide, e)) * thin * fade * 1.08 - 0.08);
+    bool2 close = l > 0.0;
+    if (!any(close)) return 0.0;
+    float2 q = c + select(float2(0.0), float2(1.0), f > 0.5) + sgn * 0.05;
+    float2 in2 = x - sgn * 0.27; // a second look along the edge, past a plant or an animal in front of the first
+    float2 k = float2(0.0);
+    if (close.x && want.x && wa_bank2(w, snapD, float2(q.x, x.y), float2(q.x, in2.y), y0, tol)) k.x = 1.0;
+    if (close.y && want.y && wa_bank2(w, snapD, float2(x.x, q.y), float2(in2.x, q.y), y0, tol)) k.y = 1.0;
+    float line = max(l.x * k.x, l.y * k.y);
+    if (corner && all(close) && line == 0.0) {
+        // the outer corner of a bank: around the corner point
+        float ew = max(wide.x, wide.y), d = length(e);
+        if (d < ew && wa_bank2(w, snapD, q, q + sgn * 0.2, y0, tol)) line = saturate((1.0 - smoothstep(0.0, ew, d)) * min(thin.x, thin.y) * fade * 1.08 - 0.08);
+    }
+    return line;
+}
+// The soft line where still or flowing water meets a bank, 0..1. foot: the pixel's size along x and z on the water. The distance to the block edge is exact, only the
+// question whether there is a bank comes from the screen. A bank on the far side meets the water at the water's height. One on the camera's side stands over the water
+// and hides the place where they meet: there the line follows its top edge, so x is taken where the view ray passes the top of the block.
+float wa_shoreline(constant WaterP &w, texture2d<float, access::read> snapD, float3 P, float3 V, float2 foot, float2 slope, float dist) {
+    float fade = (1.0 - smoothstep(24.0, 44.0, dist)) * smoothstep(0.075, 0.14, -V.y);
+    if (fade <= 0.0) return 0.0;
+    float wd = 0.10 * (1.0 + clamp((slope.x + slope.y) * 8.0, -0.55, 0.55));
+    float2 wide = wd + min(foot, 0.40), x = P.xz + w.cam.xz;
+    float wy = P.y + w.cam.y, y0 = floor(wy + 0.01), tol = 0.006 + 0.0004 * dist;
+    float2 back = V.xz * ((y0 + 1.0 - wy) / -V.y);
+    float2 top = x - back;
+    float nearFade = fade * (1.0 - smoothstep(0.45, 0.80, length(back)));
+    float2 cell = floor(top);
+    // Farmland and paths are a sixteenth lower: right at their edge the ray is inside the bank's cell at full height already.
+    if (nearFade > 0.0 && any(cell != floor(x))) {
+        float2 q = clamp(top, cell + 0.05, cell + 0.95);
+        if (wa_bank2(w, snapD, q, mix(q, cell + 0.5, 0.5), y0, tol)) {
+            float2 thin = wd / wide;
+            return saturate(min(thin.x, thin.y) * min(thin.x, thin.y) * nearFade * 1.08 - 0.08);
+        }
+    }
+    bool2 nearX = (fract(top) > 0.5) == (V.xz < 0.0), farX = (fract(x) > 0.5) == (V.xz >= 0.0);
+    float line = nearFade > 0.0 ? wa_bank_line(w, snapD, top, nearX, any(nearX), y0, wd, wide, nearFade, tol) : 0.0;
+    return max(line, wa_bank_line(w, snapD, x, farX, all(farX), y0, wd, wide, fade, tol));
+}
 struct WaShade { float4 color; float depth; bool keep; };
 // Shades one pixel: keep = false leaves it as it was (no water, or something in front of the water).
 WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst, device uint *mark, uint idx, uint key, bool rejectHidden,
                  texture2d<float> snapC, texture2d<float, access::read> snapD, texture2d<float> hemi, texture2d<float> tile,
                  texture2d<float> cloudSh, uint hizLevels, constant CloudP &c, texture2d<float> hc,
-                 texture2d<float, access::read> hdep, float3 skyAmbIn, float2 cloudTIn, float3 camCIn, uint chOkIn, uint4 skyL, uint4 skyR, float skyCell, float invBandW) {
+                 texture2d<float, access::read> hdep, texture2d<float> ripT, constant float4 &rp, float3 skyAmbIn, float2 cloudTIn, float3 camCIn, uint chOkIn, uint4 skyL, uint4 skyR, float skyCell, float invBandW) {
     WaShade o;
     o.color = dst;
     o.depth = 0.0;
@@ -16667,6 +16968,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             float f3 = saturate((lmin3 * invFpu - 3.0) * (1.0 / 3.0));
             // Same calm ripple amplitude across still/flow transitions for seamless continuity.
             float ampU = (w.wave.x == 0.0 && w.wave.y == 0.0 ? 0.0 : 0.32) * (1.0 + w.wave.w * w.moonCol.w);
+            float2 ripU = float2(0.0);
             float3 G = float3(0.0);
             if (f2 > 0.0 || f3 > 0.0) {
                 // Local plane ray-intersection derivatives for exact 3D footprint gradients on any face orientation.
@@ -16690,6 +16992,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
                 tw /= max(tw.x + tw.y + tw.z, 1e-6);
                 if (tw.y > 0.005) {
                     float2 sl = wa_under_plane_sl(w, tile, X.xz, dx3.xz, dy3.xz, f2, f3, ampU);
+                    if (ceilU) ripU = wa_ripples(ripT, rp, P.xz, max(abs(dx3.x) + abs(dy3.x), abs(dx3.z) + abs(dy3.z)));
                     G += float3(sl.x, 0.0, sl.y) * tw.y;
                 }
                 if (tw.x > 0.005) {
@@ -16705,6 +17008,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             // Only the underside has a critical angle. Damping a sheet here
             // erased its ripple texture as the camera turned past a corner.
             if (ceilU) G *= mix(0.18, 1.0, smoothstep(0.10, 0.24, abs(dot(Ng, V) + 0.661)));
+            G += float3(ripU.x, 0.0, ripU.y); // rings bend the rim of the window as well
             float3 Nd = normalize(Ng + G);
             float ci = -dot(Nd, V);
             if (ci < 0.02) {
@@ -16877,6 +17181,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             // Modulate transmitted light too: at night the reflection alone
             // contributes almost no visible detail against lit terrain.
             if (wallView) Lair *= 1.0 + 0.50 * rip;
+            // A ring is a lens: its slopes brighten and darken the daylight coming through, or it would not show against an even sky.
+            if (ceilU) Lair *= clamp(1.0 + 1.5 * dot(ripU, float2(0.8, 0.6)), 0.6, 1.6);
             rgb = Lair * (1.0 - F) + Lwater * F;
             // Add diffuse daylight on sky-backed sides. A per-channel floor erased
             // the reflected gradient. Fade the fill out over bright highlights.
@@ -16947,7 +17253,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float ripple = w.wave.z * (wa_rain_c ? (1.0 + 2.0 * w.wave.w * rain) : 1.0) * (flow ? 1.4 : 1.0);
     float3 N = Ng;
     float lost = 0.0, drawn = 0.0;
-    float2 slope = float2(0.0);
+    float2 slope = float2(0.0), foot = float2(0.0);
     float fp = dist * w.cam.w;
     if (flat && -V.y > 0.0) {
         // Linear ray derivatives on the horizontal water plane (eliminates 4 full 4x4 matrix multiplies per water pixel).
@@ -16964,6 +17270,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
             float glen = max(length(gx), length(gy));
             if (glen > 64.0 * fp) { float sc = 64.0 * fp / glen; gx *= sc; gy *= sc; }
         }
+        foot = abs(gx) + abs(gy);
         WaWave wv = wa_waves(w, tile, P.xz + w.cam.xz, gx, gy, fp, amp, ripple);
         lost = wv.lost;
         drawn = wv.drawn;
@@ -16972,7 +17279,9 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         float resolved = smoothstep(0.0, 0.32, abs(hgt));
         lost += drawn * (1.0 - resolved * resolved);
         drawn *= resolved * resolved;
-        slope = wv.slope * resolved;
+        float2 rip = wa_ripples(ripT, rp, P.xz, max(foot.x, foot.y)) * resolved;
+        slope = wv.slope * resolved + rip;
+        drawn += 0.5 * dot(rip, rip);
         N = normalize(float3(-slope.x, 1.0, -slope.y));
     } else if (side) {
         // Falling water / waterfall side faces: downward-scrolling ripples so waterfalls match realistic water.
@@ -16996,8 +17305,10 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     float3 R = reflect(V, N);
     if (flat && R.y < 0.01) { R.y = 0.01; R = normalize(R); }
     float th0 = 64.0;
+    float3 S0 = float3(0.0);
     if (zS0 > 0.0 && zS0 <= 1.0) {
-        th0 = length(wa_unproject(w, ndc, zS0) - P);
+        S0 = wa_unproject(w, ndc, zS0);
+        th0 = length(S0 - P);
     }
     float contact = 0.0;
     float4 ss = float4(0.0);
@@ -17126,9 +17437,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     // The light reaching the bed and returning to the eye is attenuated on both
     // legs. Use the same path for in-scatter so the two weights sum to one.
     float3 body = mix(scatter, S, Tv * Td);
-    // Soft shoreline contact foam / edge brightening where shallow water meets terrain
-    float shore = flat && zS > 0.0 && zS <= 1.0 ? (1.0 - smoothstep(0.02, 0.32, thick)) * saturate(thick * 10.0) * sky : 0.0;
-    body = mix(body, max(body, light * 0.85), shore * 0.16);
+    // A thin soft line where the water meets a bank; fainter on flowing water, where every step has edges.
+    float shore = flat ? wa_shoreline(w, snapD, P, V, foot, slope, dist) * (flow ? 0.5 : 1.0) : 0.0;
     // the body never darker than vanilla's water under the same sky light: vanilla's translucent texture over the seabed (offs[3].rgb: vanilla's lightmap at
     // full sky light times the texture's average and alpha, w: 1 - alpha, the share of the seabed vanilla lets through at any depth)
     float3 snapC0 = under.rgb + max(snapC.read(px).rgb, 0.0) * (1.0 - under.a);
@@ -17137,7 +17447,32 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     // Seen from above, a side mirrors what lies below it, not the sky: the map's horizon there drew bright (at sunset orange) strips down every step.
     float Fr = flat ? F : (side ? F * 0.50 * smoothstep(0.0, 0.25, R.y) : 0.0);
     if (flow && flat) Fr *= 1.0 - 0.45 * smoothstep(0.55, 0.95, F);
-    float3 rgb = mix(body, refl, Fr) + glint;
+    float3 rgb = mix(body, refl, Fr);
+    float line = shore;
+    // A bank that faces the camera goes on under clear water and in its mirror image, so the line alone looked painted on the block. The first bit of water in front of
+    // it takes the water's color at the brightness that is already there: the water visibly starts at the line. th0: the way through the water, without refraction.
+    // Only on the bank's own wall: the point behind the water lies on the side of a block, less than a block down. Plants and shallow beds keep their color.
+    const float3 LW = float3(0.2126, 0.7152, 0.0722);
+    float lit = max(dot(light, LW), 1e-4); // what is bright already (sand in the sun) is hardly brightened, or it turns white
+    float edge = 0.0, share = dot(rgb, LW) / lit;
+    if (flat && th0 < 1.6) {
+        float down = P.y - S0.y, tol = 0.006 + 0.0004 * dist;
+        float2 sw = S0.xz + w.cam.xz, side2 = abs(sw - round(sw));
+        if (min(side2.x, side2.y) < tol && down < 0.88) {
+            float3 hue = pow(max(tint, float3(0.02)), float3(0.45));
+            float l = dot(rgb, LW);
+            edge = (1.0 - smoothstep(0.0, 1.6, th0)) * (1.0 - smoothstep(0.55, 0.88, down)) * (1.0 - smoothstep(24.0, 44.0, dist)) * (flow ? 0.6 : 1.0);
+            rgb = mix(rgb, hue * (l / max(dot(hue, LW), 0.05)) * mix(1.35, 0.95, smoothstep(0.12, 0.45, l / lit)), 0.65 * edge);
+        }
+    }
+    if (shore > 0.0) {
+        // Patchy and drifting, or it looks like an outline; mostly a share of what is already there, so it stays dim in the shade, and without the sky's blue.
+        float2 g = tile.sample(wa_tile_s, (P.xz + w.cam.xz) * (57.0 / 1024.0) + w.offs[1].xy, level(clamp(log2(max(fp * 14.0, 1.0)), 0.0, 6.0))).xy;
+        shore *= clamp(0.62 + 0.42 * g.x, 0.15, 1.0);
+        float l = dot(rgb, LW);
+        rgb += (mix(rgb, float3(l), 0.6) * 0.7 + 0.08 * lit) * shore * mix(1.0, 0.35, smoothstep(0.12, 0.45, l / lit));
+    }
+    rgb += glint;
     // vanilla's fog over the water (the same distances as the terrain shader: spherical and cylindrical, camera relative)
     float fogv = max(wa_linfog(length(P), w.fog.x, w.fog.y), wa_linfog(max(length(P.xz), abs(P.y)), w.fog.z, w.fog.w)) * w.fogCol.a;
     rgb = mix(rgb, w.fogCol.rgb, saturate(fogv));
@@ -17156,6 +17491,8 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         else if (dbg == 8u || dbg == 10u) rgb = light; // the sky, sun and block light on the water body (F3 + K "view water light")
         else if (dbg == 13u) rgb = float3(0.5); // tests only: a constant (the water pixels of a frame)
         else if (dbg == 14u) rgb = float3(0.0);
+        else if (dbg == 15u) rgb = flat ? float3(line, 0.25, 0.5) : float3(0.0); // tests only: the shoreline
+        else if (dbg == 16u) rgb = flat ? float3(edge, share, 0.5) : float3(0.0); // tests only: the water's color in front of a bank
     }
 
     if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
@@ -17270,7 +17607,7 @@ fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], devi
                               texture2d<float> snapC [[texture(1)]], texture2d<float, access::read> snapD [[texture(2)]],
                               texture2d<float> hemi [[texture(3)]], texture2d<float> tile [[texture(4)]], texture2d<float> cloudSh [[texture(5)]],
                               texture2d<float> hc [[texture(7)]],
-                              texture2d<float, access::read> hdep [[texture(8)]],
+                              texture2d<float, access::read> hdep [[texture(8)]], texture2d<float> ripT [[texture(6)]], constant float4 &rp [[buffer(6)]],
                               constant WaterP &w [[buffer(0)]], constant PMSky &k [[buffer(1)]], constant CloudP &c [[buffer(2)]], constant uint4 &lv [[buffer(4)]],
                               device uint *gate [[buffer(5)]]) {
     uint2 px = uint2(in.pos.xy);
@@ -17286,7 +17623,7 @@ fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], devi
     // SSR only when this frame's Hi-Z was built (the gate's indirect block drew 3 vertices); otherwise the sky reflection alone, never an older pyramid (the
     // first frame as water comes back into view after the gate closed).
     uint levels = wa_ssr_c && gate[0] == 0u ? 0u : lv.x;
-    WaShade s = wa_shade(w, k, in.pos.xy, dst, mark, idx, key, lv.y != 0u, snapC, snapD, hemi, tile, cloudSh, levels, c, hc, hdep,
+    WaShade s = wa_shade(w, k, in.pos.xy, dst, mark, idx, key, lv.y != 0u, snapC, snapD, hemi, tile, cloudSh, levels, c, hc, hdep, ripT, rp,
                          in.skyAmb, in.cloudT, in.camC, in.chOk, in.skyL, in.skyR, in.skyCell, in.invBandW);
     // Water shaded: restart the gate's countdown at the next frame's hemisphere pass (one lane per SIMD group writes).
     if (s.keep && simd_is_first()) gate[8] = 1u;
@@ -18169,6 +18506,8 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         bind_texture(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, hemi, 3);
         bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, d->shWaterTile), 4);
         bind_texture(d, e, PM_STAGE_FRAGMENT, cloudSh, 5);
+        float rip[4] = { d->shRipP[0], d->shRipP[1], d->shRipP[2], d->shRip[d->shRipCur] ? d->shRipP[3] : 0.0f };
+        bind_texture(d, e, PM_STAGE_FRAGMENT, PM_OBJ(id<MTLTexture>, rip[3] > 0.0f ? d->shRip[d->shRipCur] : d->shWaterTile), 6);
         bind_texture(d, e, PM_STAGE_FRAGMENT, clouds ? PM_OBJ(id<MTLTexture>, d->shCloudHistC[d->shCloudCur]) : hemi, 7);
         bind_texture(d, e, PM_STAGE_FRAGMENT, clouds ? PM_OBJ(id<MTLTexture>, d->shCloudHistD[d->shCloudCur]) : snapD, 8);
         id<MTLBuffer> mark = PM_OBJ(id<MTLBuffer>, d->shWaterMark);
@@ -18193,6 +18532,7 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, &d->shWaterSky, sizeof(PMSkyParams), 1);
         bind_bytes(d, e, PM_STAGE_FRAGMENT, &d->shCloud, sizeof(PMCloudParams), 2);
         bind_bytes(d, e, PM_STAGE_VERTEX | PM_STAGE_FRAGMENT, lv, sizeof(lv), 4);
+        bind_bytes(d, e, PM_STAGE_FRAGMENT, rip, sizeof(rip), 6);
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         // Nothing the binding cache knew about the encoder holds any more: pipeline, depth state, cull, fill, bindings, inline bytes. The viewport and scissor go back to
         // the pass's.
@@ -18211,9 +18551,48 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
     }
 }
 
+static void water_release_ripples(PMDevice *d) {
+    for (int i = 0; i < 4; i++) { pm_release(d->shRip[i]); d->shRip[i] = NULL; }
+    d->shRipSize = 0;
+    d->shRipP[3] = 0.0f;
+}
+
+// The ripples the water shading adds to its waves (WaterRipples): `slopes`, size x size pairs of half floats, go into the next of four textures, so frames in flight
+// keep theirs; NULL keeps the last ones. x, z: the corner relative to the camera; quality 0: no ripples, 1 High, 2 Ultra. 1 when there is something to draw.
+PM_EXPORT int pm_shaders_water_ripples(PMDevice *d, const void *slopes, int size, float x, float z, float inverseSpan, int quality) {
+    if (!d) return 0;
+    @autoreleasepool {
+        d->shRipP[3] = 0.0f;
+        if (quality <= 0 || size < 16 || size > 2048 || !isfinite(x) || !isfinite(z) || !isfinite(inverseSpan)) return 0;
+        if (d->shRipSize != size) {
+            if (!slopes) return 0;
+            water_release_ripples(d);
+            d->shRipSize = size;
+        }
+        if (slopes) {
+            int next = (d->shRipCur + 1) & 3;
+            if (!d->shRip[next]) {
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:(NSUInteger)size height:(NSUInteger)size mipmapped:NO];
+                td.usage = MTLTextureUsageShaderRead;
+                td.storageMode = MTLStorageModeShared;
+                id<MTLTexture> t = [DEV_MTL(d) newTextureWithDescriptor:td];
+                t.label = @"Pure Metal water ripples";
+                d->shRip[next] = pm_retain(t);
+            }
+            if (!d->shRip[next]) return 0;
+            [PM_OBJ(id<MTLTexture>, d->shRip[next]) replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)size, (NSUInteger)size) mipmapLevel:0 withBytes:slopes bytesPerRow:(NSUInteger)size * 4];
+            d->shRipCur = next;
+        }
+        if (!d->shRip[d->shRipCur]) return 0;
+        d->shRipP[0] = x; d->shRipP[1] = z; d->shRipP[2] = inverseSpan; d->shRipP[3] = (float)quality;
+        return 1;
+    }
+}
+
 // Frees the water targets (water turned off while Shaders stays on); the wave tile and the pipelines stay (small).
 PM_EXPORT void pm_shaders_water_release(PMDevice *d) {
     if (!d) return;
+    water_release_ripples(d);
     water_release_targets(d);
     d->shWaterValid = 0;
     d->shWaterFailW = d->shWaterFailH = 0;
@@ -18961,6 +19340,14 @@ float at_near_haze(float dist) {
     float valley = smoothstep(24.0, 48.0, dist) * (1.0 - smoothstep(112.0, 160.0, dist));
     return haze * (1.0 - 0.08 * valley);
 }
+// Distant Horizons blended this share of a nearby pixel into its own terrain, which has the haze already (Overworld dim2: y fade start, w 1 / fade length,
+// negative when it blended twice, 0 without a fade). What is left to haze.
+float at_dh_left(float dist, constant AtP &p) {
+    if (p.dim2.w == 0.0) return 1.0;
+    float t = saturate((dist - p.dim2.y) * abs(p.dim2.w));
+    float left = 1.0 - t * t * (3.0 - 2.0 * t);
+    return p.dim2.w < 0.0 ? left * left : left;
+}
 float at_vfog_pre(float3 P, float dist, constant AtP &p, float2 fogInv) {
     float cyl = max(length(P.xz), abs(P.y));
     float e = saturate((dist - p.fog.x) * fogInv.x);
@@ -19030,7 +19417,7 @@ float uw_caustic(float2 q, float t) {
     float ra = saturate(1.0 - abs(u) * 0.95), rb = saturate(1.0 - abs(v) * 0.95);
     return ra * ra * ra + 0.6 * rb * rb * rb - 0.22;
 }
-float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, float skyLight, constant AtP &p, float2 fogInv,
+float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, float skyLight, float blockLight, constant AtP &p, float2 fogInv,
                 texture2d<float> roof, constant int4 &hb, constant float4 &hf, constant float2 *ph0, bool blockUnder, bool solid, uint layers) {
     // The lake plane can be below the eye inside a waterfall.
     float surf = p.dim2.x;
@@ -19074,7 +19461,11 @@ float3 uw_shade(float3 c, bool sky, float3 dir, float3 P, float3 N, float dist, 
             float sideLight = layers == 2u ? 1.0 - smoothstep(0.0, 4.0, phaseDepth) : 0.0;
             float fine = 1.0 - smoothstep(0.10, 0.45, dist * p.cam.z * 3.0);
             float vf = at_vfog_pre(P, dist, p, fogInv);
-            c *= 1.0 + 0.12 * (1.0 - vf);
+            // Daylight fades on its way down, red first, and comes from above: walls and undersides are darker than the ground. Lamps keep their own light.
+            float down = min(max(phaseDepth, 0.0), 24.0);
+            float3 fall = exp(-float3(0.030, 0.012, 0.007) * down) * mix(0.68, 1.0, saturate(0.5 + 0.5 * N.y));
+            fall = mix(float3(1.0), fall, smoothstep(0.0, 1.5, down) * (1.0 - 0.8 * smoothstep(3.0, 13.0, blockLight)));
+            c *= mix(1.12 * fall, float3(1.0), vf);
             if (sun > 0.0) {
                 float2 q = P.xz + slope * (reference - P.y);
                 // Water takes one light level per block: compare with what open water has at this depth, or everything deep would count as a cave.
@@ -19215,7 +19606,7 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
                 if (vis > 0.0) {
                     float od = ex.fogInv.z > 0.0 ? at_od_pre(ex.fogInv.z, p.haze.y, P.y, dist) : 0.0;
                     if (ex.fogInv.w > 0.0) od += at_od_pre(ex.fogInv.w, p.haze.w, P.y, dist);
-                    half a = half(min((1.0 - exp2(-od * 1.44269504f)) * (1.0 - vf) * vis * at_near_haze(dist), 0.97));
+                    half a = half(min((1.0 - exp2(-od * 1.44269504f)) * (1.0 - vf) * vis * at_near_haze(dist) * at_dh_left(dist, p), 0.97));
                     half3 H = half3(p.hazeCol.rgb + p.glow.rgb * at_lobe(cosS, p.glow.w));
                     c = mix(c, H, a);
                 }
@@ -19274,9 +19665,9 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
         // Block faces are axis aligned: snapping keeps depth edges and plants from sparkling.
         float3 an = abs(N);
         if (max(an.x, max(an.y, an.z)) > 0.9) N = sign(N) * float3(an > 0.9);
-        float sl = 15.0 * p.cam.w;
-        if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) sl = float(ld.x); }
-        c = uw_shade(c, sky, dir, P, N, dist, sl, p, ex.fogInv.xy, roof, hb, hf, ph0, blockUnder, solid, cfg.w);
+        float sl = 15.0 * p.cam.w, bl = 0.0;
+        if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) { sl = float(ld.x); bl = float(ld.y); } }
+        c = uw_shade(c, sky, dir, P, N, dist, sl, bl, p, ex.fogInv.xy, roof, hb, hf, ph0, blockUnder, solid, cfg.w);
     } else if ((fl & 1u) != 0u && !sky) {
         {
             float od = ex.fogInv.z > 0.0 ? at_od_pre(ex.fogInv.z, p.haze.y, P.y, dist) : 0.0;
@@ -19287,7 +19678,7 @@ fragment half4 pm_at_composite_fs(AtV in [[stage_in]], half4 dst [[color(0)]], t
             if (mode == 0u) {
                 float vis = p.cam.w;
                 if (cfg.y != 0u) { uint2 ld = light.read(pix).xy; if (ld.x <= 15u) vis = smoothstep(3.0, 13.0, float(ld.x)); }
-                a *= (1.0 - vf) * vis * at_near_haze(dist);
+                a *= (1.0 - vf) * vis * at_near_haze(dist) * at_dh_left(dist, p);
                 H += p.glow.rgb * at_lobe(dot(dir, p.sun.xyz), p.glow.w);
             } else if (mode == 1u) {
                 a *= 1.0 - vf * vf;
@@ -20897,13 +21288,11 @@ PM_EXPORT PMSurface *pm_surface_create(PMDevice *d, void *layer, int hdr) {
         }
         PMSurface *s = calloc(1, sizeof(PMSurface));
         if (!s) return NULL;
-        if (d->m4) {
-            s->shownContext = calloc(1, sizeof(PMShownContext));
-            if (!s->shownContext) { free(s); return NULL; }
-            pthread_mutex_init(&s->shownContext->lock, NULL);
-            s->shownContext->surface = s;
-            atomic_init(&s->shownContext->refs, 1);
-        }
+        s->shownContext = calloc(1, sizeof(PMShownContext));
+        if (!s->shownContext) { free(s); return NULL; }
+        pthread_mutex_init(&s->shownContext->lock, NULL);
+        s->shownContext->surface = s;
+        atomic_init(&s->shownContext->refs, 1);
         s->layer = layer;
         if (!hdr && l.colorspace) s->defaultSdrSpace = CGColorSpaceRetain(l.colorspace);
         s->device = d;
@@ -21099,10 +21488,8 @@ static void apply_layer_config(PMSurface *s, float slotBoost) {
 
 // With vsync off, frames that miss a refresh are skipped (like Vulkan's MAILBOX) instead of tearing, which needs display
 // sync. That only works while a present can follow a returned drawable within one refresh. At 240 Hz it mostly cannot:
-// frames alternated between one and two refreshes and about 170 reached the screen per second. High Refresh Boost
-// (allowTearing -1) stops syncing on displays of 200 Hz and up instead, which showed about 235 at 240 Hz and may tear.
-// FramePacing.BOOST_REFRESH_NS is the same limit.
-#define PM_BOOST_REFRESH_NS 5000000ULL
+// frames alternated between one and two refreshes and about 170 reached the screen per second. Allow Tearing
+// (allowTearing 1) stops syncing instead, which showed about 235 at 240 Hz and may tear.
 
 static PMPacingState pacing_snapshot(PMSurface *s) {
     pthread_mutex_lock(&s->cfgLock);
@@ -21198,10 +21585,8 @@ static int pacing_record_shown(PMSurface *s, uint64_t shownNs, uint64_t drawable
 }
 
 // Must be called with cfgLock held.
-static int surface_display_sync_locked(PMSurface *s, uint64_t refreshNs) {
-    if (s->vsync || s->allowTearing == 0) return 1;
-    if (s->allowTearing > 0) return 0;
-    return !(refreshNs && refreshNs <= PM_BOOST_REFRESH_NS);
+static int surface_display_sync_locked(PMSurface *s) {
+    return s->vsync || !s->allowTearing;
 }
 
 PM_EXPORT void pm_surface_configure(PMSurface *s, int width, int height, int vsync, int allowTearing) {
@@ -21210,13 +21595,13 @@ PM_EXPORT void pm_surface_configure(PMSurface *s, int width, int height, int vsy
     atomic_store(&s->targetSize, ((uint64_t)(uint32_t)width << 32) | (uint32_t)height);
     pthread_mutex_lock(&s->cfgLock);
     int prevVsync = s->vsync;
-    int prevDisplaySync = surface_display_sync_locked(s, s->pacingState.refreshNs);
+    int prevDisplaySync = surface_display_sync_locked(s);
     s->vsync = vsync;
     s->allowTearing = allowTearing;
     s->cfgWidth = width;
     s->cfgHeight = height;
     // Vsync only decides whether the render thread waits for a free slot; see surface_display_sync_locked for the layer.
-    int displaySync = surface_display_sync_locked(s, s->pacingState.refreshNs);
+    int displaySync = surface_display_sync_locked(s);
     s->cfgDisplaySync = displaySync;
     s->cfgPending = 1;
     if (prevVsync != vsync || prevDisplaySync != displaySync) {
@@ -21251,7 +21636,7 @@ static void drop_waiting(PMSurface *s);
 
 // Runs on s->dispatch after the frame presented last is on screen (or was dropped by the compositor); `shown` has
 // already been signalled directly by the presented handler, since with vsync this queue may be blocked waiting on it.
-static void frame_shown(PMSurface *s) {
+static void present_waiting(PMSurface *s) {
     if (atomic_load(&s->shutdown)) return;
     if (s->waitingSlot >= 0 && PM_OBJ(id<MTLSharedEvent>, s->event).signaledValue > s->slotValue[s->waitingSlot]) {
         // A newer frame is already finished; its own callback (queued behind this one) presents it instead.
@@ -21279,6 +21664,48 @@ static void drop_waiting(PMSurface *s) {
     }
 }
 
+// With VSync off and another frame already queued for the next refresh, a frame presented right after a refresh only waits
+// behind it. Holding the free credit for part of the refresh lets a newer frame take its place, so what is shown is more
+// recent. Nothing is held when no frame is queued: that one must go out at once, or every second refresh would be missed.
+static double present_hold(PMSurface *s, double now) {
+    if (atomic_load_explicit(&s->device->presentHoldOff, memory_order_relaxed)) return 0;
+    pthread_mutex_lock(&s->cfgLock);
+    uint64_t refresh = s->pacingState.refreshNs;
+    int active = !s->vsync && surface_display_sync_locked(s);
+    pthread_mutex_unlock(&s->cfgLock);
+    return active ? pm_hold_for(&s->hold, now, (double)refresh * 1e-9, pm_credits_held(&s->shown)) : 0;
+}
+
+// Runs on s->dispatch after a presented handler; `shownAt` is when the frame reached the screen, 0 if it never did;
+// `missed`: a refresh passed without a new frame before it.
+static void frame_shown(PMSurface *s, double shownAt, int missed) {
+    if (atomic_load(&s->shutdown)) return;
+    double now = CACurrentMediaTime();
+    pm_hold_shown(&s->hold, now, missed);
+    double hold = shownAt > 0 ? present_hold(s, now) : 0;
+    s->holdUntil = 0;
+    if (hold > 0 && shownAt + hold > now) {
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, (__bridge dispatch_queue_t)s->dispatch);
+        if (timer) {
+            double until = shownAt + hold;
+            s->holdUntil = until;
+            atomic_fetch_add(&s->pending, 1); // the surface's destroy waits for the timer
+            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((until - now) * 1e9)), DISPATCH_TIME_FOREVER, 0);
+            dispatch_source_set_event_handler(timer, ^{
+                dispatch_source_cancel(timer); // also breaks the timer's reference to itself
+                if (s->holdUntil == until) {
+                    s->holdUntil = 0;
+                    present_waiting(s);
+                }
+                atomic_fetch_sub(&s->pending, 1);
+            });
+            dispatch_resume(timer);
+            return;
+        }
+    }
+    present_waiting(s);
+}
+
 static void present_slot(PMSurface *s, int slot, uint64_t value) {
     if (atomic_load(&s->shutdown)) {
         release_slot(s, slot);
@@ -21296,6 +21723,12 @@ static void present_slot(PMSurface *s, int slot, uint64_t value) {
         // A newer frame is already finished; its own callback (queued behind this one) handles it.
         atomic_fetch_add(&s->stats[0], 1);
         release_slot(s, slot);
+        return;
+    }
+    if (s->holdUntil > 0) {
+        // The timer in frame_shown presents the newest waiting frame.
+        drop_waiting(s);
+        s->waitingSlot = slot;
         return;
     }
     PMPresentLease lease = pm_credits_acquire(&s->shown, 0);
@@ -21489,9 +21922,11 @@ static void draw_and_present(PMSurface *s, int slot, PMPresentLease lease) {
                     }
                 }
                 trace_ev(9, (int64_t)pm_sec_ns(done.presentedTime), 0, 0);
+                int missed = 0;
                 if (done.presentedTime > 0) {
                     uint64_t shownNs = (uint64_t)(done.presentedTime * 1e9);
                     int hitch = pacing_record_shown(s, shownNs, pacingGen, presentSeq);
+                    missed = hitch > 0;
                     if (hitch >= 0 && atomic_load(&s->statsEnabled)) {
                         atomic_fetch_add(&s->stats[8], 1);
                         if (hitch > 0) atomic_fetch_add(&s->stats[7], 1);
@@ -21499,13 +21934,15 @@ static void draw_and_present(PMSurface *s, int slot, PMPresentLease lease) {
                 } else {
                     pacing_record_skipped(s, pacingGen, presentSeq);
                 }
+                if (done.presentedTime > 0) atomic_fetch_add(&s->shownTotal, 1);
                 if (done.presentedTime > 0 && atomic_load(&s->statsEnabled)) {
                     atomic_fetch_add(&s->stats[3], 1);
                     atomic_fetch_add(&s->stats[4], (uint64_t)((done.presentedTime - submitted) * 1e6));
                 }
-                pm_credits_finish(&s->shown, lease, done.presentedTime > 0);
+                double shownAt = done.presentedTime;
+                pm_credits_finish(&s->shown, lease, shownAt > 0);
                 dispatch_async((__bridge dispatch_queue_t)s->dispatch, ^{
-                    frame_shown(s);
+                    frame_shown(s, shownAt, missed);
                     atomic_fetch_sub(&s->onScreenPending, 1);
                 });
                 if (shownContext) {
@@ -21683,6 +22120,11 @@ PM_EXPORT int pm_surface_blit(PMDevice *d, PMSurface *s, void *texture, char *er
     }
 }
 
+// Frames that reached the screen since the surface was created. Does not touch the dev stats.
+PM_EXPORT int64_t pm_surface_shown_total(PMSurface *s) {
+    return (int64_t)atomic_load(&s->shownTotal);
+}
+
 // Copies and resets the seven counters (out[0] to out[6]) described on PMSurface.stats.
 PM_EXPORT void pm_surface_take_stats(PMSurface *s, uint64_t *out) {
     atomic_store(&s->statsEnabled, 1);
@@ -21709,15 +22151,15 @@ PM_EXPORT void pm_surface_set_pacing(PMSurface *s, uint64_t refreshNs, uint64_t 
     uint64_t prevRefresh = s->pacingState.refreshNs;
     uint64_t prevPacing = s->pacingState.pacingIntervalNs;
     uint64_t prevExpected = s->pacingState.expectedIntervalNs;
-    int prevDisplaySync = surface_display_sync_locked(s, prevRefresh);
+    int prevDisplaySync = surface_display_sync_locked(s);
     s->pacingState.enabled = wantPacing;
     s->pacingState.refreshNs = refreshNs;
     s->pacingState.pacingIntervalNs = pacingIntervalNs;
     s->pacingState.expectedIntervalNs = expectedIntervalNs;
     // The refresh rate and FPS limit arrive after the first configure and change on display switches, Battery Saver
-    // transitions, or Max FPS changes; High Refresh Boost can be toggled at any time.
+    // transitions, or Max FPS changes; Allow Tearing can be toggled at any time.
     s->allowTearing = allowTearing;
-    int displaySync = surface_display_sync_locked(s, refreshNs);
+    int displaySync = surface_display_sync_locked(s);
     if (prevEnabled != wantPacing || prevRefresh != refreshNs || prevPacing != pacingIntervalNs
             || prevExpected != expectedIntervalNs || prevDisplaySync != displaySync) {
         pacing_reset_history_locked(s);
@@ -21920,4 +22362,74 @@ PM_EXPORT int pm_surface_destroy(PMSurface *s) {
     free(s);
     if (shownContext) shown_context_release(shownContext);
     return 1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Switching the command model of a running game.
+
+static bool wait_zero(atomic_int *count) {
+    for (int i = 0; i < 2000; i++) {
+        if (atomic_load(count) == 0) return true;
+        usleep(1000);
+    }
+    return atomic_load(count) == 0;
+}
+
+// Switches the command model between two submits: 1 when the device now runs the one asked for, 0 when it stays on the old one (`reason`
+// says why), -1 when this is not a moment to switch (something is being recorded): ask again after the next submit. `s` is the live
+// surface or NULL. Buffers, textures, pipelines and samplers are the same objects on both, so the world stays loaded; only MetalFX's
+// scalers belong to one of them and are built again. Render thread.
+PM_EXPORT int pm_metal4_switch(PMDevice *d, PMSurface *s, int enable, char *reason, int cap) {
+    @autoreleasepool {
+        pm_copy_string(@"", reason, cap);
+        if ((enable != 0) == (d->m4 != 0)) return 1;
+        if (@available(macOS 26.0, *)) {
+            if (!d->m4Tracked) { pm_copy_string(@"this GPU is older than Apple7", reason, cap); return 0; }
+            if (d->passTiming || d->profileCounterSet || d->m4Profile || d->models || d->probeReduce) {
+                pm_copy_string(@"GPU diagnostics are on", reason, cap);
+                return 0;
+            }
+            if (d->render || d->parked || d->blit || d->cb || d->uploadCb || d->clearCount || d->bgDst || d->pendingQueryCount
+                    || d->m4SignalCount) return -1;
+            // Everything that can fail comes before the switch, so a failure changes nothing.
+            if (enable) {
+                NSString *why = nil;
+                if (!m4_setup(d, DEV_MTL(d), &why)) {
+                    pm_copy_string(why ?: @"setup failed", reason, cap);
+                    return 0;
+                }
+            }
+            // The present thread records on its own. Hold its queue for the switch: frames waiting there are presented by the new model.
+            dispatch_semaphore_t held = dispatch_semaphore_create(0), resume = dispatch_semaphore_create(0);
+            if (s) {
+                dispatch_async((__bridge dispatch_queue_t)s->dispatch, ^{
+                    dispatch_semaphore_signal(held);
+                    dispatch_semaphore_wait(resume, DISPATCH_TIME_FOREVER);
+                });
+            }
+            bool idle = !s || dispatch_semaphore_wait(held, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0;
+            idle = idle && (!s || wait_zero(&s->presentsPending)) && pm_wait_idle(d) && wait_zero(&d->handlers);
+            if (idle) {
+                reset_metalfx(d);
+                reset_temporal(d);
+                id<MTLResidencySet> drawables = s ? PM_OBJ(CAMetalLayer *, s->layer).residencySet : nil;
+                if (enable) {
+                    m4_enter(d);
+                    if (drawables) [PM_OBJ(id<MTL4CommandQueue>, d->m4PresentQueue) addResidencySet:drawables];
+                } else {
+                    if (drawables) [PM_OBJ(id<MTL4CommandQueue>, d->m4PresentQueue) removeResidencySet:drawables];
+                    m4_leave(d);
+                }
+                d->inlineValid = 0;
+                d->m4Reason[0] = 0;
+            } else {
+                if (enable) m4_leave(d); // drops the unused objects
+                pm_copy_string(@"the GPU did not go idle", reason, cap);
+            }
+            dispatch_semaphore_signal(resume);
+            return idle ? 1 : 0;
+        }
+        pm_copy_string(@"needs macOS 26 or newer", reason, cap);
+        return 0;
+    }
 }

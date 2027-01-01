@@ -4,6 +4,7 @@ import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.blaze3d.vertex.MeshData;
 import com.mojang.blaze3d.vertex.SectionBufferBuilder;
 import io.github.imcinq.puremetal.perf.TerrainFaceCulling;
+import io.github.imcinq.puremetal.perf.TerrainLayerBounds;
 import io.github.imcinq.puremetal.perf.TerrainRangeBounds;
 import java.util.Arrays;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
@@ -32,6 +33,7 @@ public abstract class SectionBufferBuilderCullingMixin {
     @Unique private byte @Nullable [] puremetal$faceBuckets;
     @Unique private int puremetal$faceCount;
     @Unique private @Nullable TerrainRangeBounds puremetal$bounds;
+    @Unique private TerrainLayerBounds.@Nullable Builder puremetal$layerBounds;
     @Unique private int @Nullable [] puremetal$bucketCounts;
     @Unique private float puremetal$maxDownY = -Float.MAX_VALUE;
     @Unique private float puremetal$maxNorthZ = -Float.MAX_VALUE;
@@ -62,7 +64,8 @@ public abstract class SectionBufferBuilderCullingMixin {
             buckets = Arrays.copyOf(buckets, buckets.length << 1);
             this.puremetal$faceBuckets = buckets;
         }
-        byte bucket = TerrainFaceCulling.classifyQuad(quad);
+        if (this.puremetal$layerBounds == null) this.puremetal$layerBounds = new TerrainLayerBounds.Builder();
+        byte bucket = this.puremetal$layerBounds.add(x, y, z, quad);
         buckets[idx] = bucket;
         if (TerrainRangeBounds.ENABLED) {
             if (this.puremetal$bounds == null) this.puremetal$bounds = new TerrainRangeBounds();
@@ -132,7 +135,8 @@ public abstract class SectionBufferBuilderCullingMixin {
             this.puremetal$builtBuckets = new TerrainFaceCulling.Buckets(
                 this.puremetal$bucketCounts,
                 this.puremetal$maxDownY, this.puremetal$maxNorthZ, this.puremetal$maxWestX,
-                this.puremetal$minEastX, this.puremetal$minSouthZ, this.puremetal$minUpY, this.puremetal$bounds
+                this.puremetal$minEastX, this.puremetal$minSouthZ, this.puremetal$minUpY,
+                this.puremetal$bounds, this.puremetal$layerBounds == null ? null : this.puremetal$layerBounds.bounds()
             );
         }
     }
@@ -145,6 +149,7 @@ public abstract class SectionBufferBuilderCullingMixin {
         }
         this.puremetal$builtBuckets = null;
         this.puremetal$bounds = null;
+        this.puremetal$layerBounds = null;
         this.puremetal$faceBuckets = null;
         this.puremetal$bucketCounts = null;
     }

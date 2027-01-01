@@ -26,6 +26,54 @@ final class MetalShaderTranslator {
     private MetalShaderTranslator() {
     }
 
+    // Match only the known SPIRV-Cross output. Changed shader shapes keep their original code.
+    private static final String LOD_SAMPLE = "float4 pmSampleLod(texture2d<float> atlas, sampler atlasSmplr, "
+        + "thread const float2& uv, thread const float2& pixelSize, thread const bool& rgss, "
+        + "thread const float3& localPos, thread const uint& repeatFace)\n{";
+    private static final String UNPACK_COLOR = "float4(float(_packed & 255u), float((_packed >> 8u) & 255u), "
+        + "float((_packed >> 16u) & 255u), float((_packed >> 24u) & 255u))";
+    private static final String UNPACK_POSITION = "float3(float((_packed & 255) - 7), "
+        + "float(((_packed >> 8) & 255) - 7), float(((_packed >> 16) & 255) - 7))";
+
+    private static final Pattern SODIUM_POSITION = Pattern.compile(
+        "float3 position = \\(_vert_position \\+ translation\\) - ([A-Za-z_]\\w*)\\.u_CameraOffset;");
+    private static final Pattern VANILLA_POSITION = Pattern.compile(
+        "float3 pos = \\(vertexData\\.position \\+ float3\\(in\\.ChunkPosition - int3\\((\\w+)\\.CameraBlockPos\\)\\)\\) \\+ float3\\((\\w+)\\.CameraOffset\\);");
+
+    /**
+     * Relaxed math may add the camera and the section offset in any order, so the corner two sections share could round differently and leave a gap that shows
+     * the sky. Adding the block offsets as whole steps (Sodium stores 1/32768 block) gives both sides the same number before the camera is taken off.
+     */
+    static Result closeSectionGaps(final Result stage) {
+        String source = stage.source();
+        source = SODIUM_POSITION.matcher(source).replaceFirst(
+            "float3 position = (float3(int3(rint(_vert_position * 32768.0)) + int3(rint(translation)) * 32768) * 3.0517578125e-05) - $1.u_CameraOffset;");
+        source = VANILLA_POSITION.matcher(source).replaceFirst(
+            "float3 pos = (float3(int3(rint(vertexData.position * 65536.0)) + (in.ChunkPosition - int3($1.CameraBlockPos)) * 65536) * 1.52587890625e-05) + float3($2.CameraOffset);");
+        return new Result(source, stage.entryPoint());
+    }
+
+    static Result optimizeTerrain(Result stage, boolean fragment) {
+        String source = stage.source();
+        if (fragment) {
+            // The repeat marker is flat across each primitive. Ordinary faces can bypass the
+            // local-position derivatives and projection while keeping the same atlas filtering.
+            if (!source.contains(LOD_SAMPLE) || !source.contains("repeatFace == 0u")
+                || !source.contains("pmSampleRGSS(atlas, atlasSmplr,")
+                || !source.contains("sampleNearest(atlas, atlasSmplr,")) return stage;
+            source = source.replace(LOD_SAMPLE, LOD_SAMPLE
+                + "\n if (repeatFace == 0u) { if (rgss) return pmSampleRGSS(atlas, atlasSmplr, uv, pixelSize);"
+                + " return sampleNearest(atlas, atlasSmplr, uv, pixelSize); }\n");
+        } else {
+            // Apple GPUs read the low byte first. Convert before subtracting the signed position bias.
+            if (!source.contains("VertexData decodeVertex(") || !source.contains(UNPACK_COLOR)
+                || !source.contains(UNPACK_POSITION)) return stage;
+            source = source.replace(UNPACK_COLOR, "float4(as_type<uchar4>(_packed))")
+                .replace(UNPACK_POSITION, "(float3(as_type<uchar4>(_packed).xyz)-7.0f)");
+        }
+        return new Result(source, stage.entryPoint());
+    }
+
     static Result translate(final SpvModule shader, final MetalPipeline.Bindings bindings, final boolean points) {
         int model = shader.type() == ShaderType.VERTEX ? EXECUTION_MODEL_VERTEX : EXECUTION_MODEL_FRAGMENT;
         IntBuffer spirv = shader.spv().asIntBuffer();

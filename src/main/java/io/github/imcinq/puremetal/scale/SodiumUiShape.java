@@ -57,8 +57,17 @@ public final class SodiumUiShape {
             if (!subclassOf(read, LIST, PARENT)) return "OptionListWidget no longer extends AbstractParentWidget";
             String locals = renderAllPagesLocals(list);
             if (locals != null) return locals;
+            return linkRefusal(read, OURS);
+        } catch (RuntimeException | LinkageError failed) {
+            return "check failed: " + failed;
+        }
+    }
+
+    /** Null when every Sodium class, method and field that {@code classes} (and their nested classes) reference exists and is accessible, otherwise the reason. */
+    public static String linkRefusal(Function<String, ClassNode> read, List<String> classes) {
+        try {
             Set<String> ours = new HashSet<>();
-            ArrayDeque<String> queue = new ArrayDeque<>(OURS);
+            ArrayDeque<String> queue = new ArrayDeque<>(classes);
             while (!queue.isEmpty()) {
                 String name = queue.poll();
                 if (!ours.add(name)) continue;

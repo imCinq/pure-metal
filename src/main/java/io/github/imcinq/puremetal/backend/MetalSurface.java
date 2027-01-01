@@ -32,6 +32,7 @@ final class MetalSurface implements GpuSurfaceBackend {
     private static final boolean NO_PRESENT = Boolean.getBoolean("puremetal.noPresent");
     private int frame;
     private static final boolean PRESENT_STATS = Debug.ENABLED || io.github.imcinq.puremetal.bench.Bench.SECONDS > 0 || PresentationProfile.ENABLED;
+    private final io.github.imcinq.puremetal.perf.ShownFps shownFps = new io.github.imcinq.puremetal.perf.ShownFps();
     private long statsStart;
     private int statsFrames;
     private int configuredWidth, configuredHeight;
@@ -123,6 +124,10 @@ final class MetalSurface implements GpuSurfaceBackend {
         }
         if (this.hdrLayerEnabled) {
             this.pollHdrState();
+        }
+        long now = System.nanoTime();
+        if (this.shownFps.frame(now)) {
+            this.shownFps.sample(now, MetalNative.surfaceShownTotal(this.surface));
         }
         if (PRESENT_STATS) {
             this.logPresentStats();

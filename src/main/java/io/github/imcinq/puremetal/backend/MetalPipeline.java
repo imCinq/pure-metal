@@ -337,6 +337,9 @@ final class MetalPipeline implements BackendRenderPipeline {
             for (int si = 0; si < shaders.size(); si++) {
                 SpvModule shader = shaders.get(si);
                 MetalShaderTranslator.Result msl = translated.get(si);
+                if (terrain && shader.type() == ShaderType.VERTEX) {
+                    msl = MetalShaderTranslator.closeSectionGaps(msl); // before the variants below keep their copy
+                }
                 String label = info.name() + " (" + shader.name() + ") " + shader.type();
                 int constant = shader.type() != ShaderType.VERTEX
                     && msl.source().contains("function_constant(" + io.github.imcinq.puremetal.lod.LodTextureRepeat.EARLY_OUT_CONSTANT_ID + ")")
@@ -359,6 +362,9 @@ final class MetalPipeline implements BackendRenderPipeline {
                 }
                 if (msl.source().contains("function_constant(" + io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID + ")")) {
                     packList.add(new StageSource(msl, label, io.github.imcinq.puremetal.lod.LightPackShaderPatch.CONSTANT_ID, fragment));
+                }
+                if (terrain && relaxedBase && "minecraft:core/terrain".equals(String.valueOf(shader.name()))) {
+                    msl = MetalShaderTranslator.optimizeTerrain(msl, fragment);
                 }
                 long function = constant >= 0
                     ? device.compileFunction(msl, label, constant, 1, relaxedBase)

@@ -147,6 +147,11 @@ public final class TestAtmosModel {
         water.fill(b);
         check(b.getFloat(rays) == 0, "no underwater rays at night");
         // Haze levels: Strongest is the default (owner pick 2026-12-12); Stronger and Strongest are denser, thinner with height, bluer in clear daylight only; other modes untouched.
+        AtmosModel dh = atmos(SCENES[0], sun);
+        dh.lodLink = 1.0;
+        check(dh.fill(b), "fill with the LOD haze");
+        check(Math.abs(b.getFloat(192 + 3 * 16) - AtmosModel.LOD_HAZE_DENSITY) < 1.0e-8 && b.getFloat(192 + 3 * 16 + 4) == 0.0F && b.getFloat(192 + 3 * 16 + 8) == 0.0F,
+            "the LOD haze: its density, no height falloff, no mist");
         check(AtmosModel.HAZE_LEVEL_DEFAULT == AtmosModel.HAZE_STRONGEST, "Strongest is the default haze level");
         ByteBuffer lb = ByteBuffer.allocate(AtmosModel.PARAM_BYTES).order(ByteOrder.LITTLE_ENDIAN);
         for (Scene s : SCENES) {

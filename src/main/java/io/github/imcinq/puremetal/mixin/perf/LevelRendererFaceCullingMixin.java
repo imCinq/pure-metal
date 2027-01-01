@@ -3,8 +3,10 @@ package io.github.imcinq.puremetal.mixin.perf;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
+import io.github.imcinq.puremetal.perf.CullSway;
 import io.github.imcinq.puremetal.perf.TerrainFaceCulling;
 import io.github.imcinq.puremetal.perf.TerrainRangeBounds;
+import io.github.imcinq.puremetal.perf.TerrainShaderProof;
 import io.github.imcinq.puremetal.visual.Shaders;
 import java.util.List;
 import net.minecraft.client.renderer.DynamicGpuData;
@@ -56,7 +58,14 @@ public abstract class LevelRendererFaceCullingMixin {
         float relX = (float) (cam.x - renderOrigin.getX());
         float relY = (float) (cam.y - renderOrigin.getY());
         float relZ = (float) (cam.z - renderOrigin.getZ());
-        return buckets.visibleMask(relX, relY, relZ) == 0 ? null : draw;
+        if (buckets.visibleMask(relX, relY, relZ) == 0) return null;
+        var camera = this.levelRenderState.cameraRenderState;
+        if (!camera.isFrustumCaptured && camera.cullFrustum != null && TerrainShaderProof.stockTerrain()
+            && Shaders.preset() == Shaders.Preset.OFF && !buckets.layerVisible(camera.cullFrustum, renderOrigin, cam,
+                CullSway.of(camera, this.levelRenderState.playerRenderState))) {
+            return null;
+        }
+        return draw;
     }
 
     @WrapOperation(
@@ -87,7 +96,8 @@ public abstract class LevelRendererFaceCullingMixin {
         float relZ = (float) (cam.z - renderOrigin.getZ());
         var camera = this.levelRenderState.cameraRenderState;
         boolean trim = TerrainRangeBounds.active()
-            && !camera.isFrustumCaptured && Shaders.preset() == Shaders.Preset.OFF;
+            && !camera.isFrustumCaptured && TerrainShaderProof.stockTerrain() && Shaders.preset() == Shaders.Preset.OFF
+            && CullSway.of(camera, this.levelRenderState.playerRenderState) == 0.0;
         buckets.emitDraws(draws, relX, relY, relZ, ((DynamicGpuData.IndexedDraw) element).baseInstance(),
             trim ? camera.cullFrustum : null, renderOrigin);
         return true;

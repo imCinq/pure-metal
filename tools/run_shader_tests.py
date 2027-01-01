@@ -4,7 +4,7 @@
   tools/run_shader_tests.py            every test below
   tools/run_shader_tests.py sun ao     only these
 
-The sun test runs as two processes, Metal 3 and Metal 4. The sky, clouds, water, atmos, wave and off_identity tests need files written by Java tools and
+The sun test runs as five parts (PM_SUN_PART) for each of Metal 3 and Metal 4. The sky, clouds, water, atmos, wave and off_identity tests need files written by Java tools and
 are not part of this run. Speed is not measured here: GPU times are only comparable with nothing else running (PM_SUN_PERF_ONLY=1).
 """
 import os
@@ -30,9 +30,9 @@ def build(name):
 
 
 def run(job):
-    name, version = job
-    label = f'sun Metal {version}' if version else name
-    env = {f'PM_SUN_M{version}_ONLY': '1'} if version else {}
+    name, version, part = job
+    label = f'sun Metal {version} part {part}' if version else name
+    env = {f'PM_SUN_M{version}_ONLY': '1', 'PM_SUN_PART': str(part)} if version else {}
     start = time.time()
     done = subprocess.run([os.path.join(OUT, name)], cwd=ROOT, capture_output=True, text=True, env=dict(os.environ, PM_KEEP_GOING='1', PM_SUN_SKIP_PERF='1', PM_AO_SKIP_PERF='1', **env))
     with open(os.path.join(OUT, label.replace(' ', '-') + '.log'), 'w') as log:
@@ -42,6 +42,8 @@ def run(job):
     versions = [version] if version else [3, 4]
     for i in versions:
         marker = f'shaders {name} (Metal {i})'
+        if any(line.startswith('FAILED ' + marker) for line in output) and found:
+            continue  # it ran to the end; what failed is listed above
         if not any(line.startswith('PASS ' + marker) for line in output):
             found.append(next((line for line in output if line.startswith(f'SKIP Metal {i}')),
                             f'Metal {i} did not finish'))
@@ -67,11 +69,11 @@ def main():
     jobs = []
     for n in names:
         if n == 'sun':
-            jobs += [(n, 3), (n, 4)]
+            jobs += [(n, version, part) for part in (5, 4, 3, 2, 1) for version in (3, 4)]  # the longest first
         else:
-            jobs.append((n, None))
+            jobs.append((n, None, None))
     bad = 0
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(4) as pool:
         for label, seconds, found in pool.map(run, jobs):
             status = 'FAIL' if found else 'ok'
             print(f'{status:5} {label} ({seconds:.0f} s)', flush=True)

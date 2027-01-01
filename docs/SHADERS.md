@@ -713,6 +713,34 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
 - **Debug**: `-Dpuremetal.shadersDebug=materials` (levels), `=reflections` (the reflection alone); `-Dpuremetal.shadersReflective=false` forces it off.
 - **Test**: `tools/test_shaders_reflect.m` (Metal 3 and 4, debug layer).
 
+## Water ripples (High and Ultra)
+
+Swimming players, mobs and boats leave rings and wakes (`Shaders.waterRipples()`, with Water Effects; `-Dpuremetal.shadersRipples=false` turns them off).
+
+- **Waves** (`WaterRipples`, no Minecraft classes): the wave equation on a 64 x 64 block field around the camera, 60 steps a second, 4 cells per block on High and 8 on
+  Ultra. A body lifts the water where it was and lowers it where it is, so rings and wakes need no special cases; strokes add rings to slow swimmers and to
+  whoever treads water, and falling in punches a dent that closes at once (a ring by the speed of the fall). Waves run 2 blocks per second: a boat is faster and draws a V. Banks reflect, the border absorbs.
+- **Feed** (`WaterRippleFeed`): entities at the surface, and the water height per column closest to the camera's height (224 columns per update). The steps run on
+  their own thread, and only while something moves in the water or waves are left.
+- **Shading**: `pm_shaders_water_ripples` uploads the slopes (RG16Float, four textures in turn). `wa_ripples` adds them to the wave slope, so reflection, refraction
+  and glint follow, also seen from below. Ultra samples them with a cubic filter. Rings fade out before they get under a few pixels.
+- **Limits**: one water surface per column; items, arrows and fishing bobbers make no ripples; Distant Horizons water has none.
+- **Cost** (offline): about 0.13 ms GPU on Ultra at 2940 x 1846 with ripples in the whole view. On the worker thread about 0.2 ms per step on High and 0.8 ms on Ultra.
+- **Tests**: `tools/TestWaterRipples.java`, `PM_WATER_ONLY=ripples` in `tools/test_shaders_water.m`.
+
+## Shoreline (water pass, from above)
+
+`wa_shoreline` draws a thin soft line where water meets a bank. The distance to the block edge is exact (world grid), so the line has the same width on every
+bank. A bank on the camera's side stands a ninth of a block over the water and hides where they meet; there the line follows its top edge. Only the question whether the next cell is a bank comes from the opaque depth (`wa_bank`): two looks into that cell have to
+agree, and the scene there has to lie on a face or the top of the block. Falling water is not opaque, so waterfalls get no line. It is patchy (a drifting pattern), neutral in color and mostly a share of the
+brightness already there, so it stays dim in the shade. Where a bank faces the camera, the first 1.6 blocks of
+the way through the water also take the water's color (`edge` in `wa_shade`): the block goes on under clear water and in its mirror image, and the line alone looked
+painted on it. It is half as strong on flowing water
+and fades out below a pixel's width and between 24 and 44 blocks. Test: `PM_WATER_ONLY=shoreline`. Only the bank's own wall gets it (the point behind the water lies on the side of a block, less than a block down): on seagrass and shallow sand it looked bleached. Both the color and the line brighten a sunlit block less, so sand does not turn white.
+
+**Reflections beside a stepped bank** (`wa_ssr`): a ray running along a wall can use up its 48 steps before it meets the next one, and showed the sky: ragged pale lines.
+Such a ray now looks on in up to 20 growing steps, then the usual refinement and checks decide. Test: `PM_WATER_ONLY=ragged`.
+
 ## Underwater light (P2a composite, mode 3)
 
 - **Shafts** (`uw_shade`): sunlight is a pattern over the point where it enters the surface, a sum of 14 moving waves. A sample is lit by the entry point found by
@@ -720,6 +748,8 @@ High and Ultra only (`Shaders.reflections()`; the toggle is greyed out below Hig
   form: no steps, no noise. It ends at the surface and at the first solid pixel; land over the entry point blocks it (the `WaterFloor` roof map, see Shade).
 - **Caustics**: on what the light falls on, by sky light and depth, fading with distance and fog; walls get about half of what the ground gets, undersides none.
   The pattern runs down at a slant under any sun, so it continues around block edges and does not smear into stripes.
+- **Daylight with depth** (`uw_shade`, `fall`): what the terrain shows gets darker with its depth, red first, and walls and undersides are darker than the ground, since the
+  light comes from above. It starts at the surface, stops growing at 24 blocks, and block light takes most of it back, so lamps keep their look.
 - **Settings**: haze and water color follow Glow and Light Shafts. Sun shafts, caustics and landing beams need Water Effects too (they belong to the waves of the shaded surface); with it off, `dim2.y` = 1 fits vanilla's purple surface to the water's color.
 - **Shade edge**: `uw_sun_soft` blends caustics and landing beams out over about 3 to 4 blocks (cubic weights over 4 x 4 columns); picture: `underwater_shade.png` of `tools/test_shaders_atmos.m`.
 - **Landing beams**: `uw_shade` evaluates the beam waves again where the light hits, for a faint bright patch (up to 24 %) on ground and walls; about 0.1 ms at 2940x1846.

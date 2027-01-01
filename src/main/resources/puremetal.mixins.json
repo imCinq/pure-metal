@@ -8,6 +8,8 @@
     "compat.DistantHorizonsCloudMixin",
     "compat.DistantHorizonsChatMixin",
     "compat.DistantHorizonsDepthMixin",
+    "compat.DistantHorizonsSkyMixin",
+    "compat.DistantHorizonsFadeMixin",
     "PreferredGraphicsApiMixin",
     "OptionsSaveMixin",
     "OptionInstanceAccessor",

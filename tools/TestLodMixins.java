@@ -4,6 +4,19 @@ import net.fabricmc.api.EnvType;
 import net.fabricmc.loader.impl.launch.knot.Knot;
 
 public final class TestLodMixins {
+    /** A hook whose place was not found is still added to the class: look for the call in what Mixin exported. */
+    private static void checkCalled(String type, String method, String hook) throws Exception {
+        var node = new org.objectweb.asm.tree.ClassNode();
+        new org.objectweb.asm.ClassReader(java.nio.file.Files.readAllBytes(java.nio.file.Path.of(".mixin.out/class", type.replace('.', '/') + ".class"))).accept(node, 0);
+        for (var m : node.methods) {
+            if (!m.name.equals(method)) continue;
+            for (var i : m.instructions) {
+                if (i instanceof org.objectweb.asm.tree.MethodInsnNode call && call.name.contains(hook)) return;
+            }
+        }
+        throw new AssertionError(hook + " is not called in " + type);
+    }
+
     public static void main(String[] args) throws Exception {
         ClassLoader loader = new Knot(EnvType.CLIENT).init(new String[]{"--gameDir", args[0]});
         String[] paletteArgs = Boolean.getBoolean("puremetal.disablePaletteScratch") ? new String[]{"baseline"} : new String[0];
@@ -17,6 +30,7 @@ public final class TestLodMixins {
         System.out.println("PASS: LOD " + (expectedEnabled ? "defaults on" : "respects saved off"));
         boolean sodium = args.length > 1 && args[1].equals("sodium");
         String[] targets = sodium ? new String[]{
+            "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer",
             "net.caffeinemc.mods.sodium.client.render.chunk.compile.tasks.ChunkBuilderMeshingTask",
             "net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager",
             "net.caffeinemc.mods.sodium.client.render.chunk.RenderSection",
@@ -25,6 +39,7 @@ public final class TestLodMixins {
             "net.minecraft.client.renderer.chunk.SectionCompiler",
             "net.minecraft.client.renderer.chunk.SectionCompiler$Results",
             "net.minecraft.client.renderer.chunk.CompiledSectionMesh",
+            "net.minecraft.client.renderer.chunk.SectionRenderDispatcher$RenderSection$CompileTask",
             "net.minecraft.client.renderer.extract.LevelExtractor"
         };
         if (sodium) {
@@ -53,6 +68,12 @@ public final class TestLodMixins {
         }
         for (String name : targets) {
             Class<?> target = Class.forName(name, false, loader);
+            if (name.equals("net.minecraft.client.renderer.chunk.SectionCompiler") && !args[1].equals("sodium")) {
+                boolean on = !"false".equals(System.getProperty("puremetal.hiddenTerrain"));
+                if (java.util.Arrays.stream(target.getDeclaredMethods()).anyMatch(m -> m.getName().contains("puremetal$solidGround")) != on) {
+                    throw new AssertionError("Hidden terrain hook present: " + !on + ", switched on: " + on);
+                }
+            }
             // Force verification/resolution of transformed methods without running class initializers.
             target.getDeclaredMethods();
             boolean hook = java.util.Arrays.stream(target.getDeclaredMethods()).anyMatch(m -> m.getName().contains("puremetal$"));
@@ -60,6 +81,7 @@ public final class TestLodMixins {
             if (name.endsWith("Results") || name.endsWith("CompiledSectionMesh") || name.endsWith("RenderSection") || name.endsWith("ChunkBuildOutput")) {
                 if (!state.isAssignableFrom(target)) throw new AssertionError("LOD state missing: " + name);
             }
+            if (name.endsWith("$CompileTask")) checkCalled(name, "doTask", "puremetal$keepCoarse");
             System.out.println("PASS transformed " + name);
         }
         if (sodium) checkSodiumCondition(loader, args[0]);
@@ -85,7 +107,8 @@ public final class TestLodMixins {
         boolean textureHook = java.util.Arrays.stream(frontend.getDeclaredMethods())
             .anyMatch(m -> m.getName().contains("puremetal$repeatSource"));
         boolean textureExpected = Boolean.parseBoolean(System.getProperty("puremetal.experimentalLodTextures", "true"))
-            || Boolean.parseBoolean(System.getProperty("puremetal.rgssEarlyOut", "true"));
+            || Boolean.parseBoolean(System.getProperty("puremetal.rgssEarlyOut", "true"))
+            || Boolean.parseBoolean(System.getProperty("puremetal.skyClip", "true"));
         if (textureHook != textureExpected) {
             throw new AssertionError("LOD/RGSS shader hook enablement incorrect");
         }
@@ -138,6 +161,7 @@ public final class TestLodMixins {
         int mask = (int) hooks.getMethod("bits").invoke(null);
         if (sodium) {
             if (!(boolean) hooks.getMethod("sodiumLodReady").invoke(null)) throw new AssertionError("MixinHooks.sodiumLodReady() false, bits=0x" + Integer.toHexString(mask));
+            if (!(boolean) hooks.getMethod("sodiumFacesReady").invoke(null)) throw new AssertionError("MixinHooks.sodiumFacesReady() false, bits=0x" + Integer.toHexString(mask));
             if (!(boolean) hooks.getMethod("sodiumWaterReady").invoke(null)) throw new AssertionError("MixinHooks.sodiumWaterReady() false, bits=0x" + Integer.toHexString(mask));
         } else {
             if (!(boolean) hooks.getMethod("vanillaLodReady").invoke(null)) throw new AssertionError("MixinHooks.vanillaLodReady() false, bits=0x" + Integer.toHexString(mask));

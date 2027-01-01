@@ -46,6 +46,14 @@ public final class Bench {
     private static volatile boolean optionsSaveHeld;
     /** -Dpuremetal.benchWalk=true: fly forward, sprinting, the whole time, so every run takes the same route. */
     private static final boolean WALK = Boolean.getBoolean("puremetal.benchWalk");
+    /** -Dpuremetal.benchSpin=D: turn the camera D degrees per second, a little on every frame (teleport commands only turn it once per tick). */
+    private static final float SPIN = Float.parseFloat(System.getProperty("puremetal.benchSpin", "0"));
+    /**
+     * -Dpuremetal.benchFly=x,y,z,start,turn: from start seconds into the recording the camera flies x,y,z blocks per second, a little on every frame, and
+     * turns back every turn seconds.
+     */
+    private static final String[] FLY = System.getProperty("puremetal.benchFly", "").split(",");
+    private static net.minecraft.world.phys.@org.jspecify.annotations.Nullable Vec3 flyFrom;
     /** -Dpuremetal.benchShot=name: hide the HUD and save screenshots/name.png 3 s into the recording (gallery images). */
     private static final String SHOT = System.getProperty("puremetal.benchShot");
     private static boolean shotTaken;
@@ -430,6 +438,21 @@ public final class Bench {
             minecraft.player.getAbilities().flying = true;
             minecraft.options.keyUp.setDown(true);
             minecraft.options.keySprint.setDown(true);
+        }
+        if (SPIN != 0.0F && minecraft.player != null) {
+            float yaw = (float)(now % 3_600_000_000_000L * 1.0e-9 * SPIN % 360.0);
+            minecraft.player.setYRot(yaw);
+            minecraft.player.yRotO = yaw; // no blending between ticks
+        }
+        if (FLY.length == 5 && recordStart != 0L && !done && minecraft.player != null) {
+            double t = (now - recordStart) * 1.0e-9 - Double.parseDouble(FLY[3]), turn = Double.parseDouble(FLY[4]);
+            if (t > 0.0) {
+                if (flyFrom == null) flyFrom = minecraft.player.position();
+                double s = turn - Math.abs(t % (2.0 * turn) - turn);
+                minecraft.player.setPos(flyFrom.x + Double.parseDouble(FLY[0]) * s, flyFrom.y + Double.parseDouble(FLY[1]) * s,
+                    flyFrom.z + Double.parseDouble(FLY[2]) * s);
+                minecraft.player.setOldPosAndRot(); // no blending between ticks
+            }
         }
         if (GRAPHICS != null && !graphicsSet) {
             graphicsSet = true;

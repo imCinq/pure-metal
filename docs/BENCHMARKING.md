@@ -87,7 +87,7 @@ Same-session reference (M2, 3420x2148, Sodium 0.9.3 beta.5, Metal 3): `fastMathT
 
 ## Terrain LOD
 
-Terrain LOD is on by default at render distance 16 and above, with an 80% full-detail radius. With default settings Pure Metal therefore draws less distant terrain than OpenGL does, so the runs are not the same rendering workload. For a like-for-like comparison, turn Terrain LOD off in Pure Metal's settings, or state the setting next to any numbers you publish.
+Terrain LOD is on by default at render distance 16 and above, with a 60% full-detail radius. With default settings Pure Metal therefore draws less distant terrain than OpenGL does, so the runs are not the same rendering workload. For a like-for-like comparison, turn Terrain LOD off in Pure Metal's settings, or state the setting next to any numbers you publish.
 
 Results also depend heavily on the Mac, the world and the render distance, so compare runs on the same machine only.
 

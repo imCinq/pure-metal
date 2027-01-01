@@ -98,6 +98,8 @@ final class MetalDevice implements GpuDeviceBackend {
     static volatile @Nullable MetalDevice current;
     private volatile String gpuName = "";
     private volatile boolean metal4Encoding;
+    /** The Metal API option changed: {@link #applyMetalApi} switches after the next submit. */
+    private volatile boolean metalApiPending;
 
     /** Selects the terrain RGSS early-out shader variant (bit-identical either way); off only for the A/B tool. */
     volatile boolean rgssEarlyOut = true;
@@ -145,6 +147,10 @@ final class MetalDevice implements GpuDeviceBackend {
     MetalDevice(final long handle, final GpuDebugOptions debugOptions) {
         this.handle = handle;
         io.github.imcinq.puremetal.bench.Bench.registerAB("directPresent", on -> this.directPresent = on);
+        Bench.registerAB("terrainList", on -> io.github.imcinq.puremetal.perf.TerrainDrawList.active = on);
+        if (io.github.imcinq.puremetal.perf.HiddenTerrain.ENABLED) {
+            Bench.registerAB("hiddenTerrain", on -> io.github.imcinq.puremetal.perf.HiddenTerrain.active = on);
+        }
         if (TerrainRangeBounds.TEST) {
             Bench.registerAB("terrainTrim", TerrainRangeBounds::setBenchmarkActive);
         }
@@ -170,6 +176,9 @@ final class MetalDevice implements GpuDeviceBackend {
             });
         }
         io.github.imcinq.puremetal.bench.Bench.registerAB("depthClearFold", on -> MetalNative.setOption(handle, 0, on ? 1 : 0));
+        if (!Boolean.parseBoolean(System.getProperty("puremetal.presentHold", "true"))) {
+            MetalNative.setOption(handle, 21, 0); // VSync off: present a finished frame at once instead of waiting for a newer one
+        }
         if (Boolean.getBoolean("puremetal.m4FullBarriers")) {
             MetalNative.setOption(handle, 1, 1); // Metal 4 only: every encoder waits for the whole queue (A/B against tracked barriers)
         }
@@ -233,9 +242,9 @@ final class MetalDevice implements GpuDeviceBackend {
 
     /**
      * Applies the Metal 4 compile setting and logs which compile path and which command encoding path are active and why.
-     * The encoding path was fixed when the device was created, so a change made later only takes effect after a restart.
+     * The encoding path is chosen when the device is created and changed by {@link #applyMetalApi}.
      */
-    void configureMetal4() {
+    private void configureMetal4() {
         boolean want = Metal4Config.effective();
         boolean on;
         String reason;
@@ -267,22 +276,20 @@ final class MetalDevice implements GpuDeviceBackend {
             encodingReason = MemoryUtil.memUTF8(MemoryUtil.memAddress(out));
         }
         this.metal4Encoding = encoding;
-        boolean passFences = m4Switch(encoding, "m4PassFences", 11);
-        boolean singleCopy = m4Switch(encoding, "m4SingleCopy", 12);
-        boolean retireCompleted = m4Switch(encoding, "m4RetireCompleted", 13);
-        boolean discardStores = m4Switch(encoding, "m4DiscardStores", 20);
-        boolean uploadFences = m4Switch(encoding, "m4UploadFences", 14);
-        boolean reflectedStages = m4Switch(encoding, "m4ReflectedStages", 15);
-        boolean attachmentFences = m4Switch(encoding, "m4AttachmentFences", 16);
-        boolean vertexTextureMask = m4Switch(encoding, "m4VertexTextureMask", 17);
-        boolean dedupPassWaits = m4Switch(encoding, "m4DedupPassWaits", 18);
+        boolean passFences = m4Switch("m4PassFences", 11);
+        boolean singleCopy = m4Switch("m4SingleCopy", 12);
+        boolean retireCompleted = m4Switch("m4RetireCompleted", 13);
+        boolean discardStores = m4Switch("m4DiscardStores", 20);
+        boolean uploadFences = m4Switch("m4UploadFences", 14);
+        boolean reflectedStages = m4Switch("m4ReflectedStages", 15);
+        boolean attachmentFences = m4Switch("m4AttachmentFences", 16);
+        boolean vertexTextureMask = m4Switch("m4VertexTextureMask", 17);
+        boolean dedupPassWaits = m4Switch("m4DedupPassWaits", 18);
         String source = Metal4Config.override() != null ? "-Dpuremetal.metal4" : "Video Settings";
-        // The device asked for Metal 4 at startup when it uses it or recorded why it could not.
-        boolean askedAtStartup = encoding || !encodingReason.isEmpty();
         String encodingText = encoding ? "Metal 4 (set by " + source + ")"
-            : askedAtStartup ? "Metal 3 (Metal 4 unavailable: " + encodingReason + ")"
+            : !encodingReason.isEmpty() ? "Metal 3 (Metal 4 unavailable: " + encodingReason + ")"
             : "Metal 3";
-        if (want != askedAtStartup) {
+        if (want != encoding && encodingReason.isEmpty()) {
             encodingText += " until the game is restarted";
         }
         LOGGER.info("Pure Metal: shader compiler: {}; command encoding: {}", on ? "Metal 4 (set by " + source + ")"
@@ -307,6 +314,46 @@ final class MetalDevice implements GpuDeviceBackend {
         MetalShaders.prewarm(this.handle);
     }
 
+    /** The Metal API option changed. Diagnostics that are set up for one of the two at startup keep it until the game is restarted. */
+    void metalApiChanged() {
+        if (io.github.imcinq.puremetal.bench.PassTiming.ENABLED || io.github.imcinq.puremetal.bench.SubmissionProfile.ENABLED
+            || StaticModels.ENABLED || io.github.imcinq.puremetal.perf.TerrainProbeScope.ENABLED) {
+            this.configureMetal4();
+            return;
+        }
+        this.metalApiPending = true;
+    }
+
+    /**
+     * Switches a running game to the chosen Metal API. Called right after a submit, when nothing is being recorded; the world, its
+     * textures and its pipelines stay as they are. When it fails, the game goes on with the one it has.
+     */
+    void applyMetalApi() {
+        if (!this.metalApiPending) {
+            return;
+        }
+        boolean want = Metal4Config.effective();
+        if (want != this.metal4Encoding) {
+            long start = System.nanoTime();
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                ByteBuffer out = stack.calloc(256);
+                int result = MetalNative.metal4Switch(this.handle, this.presentSurface, want ? 1 : 0, MemoryUtil.memAddress(out), out.capacity());
+                if (result < 0) {
+                    return;
+                }
+                String name = want ? "Metal 4" : "Metal 3";
+                if (result == 0) {
+                    LOGGER.warn("Pure Metal: could not switch to {}: {}", name, MemoryUtil.memUTF8(MemoryUtil.memAddress(out)));
+                    Metal4Config.switchFailed(this.metal4Encoding);
+                } else {
+                    LOGGER.info("Pure Metal: switched to {} in {} ms", name, (System.nanoTime() - start) / 1_000_000L);
+                }
+            }
+        }
+        this.metalApiPending = false;
+        this.configureMetal4();
+    }
+
     long handle() {
         return this.handle;
     }
@@ -327,7 +374,7 @@ final class MetalDevice implements GpuDeviceBackend {
         return device != null && device.metal4Encoding;
     }
 
-    /** True when this session encodes commands through Metal 4 (decided when the device was created). */
+    /** True while commands are encoded through Metal 4. */
     boolean metal4Encoding() {
         return this.metal4Encoding;
     }
@@ -875,10 +922,10 @@ final class MetalDevice implements GpuDeviceBackend {
         }
     }
 
-    // A Metal 4 speed switch: on by default, -Dpuremetal.<name>=false turns it off in native code (set once, before any frame).
-    private boolean m4Switch(boolean encoding, String name, int option) {
-        boolean on = encoding && Boolean.parseBoolean(System.getProperty("puremetal." + name, "true"));
-        if (encoding && !on) MetalNative.setOption(this.handle, option, 0);
+    // A Metal 4 speed switch: on by default, -Dpuremetal.<name>=false turns it off in native code.
+    private boolean m4Switch(String name, int option) {
+        boolean on = Boolean.parseBoolean(System.getProperty("puremetal." + name, "true"));
+        if (!on) MetalNative.setOption(this.handle, option, 0);
         return on;
     }
 }

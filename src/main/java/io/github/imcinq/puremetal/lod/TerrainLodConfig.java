@@ -7,7 +7,7 @@ import java.util.Properties;
 public final class TerrainLodConfig {
     public static final int MIN_RATIO = 50;
     public static final int MAX_RATIO = 95;
-    public static final int DEFAULT_RATIO = 80;
+    public static final int DEFAULT_RATIO = 60;
 
     private static boolean enabled = true;
     private static int ratioPercent = DEFAULT_RATIO;
@@ -17,7 +17,7 @@ public final class TerrainLodConfig {
         if (p != null) {
             enabled = Boolean.parseBoolean(p.getProperty("terrainLod", "true").trim());
             try {
-                ratioPercent = Math.clamp(Integer.parseInt(p.getProperty("terrainLodRatio", "80").trim()), MIN_RATIO, MAX_RATIO);
+                ratioPercent = Math.clamp(Integer.parseInt(p.getProperty("terrainLodRatio", String.valueOf(DEFAULT_RATIO)).trim()), MIN_RATIO, MAX_RATIO);
             } catch (NumberFormatException e) {
                 ratioPercent = DEFAULT_RATIO;
             }

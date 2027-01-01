@@ -42,6 +42,10 @@ public final class DebugLine implements DebugScreenEntry {
         try {
             displayer.addToGroup(GROUP, line());
             if (MetalInfo.backend() != null) {
+                String fps = io.github.imcinq.puremetal.perf.ShownFps.debugLine();
+                if (fps != null) {
+                    displayer.addToGroup(GROUP, fps);
+                }
                 displayer.addToGroup(GROUP, io.github.imcinq.puremetal.perf.TerrainMathStatus.line().getString());
                 displayer.addToGroup(GROUP, io.github.imcinq.puremetal.visual.Shaders.debugLine());
                 String hdr = io.github.imcinq.puremetal.perf.HdrHighlights.debugLine();

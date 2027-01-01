@@ -1,5 +1,74 @@
 # Changelog
 
+## 1.5.0
+
+<img src="docs/gallery/11-water-ripples-1.5.0.webp" width="400" alt="Pure Metal 1.5.0 Shaders: water ripples from a boat, a swimmer, a dive, animals, and from underwater">
+
+> Happy New Year's everybody! Hope you all have an amazing 2027 :) 
+
+**Shaders**
+- Added water ripples from players, boats and mobs, including splash rings when they fall in (High and Ultra). Ultra has higher quality waves.
+- Added a soft, slightly moving shoreline where water meets land.
+- Water gets darker and bluer the deeper you look while underwater.
+- Shadows on nearby snow have clean edges that stay in place as you move.
+- Snow on leaves no longer flickers in the wind.
+- Reduced flicker of small sunlit and shaded spots near you with MetalFX Temporal.
+- Nearby terrain is less foggy with Distant Horizons and now matches the terrain behind it (with Glow and Light Shafts on).
+
+**Performance**
+- Pure Metal is now much faster in heavy terrain. Compared to 1.4.2 at a mountain view with 32 chunks and Shaders off:
+  - About 55% more FPS on average with Sodium.
+  - About 45% more FPS on average without Sodium.
+- Added Hidden Terrain Culling. Terrain hidden behind hills and mountains is no longer drawn.
+  - About 11% more FPS when standing still with Sodium and Shaders off.
+  - About 7% more FPS when standing still with Sodium and Medium Shaders.
+  - About 6% more FPS when standing still without Sodium and with Medium Shaders.
+  - Works with and without Sodium.
+- Reduced input delay with VSync off and high FPS, by waiting for the newest frame before sending it to the screen.
+  - About 13 ms less on 60 Hz displays.
+- Improved FPS by about 2% to 6% when looking at the horizon during the day with Shaders off.
+- Reduced memory use by about 170 MB at 12 chunks with Metal 3 (without Sodium).
+- Reduced CPU work when drawing terrain (without Sodium).
+
+**Terrain LOD**
+- Updated Terrain LOD, which improves FPS by about 20% at 32 chunks.
+- Far blocks, caves, kelp and snow take less work to draw and look almost the same.
+- LOD Distance is now called Full Detail Distance.
+  - It now shows the distance in chunks.
+  - The default is now 60% of your Render Distance instead of 80%.
+  - If you already use Pure Metal, set it to 60% yourself.
+- Improved compatibility with future Sodium versions.
+
+**Settings**
+- Added Allow Tearing, which replaces High Refresh Boost. Off by default.
+  - Shows more of the frames your Mac renders.
+  - Lowers input delay by about 20 ms at 60 Hz.
+  - Works on every display with VSync off, instead of just 200 Hz and above.
+  - The picture can tear when you turn quickly.
+- Improved Auto Render Scale.
+  - Lowers Render Scale faster when FPS drops below your target.
+  - Returns to full quality sooner when your GPU can handle it.
+- Shaders now has its own settings page.
+- Settings are now grouped into Display, Performance and Advanced instead of Miscellaneous and Experimental.
+- Metal 4 is no longer experimental. Pick Metal 3 or Metal 4 with the new Metal API option.
+  - Metal 3 is still the default.
+- You can switch between Metal 3 and Metal 4 while playing, without restarting or rejoining your world.
+- Color Space is no longer experimental and is now under Display.
+
+**Fixes**
+- Fixed white spots flashing on distant snow when moving the camera.
+- Fixed tiny white dots flickering between blocks, most visible in dark caves.
+- Fixed Distant Horizons terrain taking on the color of the sky, such as blue mountains by day and orange ones at sunset (fixes [#44](https://github.com/imCinq/pure-metal/issues/44)).
+- Fixed thin dark lines across distant water with Shaders on.
+- Fixed jagged pale lines in water reflections on High and Ultra.
+- Fixed missing and flickering shadows from trees high above distant ground on Medium, High and Ultra.
+- Fixed Terrain LOD doing nothing on NeoForge without Sodium.
+- Fixed about 90 MB of memory staying in use after turning off High shaders with Metal 4.
+
+**Miscellaneous**
+- F3 now shows how many frames per second your Mac renders and how many reach the screen.
+- Added more automated tests for water, sky, terrain and Sodium.
+
 ## 1.4.2
 
 **Shaders**

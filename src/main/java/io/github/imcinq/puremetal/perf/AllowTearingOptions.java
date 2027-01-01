@@ -8,30 +8,26 @@ import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 
-/** Name, tooltip and the vanilla Pure Metal screen entry for High Refresh Boost (Sodium's page reuses the text). */
-public final class HighRefreshBoostOptions {
-    private HighRefreshBoostOptions() {
+/** Name, tooltip and the vanilla Pure Metal screen entry for Allow Tearing (Sodium's page reuses the text). */
+public final class AllowTearingOptions {
+    private AllowTearingOptions() {
     }
 
     public static Component name() {
-        return Lang.text("puremetal.options.highRefreshBoost");
+        return Lang.text("puremetal.options.allowTearing");
     }
 
     public static Component tooltip() {
-        return Lang.experimentalTooltip(Lang.text("puremetal.options.highRefreshBoost.tooltip"), status());
+        return Lang.statusTooltip(Lang.text("puremetal.options.allowTearing.tooltip"), status());
     }
 
     /** Why the option does nothing right now, or null when it can act. */
     private static Component status() {
-        if (FramePacing.boostForced()) {
-            return Lang.text("puremetal.options.highRefreshBoost.forced");
+        if (FramePacing.tearingForced()) {
+            return Lang.text("puremetal.options.allowTearing.forced");
         }
         if (Minecraft.getInstance().options.enableVsync().get()) {
-            return Lang.text("puremetal.options.highRefreshBoost.vsyncOn");
-        }
-        int hz = FramePacing.refreshHz();
-        if (hz > 0 && !FramePacing.boostDisplay()) {
-            return Lang.text("puremetal.options.highRefreshBoost.slowDisplay", Math.min(hz, 199)); // 199.9 Hz rounds to 200 but is too slow
+            return Lang.text("puremetal.options.allowTearing.vsyncOn");
         }
         return null;
     }
@@ -42,12 +38,12 @@ public final class HighRefreshBoostOptions {
      */
     public static OptionInstance<Boolean> vanilla() {
         return Lang.withCaption(new OptionInstance<>(
-            "puremetal.options.highRefreshBoost",
+            "puremetal.options.allowTearing",
             value -> Tooltip.create(tooltip()),
             (caption, value) -> value ? CommonComponents.OPTION_ON : CommonComponents.OPTION_OFF,
-            FramePacing.boostForced() ? new ScaleOptions.LockedBooleanValues() : OptionInstance.BOOLEAN_VALUES,
-            FramePacing.boostEnabled(),
-            FramePacing::setBoostEnabled
+            FramePacing.tearingForced() ? new ScaleOptions.LockedBooleanValues() : OptionInstance.BOOLEAN_VALUES,
+            FramePacing.tearingEnabled(),
+            FramePacing::setTearingEnabled
         ), name());
     }
 }

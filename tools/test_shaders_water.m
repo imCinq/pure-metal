@@ -257,6 +257,27 @@ static NSString *scene_source(void) {
      "  return float2(tn, tf);\n"
      "}\n"
      "float hash2(float2 b) { return fract(sin(dot(b, float2(12.9898, 78.233))) * 43758.5453); }\n"
+     // s.g.w == 9: a lake in a world of whole blocks (s.c.xyz: the camera in it), the water a ninth of a block under y = 63: banks one block and one sixteenth
+     // lower, a cliff with a waterfall one block in front of it, an island, a sunken block and a boat.
+     "float blk_top(float2 c) {\n"
+     "  if (c.x < 0.0 || c.x > 23.0 || c.y > 23.0 || c.y < 0.0) return c.y > 23.0 ? 68.0 : c.x < 0.0 && c.y > 12.0 ? 62.9375 : 63.0;\n"
+     "  if (c.x < 3.0 && c.y < 6.0 - c.x * 2.0) return 63.0;\n"
+     "  if (c.x + c.y >= 37.0) return min(63.0 + (c.x + c.y - 37.0), 66.0);\n" // terraces in a diagonal staircase
+     "  if (all(c == float2(9.0, 9.0)) || all(c == float2(10.0, 10.0))) return 63.0;\n"
+     "  if (all(c == float2(14.0, 8.0)) || (c.x < 5.0 && c.y < 3.0)) return 62.0;\n" // a sunken block, a sand ledge a block down
+     "  return 59.0; }\n"
+     "bool blk_fall(float2 c) { return c.y == 23.0 && c.x >= 11.0 && c.x < 13.0; }\n"
+     "float4 blk_trace(float3 o, float3 dir, float rd) {\n" // t, then the color
+     "  float3 inv = 1.0 / select(dir, float3(1e-6), abs(dir) < 1e-6); float2 c = floor(o.xz); float t = 0.0;\n"
+     "  for (int i = 0; i < 400 && t < rd; i++) {\n"
+     "    float2 n = (c + step(0.0, dir.xz) - o.xz) * inv.xz; float t1 = min(n.x, n.y), top = blk_top(c), y0 = o.y + dir.y * t;\n"
+     "    bool wall = y0 <= top; float th = wall ? t : (top - o.y) * inv.y;\n"
+     "    if (wall || (th >= t && th < t1)) { float3 q = floor((o + dir * th - float3(0.0, 0.001, 0.0)) * 16.0); float k = 0.75 + 0.35 * fract(sin(dot(q, float3(12.99, 78.23, 37.7))) * 43758.5);\n"
+     "      return float4(th, (top < 62.5 ? float3(0.40, 0.37, 0.27) : wall && y0 < top - 0.19 ? float3(0.24, 0.16, 0.10) : float3(0.17, 0.27, 0.08)) * k * (wall ? 0.6 : 1.0)); }\n"
+     "    if (n.x < n.y) c.x += sign(dir.x); else c.y += sign(dir.z);\n"
+     "    t = t1;\n"
+     "  }\n"
+     "  return float4(1e9, 0.0, 0.0, 0.0); }\n"
      "fragment SO opaque_fs(V in [[stage_in]], constant PMSky &k [[buffer(0)]], constant Scn &s [[buffer(1)]]) {\n"
      "  float3 dir = pm_sky_view_dir(in.pos.xy, k);\n"
      "  float rd = s.d.w;\n"
@@ -282,6 +303,15 @@ static NSString *scene_source(void) {
      "  if (s.b.w > 0.0) {\n"
      "    float2 h = box_hit(dir, float3(s.b.x - s.b.z, s.a.x - 30.0, s.b.y - s.b.z), float3(s.b.x + s.b.z, s.b.w, s.b.y + s.b.z));\n"
      "    if (h.x > 0.0 && h.x < h.y && h.x < tt) { tt = h.x; float3 q = dir * tt; col = float3(0.55, 0.53, 0.50) * (0.85 + 0.15 * step(0.5, fract(q.y * 0.5))); }\n"
+     "  }\n"
+     "  if (s.g.w == 9.0) {\n"
+     "    float4 h = blk_trace(s.c.xyz, dir, rd); tt = h.x; col = h.yzw; float3 q = s.c.xyz + dir * tt;\n"
+     "    if ((q.x < 3.5 && q.z < 6.5) || (q.x < 5.01 && q.z < 3.01)) col = float3(0.62, 0.55, 0.36) * (q.y > 62.99 || abs(q.y - 62.0) < 0.001 || abs(q.x - round(q.x)) < 0.001 ? 1.0 : 0.4) * (0.9 + 0.1 * fract(dot(floor(q * 16.0 + 0.01), float3(0.37, 0.71, 0.53)))); else if (fract(q.x * 0.25) < 0.5) col *= 0.22;\n"
+     // seagrass up to the surface: two crossed planes in the cell (4, 4)
+     "    for (int i = 0; i < 2; i++) { float2 n = float2(1.0, i == 0 ? -1.0 : 1.0); float g = dot(float2(4.5) - s.c.xz, n) / dot(dir.xz, n); float3 h = s.c.xyz + dir * g;\n"
+     "      if (g > 0.0 && g < tt && abs(h.x - 4.5) < 0.45 && h.y < 62.88 && h.y > 59.0 && fract(floor(h.x * 16.0) * 0.5) < 0.25) { tt = g; col = float3(0.12, 0.30, 0.05); } }\n"
+     "    float2 b = box_hit(dir, float3(5.6, 62.7, 13.7) - s.c.xyz, float3(7.1, 63.3, 14.8) - s.c.xyz);\n"
+     "    if (s.f.y < 0.0 && b.x > 0.0 && b.x < b.y && b.x < tt) { tt = b.x; col = float3(0.30, 0.20, 0.10); }\n"
      "  }\n"
      "  if (s.c.w > 0.0) {\n"
      "    float2 h = box_hit(dir, s.c.xyz - s.c.w, s.c.xyz + s.c.w);\n"
@@ -312,10 +342,15 @@ static NSString *scene_source(void) {
      "  float3 dir = pm_sky_view_dir(fpos, k);\n"
      "  WO o; o.color = dst; o.depth = 0.0;\n"
      "  bool up = s.a.x > 0.0;\n" // phase 9: the camera under the surface (the surface above, seen from below)
-     "  bool stepW = s.g.w > 0.5;\n"
+     "  bool stepW = s.g.w > 0.5, blockW = s.g.w == 9.0;\n"
      "  float tw = 1e9; float3 pw = float3(0.0);\n"
      "  if (!stepW) {\n"
      "    tw = up ? (dir.y > 1e-6 ? s.a.x / dir.y : 1e9) : (dir.y < -1e-6 && s.a.x < 0.0 ? s.a.x / dir.y : 1e9);\n"
+     "    pw = dir * tw;\n"
+     "  } else if (blockW) {\n"
+     "    float3 o3 = s.c.xyz; float t = (62.0 + 8.0 / 9.0 - o3.y) / dir.y; float2 q = floor(o3.xz + dir.xz * t);\n"
+     "    if (dir.y < -1e-6 && blk_top(q) < 62.5 && !blk_fall(q)) tw = t;\n"
+     "    float2 b = box_hit(dir, float3(11.0, 62.0 + 8.0 / 9.0, 23.0) - o3, float3(13.0, 68.0, 24.0) - o3); if (b.x > 0.0 && b.x < b.y && b.x < tw) tw = b.x;\n"
      "    pw = dir * tw;\n"
      "  } else {\n"
      // A terraced waterfall: each step has a horizontal water top and a vertical falling water face at its wall.
@@ -1188,7 +1223,14 @@ static void take_ms(PMDevice *d, char *buf, double out[5]) {
     }
 }
 
+static uint16_t *ripple_rings(int n);
 static void bench(PMDevice *d, uint64_t *seq, Ctx *x) {
+    if (getenv("PM_WATER_BENCH_RIPPLES")) { // ripples all around the camera (1 High, 2 Ultra)
+        int q = atoi(getenv("PM_WATER_BENCH_RIPPLES")), n = q == 2 ? 512 : 256;
+        uint16_t *px = ripple_rings(n);
+        CHECK(pm_shaders_water_ripples(d, px, n, -32.0f, -32.0f, 1.0f / 64.0f, q) == 1, "bench ripples");
+        free(px);
+    }
     if (!pm_pass_timing_enable(d)) { printf("  %s GPU pass counters unavailable\n", d->m4 ? "Metal 4" : "Metal 3"); return; }
     enum { BW = 2940, BH = 1846, ROUNDS = 7, FR = 6 };
     Img m;
@@ -1970,6 +2012,319 @@ static void test_step(PMDevice *d, uint64_t *seq, Ctx *x) {
     img_free(&a);
 }
 
+// ---- 10b: the shoreline in a world of blocks ---------------------------------------------------------------------------------------------------------------------
+// The line has to be there at every kind of bank, from both sides, and nowhere else: not in open water, over a sunken block, at a waterfall or around a boat, and a
+// camera move must not change where it is. The block map gives
+// every water pixel its distance to the next bank. PM_WATER_OUT writes shoreline-<n>.png.
+static float shore_top(int x, int z) {
+    if (x < 0 || x > 23 || z > 23 || z < 0) return z > 23 ? 68.0f : x < 0 && z > 12 ? 62.9375f : 63.0f;
+    if (x < 3 && z < 6 - x * 2) return 63.0f;
+    if (x + z >= 37) return fminf(63.0f + (float)(x + z - 37), 66.0f);
+    if ((x == 9 && z == 9) || (x == 10 && z == 10)) return 63.0f;
+    return (x == 14 && z == 8) || (x < 5 && z < 3) ? 62.0f : 59.0f;
+}
+static bool shore_fall(int x, int z) { return z == 23 && (x == 11 || x == 12); }
+static void raw_dump(PMDevice *d, const float *px, size_t n);
+static void graded8(PMDevice *d, uint64_t *seq, void *tex, void *out8, int w, int h, int scene, uint8_t *out);
+static void test_shoreline(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
+    const int W = 960, H = 540;
+    static const struct { float eye[3], at[3]; } VIEW[] = {
+        { { 6.3f, 65.6f, 4.2f }, { 10.0f, 62.5f, 11.0f } }, { { -2.4f, 64.7f, 17.3f }, { 4.0f, 62.4f, 14.0f } },
+        { { 12.2f, 65.2f, 15.4f }, { 12.0f, 63.2f, 23.5f } }, { { 11.6f, 69.7f, 26.2f }, { 11.0f, 62.0f, 20.0f } },
+        { { 20.2f, 64.6f, -1.7f }, { 9.0f, 62.7f, 12.0f } }, { { 1.7f, 64.3f, 2.9f }, { 1.9f, 62.9f, 4.6f } }, { { 10.3f, 64.6f, -0.9f }, { 10.6f, 62.9f, 0.9f } }, { { 4.1f, 63.75f, 4.4f }, { 2.0f, 62.75f, 2.0f } },
+    };
+    Img a, b;
+    img_init(d, &a, W, H); img_init(d, &b, W, H);
+    void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+    uint8_t *row = malloc((size_t)W * H * 4);
+    long banks = 0, drawn = 0, wrong = 0, open = 0;
+    for (int n = 0; n < 24; n++) { // every view also with the camera turned by a third and two thirds of a pixel
+        int v = n % 8;
+        Look L = BASE;
+        L.scene = NOON; L.glass = 0; L.floater = 0; L.pillar = 0; L.clouds = 1; L.high = 1; L.flowing = 0;
+        simd_float3 e = { VIEW[v].eye[0], VIEW[v].eye[1], VIEW[v].eye[2] }, t = { VIEW[v].at[0], VIEW[v].at[1], VIEW[v].at[2] }, f3 = simd_normalize(t - e);
+        L.height = e.y - 62.0f - 8.0f / 9.0f;
+        L.pitch = asinf(f3.y);
+        L.yaw = atan2f(f3.z, f3.x) - atan2f(sb[L.scene].sky.sun[2], sb[L.scene].sky.sun[0]);
+        L.yaw += (float)(n / 8) / 3.0f * FOV / H;
+        L.pitch += (float)(n / 8) / 3.0f * FOV / H;
+        Frame f;
+        setup(&L, W, H, 0, 0, 1234.5, &f);
+        f.s.g[3] = 9.0f; f.s.f[1] = -1.0f;
+        for (int k = 0; k < 3; k++) { f.s.c[k] = e[k]; f.w.cam[k] = e[k]; }
+        f.w.cam[0] += 1.0f; f.w.cam[2] += 1024.0f - 32.0f; // the wrapped camera keeps the block grid
+        simd_float4x4 inv; memcpy(&inv, f.w.invViewProj, 64);
+        frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 2, 0, NULL, NULL, false, false);
+        img_read(d, seq, &a);
+        check_finite(a.px, (size_t)W * H, "shoreline");
+        if (out && n < 8) {
+            graded8(d, seq, a.color, out8, W, H, L.scene, row);
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/shoreline-%d.png", out, v);
+            write_png(path, row, W, H);
+            frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, 2, 15, NULL, NULL, false, false);
+            graded8(d, seq, b.color, out8, W, H, L.scene, row);
+            snprintf(path, sizeof(path), "%s/shoreline-%d-line.png", out, v);
+            write_png(path, row, W, H);
+        }
+        // 15: tests only, the line alone
+        frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, 2, 15, NULL, NULL, false, false);
+        img_read(d, seq, &b);
+        for (int y = 0; y < H; y++) for (int px = 0; px < W; px++) {
+            const float *c = b.px + ((size_t)y * W + px) * 4;
+            if (!(c[2] == 0.5f && c[1] == 0.25f)) continue; // the flat water
+            simd_float4 h = simd_mul(inv, (simd_float4){ (px + 0.5f) / W * 2 - 1, (y + 0.5f) / H * 2 - 1, 0.5f, 1 });
+            simd_float3 dir = simd_normalize(h.xyz / h.w);
+            float tt = (62.0f + 8.0f / 9.0f - e.y) / dir.y;
+            if (tt > 20.0f || -dir.y < 0.15f) continue;
+            float wx = e.x + dir.x * tt, wz = e.z + dir.z * tt, best = 9.0f;
+            int cx = (int)floorf(wx), cz = (int)floorf(wz);
+            for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) if (shore_top(cx + i, cz + j) > 62.9f && !shore_fall(cx + i, cz + j)) {
+                float ddx = fmaxf(fmaxf(cx + i - wx, wx - cx - i - 1), 0), ddz = fmaxf(fmaxf(cz + j - wz, wz - cz - j - 1), 0);
+                best = fminf(best, hypotf(ddx, ddz));
+                // a bank on the camera's side is seen by its top edge
+                float up = 1.0f / 9.0f / -dir.y, tx = wx - dir.x * up, tz = wz - dir.z * up;
+                ddx = fmaxf(fmaxf(cx + i - tx, tx - cx - i - 1), 0); ddz = fmaxf(fmaxf(cz + j - tz, tz - cz - j - 1), 0);
+                if (up < 0.4f && shore_top(cx + i, cz + j) == 63.0f) best = fminf(best, hypotf(ddx, ddz));
+            }
+            bool rim = px < 40 || y < 40 || px >= W - 40 || y >= H - 40;
+            bool seen = tt * f.w.cam[3] / -dir.y < 0.06f; // under a pixel wide the line fades out
+            if (best < 0.03f && !rim && seen) { banks++; drawn += c[0] > 0.3f; }
+            if (best > 0.40f) { open++; wrong += c[0] > 0.02f; }
+        }
+    }
+    printf("  %s shoreline: drawn on %.2f %% of %ld bank pixels, %ld of %ld open water pixels wrong\n", d->m4 ? "Metal 4" : "Metal 3", 100.0 * drawn / banks, banks, wrong, open);
+    CHECK(banks > 500 && drawn > 0.97 * banks, "the shoreline has gaps (%ld of %ld)", banks - drawn, banks);
+    CHECK(open > 100000 && wrong * 5000 < open, "a shoreline in open water (%ld px)", wrong);
+    checks += 2;
+    free(row);
+    pm_release(out8);
+    img_free(&a); img_free(&b);
+}
+
+// ---- 10b2: the water's color in front of a bank ------------------------------------------------------------------------------------------------------------------
+// It belongs on the wall of the bank only. On plants and shallow beds it washed them out. The same block map tells what is behind every water pixel.
+// PM_WATER_OUT writes strip-<n>.png.
+static void test_strip(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
+    const int W = 960, H = 540;
+    static const float VIEW[4][6] = { { 7.4f, 64.6f, 3.4f, 2.0f, 62.6f, 2.6f }, { 1.7f, 64.4f, 4.4f, 4.6f, 62.7f, 4.4f }, { 5.6f, 64.9f, 6.6f, 2.6f, 62.7f, 1.2f }, { 6.3f, 65.6f, 4.2f, 10.0f, 62.5f, 11.0f } };
+    Img a;
+    img_init(d, &a, W, H);
+    void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+    uint8_t *row = malloc((size_t)W * H * 4);
+    long n[3] = { 0, 0, 0 }, on[3] = { 0, 0, 0 }; // the bank's wall, a bed, a plant
+    float most = 0.0f;
+    for (int v = 0; v < 4; v++) {
+        Look L = BASE;
+        L.scene = NOON; L.glass = 0; L.floater = 0; L.pillar = 0; L.clouds = 1; L.high = 1; L.flowing = 0;
+        const float *V = VIEW[v];
+        simd_float3 e = { V[0], V[1], V[2] }, f3 = simd_normalize((simd_float3){ V[3], V[4], V[5] } - e);
+        L.height = e.y - 62.0f - 8.0f / 9.0f;
+        L.pitch = asinf(f3.y);
+        L.yaw = atan2f(f3.z, f3.x) - atan2f(sb[L.scene].sky.sun[2], sb[L.scene].sky.sun[0]);
+        Frame f;
+        setup(&L, W, H, 0, 0, 1234.5, &f);
+        f.s.g[3] = 9.0f; f.s.f[1] = 0.0f;
+        for (int k = 0; k < 3; k++) { f.s.c[k] = e[k]; f.w.cam[k] = e[k]; }
+        f.w.cam[0] += 1.0f; f.w.cam[2] += 1024.0f - 32.0f;
+        simd_float4x4 inv; memcpy(&inv, f.w.invViewProj, 64);
+        if (out) {
+            frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 2, 0, NULL, NULL, false, false);
+            graded8(d, seq, a.color, out8, W, H, L.scene, row);
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/strip-%d.png", out, v);
+            write_png(path, row, W, H);
+        }
+        frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 2, 16, NULL, NULL, false, false);
+        img_read(d, seq, &a);
+        check_finite(a.px, (size_t)W * H, "strip");
+        for (int y = 0; y < H; y++) for (int px = 0; px < W; px++) {
+            const float *c = a.px + ((size_t)y * W + px) * 4;
+            if (c[2] != 0.5f) continue; // the flat water
+            simd_float4 h = simd_mul(inv, (simd_float4){ (px + 0.5f) / W * 2 - 1, (y + 0.5f) / H * 2 - 1, 0.5f, 1 });
+            simd_float3 dir = simd_normalize(h.xyz / h.w), q = e + dir * ((62.0f + 8.0f / 9.0f - e.y) / dir.y);
+            int kind = -1;
+            for (float t = 0.0f; t < 1.5f && kind < 0; t += 0.004f) {
+                simd_float3 p = q + dir * t;
+                float top = shore_top((int)floorf(p.x), (int)floorf(p.z));
+                if (fabsf(p.x - 4.5f) < 0.44f && (fabsf(p.x - p.z) < 0.004f || fabsf(p.x + p.z - 9.0f) < 0.004f) && ((int)floorf(p.x * 16.0f) & 1) == 0) kind = 2;
+                else if (top > 62.9f) kind = t < 0.5f ? 0 : 3;
+                else if (p.y < top) kind = 1;
+            }
+            if (kind < 0 || kind > 2) continue;
+            n[kind]++; on[kind] += c[0] > 0.02f;
+            if (kind == 0) most = fmaxf(most, c[1]);
+        }
+    }
+    printf("  %s water color at a bank: on %.2f %% of %ld wall pixels, %.2f %% of %ld bed, %.2f %% of %ld plant; wall brightness up to %.2f of the light\n", d->m4 ? "Metal 4" : "Metal 3",
+           100.0 * on[0] / n[0], n[0], 100.0 * on[1] / n[1], n[1], 100.0 * on[2] / n[2], n[2], most);
+    CHECK(n[0] > 1000 && on[0] > 0.97 * n[0], "a bank without the water's color (%ld of %ld)", n[0] - on[0], n[0]);
+    CHECK(n[1] > 1000 && on[1] < 0.02 * n[1], "the bank's water color on a shallow bed (%ld of %ld)", on[1], n[1]);
+    CHECK(n[2] > 200 && on[2] < 0.05 * n[2], "the bank's water color on a plant (%ld of %ld)", on[2], n[2]);
+    checks += 3;
+    free(row);
+    pm_release(out8);
+    img_free(&a);
+}
+
+static const Look LAKE_RIPPLES = { "ripples", GOLDEN, 1.9f, -0.42f, 5.0f, { 0.25f, 0.46f, 0.89f }, 0, 0, 0, 0, 1, 1, 0, 0.12f, -60.0f, 18.0f };
+// ---- 10d: ripples of swimmers and boats ----------------------------------------------------------------------------------------------------------------------------
+// Rings around a point in front of the camera: seen on High and Ultra, from above and below, gone again without them, and nothing changes outside the field.
+// PM_WATER_RIPPLES=ripples.bin (tools/TestWaterRipples.java) with PM_WATER_OUT writes ripples-<High, Ultra>.png of a boat's wake.
+static uint16_t *ripple_rings(int n) {
+    uint16_t *px = malloc((size_t)n * n * 4);
+    for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) {
+        float x = ((float)i + 0.5f) * 64.0f / (float)n - 32.0f, z = ((float)j + 0.5f) * 64.0f / (float)n - 32.0f, r = fmaxf(sqrtf(x * x + z * z), 1e-3f);
+        float g = 0.15f * sinf(r * 4.0f) * expf(-r * 0.12f);
+        px[((size_t)j * n + i) * 2] = water_half(g * x / r);
+        px[((size_t)j * n + i) * 2 + 1] = water_half(g * z / r);
+    }
+    return px;
+}
+static void test_ripples(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
+    const int W = 960, H = 540;
+    Img a, b;
+    img_init(d, &a, W, H);
+    img_init(d, &b, W, H);
+    for (int under = 0; under < 2; under++) for (int q = 1; q <= 2; q++) {
+        int n = q == 2 ? 512 : 256;
+        uint16_t *px = ripple_rings(n);
+        Look L = under ? UNDER : BASE;
+        if (!under) { L.glass = 0; L.floater = 0; L.pillar = 0; L.high = q == 2 ? 1 : 2; L.maxDepth = 18.0f; }
+        Frame f;
+        if (under) under_setup(&L, W, H, 0, &f); else setup(&L, W, H, 0, 0, 1234.5, &f);
+        float t = fabsf(L.height / f.dir.y), cx = f.dir.x * t, cz = f.dir.z * t; // the middle of the picture
+        int clouds = L.clouds ? 4 : 1;
+        CHECK(pm_shaders_water_ripples(d, NULL, 0, 0, 0, 0, 0) == 0, "no ripples");
+        // the first run settles the cloud history and the Hi-Z gate
+        frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, clouds, 0, NULL, NULL, false, false);
+        frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, clouds, 0, NULL, NULL, false, false);
+        img_read(d, seq, &a);
+        CHECK(pm_shaders_water_ripples(d, px, n, cx - 32.0f, cz - 32.0f, 1.0f / 64.0f, q) == 1, "ripples");
+        frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, clouds, 0, NULL, NULL, false, false);
+        img_read(d, seq, &b);
+        check_finite(b.px, (size_t)W * H, "ripples");
+        long on = 0, all = 0;
+        for (int y = H / 2 - 100; y < H / 2 + 100; y++) for (int i = W / 2 - 150; i < W / 2 + 150; i++) {
+            size_t at = ((size_t)y * W + i) * 4;
+            float l0 = luma3(a.px + at), l1 = luma3(b.px + at);
+            all++; on += fabsf(l1 - l0) > 0.02f * fmaxf(l0, 0.05f);
+        }
+        long changed = img_diff(&a, &b);
+        CHECK(pm_shaders_water_ripples(d, NULL, n, 500.0f, 500.0f, 1.0f / 64.0f, q) == 1, "ripples elsewhere");
+        frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, clouds, 0, NULL, NULL, false, false);
+        img_read(d, seq, &b);
+        long outside = img_diff(&a, &b);
+        CHECK(pm_shaders_water_ripples(d, NULL, n, NAN, 0.0f, 1.0f / 64.0f, q) == 0, "garbage refused");
+        frame(d, seq, x, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, clouds, 0, NULL, NULL, false, false);
+        img_read(d, seq, &b);
+        long off = img_diff(&a, &b);
+        printf("  %s ripples %s, %s: %.1f %% of the middle changes visibly, %ld pixels in all, %ld with the field elsewhere, %ld without\n", d->m4 ? "Metal 4" : "Metal 3",
+               under ? "from below" : "from above", q == 2 ? "Ultra" : "High", 100.0 * on / all, changed, outside, off);
+        CHECK(on > all / 10, "ripples hardly show (%ld of %ld)", on, all);
+        CHECK(outside == 0 && off == 0, "ripples change water they are not on (%ld, %ld)", outside, off);
+        checks += 5;
+        free(px);
+    }
+    const char *file = getenv("PM_WATER_RIPPLES");
+    if (file && out) {
+        uint16_t *px = malloc(512 * 512 * 4), *half = malloc(256 * 256 * 4);
+        FILE *fp = fopen(file, "rb");
+        CHECK(fp && fread(px, 4, 512 * 512, fp) == 512 * 512, "ripples %s (run TestWaterRipples with this directory)", file);
+        fclose(fp);
+        for (int j = 0; j < 256; j++) for (int i = 0; i < 256; i++) for (int c = 0; c < 2; c++) {
+            float s = 0.0f;
+            for (int k = 0; k < 4; k++) { __fp16 h; memcpy(&h, &px[(((size_t)j * 2 + (k >> 1)) * 512 + i * 2 + (k & 1)) * 2 + c], 2); s += 0.25f * (float)h; }
+            half[((size_t)j * 256 + i) * 2 + c] = water_half(s);
+        }
+        void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+        uint8_t *row = malloc((size_t)W * H * 4);
+        for (int q = 1; q <= 2; q++) {
+            Look L = LAKE_RIPPLES;
+            L.high = q == 2 ? 1 : 2;
+            Frame f;
+            setup(&L, W, H, 0, 0, 1234.5, &f);
+            float t = fabsf(L.height / f.dir.y);
+            // the boat (20 + 32 blocks into the field, its middle row) a little past the middle of the picture
+            pm_shaders_water_ripples(d, q == 2 ? px : half, q == 2 ? 512 : 256, f.dir.x * t - 38.0f, f.dir.z * t - 32.0f, 1.0f / 64.0f, q);
+            frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 8, 0, NULL, NULL, false, false);
+            graded8(d, seq, a.color, out8, W, H, L.scene, row);
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/ripples-%s.png", out, q == 2 ? "Ultra" : "High");
+            write_png(path, row, W, H);
+        }
+        pm_release(out8);
+        free(row); free(px); free(half);
+    }
+    pm_shaders_water_ripples(d, NULL, 0, 0, 0, 0, 0);
+    img_free(&a);
+    img_free(&b);
+}
+
+// ---- 10c: holes in the reflection of a terraced bank -------------------------------------------------------------------------------------------------------------
+// A reflected ray that finds nothing shows the sky; between two steps of a bank that was a ragged pale line. Counts pale pixels with the dark bank within 6 pixels on
+// both sides, in the reflection alone. PM_WATER_OUT writes ragged-<n>.png (the frame) and ragged-<n>-refl.png.
+static void test_ragged(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
+    const int W = 1470, H = 923;
+    static const float VIEW[3][6] = { { 14.0f, 65.0f, 10.0f, 18.5f, 63.0f, 18.0f }, { 17.3f, 64.6f, 13.1f, 19.6f, 62.8f, 17.2f }, { 10.4f, 66.4f, 14.6f, 17.0f, 63.0f, 19.0f } };
+    Img a;
+    img_init(d, &a, W, H);
+    void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
+    uint8_t *row = malloc((size_t)W * H * 4);
+    long holes = 0, bank = 0;
+    for (int hi = 1; hi <= 2; hi++) for (int v = 0; v < 3; v++) {
+        Look L = BASE;
+        L.scene = NOON; L.glass = 0; L.floater = 0; L.pillar = 0; L.clouds = 1; L.high = hi; L.flowing = 0;
+        const float *V = VIEW[v];
+        simd_float3 e = { V[0], V[1], V[2] }, f3 = simd_normalize((simd_float3){ V[3], V[4], V[5] } - e);
+        L.height = e.y - 62.0f - 8.0f / 9.0f;
+        L.pitch = asinf(f3.y);
+        L.yaw = atan2f(f3.z, f3.x) - atan2f(sb[L.scene].sky.sun[2], sb[L.scene].sky.sun[0]);
+        Frame f;
+        setup(&L, W, H, 0, 0, 1234.5, &f);
+        f.s.g[3] = 9.0f; f.s.f[1] = 0.0f;
+        for (int k = 0; k < 3; k++) { f.s.c[k] = e[k]; f.w.cam[k] = e[k]; }
+        f.w.cam[0] += 1.0f; f.w.cam[2] += 1024.0f - 32.0f;
+        if (getenv("PM_WATER_SSR_PROBE")) f.w.misc[2] = (float)atof(getenv("PM_WATER_SSR_PROBE"));
+        if (out) {
+            frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 3, 0, NULL, NULL, false, false);
+            graded8(d, seq, a.color, out8, W, H, L.scene, row);
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/ragged-%d-%d.png", out, hi, v);
+            write_png(path, row, W, H);
+        }
+        frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 3, 3, NULL, NULL, false, false);
+        img_read(d, seq, &a);
+        check_finite(a.px, (size_t)W * H, "ragged");
+        if (getenv("PM_WATER_RAW_OUT")) raw_dump(d, a.px, (size_t)W * H * 4);
+        if (out) {
+            graded8(d, seq, a.color, out8, W, H, L.scene, row);
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/ragged-%d-%d-refl.png", out, hi, v);
+            write_png(path, row, W, H);
+        }
+        // the sky is far bluer than anything in this scene
+        #define SKY(i) (a.px[(i) * 4 + 2] > 0.30f && a.px[(i) * 4 + 2] > a.px[(i) * 4])
+        long h0 = holes, b0 = bank;
+        for (int y = 6; y < H - 6; y++) for (int px = 6; px < W - 6; px++) {
+            size_t i = (size_t)y * W + px;
+            if (!SKY(i)) { bank++; continue; }
+            bool l = false, r = false, u = false, b = false;
+            for (int k = 1; k <= 6; k++) { l |= !SKY(i - k); r |= !SKY(i + k); u |= !SKY(i - (size_t)k * W); b |= !SKY(i + (size_t)k * W); }
+            holes += (l && r) || (u && b);
+        }
+        #undef SKY
+        printf("    %s view %d: %ld pale pixels in %ld of the bank\n", hi == 1 ? "Ultra" : "High", v, holes - h0, bank - b0);
+    }
+    printf("  %s reflection holes: %ld\n", d->m4 ? "Metal 4" : "Metal 3", holes);
+    // about 5900 are real sky between the waves (the same with twice the ray steps); the ragged lines made it 8600
+    CHECK(holes < 6500, "ragged pale lines in the reflection of a bank (%ld px)", holes);
+    checks++;
+    free(row);
+    pm_release(out8);
+    img_free(&a);
+}
+
 // ---- 11: looks ----------------------------------------------------------------------------------------------------------------------------------------------
 static void graded8(PMDevice *d, uint64_t *seq, void *tex, void *out8, int w, int h, int scene, uint8_t *out) {
     void *rb = pm_buffer_create(d, (size_t)w * h * 4);
@@ -2285,6 +2640,10 @@ int main(void) {
             if (!only || strstr(only, "stab")) test_stability(d, &seq, &x);
             if (!only || strstr(only, "contact")) test_contact(d, &seq, &x);
             if (!only || strstr(only, "step")) test_step(d, &seq, &x);
+            if (!only || strstr(only, "shoreline")) test_shoreline(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
+            if (!only || strstr(only, "strip")) test_strip(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
+            if (!only || strstr(only, "ragged")) test_ragged(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
+            if (!only || strstr(only, "ripples")) test_ripples(d, &seq, &x, m4 ? NULL : getenv("PM_WATER_OUT"));
             if (!only || strstr(only, "ssr")) test_ssr(d, &seq, &x);
             if (!only || strstr(only, "gate")) test_gate(d, &seq, &x);
             if (!only || strstr(only, "fresnel")) test_fresnel(d, &seq, &x);

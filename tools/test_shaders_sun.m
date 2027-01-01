@@ -2183,6 +2183,7 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     sp->res[1] = 1.0f; sp->res[2] = (float)c.top; // leaf coverage on and the heightmap cut as the game sends them
     if (preset) sp->res[3] = !strcmp(preset, "medium") ? 1.0f : 2.0f;
     if (getenv("PM_SUN_AO")) sp->res[3] = (float)atoi(getenv("PM_SUN_AO")); // phase 5 AO: 1 Medium, 2 High
+    if (getenv("PM_SUN_PERF_JIT")) { sp->jit[0] = 0.25f / W; sp->jit[1] = -0.5f / H; } // the cost of a MetalFX Temporal frame
     // PM_SUN_RGBA8=1 measures an 8-bit world target (the light data then goes in through an RGBA8 copy; no image compare)
     int rgba8 = getenv("PM_SUN_RGBA8") != NULL;
     MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:rgba8 ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
@@ -2599,7 +2600,7 @@ static int terrace_lit(const double P[3], const double N[3], const double L[3]) 
         double t;
         if (tx < tz) { t = tx; cx += sx; tx += ddx; } else { t = tz; cz += sz; tz += ddz; }
         double y = o[1] + L[1] * t;
-        if (y > 200.0) return 1;
+        if (y >= 158.0) return 1; // above the highest column (terrace_h_at: 128 + 25 + 4, and its top)
         if (y < terrace_h(cx, cz) + 1.0) return 0;
     }
     return 1;
@@ -3519,10 +3520,16 @@ static void test_terrain_peaks(PMDevice *d, uint64_t *seq) {
     }
     free_scene(&scene);
 }
+// PM_SUN_PART=1..5 runs one part of the full run, so that several processes can share it (tools/run_shader_tests.py): 1 and 2 the jitter flicker test, 3 the far
+// terraces, 5 four other slow ones, 4 everything else. Without it all of them run.
+static int in_part(int part) {
+    const char *only = getenv("PM_SUN_PART");
+    return !only || atoi(only) == part;
+}
 static void test_jitter_flicker(PMDevice *d, uint64_t *seq) {
-    test_terrain_peaks(d, seq);
+    if (in_part(1)) test_terrain_peaks(d, seq);
     const int divs[2] = { 4, 2 }, fl[2] = { 4, 7 };
-    for (int m = 0; m < 2; m++) for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {
+    for (int m = 0; in_part(1) && m < 2; m++) for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {
         if (getenv("PM_SUN_JFLICKER_CASE") && atoi(getenv("PM_SUN_JFLICKER_CASE")) != m * 4 + a * 2 + b) continue;
         JfStats s = run_jflicker(d, seq, divs[a], fl[b], m, false, false);
         printf("  %s flicker, %s, %s, %s: %.2f %% of %ld matched pixels change luminance by more than 10 %%\n", mode_name(d), m ? "camera moving, no jitter" : "still camera, Halton jitter",
@@ -3530,7 +3537,7 @@ static void test_jitter_flicker(PMDevice *d, uint64_t *seq) {
         // Before the fix (texel face at block edges) the relight alone flipped 2.36 % (Medium, jitter), 1.82 % (High), 0.51 % / 0.27 % (moving); after it 0.09 % or less.
         if (fl[b] == 4) CHECK(s.flips * 200 < s.n, "relight face flicker: %.2f %% of %ld pixels", 100.0 * s.flips / s.n, s.n);
     }
-    if (!getenv("PM_SUN_JFLICKER_CASE")) {
+    if (in_part(2) && !getenv("PM_SUN_JFLICKER_CASE")) {
         int saved = g_aoMode;
         g_aoMode = 1;
         JfStats s = run_jflicker(d, seq, 4, 7, 0, true, false);
@@ -3711,6 +3718,320 @@ static SfStats run_sflicker(PMDevice *d, uint64_t *seq, int div, int jitter, int
     g_terrTrees = 0;
     g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
     return st;
+}
+// What the player sees: a still camera, the game's 8 jitter steps, and the real MetalFX Temporal scaler at 100 % render scale on the lit picture (8 bit, display values).
+// Printed: the share of output pixels that jump by more than 20 of 255 at least 3 times in 16 settled frames (exact shadows: none). PM_SUN_TX_ONLY=1 runs only this.
+static double tx_scale(id<MTLDevice> dev, int W, int H, uint8_t *const *color, float *const *depth, const double (*jit)[2], int phases) {
+    MTLFXTemporalScalerDescriptor *desc = [MTLFXTemporalScalerDescriptor new];
+    desc.inputWidth = desc.outputWidth = W; desc.inputHeight = desc.outputHeight = H;
+    desc.colorTextureFormat = desc.outputTextureFormat = MTLPixelFormatRGBA8Unorm;
+    desc.depthTextureFormat = MTLPixelFormatR32Float; desc.motionTextureFormat = MTLPixelFormatRG16Float;
+    desc.autoExposureEnabled = NO;
+    id<MTLFXTemporalScaler> sc = [desc newTemporalScalerWithDevice:dev];
+    if (!sc) { printf("  no temporal scaler\n"); return 0.0; }
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLTexture> (^tex)(MTLPixelFormat, int, int, MTLTextureUsage) = ^(MTLPixelFormat f, int w, int h, MTLTextureUsage u) {
+        MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
+        t.usage = u; t.storageMode = MTLStorageModeShared;
+        return [dev newTextureWithDescriptor:t];
+    };
+    id<MTLTexture> c = tex(MTLPixelFormatRGBA8Unorm, W, H, sc.colorTextureUsage), z = tex(MTLPixelFormatR32Float, W, H, sc.depthTextureUsage), m = tex(MTLPixelFormatRG16Float, W, H, sc.motionTextureUsage);
+    id<MTLTexture> ex = tex(MTLPixelFormatR16Float, 1, 1, MTLTextureUsageShaderRead);
+    MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+    od.usage = sc.outputTextureUsage; od.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> o = [dev newTextureWithDescriptor:od];
+    id<MTLBuffer> back = [dev newBufferWithLength:(size_t)W * H * 4 options:MTLResourceStorageModeShared];
+    uint16_t one = 0x3c00;
+    [ex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&one bytesPerRow:2];
+    uint32_t *zero = calloc((size_t)W * H, 4);
+    [m replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:zero bytesPerRow:W * 4];
+    free(zero);
+    uint8_t *prev = malloc((size_t)W * H), *cnt = calloc((size_t)W * H, 1);
+    const int warm = 40, N = warm + 17;
+    for (int k = 0; k < N; k++) {
+        int ph = k % phases;
+        [c replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:color[ph] bytesPerRow:W * 4];
+        [z replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:depth[ph] bytesPerRow:W * 4];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        sc.colorTexture = c; sc.depthTexture = z; sc.motionTexture = m; sc.exposureTexture = ex; sc.outputTexture = o;
+        sc.inputContentWidth = W; sc.inputContentHeight = H;
+        sc.jitterOffsetX = (float)jit[ph][0]; sc.jitterOffsetY = (float)jit[ph][1];
+        sc.motionVectorScaleX = sc.motionVectorScaleY = 1.0f; sc.preExposure = 1.0f; sc.depthReversed = YES; sc.reset = k == 0;
+        [sc encodeToCommandBuffer:cb];
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromTexture:o sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:back destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:0];
+        [b endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        const uint8_t *px = back.contents;
+        for (int i = 0; i < W * H; i++) {
+            int v = px[i * 4], dl = abs(v - prev[i]);
+            if (k > warm) cnt[i] += dl > 20;
+            prev[i] = (uint8_t)v;
+        }
+    }
+    long a = 0;
+    for (int i = 0; i < W * H; i++) a += cnt[i] >= 3;
+    free(prev); free(cnt);
+    return 100.0 * a / (W * H);
+}
+static double run_tx(PMDevice *d, uint64_t *seq, int div, double elev, double az, int snow) {
+    const int W = 960, H = 600; enum { PH = 8 };
+    const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
+    SunCfg c = default_cfg();
+    c.div = div; c.taps = 12; c.passes = 1; c.top = 190; c.htop = 190; c.debug = 0; c.flags = 7;
+    set_light_elevation(&c, elev, az);
+    g_terrTrees = 1;
+    terrace_volume(-128, -200);
+    if (snow) {
+        for (int wz = -200; wz < 56; wz++) for (int wx = -128; wx < 128; wx++) {
+            int h = terrace_h(wx, wz);
+            if (!g_vox[tex_index(wx + 128, h + 1, wz + 200)]) put(wx, h + 1, wz, 3);
+        }
+        finish_scene();
+    }
+    Scene scene = upload_scene(d, seq);
+    g_win[2] = -200;
+    uint8_t *color[PH]; float *depth[PH]; double jit[PH][2];
+    for (int k = 0; k < PH; k++) {
+        Cam cam = { { 0.5, 137.5, g_terrZ0 + 8.0 }, 0.0, -25.0, fovy };
+        jit[k][0] = halton_d(k + 1, 2) - 0.5; jit[k][1] = halton_d(k + 1, 3) - 0.5;
+        Frame f;
+        make_frame(&f, W, H, &cam, jit[k][0], jit[k][1]);
+        float *lum = malloc((size_t)W * H * sizeof(float));
+        int r = 0;
+        Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+        CHECK(r == 1 && d->shSunSpecUsed >= 2, "temporal probe: not the game's sun pass (%d, %d)", r, d->shSunSpecUsed);
+        for (int i = 0; i < W * H; i++) lum[i] = 0.299f * o.rgba[i * 4] + 0.587f * o.rgba[i * 4 + 1] + 0.114f * o.rgba[i * 4 + 2];
+        free_out(&o);
+        color[k] = malloc((size_t)W * H * 4); depth[k] = malloc((size_t)W * H * sizeof(float));
+        memcpy(depth[k], f.depth, (size_t)W * H * sizeof(float));
+        for (int i = 0; i < W * H; i++) {
+            uint8_t v = (uint8_t)(255.0f * powf(fminf(fmaxf(1.6f * lum[i], 0.0f), 1.0f), 1.0f / 2.2f) + 0.5f);
+            color[k][i * 4] = color[k][i * 4 + 1] = color[k][i * 4 + 2] = v; color[k][i * 4 + 3] = 255;
+        }
+        free(lum);
+        free_frame(&f);
+    }
+    double jumpy = tx_scale(DEV_MTL(d), W, H, color, depth, jit, PH);
+    for (int k = 0; k < PH; k++) { free(color[k]); free(depth[k]); }
+    free_scene(&scene);
+    g_terrTrees = 0;
+    g_win[0] = -128; g_win[1] = 0; g_win[2] = -128;
+    return jumpy;
+}
+static void test_temporal_picture(PMDevice *d, uint64_t *seq) {
+    if (d->m4) return; // the same picture on both
+    // Before the per pixel ray up close: bare 0.0163 % Medium and 0.0055 % High, snow 0.0210 % and 0.0074 %.
+    const double limit[2][2] = { { 0.0100, 0.0050 }, { 0.0160, 0.0074 } };
+    for (int snow = 0; snow < 2; snow++) for (int div = 4; div >= 2; div -= 2) {
+        double sum = 0.0;
+        for (int az = 5; az < 40; az += 10) for (int el = 35; el <= 65; el += 10) sum += run_tx(d, seq, div, el, az, snow) / 16.0;
+        printf("  %s MetalFX Temporal, still camera, %s, %s: %.4f %% of the pixels keep jumping\n", mode_name(d), snow ? "snow" : "bare", div == 4 ? "Medium" : "High", sum);
+        CHECK(sum <= limit[snow][div == 2], "sunlit patches near the camera flicker with MetalFX Temporal: %.4f %%", sum);
+    }
+}
+// Snow close to the camera under things high above it: a tree with snow on it, a tree top, and a roof farther up than a shadow texel's distance can tell.
+// Deep inside their shadow no pixel may be lit. PM_SUN_SNOWSHADE_ONLY=1 runs only this, PM_SUN_OUT writes the pictures.
+static void test_snow_shade(PMDevice *d, uint64_t *seq) {
+    enum { W = 960, H = 600 };
+    // The last three from 40 blocks away: trees as far up as the ray of a pixel reaches, and farther (on a cliff).
+    const char *kinds[6] = { "under a snowy tree", "under leaves", "under a high roof", "far away, leaves 15 blocks up", "far away, leaves 36 blocks up", "far away, a snowy tree 36 blocks up" };
+    for (int kind = 0; kind < 6; kind++) {
+        const bool far = kind > 2, snowy = kind == 0 || kind == 5;
+        memset(g_vox, 0, VOL_BYTES);
+        for (int x = -40; x <= 40; x++) for (int z = -40; z <= 40; z++) { put(x, 64, z, 1); put(x, 65, z, 3); }
+        const int base = kind == 2 ? 90 : kind == 3 ? 80 : kind > 3 ? 101 : 76;
+        for (int y = base; y < base + 3; y++) for (int x = -6; x <= 6; x++) for (int z = -6; z <= 6; z++) put(x, y, z, kind == 2 ? 1 : 2);
+        if (snowy) for (int x = -6; x <= 6; x++) for (int z = -6; z <= 6; z++) put(x, base + 3, z, 3);
+        finish_scene();
+        fill_heightmap();
+        Scene scene = upload_scene(d, seq);
+        for (int preset = 0; preset < 3; preset++) for (int j = 0; j < 2; j++) {
+            SunCfg c = default_cfg();
+            c.div = preset ? 2 : 4; c.taps = preset == 2 ? 16 : 12; c.passes = preset == 2 ? 2 : 1; c.flags = 7; c.debug = 1;
+            set_light_elevation(&c, 50.0, 150.0);
+            // Looks at the middle of the shadow.
+            const double away = (base - 65) / (double)c.light[1];
+            Cam cam = { { 0.3 - c.light[0] * away, 72.3, -9.0 - c.light[2] * away }, 180, -38, 70 };
+            if (far) { cam.pos[1] += 24; cam.pos[2] -= 26; cam.fovyDeg = 35; }
+            Frame f;
+            make_frame(&f, W, H, &cam, j ? halton_d(3, 2) - 0.5 : 0, j ? halton_d(3, 3) - 0.5 : 0);
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "snow shade: sun pass");
+            long n = 0, lit = 0;
+            const double L[3] = { c.light[0], c.light[1], c.light[2] };
+            for (int i = 0; i < W * H; i++) {
+                if (f.depth[i] <= 0.0f || f.material[i] != 3 || f.nrm[i * 3 + 1] < 0.5 || f.view[i] > (far ? 70.0 : 25.0)) continue;
+                // The sun's ray goes through the whole height of what is above, well inside its sides.
+                bool deep = true;
+                for (int k = 0; k < 2; k++) for (int a = 0; a < 3; a += 2) {
+                    const double at = f.hit[i * 3 + a] + g_win[a] + L[a] * (base + 3 * k - g_win[1] - f.hit[i * 3 + 1]) / L[1];
+                    deep = deep && at > -5.0 && at < 6.0;
+                }
+                if (!deep) continue;
+                n++;
+                lit += o.rgba[i * 4] > 0.6f;
+            }
+            printf("  %s snow %s, %s%s: %.3f %% of the shaded pixels are lit, of %ld\n", mode_name(d), kinds[kind], preset == 0 ? "Medium" : preset == 1 ? "High" : "Ultra", j ? ", jitter" : "", 100.0 * lit / fmax(n, 1), n);
+            CHECK(n > 10000, "snow shade: only %ld pixels in the shadow", n);
+            // (a little sun gets through the leaves themselves; before the fix 22 %)
+            CHECK(lit * 500 < n, "snow %s: %.3f %% of the shaded pixels are lit", kinds[kind], 100.0 * lit / n);
+            if (getenv("PM_SUN_OUT")) {
+                char path[600]; snprintf(path, sizeof(path), "%s/snowshade-%d-%d-%d.ppm", getenv("PM_SUN_OUT"), kind, preset, j);
+                FILE *fp = fopen(path, "wb");
+                CHECK(fp, "cannot write %s", path);
+                if (fp) {
+                    fprintf(fp, "P6 %d %d 255\n", W, H);
+                    for (int i = 0; i < W * H; i++) for (int a = 0; a < 3; a++) fputc((int)(255 * fminf(fmaxf(o.rgba[i * 4 + a], 0), 1)), fp);
+                    fclose(fp);
+                }
+            }
+            free_out(&o); free_frame(&f);
+        }
+        free_scene(&scene);
+    }
+}
+
+// From 21 to 49 blocks up: leaves (2), some with snow on them (3).
+static int high_tree_id(int x, int y, int z) {
+    if (abs(x) > 14 || abs(z) > 14) return 0;
+    unsigned h = (unsigned)(x * 73856093) ^ (unsigned)(z * 19349663);
+    h = (h ^ h >> 13) * 1274126177u;
+    int tall = (int)(h >> 16 & 3) - ((x + 40) % 7 < 2 || (z + 40) % 9 < 2);
+    int up = y - (86 + (x + 14));
+    return tall <= 0 || up < 0 || up > tall ? 0 : up < tall ? 2 : h >> 20 & 1 ? 3 : 0;
+}
+static bool high_tree_at(int x, int y, int z) { return high_tree_id(x, y, z) == 2; }
+
+// Uneven trees with some snow on them, high above snow 40 blocks away. The camera stays still and only the MetalFX jitter moves: the shadow has to stay too.
+// PM_SUN_SNOWSHADE_ONLY=1 runs this as well.
+static void test_high_tree_shadow(PMDevice *d, uint64_t *seq) {
+    enum { W = 960, H = 600 };
+    memset(g_vox, 0, VOL_BYTES);
+    for (int x = -60; x <= 60; x++) for (int z = -60; z <= 60; z++) { put(x, 64, z, 1); put(x, 65, z, 3); }
+    for (int x = -14; x <= 14; x++) for (int z = -14; z <= 14; z++) for (int y = 84; y < 122; y++) {
+        int id = high_tree_id(x, y, z);
+        if (id) put(x, y, z, id);
+    }
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    for (int preset = 0; preset < 3; preset++) {
+        SunCfg c = default_cfg();
+        c.div = preset ? 2 : 4; c.taps = preset == 2 ? 16 : 12; c.passes = preset == 2 ? 2 : 1; c.flags = 7; c.debug = 1;
+        set_light_elevation(&c, 50.0, 150.0);
+        const double away = 35 / (double)c.light[1];
+        float *prev = calloc((size_t)W * H, sizeof(float));
+        long n = 0, flips = 0, deepN = 0, deepLit = 0;
+        for (int k = 0; k < 9; k++) {
+            Cam cam = { { 0.3 - c.light[0] * away, 90.3, -35.0 - c.light[2] * away }, 180, -35, 50 };
+            Frame f;
+            make_frame(&f, W, H, &cam, halton_d(k % 8 + 1, 2) - 0.5, halton_d(k % 8 + 1, 3) - 0.5);
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "high trees: sun pass");
+            for (int i = 0; i < W * H; i++) {
+                bool snow = f.depth[i] > 0.0f && f.material[i] == 3 && f.nrm[i * 3 + 1] > 0.5 && f.hit[i * 3 + 1] + g_win[1] < 66.0 && f.view[i] < 70.0;
+                float v = snow ? o.rgba[i * 4] + 1.0f : 0.0f;
+                if (v > 0.0f && prev[i] > 0.0f && fminf(v, prev[i]) < 1.9f) { n++; flips += fabsf(v - prev[i]) > 0.25f; }
+                prev[i] = v;
+                if (!snow || k > 1) continue;
+                // Inside the shadow: this pixel's ray and those half a block around it all go through two blocks of a tree or more.
+                bool deep = true;
+                for (int a = 0; a < 5 && deep; a++) {
+                    int cells = 0, last[3] = { -999, 0, 0 };
+                    for (double t = 0.3; t < 75 && cells < 2; t += 0.05) {
+                        int q[3];
+                        for (int b = 0; b < 3; b++) q[b] = (int)floor(f.hit[i * 3 + b] + g_win[b] + c.light[b] * t + (b == 0 ? (a == 1) - (a == 2) : b == 2 ? (a == 3) - (a == 4) : 0) * 0.5);
+                        if (q[1] < 84 || (q[0] == last[0] && q[1] == last[1] && q[2] == last[2])) continue;
+                        memcpy(last, q, sizeof(q));
+                        cells += high_tree_at(q[0], q[1], q[2]);
+                    }
+                    deep = cells > 1;
+                }
+                deepN += deep; deepLit += deep && v > 1.45f;
+            }
+            if (getenv("PM_SUN_OUT") && !k) {
+                char path[600]; snprintf(path, sizeof(path), "%s/hightree-%d.ppm", getenv("PM_SUN_OUT"), preset);
+                FILE *fp = fopen(path, "wb");
+                CHECK(fp, "cannot write %s", path);
+                if (fp) {
+                    fprintf(fp, "P6 %d %d 255\n", W, H);
+                    for (int i = 0; i < W * H; i++) for (int a = 0; a < 3; a++) fputc((int)(255 * fminf(fmaxf(o.rgba[i * 4 + a], 0), 1)), fp);
+                    fclose(fp);
+                }
+            }
+            free_out(&o); free_frame(&f);
+        }
+        printf("  %s shadow of high trees, %s: %.2f %% of the shaded pixels change per jitter step, of %ld\n", mode_name(d), preset == 0 ? "Medium" : preset == 1 ? "High" : "Ultra", 100.0 * flips / fmax(n, 1), n);
+        printf("    lit inside the shadow: %.3f %% of %ld\n", 100.0 * deepLit / fmax(deepN, 1), deepN);
+        // Before the fix 3.78 and 5.03 %, with most of the shadow missing: its pixels' rays ended below the trees.
+        CHECK(n > 450000, "shadow of high trees: only %ld shaded pixels", n);
+        CHECK(100.0 * flips / n < 0.2, "shadow of high trees flickers: %.2f %%", 100.0 * flips / n); // (0.28 and 0.31 % with grainy patches where the rays ended among the leaves; Medium 2.92 %)
+        CHECK(deepN > 50000 && deepLit * 2000 < deepN, "shadow of high trees: %ld of %ld pixels inside are lit", deepLit, deepN);
+        free(prev);
+    }
+    free_scene(&scene);
+}
+
+// Light on snow tops from step to step: on full blocks while the camera moves slowly (edges only), and on leaves, carried off the voxel grid by the wind, while the wind goes on.
+// Before: 1.88 % (Medium) and 1.80 % (High) moving; on leaves 0.145 and 0.105 %, with the MetalFX jitter 0.342 and 0.236 %. PM_SUN_LEAFSNOW_ONLY=1 runs only this.
+static void test_leaf_snow_light(PMDevice *d, uint64_t *seq) {
+    if (d->m4) return;
+    enum { W = 640, H = 400, PH = 16 };
+    for (int kind = 0; kind < 3; kind++) { // 0 rigid snow while the camera drifts, 1 swaying snow on leaves, 2 the same with the MetalFX jitter
+        memset(g_vox, 0, VOL_BYTES);
+        for (int x = -10; x <= 10; x++) for (int z = -10; z <= 10; z++) {
+            int top = 66 + ((x * 7 + z * 13 + 400) / 5 % 3);
+            for (int y = 64; y <= top; y++) put(x, y, z, kind ? 2 : 1);
+            put(x, top + 1, z, 3);
+        }
+        finish_scene();
+        fill_heightmap();
+        Scene scene = upload_scene(d, seq);
+        for (int div = 4; div >= 2; div -= 2) {
+            float *prev = calloc((size_t)W * H, sizeof(float));
+            long n = 0, flips = 0, dark = 0;
+            for (int k = 0; k <= PH; k++) {
+                Cam cam = { { 1.7, 78.1, 13.2 }, 0, -40, 60 };
+                double jx = 0, jy = 0;
+                if (kind == 2) { jx = halton_d(3, 2) - 0.5; jy = halton_d(3, 3) - 0.5; } // the same step every 8 frames
+                if (!kind) cam.pos[0] += 0.02 * k;
+                Frame f;
+                make_frame(&f, W, H, &cam, jx, jy);
+                // The snow stays where the leaves carried it, the wind moves on: what still changes is its light alone.
+                if (kind) { f.cam.pos[0] += 0.031; f.cam.pos[1] += 0.013; f.cam.pos[2] -= 0.017; }
+                const uint8_t leaf = 0x80;
+                const float t = k * (kind == 2 ? 8.0f / 60.0f : 1.0f / 15.0f);
+                const float wind[12] = { 1.7f * t, 2.3f * t + 1, 3.1f * t + 2, 0.7f * t, kind ? 1.09f : 0, 1, 0, 0, (float)cam.pos[0], 1.62f, (float)cam.pos[2], 1.8f };
+                CHECK(pm_wave_grid(d, &leaf, 1, 1) && pm_wave_params(d, wind), "snow on leaves: wind");
+                SunCfg c = default_cfg();
+                c.div = div; c.taps = 12; c.passes = 1; c.flags = kind ? 23 : 7;
+                set_light_elevation(&c, 40.0, 150.0);
+                int r = 0;
+                Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+                CHECK(r == 1, "snow on leaves: sun pass");
+                for (int i = 0; i < W * H; i++) {
+                    float v = f.depth[i] > 0.0f && f.material[i] == 3 && f.nrm[i * 3 + 1] > 0.5 ? 0.299f * o.rgba[i * 4] + 0.587f * o.rgba[i * 4 + 1] + 0.114f * o.rgba[i * 4 + 2] : 0.0f;
+                    if (v > 0.0f && prev[i] > 0.0f) {
+                        n++;
+                        flips += fabsf(v - prev[i]) > 0.25f * fmaxf(v, prev[i]);
+                        dark += v < 0.25f;
+                    }
+                    prev[i] = v;
+                }
+                free_out(&o); free_frame(&f);
+            }
+            printf("  %s light on snow, %s, %s: %.3f %% of the top pixels change per step, %.1f %% dark, of %ld\n", mode_name(d), kind == 0 ? "rigid, camera moving" : kind == 1 ? "on swaying leaves" : "on swaying leaves, jitter",
+                   div == 4 ? "Medium" : "High", 100.0 * flips / n, 100.0 * dark / n, n);
+            CHECK(100.0 * flips / n < (kind ? 0.05 : 1.6), "light on snow flickers: %.3f %%", 100.0 * flips / n);
+            free(prev);
+        }
+        free_scene(&scene);
+    }
+    pm_wave_params(d, NULL);
+    pm_wave_grid(d, NULL, 0, 0);
 }
 static void test_moving_shadow_flicker(PMDevice *d, uint64_t *seq) {
     const int divs[2] = { 4, 2 };
@@ -3926,7 +4247,52 @@ static int snow_face(const double *n) { // 0 sky, 1 top, 2 side (horizontal), 3 
     if (n[1] < -0.7) return 3;
     return 2;
 }
+// A lit wall gets a much larger multiplier than a snow top. At grazing angles a
+// pixel can land on the thin layer while its shadow texel sees the wall.
+static void test_distant_snow(PMDevice *d, uint64_t *seq) {
+    enum { W = 950, H = 360 };
+    int oldZ = g_win[2], oldAO = g_aoMode;
+    terrace_volume(-128, (g_terrZ0 - 130) & ~15);
+    // The heightmap describes the ground below the non-colliding snow.
+    for (int z = g_win[2]; z < g_win[2] + 256; z++)
+        for (int x = -128; x < 128; x++) put(x, terrace_h(x, z) + 1, z, 3);
+    finish_scene();
+    Scene scene = upload_scene(d, seq);
+    SunCfg c = default_cfg();
+    c.passes = 2; c.top = c.htop = 180;
+    set_light_elevation(&c, 45.0, 60.0);
+    g_aoMode = 2;
+    float *rgb = malloc(W * H * 3 * sizeof(float));
+    int tops = 0, bright[2] = {0};
+    for (int k = 0; k < 12; k++) { // with the temporal jitter, then without
+        Cam cam = { { 0.5 + 0.02 * k, 160.5, g_terrZ0 + 108.0 + 0.01 * k }, 0.0, -8.0, 26.2 };
+        Frame f; make_frame(&f, W, H, &cam, k < 6 ? halton_d(k + 1, 2) - 0.5 : 0.0, k < 6 ? halton_d(k + 1, 3) - 0.5 : 0.0);
+        for (int i = 0; i < W * H; i++) {
+            double *n = f.nrm + 3 * i;
+            float shade = fabs(n[0]) > 0.5 ? 0.6f : fabs(n[2]) > 0.5 ? 0.8f : 1.0f;
+            for (int j = 0; j < 3; j++) rgb[3 * i + j] = 0.9f * shade;
+        }
+        for (int far = 0; far < 2; far++) {
+            memset(g_filled, far ? 0 : 0xff, sizeof(g_filled));
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, rgb, &r, NULL);
+            CHECK(r == 1, "distant snow sun pass");
+            for (int i = 0; i < W * H; i++) {
+                if (f.material[i] != 3 || f.nrm[3 * i + 1] < 0.9 || f.view[i] < 60) continue;
+                if (!far) tops++;
+                if (o.rgba[4 * i + 1] > 1.2f) bright[far]++;
+            }
+            free_out(&o);
+        }
+        memset(g_filled, 0xff, sizeof(g_filled));
+        free_frame(&f);
+    }
+    printf("  %s distant snow: %d bright tops, %d heightmap only, of %d each\n", mode_name(d), bright[0], bright[1], tops);
+    CHECK(tops > 10000 && !bright[0] && !bright[1], "distant snow flashes: %d loaded, %d heightmap of %d", bright[0], bright[1], tops);
+    free(rgb); free_scene(&scene); g_win[2] = oldZ; g_aoMode = oldAO;
+}
 static void test_snow_edges(PMDevice *d, uint64_t *seq) {
+    test_distant_snow(d, seq);
     const int thresh = 4;
     const int W = 960, H = 600;
     const Cam cams[2] = {
@@ -4080,6 +4446,9 @@ int main(void) {
             if (getenv("PM_SUN_LONE_ONLY")) { test_lone_leaf_shadow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_ROOF_ONLY")) { test_plant_roof(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SNOW_ONLY")) { test_snow_edges(d, &seq); test_swaying_snow(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_SNOWSHADE_ONLY")) { test_snow_shade(d, &seq); test_high_tree_shadow(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_LEAFSNOW_ONLY")) { test_leaf_snow_light(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_TX_ONLY")) { test_temporal_picture(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SFLICKER_ONLY")) { test_moving_shadow_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_JFLICKER_ONLY")) { test_jitter_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_STRIP_ONLY")) { test_loading_strip(d, &seq); pm_device_destroy(d); continue; }
@@ -4108,6 +4477,19 @@ int main(void) {
                 pm_device_destroy(d);
                 continue;
             }
+            if (getenv("PM_SUN_PART") && !in_part(4)) {
+                if (in_part(3)) test_far_terraces(d, &seq);
+                else if (in_part(1) || in_part(2)) test_jitter_flicker(d, &seq);
+                else if (in_part(5)) {
+                    test_temporal_picture(d, &seq);
+                    test_moving_shadow_flicker(d, &seq);
+                    test_lone_leaf_shadow(d, &seq);
+                    test_window_cross(d, &seq);
+                } else CHECK(0, "PM_SUN_PART is 1 to 5");
+                printf("%s shaders sun (%s), %d checks\n", g_failed ? "FAILED" : "PASS", d->m4 ? "Metal 4" : "Metal 3", g_checks);
+                pm_device_destroy(d);
+                continue;
+            }
             test_glass(d, &seq);
             if (getenv("PM_SUN_GLASS_ONLY")) { pm_device_destroy(d); continue; }
             test_blade_motion(d, &seq);
@@ -4122,9 +4504,13 @@ int main(void) {
             test_unknown(d, &seq);
             test_heightmap(d, &seq);
             test_heightmap_top(d, &seq);
-            test_far_terraces(d, &seq);
-            test_jitter_flicker(d, &seq);
-            test_moving_shadow_flicker(d, &seq);
+            if (in_part(3)) test_far_terraces(d, &seq);
+            if (in_part(1)) test_jitter_flicker(d, &seq);
+            if (in_part(5)) test_temporal_picture(d, &seq);
+            test_snow_shade(d, &seq);
+            test_high_tree_shadow(d, &seq);
+            test_leaf_snow_light(d, &seq);
+            if (in_part(5)) test_moving_shadow_flicker(d, &seq);
             build_stage();
             free_scene(&scene);
             scene = upload_scene(d, &seq);
@@ -4139,7 +4525,7 @@ int main(void) {
             test_fog(d, &seq, &scene);
             test_thin(d, &seq);
             test_plant_roof(d, &seq);
-            test_lone_leaf_shadow(d, &seq);
+            if (in_part(5)) test_lone_leaf_shadow(d, &seq);
             test_leaf_behind_solid(d, &seq);
             test_leaf_texture(d, &seq);
             test_leaf_wind(d, &seq);
@@ -4152,7 +4538,7 @@ int main(void) {
             test_window_edge(d, &seq);
             test_plant_window_edge(d, &seq);
             test_loading_strip(d, &seq);
-            test_window_cross(d, &seq);
+            if (in_part(5)) test_window_cross(d, &seq);
             test_horizon_shadow(d, &seq);
             test_canopy_step(d, &seq);
             test_low_sun_lines(d, &seq);

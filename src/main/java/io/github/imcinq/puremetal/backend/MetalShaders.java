@@ -121,6 +121,16 @@ public final class MetalShaders {
         return backend instanceof MetalRenderPass pass && pass.inPass(device -> MetalNative.shadersSkyInpass(device, flags) == 1);
     }
 
+    /** Draws only the staged analytic sky, in a pass of its own (no render pass open). The packed light in the color's alpha is left alone. False: nothing drawn. */
+    public static boolean skyStandalone(final GpuTextureView color, final GpuTextureView depth) {
+        MetalDevice device = MetalDevice.current;
+        if (device == null || !(color instanceof MetalTextureView c) || !(depth instanceof MetalTextureView d) || c.isClosed() || d.isClosed()) {
+            return false;
+        }
+        c.metalTexture().beforeWrite(false);
+        return MetalNative.shadersLightPass(device.handle(), c.handle(), d.handle(), 2 | 8 | 16) == 1;
+    }
+
     // Inside or above the layer, translucent terrain must already be in the
     // target when cloud transmittance is applied. The shadow map stays in P1.
     private static boolean lateClouds;
@@ -323,6 +333,16 @@ public final class MetalShaders {
     public static boolean waterOitReady() {
         MetalDevice device = MetalDevice.current;
         return waterReady && device != null && MetalPipeline.oitWaterReady() && MetalNative.shadersWaterInpass(device.handle(), 2) == 1;
+    }
+
+    /**
+     * The ripples of this frame (see WaterRipples): {@code slopes} when {@code changed}, else the last ones; {@code x}, {@code z}: their corner relative to the camera.
+     * {@code size} 0: none. False when there is nothing to draw.
+     */
+    public static boolean waterRipples(final java.nio.@org.jspecify.annotations.Nullable ByteBuffer slopes, final boolean changed, final int size, final float x, final float z, final boolean ultra) {
+        MetalDevice device = MetalDevice.current;
+        return device != null && MetalNative.shadersWaterRipples(device.handle(), changed && slopes != null ? MemoryUtil.memAddress(slopes, 0) : 0L, size, x, z,
+            1.0F / io.github.imcinq.puremetal.visual.WaterRipples.SPAN, size == 0 ? 0 : ultra ? 2 : 1) == 1;
     }
 
     /** Phase 8: frees the water targets (water turned off). */

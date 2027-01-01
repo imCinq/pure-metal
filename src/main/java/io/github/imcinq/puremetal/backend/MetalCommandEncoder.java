@@ -148,6 +148,7 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
                 stats.get(0),stats.get(1),stats.get(2),stats.get(3),stats.get(4),stats.get(5));
             }
         }
+        this.device.applyMetalApi();
         long waitFor = this.currentSubmitIndex - SUBMITS_IN_FLIGHT;
         long waitStart = System.nanoTime();
         FrameTrace.mark(FrameTrace.WAIT_ENTER, waitFor);

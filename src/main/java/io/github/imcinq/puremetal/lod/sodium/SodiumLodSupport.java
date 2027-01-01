@@ -43,6 +43,16 @@ public final class SodiumLodSupport {
     private static final String PREPARE_FRAME = "(Lorg/joml/Vector3dc;)V";
     private static final String SCHEDULE_REBUILD = "(IIIZ)V";
 
+    /** Our classes that run whenever Terrain LOD does; every Sodium member they use has to exist. */
+    public static final java.util.List<String> CORE_CLASSES = java.util.List.of(
+        "io/github/imcinq/puremetal/lod/sodium/SodiumEmitter",
+        "io/github/imcinq/puremetal/mixin/lod/sodium/ChunkBuilderMeshingTaskMixin",
+        "io/github/imcinq/puremetal/mixin/lod/sodium/RenderSectionManagerMixin");
+    /** The same for face merging alone. Nothing outside these classes may use a Sodium member that only face merging needs. */
+    public static final java.util.List<String> FACE_CLASSES = java.util.List.of(
+        "io/github/imcinq/puremetal/lod/sodium/SodiumFaceMerger",
+        "io/github/imcinq/puremetal/mixin/lod/sodium/BlockRendererFacesMixin");
+
     private SodiumLodSupport() {
     }
 
@@ -103,6 +113,25 @@ public final class SodiumLodSupport {
         return RENDER_CACHE.equals(node.name)
             && method(node, "getWorldSlice", "()Lnet/caffeinemc/mods/sodium/client/world/LevelSlice;") != null
             && method(node, "getBlockModels", "()Lnet/minecraft/client/renderer/block/BlockStateModelSet;") != null;
+    }
+
+    /** Face merging takes over the one call that stores a finished opaque quad, and reads three values around it. */
+    public static boolean blockRenderer(ClassNode node) {
+        if (!BLOCK_RENDERER.equals(node.name)) return false;
+        MethodNode store = method(node, "bufferQuad", "(Lnet/caffeinemc/mods/sodium/client/render/model/MutableQuadViewImpl;[F"
+            + "Lnet/caffeinemc/mods/sodium/client/render/chunk/terrain/material/Material;)V");
+        if (store == null) return false;
+        int push = 0;
+        int sprite = 0;
+        int facing = 0;
+        for (AbstractInsnNode insn : store.instructions) {
+            if (!(insn instanceof MethodInsnNode call)) continue;
+            if ("push".equals(call.name) && call.owner.endsWith("/ChunkMeshBufferBuilder")
+                && "([Lnet/caffeinemc/mods/sodium/client/render/chunk/vertex/format/ChunkVertexEncoder$Vertex;I)V".equals(call.desc)) push++;
+            if (call.desc.endsWith(")Lnet/minecraft/client/renderer/texture/TextureAtlasSprite;")) sprite++;
+            if (call.desc.endsWith(")Lnet/caffeinemc/mods/sodium/client/model/quad/properties/ModelQuadFacing;")) facing++;
+        }
+        return push == 1 && sprite == 1 && facing == 1;
     }
 
     private static boolean hasField(ClassNode node, String name, String desc) {

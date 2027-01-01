@@ -68,51 +68,17 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         .setBinding(TerrainLodConfig::setEnabled, TerrainLodConfig::enabled))
                     .addOption(builder.createIntegerOption(id("terrain_lod_ratio"))
                         .setName(LodOptions.ratioName())
-                        .setTooltip(LodOptions.ratioTooltip())
+                        .setTooltip(percent -> io.github.imcinq.puremetal.lod.sodium.SodiumLodText.tooltip(percent, id("terrain_lod")))
                         .setImpact(OptionImpact.MEDIUM)
                         .setFlags(OptionFlag.REQUIRES_RENDERER_RELOAD)
                         .setRange(TerrainLodConfig.MIN_RATIO, TerrainLodConfig.MAX_RATIO, 5)
-                        .setValueFormatter(LodOptions::ratioLabel)
+                        .setValueFormatter(percent -> io.github.imcinq.puremetal.lod.sodium.SodiumLodText.label(percent, id("terrain_lod")))
                         .setDefaultValue(TerrainLodConfig.DEFAULT_RATIO)
                         .setStorageHandler(() -> {
                         })
                         .setBinding(TerrainLodConfig::setRatioPercent, TerrainLodConfig::ratioPercent)))
                 .addOptionGroup(builder.createOptionGroup()
-                    .setName(Lang.text("puremetal.options.section.visuals"))
-                    .addOption(builder.createEnumOption(id("shaders"), io.github.imcinq.puremetal.visual.Shaders.Preset.class)
-                        .setName(io.github.imcinq.puremetal.visual.ShadersOptions.name())
-                        .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.tooltip())
-                        .setImpact(OptionImpact.MEDIUM)
-                        .setElementNameProvider(io.github.imcinq.puremetal.visual.ShadersOptions::label)
-                        .setDefaultValue(io.github.imcinq.puremetal.visual.Shaders.Preset.OFF)
-                        .setEnabled(!io.github.imcinq.puremetal.visual.Shaders.forced())
-                        .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
-                        .setBinding(io.github.imcinq.puremetal.visual.Shaders::stagePreset, io.github.imcinq.puremetal.visual.Shaders::preset))
-                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.SHADOWS, "shaders_shadows"))
-                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.CLOUDS, "shaders_clouds"))
-                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.WATER, "shaders_water"))
-                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.REFLECTIVE, "shaders_reflective"))
-                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.GLOW, "shaders_glow"))
-                    .addOption(windStrengthOption(builder))
-                    .addOption(coloredLightOption(builder)))
-                .addOptionGroup(builder.createOptionGroup()
-                    .setName(Lang.text("puremetal.options.section.misc"))
-                    .addOption(builder.createBooleanOption(id("generation_fps_cap"))
-                        .setName(GenerationCapOptions.name())
-                        .setTooltip(GenerationCapOptions.tooltip())
-                        .setImpact(OptionImpact.LOW)
-                        .setDefaultValue(false)
-                        .setStorageHandler(() -> {
-                        })
-                        .setBinding(GenerationFpsCap::setEnabled, GenerationFpsCap::enabled))
-                    .addOption(builder.createBooleanOption(id("battery_saver"))
-                        .setName(io.github.imcinq.puremetal.perf.BatterySaverOptions.name())
-                        .setTooltip(io.github.imcinq.puremetal.perf.BatterySaverOptions.tooltip())
-                        .setImpact(OptionImpact.LOW)
-                        .setDefaultValue(false)
-                        .setStorageHandler(() -> {
-                        })
-                        .setBinding(io.github.imcinq.puremetal.perf.BatterySaver::setEnabled, io.github.imcinq.puremetal.perf.BatterySaver::enabled))
+                    .setName(Lang.text("puremetal.options.section.display"))
                     .addOption(builder.createBooleanOption(id("hdr_highlights"))
                         .setName(io.github.imcinq.puremetal.perf.HdrHighlightsOptions.name())
                         .setTooltip(value -> io.github.imcinq.puremetal.perf.HdrHighlightsOptions.tooltip())
@@ -122,16 +88,6 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         .setStorageHandler(() -> {
                         })
                         .setBinding(io.github.imcinq.puremetal.perf.HdrHighlights::setEnabled, io.github.imcinq.puremetal.perf.HdrHighlights::enabled))
-                    .addOption(builder.createBooleanOption(id("smooth_frame_pacing"))
-                        .setName(io.github.imcinq.puremetal.perf.FramePacingOptions.name())
-                        .setTooltip(value -> io.github.imcinq.puremetal.perf.FramePacingOptions.tooltip())
-                        .setImpact(OptionImpact.LOW)
-                        .setDefaultValue(false)
-                        .setStorageHandler(() -> {
-                        })
-                        .setBinding(io.github.imcinq.puremetal.perf.FramePacing::setEnabled, io.github.imcinq.puremetal.perf.FramePacing::enabled)))
-                .addOptionGroup(builder.createOptionGroup()
-                    .setName(Lang.text("puremetal.options.section.experimental"))
                     .addOption(builder.createEnumOption(id("color_space"), ScaleConfig.ColorSpace.class)
                         .setName(ScaleOptions.colorSpaceName())
                         .setTooltip(value -> ScaleOptions.colorSpaceTooltip())
@@ -141,18 +97,66 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                         .setStorageHandler(() -> {
                         })
                         .setBinding(ScaleConfig::setColorSpace, ScaleConfig::colorSpace))
-                    .addOption(metal4Option(builder))
-                    .addOption(builder.createBooleanOption(id("high_refresh_boost"))
-                        .setName(io.github.imcinq.puremetal.perf.HighRefreshBoostOptions.name())
-                        .setTooltip(value -> io.github.imcinq.puremetal.perf.HighRefreshBoostOptions.tooltip())
+                    .addOption(builder.createBooleanOption(id("smooth_frame_pacing"))
+                        .setName(io.github.imcinq.puremetal.perf.FramePacingOptions.name())
+                        .setTooltip(value -> io.github.imcinq.puremetal.perf.FramePacingOptions.tooltip())
                         .setImpact(OptionImpact.LOW)
                         .setDefaultValue(false)
-                        // This page is built at startup, before the refresh rate is known, so the check runs each time the screen opens.
-                        .setEnabledProvider(state -> !io.github.imcinq.puremetal.perf.FramePacing.boostForced()
-                            && io.github.imcinq.puremetal.perf.FramePacing.boostDisplay(), ConfigState.UPDATE_ON_REBUILD)
                         .setStorageHandler(() -> {
                         })
-                        .setBinding(io.github.imcinq.puremetal.perf.FramePacing::setBoostEnabled, io.github.imcinq.puremetal.perf.FramePacing::boostEnabled))));
+                        .setBinding(io.github.imcinq.puremetal.perf.FramePacing::setEnabled, io.github.imcinq.puremetal.perf.FramePacing::enabled))
+                    .addOption(builder.createBooleanOption(id("allow_tearing"))
+                        .setName(io.github.imcinq.puremetal.perf.AllowTearingOptions.name())
+                        .setTooltip(value -> io.github.imcinq.puremetal.perf.AllowTearingOptions.tooltip())
+                        .setImpact(OptionImpact.LOW)
+                        .setDefaultValue(false)
+                        .setEnabledProvider(state -> !io.github.imcinq.puremetal.perf.FramePacing.tearingForced(), ConfigState.UPDATE_ON_REBUILD)
+                        .setStorageHandler(() -> {
+                        })
+                        .setBinding(io.github.imcinq.puremetal.perf.FramePacing::setTearingEnabled, io.github.imcinq.puremetal.perf.FramePacing::tearingEnabled)))
+                .addOptionGroup(builder.createOptionGroup()
+                    .setName(Lang.text("puremetal.options.section.performance"))
+                    .addOption(builder.createBooleanOption(id("battery_saver"))
+                        .setName(io.github.imcinq.puremetal.perf.BatterySaverOptions.name())
+                        .setTooltip(io.github.imcinq.puremetal.perf.BatterySaverOptions.tooltip())
+                        .setImpact(OptionImpact.LOW)
+                        .setDefaultValue(false)
+                        .setStorageHandler(() -> {
+                        })
+                        .setBinding(io.github.imcinq.puremetal.perf.BatterySaver::setEnabled, io.github.imcinq.puremetal.perf.BatterySaver::enabled))
+                    .addOption(builder.createBooleanOption(id("generation_fps_cap"))
+                        .setName(GenerationCapOptions.name())
+                        .setTooltip(GenerationCapOptions.tooltip())
+                        .setImpact(OptionImpact.LOW)
+                        .setDefaultValue(false)
+                        .setStorageHandler(() -> {
+                        })
+                        .setBinding(GenerationFpsCap::setEnabled, GenerationFpsCap::enabled)))
+                .addOptionGroup(builder.createOptionGroup()
+                    .setName(Lang.text("puremetal.options.section.advanced"))
+                    .addOption(metalApiOption(builder))))
+            .addPage(builder.createOptionPage()
+                .setName(Lang.text("puremetal.options.shaders"))
+                .addOptionGroup(builder.createOptionGroup()
+                    .setName(Lang.text("puremetal.options.section.preset"))
+                    .addOption(builder.createEnumOption(id("shaders"), io.github.imcinq.puremetal.visual.Shaders.Preset.class)
+                        .setName(io.github.imcinq.puremetal.visual.ShadersOptions.name())
+                        .setTooltip(value -> io.github.imcinq.puremetal.visual.ShadersOptions.tooltip())
+                        .setImpact(OptionImpact.MEDIUM)
+                        .setElementNameProvider(io.github.imcinq.puremetal.visual.ShadersOptions::label)
+                        .setDefaultValue(io.github.imcinq.puremetal.visual.Shaders.Preset.OFF)
+                        .setEnabled(!io.github.imcinq.puremetal.visual.Shaders.forced())
+                        .setStorageHandler(io.github.imcinq.puremetal.visual.Shaders::commitStaged)
+                        .setBinding(io.github.imcinq.puremetal.visual.Shaders::stagePreset, io.github.imcinq.puremetal.visual.Shaders::preset)))
+                .addOptionGroup(builder.createOptionGroup()
+                    .setName(Lang.text("puremetal.options.section.customize"))
+                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.SHADOWS, "shaders_shadows"))
+                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.CLOUDS, "shaders_clouds"))
+                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.WATER, "shaders_water"))
+                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.REFLECTIVE, "shaders_reflective"))
+                    .addOption(shaderToggle(builder, io.github.imcinq.puremetal.visual.Shaders.Toggle.GLOW, "shaders_glow"))
+                    .addOption(windStrengthOption(builder))
+                    .addOption(coloredLightOption(builder))));
     }
 
     /**
@@ -233,17 +237,18 @@ public final class SodiumScaleOptions implements ConfigEntryPoint {
                 io.github.imcinq.puremetal.visual.Shaders::waveStrengthPercent);
     }
 
-    /** The Metal 4 toggle: still bound to its saved value, but greyed out where Metal 4 cannot run. */
-    private static BooleanOptionBuilder metal4Option(final ConfigBuilder builder) {
-        BooleanOptionBuilder option = builder.createBooleanOption(id("metal4"))
-            .setName(Lang.text("puremetal.options.metal4"))
-            .setTooltip(ScaleOptions.metal4Tooltip())
+    /** Metal 3 or Metal 4, greyed out where Metal 4 cannot run. */
+    private static net.caffeinemc.mods.sodium.api.config.structure.EnumOptionBuilder<Metal4Config.Version> metalApiOption(final ConfigBuilder builder) {
+        return builder.createEnumOption(id("metal_api"), Metal4Config.Version.class)
+            .setName(ScaleOptions.metalApiName())
+            .setTooltip(value -> ScaleOptions.metalApiTooltip())
             .setImpact(OptionImpact.LOW)
-            .setDefaultValue(false)
+            .setElementNameProvider(ScaleOptions::metalApiLabel)
+            .setDefaultValue(Metal4Config.Version.METAL_3)
+            .setEnabled(Metal4Config.supported())
             .setStorageHandler(() -> {
             })
-            .setBinding(Metal4Config::setEnabled, Metal4Config::enabled);
-        return Metal4Config.supported() ? option : option.setEnabled(false);
+            .setBinding(Metal4Config::setVersion, Metal4Config::version);
     }
 
     /** Debug only: loads the mixin targets through the game classloader so a broken mixin fails at startup, not when the screen opens. */

@@ -18,8 +18,11 @@ public final class TerrainLod {
     public static final byte COARSE = 2;
 
     /** One coherent publication for worker threads; radius -1 disables the outer band. */
-    private record Policy(int cameraChunkX, int cameraChunkZ, int radius) {}
-    private static volatile Policy policy = new Policy(0, 0, -1);
+    private record Policy(int cameraChunkX, int cameraChunkZ, int radius, int darkBelow) {}
+    /** -Dpuremetal.lodDarkFill=false: far caves keep all their faces. */
+    private static final boolean DARK_FILL = Boolean.parseBoolean(System.getProperty("puremetal.lodDarkFill", "true"));
+    private static final int NEVER_DARK = Integer.MIN_VALUE;
+    private static volatile Policy policy = new Policy(0, 0, -1, NEVER_DARK);
     public static final int MAX_REBUILDS_PER_FRAME = 32;
 
     private TerrainLod() {
@@ -40,15 +43,28 @@ public final class TerrainLod {
         int cz = (int) Math.floor(cameraZ) >> 4;
         Minecraft mc = Minecraft.getInstance();
         int r = fullRadius(mc.options.getEffectiveRenderDistance(), TerrainLodConfig.enabled() && MetalUpscaler.active(), TerrainLodConfig.ratioPercent());
+        // Without sky light (Nether, End) darkness says nothing about being underground.
+        int dark = DARK_FILL && mc.level != null && mc.level.dimensionType().hasSkyLight() ? mc.level.getSeaLevel() : NEVER_DARK;
         Policy old = policy;
-        boolean changed = cx != old.cameraChunkX || cz != old.cameraChunkZ || r != old.radius;
-        if (changed) policy = new Policy(cx, cz, r);
+        boolean changed = cx != old.cameraChunkX || cz != old.cameraChunkZ || r != old.radius || dark != old.darkBelow;
+        if (changed) policy = new Policy(cx, cz, r, dark);
         return changed;
     }
 
     /** Offline tests: sets the published camera chunk and radius directly. */
     public static void setForTest(final int chunkX, final int chunkZ, final int fullRadius) {
-        policy = new Policy(chunkX, chunkZ, fullRadius);
+        policy = new Policy(chunkX, chunkZ, fullRadius, NEVER_DARK);
+    }
+
+    /** Offline tests: far caves below this height are filled. */
+    public static void setDarkBelowForTest(final int y) {
+        Policy p = policy;
+        policy = new Policy(p.cameraChunkX, p.cameraChunkZ, p.radius, y);
+    }
+
+    /** Mesher threads: dark, dry space below this height is filled in the outer band (sea level). */
+    public static int darkBelow() {
+        return policy.darkBelow;
     }
 
     public static int radius() {

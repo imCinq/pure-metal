@@ -4,8 +4,13 @@ import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
+import io.github.imcinq.puremetal.MixinHooks;
 import io.github.imcinq.puremetal.lod.CoarseMesher;
+import io.github.imcinq.puremetal.lod.FaceGrid;
+import io.github.imcinq.puremetal.lod.FaceMerger;
 import io.github.imcinq.puremetal.lod.LodState;
+import io.github.imcinq.puremetal.lod.LodTextureRepeat;
+import io.github.imcinq.puremetal.lod.TerrainLod;
 import io.github.imcinq.puremetal.lod.VanillaEmitter;
 import net.minecraft.client.color.block.BlockColors;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
@@ -37,10 +42,9 @@ public abstract class SectionCompilerMixin {
     @Shadow @Final private BlockColors blockColors;
     @Shadow @Final private FluidStateModelSet fluidModelSet;
 
-    // Anchored on SectionPos.origin() so NeoForge's 4-arg delegator is skipped while both Fabric's 4-arg
-    // and NeoForge's 5-arg compile bodies are hooked without descriptor mismatch.
+    // A bare "compile" selects only the first overload, on NeoForge one that just calls the other. Only the body has the calls below.
     @Inject(
-        method = "compile",
+        method = {MixinHooks.COMPILE, MixinHooks.COMPILE_NEOFORGE},
         at = @At(value = "INVOKE", target = "Lnet/minecraft/core/SectionPos;origin()Lnet/minecraft/core/BlockPos;")
     )
     private void puremetal$beginLod(
@@ -48,13 +52,14 @@ public abstract class SectionCompilerMixin {
         @Local(argsOnly = true) final SectionPos sectionPos,
         @Local(argsOnly = true) final RenderSectionRegion region
     ) {
-        if (!io.github.imcinq.puremetal.MixinHooks.vanillaLodReady()) return;
+        if (!MixinHooks.vanillaLodReady()) return;
         CoarseMesher.begin(region, sectionPos.x(), sectionPos.y(), sectionPos.z(), this.ambientOcclusion, this.blockModelSet, this.blockColors,
-            io.github.imcinq.puremetal.MixinHooks.vanillaWaterReady() ? this.fluidModelSet : null);
+            MixinHooks.vanillaWaterReady() ? this.fluidModelSet : null,
+            FaceGrid.ENABLED && MixinHooks.vanillaFacesReady() && LodTextureRepeat.ready(false));
     }
 
     @WrapOperation(
-        method = "compile",
+        method = {MixinHooks.COMPILE, MixinHooks.COMPILE_NEOFORGE},
         at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/block/ModelBlockRenderer;tesselateBlock(Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFFLnet/minecraft/client/renderer/block/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;J)V")
     )
     private void puremetal$coarseBlock(
@@ -63,22 +68,27 @@ public abstract class SectionCompilerMixin {
         final Operation<Void> original
     ) {
         CoarseMesher mesher = CoarseMesher.current();
+        BlockQuadOutput target = output;
         if (mesher != null) {
             int lx = pos.getX() & 15;
             int ly = pos.getY() & 15;
             int lz = pos.getZ() & 15;
+            FaceMerger merger = mesher.merger();
+            if (merger != null) {
+                target = merger.collect(output);
+            }
             if (mesher.covers(lx, ly, lz)) {
                 mesher.emitIfOrigin(lx, ly, lz, VanillaEmitter.of(output));
                 return;
             }
         }
         // Snow layers on leaves mesh through the leaf-waving snow alias (SnowOnLeaves); every other block passes its own model.
-        original.call(renderer, output, x, y, z, level, pos, state, io.github.imcinq.puremetal.visual.SnowOnLeaves.wrap(model, state, level, pos), seed);
+        original.call(renderer, target, x, y, z, level, pos, state, io.github.imcinq.puremetal.visual.SnowOnLeaves.wrap(model, state, level, pos), seed);
     }
 
     /** Emits a merged water top next to the fluid renderer's own faces; the renderer skips those tops itself. */
     @WrapWithCondition(
-        method = "compile",
+        method = {MixinHooks.COMPILE, MixinHooks.COMPILE_NEOFORGE},
         at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/block/FluidRenderer;tesselate(Lnet/minecraft/client/renderer/block/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/client/renderer/block/FluidRenderer$Output;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;)V")
     )
     private boolean puremetal$coarseWater(
@@ -90,6 +100,9 @@ public abstract class SectionCompilerMixin {
             int lx = pos.getX() & 15;
             int ly = pos.getY() & 15;
             int lz = pos.getZ() & 15;
+            if (mesher.merger() != null) {
+                VanillaEmitter.ofFluid(output);
+            }
             if (mesher.startsWaterTop(lx, ly, lz)) {
                 mesher.emitWaterTop(lx, ly, lz, VanillaEmitter.ofFluid(output));
             }
@@ -97,8 +110,24 @@ public abstract class SectionCompilerMixin {
         return true;
     }
 
+    /** The layers are built right after this: write what was kept back. */
     @Inject(
-        method = "compile",
+        method = {MixinHooks.COMPILE, MixinHooks.COMPILE_NEOFORGE},
+        at = @At(value = "INVOKE", target = "Ljava/util/Map;entrySet()Ljava/util/Set;", ordinal = 0)
+    )
+    private void puremetal$flushFaces(final CallbackInfoReturnable<SectionCompiler.Results> cir) {
+        CoarseMesher mesher = CoarseMesher.current();
+        FaceMerger merger = mesher == null ? null : mesher.merger();
+        if (merger != null) {
+            mesher.emitDarkFaces(merger);
+            merger.flush();
+            mesher.emitColumns(VanillaEmitter.current());
+            mesher.emitMergedWater(VanillaEmitter.current(), false);
+        }
+    }
+
+    @Inject(
+        method = {MixinHooks.COMPILE, MixinHooks.COMPILE_NEOFORGE},
         at = @At(
             value = "FIELD",
             target = "Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;visibilitySet:Lnet/minecraft/client/renderer/chunk/VisibilitySet;",
@@ -111,6 +140,9 @@ public abstract class SectionCompilerMixin {
         @Local final SectionCompiler.Results results
     ) {
         byte state = CoarseMesher.end();
+        if (state == TerrainLod.FULL && results.renderedLayers.isEmpty()) {
+            state = TerrainLod.NONE;
+        }
         if ((Object) results instanceof LodState lod) {
             lod.puremetal$setLodState(state);
         }

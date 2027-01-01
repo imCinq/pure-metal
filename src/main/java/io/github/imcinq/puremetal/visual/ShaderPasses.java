@@ -133,6 +133,7 @@ public final class ShaderPasses {
         if (!enabled()) {
             return;
         }
+        lightPassReached = true;
         boolean packed = closeWindow();
         if (!packed && !forceLightPass()) {
             if (needsLightData()) {
@@ -160,7 +161,9 @@ public final class ShaderPasses {
         boolean needLight = packed || needsLightData();
         int flags = lightFlags() | skyFlags(skyStaged) | (!needLight && skyStaged ? 8 : 0);
         boolean done;
-        if (!needLight && skyStaged && !voxelDebug && !sun && !cloudsStaged && !waterStaged && !io.github.imcinq.puremetal.bench.PassTiming.ENABLED
+        if (skyBeforeDh && !needLight && !voxelDebug && !sun && !cloudsStaged && !waterStaged) {
+            done = true; // the sky was all there was to draw
+        } else if (!needLight && skyStaged && !skyBeforeDh && !voxelDebug && !sun && !cloudsStaged && !waterStaged && !io.github.imcinq.puremetal.bench.PassTiming.ENABLED
             && pass instanceof FrontendRenderPassAccessor inPassAccessor && MetalShaders.skyInPass(inPassAccessor.puremetal$backend(), flags)) {
             done = true;
         } else {
@@ -195,6 +198,7 @@ public final class ShaderPasses {
         if (!enabled()) {
             return;
         }
+        lightPassReached = true;
         boolean packed = closeWindow();
         if (!packed && !forceLightPass()) {
             if (needsLightData()) {
@@ -339,6 +343,9 @@ public final class ShaderPasses {
         waterUnder = false;
         skyWanted = false;
         skySuppressed = false;
+        skyBeforeDh = false;
+        lightPassReached = false;
+        dhFades = 0;
         gradeOverworld = false;
         atmosWanted = false;
         if (!enabled()) {
@@ -436,6 +443,7 @@ public final class ShaderPasses {
         // Phase 8: the water needs this frame's sky block (the analytic sky runs: overworld, not in a fluid, no blindness) and the temporal camera rule.
         if ((skyWanted || waterUnder) && Shaders.water() && io.github.imcinq.puremetal.backend.MetalUpscaler.active()) {
             waterWanted = true;
+            waterPartial = partial;
             WATER.fog[0] = camera.fogData.environmentalStart;
             WATER.fog[1] = camera.fogData.environmentalEnd;
             WATER.fog[2] = camera.fogData.renderDistanceStart;
@@ -552,6 +560,10 @@ public final class ShaderPasses {
     /** The analytic sky replaces vanilla's sky disc and sunrise fan this frame (captureFrame), and the sky renderer did leave them out (the mixin). */
     private static boolean skyWanted;
     private static boolean skySuppressed;
+    /** The sky was already drawn this frame, under Distant Horizons' terrain: the light pass leaves it out. */
+    private static boolean skyBeforeDh;
+    /** The P1 hook ran this frame (then the sky is drawn, too late for {@link #skyBeforeDh(RenderPass)}). */
+    private static boolean lightPassReached;
     private static net.minecraft.client.renderer.fog.@Nullable FogData skyFogData;
     private static boolean warnedSky;
     private static boolean loggedSky;
@@ -880,8 +892,51 @@ public final class ShaderPasses {
             underwaterStaged = false;
             MetalVoxels.stageUnderwater(null, false, 0, 0, 0.0F, 0.0F, 0.0F);
         }
+        if (dhHazeDimension != level.dimension()) {
+            resetDhHaze();
+            dhHazeDimension = level.dimension();
+        }
+        long now = System.nanoTime();
+        boolean lods = dhTerrainSeen && now - dhTerrainNanos < DH_TERRAIN_KEEP_NANOS;
+        // About a second to change over, so terrain that starts or stops loading does not make the haze jump.
+        double step = Math.max(0.0, Math.min(0.1, (now - lodLinkNanos) * 1.0e-9));
+        lodLinkNanos = now;
+        m.lodLink = lods ? Math.min(1.0, m.lodLink + step) : Math.max(0.0, m.lodLink - step);
         m.compute();
         atmosWanted = flags != 0;
+    }
+
+    /** Distant Horizons drew terrain this recently: nearby chunks use the haze they share with it (not per frame, or looking at the ground would change it). */
+    private static final long DH_TERRAIN_KEEP_NANOS = 10_000_000_000L;
+    private static final double[] LOD_HAZE = new double[3];
+    private static boolean dhTerrainSeen;
+    private static long dhTerrainNanos;
+    private static long lodLinkNanos;
+    private static net.minecraft.resources.@Nullable ResourceKey<net.minecraft.world.level.Level> dhHazeDimension;
+
+    /** Another world or dimension: its haze starts without Distant Horizons terrain. */
+    private static void resetDhHaze() {
+        dhTerrainSeen = false;
+        if (atmos != null) {
+            atmos.lodLink = 0.0;
+        }
+    }
+
+    /** Distant Horizons terrain is drawn with Pure Metal's shading this frame. */
+    public static void noteDhTerrain() {
+        dhTerrainSeen = true;
+        dhTerrainNanos = System.nanoTime();
+    }
+
+    private static float dhFadeStart;
+    private static float dhFadeEnd;
+    private static int dhFades;
+
+    /** Distant Horizons blends nearby chunks into its terrain between these distances now (once or twice a frame, its fade mode). */
+    public static void noteDhFade(final float start, final float end) {
+        dhFadeStart = start;
+        dhFadeEnd = end;
+        dhFades++;
     }
 
     private static volatile boolean dhReady;
@@ -931,11 +986,25 @@ public final class ShaderPasses {
         b.putFloat((float) SUN_LIGHT.ambient[0]).putFloat((float) SUN_LIGHT.ambient[1]).putFloat((float) SUN_LIGHT.ambient[2]).putFloat((float) SUN_LIGHT.bounce);
         // 3: horizonCol (sRGB vanilla fog / horizon sky color), clearness (w)
         double rr = Math.max(0.0, Math.min(1.0, rain));
-        b.putFloat(camera.fogData.color.x()).putFloat(camera.fogData.color.y()).putFloat(camera.fogData.color.z()).putFloat((float) (1.0 - 0.7 * rr));
+        // With the haze on for nearby chunks, the LODs get the same one: color, density and glow come from its model.
+        AtmosModel near = atmosWanted && Shaders.haze() && atmos != null && atmos.mode == AtmosModel.MODE_OVERWORLD ? atmos : null;
+        if (near != null) {
+            near.overworldHazeColor(LOD_HAZE);
+            b.putFloat((float) LOD_HAZE[0]).putFloat((float) LOD_HAZE[1]).putFloat((float) LOD_HAZE[2]);
+        } else {
+            b.putFloat(camera.fogData.color.x()).putFloat(camera.fogData.color.y()).putFloat(camera.fogData.color.z());
+        }
+        b.putFloat((float) (1.0 - 0.7 * rr));
         // 4: glowCol (sun forward glow), invFogEnd (w)
         double gs = AtmosModel.GLOW_STRENGTH * (1.0 - 0.8 * rr);
         double fogEnd = Math.max(camera.fogData.renderDistanceEnd, 64.0);
-        b.putFloat((float) (SUN_LIGHT.color[0] * gs)).putFloat((float) (SUN_LIGHT.color[1] * gs)).putFloat((float) (SUN_LIGHT.color[2] * gs)).putFloat((float) (1.0 / fogEnd));
+        if (near != null) {
+            near.overworldGlow(LOD_HAZE);
+            b.putFloat((float) LOD_HAZE[0]).putFloat((float) LOD_HAZE[1]).putFloat((float) LOD_HAZE[2]);
+        } else {
+            b.putFloat((float) (SUN_LIGHT.color[0] * gs)).putFloat((float) (SUN_LIGHT.color[1] * gs)).putFloat((float) (SUN_LIGHT.color[2] * gs));
+        }
+        b.putFloat((float) (1.0 / fogEnd));
         // 5: camX (wrapped), camZ (wrapped), animated time (s), fogEnd
         double cx = camera.pos.x;
         double cz = camera.pos.z;
@@ -950,7 +1019,11 @@ public final class ShaderPasses {
         float hazeRate = q >= 3 ? 1.0F / 700.0F : q == 2 ? 1.0F / 850.0F : 1.0F / 1000.0F;
         float hazeCap = q >= 3 ? 0.68F : q == 2 ? 0.60F : 0.50F;
         float hazeDesat = q >= 3 ? 0.40F : q == 2 ? 0.35F : 0.30F;
-        b.putFloat(hazeRate).putFloat(hazeCap).putFloat(hazeDesat).putFloat(0.0F);
+        if (near != null) {
+            b.putFloat((float) near.lodHazeDensity()).putFloat(0.85F).putFloat(0.0F).putFloat(1.0F);
+        } else {
+            b.putFloat(hazeRate).putFloat(hazeCap).putFloat(hazeDesat).putFloat(0.0F);
+        }
         b.flip();
         dhReady = MetalShaders.dhParams(b);
     }
@@ -998,6 +1071,9 @@ public final class ShaderPasses {
         m.height = color.getHeight(0);
         m.projectionY = LEVEL_PROJECTION[5];
         m.seconds = animatedSeconds();
+        m.fadeStart = dhFadeStart;
+        m.fadeEnd = dhFadeEnd;
+        m.fades = dhReady ? dhFades : 0;
         java.nio.ByteBuffer block = atmosBlock;
         if (block == null) {
             block = java.nio.ByteBuffer.allocateDirect(AtmosModel.PARAM_BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN);
@@ -1034,6 +1110,7 @@ public final class ShaderPasses {
     private static final double[] WATER_CAMERA = new double[3];
     /** The water runs this frame (captureFrame): Medium or High, the analytic sky staged, temporal camera rule. */
     private static boolean waterWanted;
+    private static float waterPartial;
     /** Phase 9: this frame's water is the slim under water pass (captureFrame). */
     private static boolean waterUnder;
     private static boolean waterAllocated;
@@ -1096,6 +1173,12 @@ public final class ShaderPasses {
         m.followDay = Shaders.haze();
         double above = waterSurfaceY - m.camY;
         m.surfaceAbove = above > 0.05 && !OPEN_WATER.standaloneWall() ? above : 0.05; // also before the first search (NaN)
+        ClientLevel level = Minecraft.getInstance().level;
+        if (level != null && Shaders.waterRipples() && !ShaderCostBench.ENABLED) {
+            WaterRippleFeed.update(level, m.camX, m.camY, m.camZ, waterPartial, Shaders.quality() >= 3);
+        } else {
+            WaterRippleFeed.stop(true);
+        }
         int view = ShadersIsolate.waterView();
         m.debugView = view != 0 ? view : DEBUG_WATER ? 1 : 0;
         m.compute();
@@ -1245,6 +1328,7 @@ public final class ShaderPasses {
 
     /** Water turned off (preset, property, F3+K) or Shaders off: frees the water targets. One static check when nothing is allocated. */
     private static void releaseWater() {
+        WaterRippleFeed.stop(true);
         waterOpen = false;
         waterArmed = false;
         waterArmNext = false;
@@ -1318,9 +1402,29 @@ public final class ShaderPasses {
         return ok;
     }
 
-    /** Light pass flags with the sky bits when the sky block was staged. */
+    /**
+     * Distant Horizons is about to draw its terrain into the world: draws the sky first. {@code pass}: the open world pass (classic transparency), or null when none
+     * is open (OIT). When it cannot be drawn here, the light pass draws it as it does without Distant Horizons.
+     */
+    public static void skyBeforeDh(final @Nullable RenderPass pass) {
+        if (!enabled() || skyBeforeDh || lightPassReached || !skySuppressed || SKY.viewSky) {
+            return;
+        }
+        if (pass != null) {
+            long size = pass instanceof FrontendRenderPassAccessor sized ? MetalShaders.passSize(sized.puremetal$backend()) : 0L;
+            skyBeforeDh = size != 0L && prepareSky((int)(size >>> 32), (int)(size & 0xFFFFFFFFL))
+                && MetalShaders.skyInPass(((FrontendRenderPassAccessor)pass).puremetal$backend(), 2 | 8);
+            return;
+        }
+        com.mojang.blaze3d.pipeline.RenderTarget main = Minecraft.getInstance().gameRenderer.mainRenderTarget();
+        GpuTextureView color = main.getColorTextureView();
+        GpuTextureView depth = main.getDepthTextureView();
+        skyBeforeDh = color != null && depth != null && prepareSky(depth.getWidth(0), depth.getHeight(0)) && MetalShaders.skyStandalone(color, depth);
+    }
+
+    /** Light pass flags with the sky bits when the sky block was staged and the sky is not drawn yet. */
     private static int skyFlags(final boolean staged) {
-        return staged ? 2 | (SKY.viewSky ? 4 : 0) : 0;
+        return staged && !skyBeforeDh ? 2 | (SKY.viewSky ? 4 : 0) : 0;
     }
 
     private static void noteSkyResult(final boolean staged, final boolean done) {
@@ -1527,6 +1631,7 @@ public final class ShaderPasses {
     public static void releaseLight() {
         MetalShaders.cancelLateClouds();
         WaveSprites.clear();
+        resetDhHaze();
         releaseAtmos(); // independent of the light texture: the atmosphere can run without P1 (its targets are not tied to it)
         if (dhReady) {
             dhReady = false;

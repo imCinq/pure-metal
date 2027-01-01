@@ -1,6 +1,7 @@
 package io.github.imcinq.puremetal.mixin.perf;
 
 import com.mojang.blaze3d.vertex.MeshData;
+import io.github.imcinq.puremetal.perf.TerrainDrawList;
 import io.github.imcinq.puremetal.perf.TerrainFaceCulling;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.CompiledSectionMesh;
@@ -15,7 +16,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /** Stores per-layer directional face buckets directly on CompiledSectionMesh for O(1) lookup during draw extraction. */
 @Mixin(CompiledSectionMesh.class)
-public abstract class CompiledSectionMeshCullingMixin implements TerrainFaceCulling.CompiledMeshBucketsHolder {
+public abstract class CompiledSectionMeshCullingMixin implements TerrainFaceCulling.CompiledMeshBucketsHolder, TerrainDrawList.Holder {
+    @Unique private TerrainDrawList.@Nullable Slots puremetal$slots;
     @Unique private TerrainFaceCulling.@Nullable Buckets puremetal$solidBuckets;
     @Unique private TerrainFaceCulling.@Nullable Buckets puremetal$cutoutBuckets;
 
@@ -34,6 +36,16 @@ public abstract class CompiledSectionMeshCullingMixin implements TerrainFaceCull
         if (cutout instanceof TerrainFaceCulling.MeshBucketsHolder holder) {
             this.puremetal$cutoutBuckets = holder.puremetal$faceBuckets();
         }
+    }
+
+    @Override
+    public TerrainDrawList.@Nullable Slots puremetal$slots() {
+        return this.puremetal$slots;
+    }
+
+    @Override
+    public void puremetal$setSlots(final TerrainDrawList.@Nullable Slots slots) {
+        this.puremetal$slots = slots;
     }
 
     @Override

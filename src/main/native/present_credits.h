@@ -81,6 +81,13 @@ static inline PMPresentLease pm_credits_acquire(PMPresentCredits *c, long timeou
     return result;
 }
 
+static inline int pm_credits_held(PMPresentCredits *c) {
+    pthread_mutex_lock(&c->lock);
+    int held = (c->held[0] != 0) + (c->held[1] != 0);
+    pthread_mutex_unlock(&c->lock);
+    return held;
+}
+
 // Associates the active pacing interval with a still-held credit ticket so fast turnover on the other slot cannot evict it.
 static inline void pm_credits_set_pace(PMPresentCredits *c, PMPresentLease lease, uint64_t paceNs) {
     if (!lease.ticket) return;

@@ -43,7 +43,7 @@ public final class MetalNative {
     private static MethodHandle H_shaderBenchCapture, H_takeShaderBench;
     private static MethodHandle H_passTimingEnable, H_passTimingReset, H_takePassTiming, H_takePassTimingDropped;
     private static MethodHandle H_modelsInit, H_modelReset, H_modelReady, H_modelStore, H_modelRender;
-    private static MethodHandle H_probeEnable, H_takeProbeStats, H_passProbeQueries, H_takePassTrace, H_setOption, H_metal4Enable, H_metal4Encoding;
+    private static MethodHandle H_probeEnable, H_takeProbeStats, H_passProbeQueries, H_takePassTrace, H_setOption, H_metal4Switch, H_metal4Enable, H_metal4Encoding;
     private static MethodHandle H_submit, H_completed, H_waitSubmit, H_waitIdle;
     private static MethodHandle H_sampleGpuTimestampNs, H_queryPoolCreate, H_queryPoolDestroy, H_queryWrite, H_queryRead, H_queryReadRange;
     // Resources.
@@ -57,8 +57,8 @@ public final class MetalNative {
     private static MethodHandle H_passDraw, H_passDrawIndexed, H_passMultiDrawIndexed, H_passMultiDrawIndexedSeparate;
     private static MethodHandle H_passMultiDraw, H_passMultiDrawSeparate, H_passDrawIndexedIndirect, H_passDrawIndirect;
     // Surface.
-    private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetDisplayP3, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
-    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersSkyInpass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_clearAlphaScene, H_shadersPrewarm, H_shadersCloudsReady, H_shadersCloudDh, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterFeatures, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_wavePlayer, H_dhParams, H_passBindDh, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease, H_shadersReflect, H_shadersReflectRelease, H_shadersUnderwater, H_shadersP1Plan;
+    private static MethodHandle H_surfaceCreate, H_surfaceConfigure, H_surfaceBlit, H_surfaceDestroy, H_surfaceTakeStats, H_surfaceShownTotal, H_surfaceTakePresentGpu, H_surfaceTextureBusy, H_surfaceSetPacing, H_surfaceDisplaySync, H_surfaceSetHdr, H_surfaceSetDisplayP3, H_surfaceSetHdrBoost, H_surfaceEdrHeadroom, H_surfaceEdrMax, H_surfaceHdrLinear, H_surfaceHdrState;
+    private static MethodHandle H_upscale, H_upscaleReset, H_clearAlpha, H_temporalSupported, H_temporalNativeAaSupported, H_temporalMarkOpaque, H_temporalPrewarm, H_temporalPrepare, H_temporalUpscale, H_temporalInfo, H_shadersLightPass, H_shadersSkyInpass, H_shadersLightRelease, H_shadersSunRelease, H_temporalPrepareSpec, H_shadersResolvePrepare, H_shadersResolve, H_texture3dCreate, H_copy3dBatch, H_shadersVoxelDebug, H_shadersSunPass, H_shadersSkyParams, H_shadersResolveGraded, H_clearAlphaGraded, H_clearAlphaScene, H_shadersPrewarm, H_shadersCloudsReady, H_shadersCloudDh, H_shadersCloudParams, H_shadersCloudShadow, H_shadersClouds, H_shadersCloudsRelease, H_shadersWaterParams, H_shadersWaterFeatures, H_shadersWaterPrep, H_passBindWater, H_passBindWave, H_waveGrid, H_waveParams, H_wavePlayer, H_dhParams, H_passBindDh, H_shadersWaterSky, H_shadersWaterInpass, H_shadersWaterRelease, H_shadersAtmos, H_shadersAtmosRelease, H_shadersReflect, H_shadersReflectRelease, H_shadersUnderwater, H_shadersWaterRipples, H_shadersP1Plan;
 
     private MetalNative() {
     }
@@ -158,6 +158,7 @@ public final class MetalNative {
         H_takeStat = fn("pm_take_stat", true, L, L, I);
         H_setOption = fn("pm_set_option", false, null, L, I, I);
         H_metal4Enable = fn("pm_metal4_enable", false, I, L, I, L, I);
+        H_metal4Switch = fn("pm_metal4_switch", false, I, L, L, I, L, I);
         H_metal4Encoding = fn("pm_metal4_encoding", false, I, L, L, I);
 
         H_bufferCreate = fn("pm_buffer_create", false, L, L, L);
@@ -217,6 +218,7 @@ public final class MetalNative {
         H_surfaceBlit = fn("pm_surface_blit", false, I, L, L, L, L, I, I);
         H_surfaceTextureBusy = fn("pm_surface_texture_busy", false, I, L, L);
         H_surfaceDestroy = fn("pm_surface_destroy", false, I, L);
+        H_surfaceShownTotal = fn("pm_surface_shown_total", true, L, L);
         H_surfaceTakeStats = fn("pm_surface_take_stats", true, null, L, L);
         H_surfaceTakePresentGpu = fn("pm_surface_take_present_gpu", true, null, L, L);
         H_upscale = fn("pm_upscale", false, I, L, L, L, I, F, I);
@@ -269,6 +271,7 @@ public final class MetalNative {
         H_shadersReflect = fn("pm_shaders_reflect", false, I, L, L, L, L, L, L, L, I, L, I, L, I);
         H_shadersReflectRelease = fn("pm_shaders_reflect_release", false, null, L);
         H_shadersAtmosRelease = fn("pm_shaders_atmos_release", false, null, L);
+        H_shadersWaterRipples = fn("pm_shaders_water_ripples", false, I, L, L, I, F, F, F, I);
         H_shadersUnderwater = fn("pm_shaders_underwater", false, I, L, L, I, I, I, F, F, F);
     }
 
@@ -347,7 +350,7 @@ public final class MetalNative {
         }
     }
 
-    /** Creates the device; {@code metal4} asks for the Metal 4 command model (decided here, for the session). */
+    /** Creates the device; {@code metal4} asks for the Metal 4 command model ({@link #metal4Switch} changes it later). */
     static long deviceCreate(final int a0, final int metal4) {
         try {
             return (long) H_deviceCreate.invokeExact(a0, metal4);
@@ -1245,6 +1248,15 @@ public final class MetalNative {
         }
     }
 
+    /** The ripple slopes (see WaterRipples; 0 keeps the last ones) and where they are; {@code quality} 0: none, 1 High, 2 Ultra. */
+    static int shadersWaterRipples(final long device, final long slopes, final int size, final float x, final float z, final float inverseSpan, final int quality) {
+        try {
+            return (int)H_shadersWaterRipples.invokeExact(device, slopes, size, x, z, inverseSpan, quality);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
     /** The roof map (see WaterFloor, 0: none) and the camera for the underwater sun shafts. */
     static int shadersUnderwater(final long device, final long roof, final int changed, final int camX, final int camZ, final float fracX, final float fracZ,
                                  final float surfaceY) {
@@ -1356,6 +1368,14 @@ public final class MetalNative {
         }
     }
 
+    static long surfaceShownTotal(final long a0) {
+        try {
+            return (long) H_surfaceShownTotal.invokeExact(a0);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
     static void surfaceTakeStats(final long a0, final long a1) {
         try {
             H_surfaceTakeStats.invokeExact(a0, a1);
@@ -1376,6 +1396,18 @@ public final class MetalNative {
     static int metal4Enable(final long device, final int enable, final long reason, final int cap) {
         try {
             return (int) H_metal4Enable.invokeExact(device, enable, reason, cap);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Switches the command model between two submits. Returns 1 when the device runs the one asked for, 0 when it stays on the old one,
+     * with the reason written to reason, and -1 when something is being recorded and it has to be tried again after the next submit.
+     */
+    static int metal4Switch(final long device, final long surface, final int enable, final long reason, final int cap) {
+        try {
+            return (int) H_metal4Switch.invokeExact(device, surface, enable, reason, cap);
         } catch (Throwable t) {
             throw rethrow(t);
         }

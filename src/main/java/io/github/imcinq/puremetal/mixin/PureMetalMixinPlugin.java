@@ -20,6 +20,7 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
     private static Boolean sodiumOptionListSupported;
     private static Boolean shaderToggleLiveSupported;
     private static Boolean sodiumLodSupported;
+    private static Boolean sodiumHiddenSupported;
     @Override
     public void onLoad(final String mixinPackage) {
         if (BOOT_APPLIED.compareAndSet(false, true)) {
@@ -40,7 +41,9 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         }
         if (mixinClassName.endsWith(".compat.DistantHorizonsApiMixin") || mixinClassName.endsWith(".compat.DistantHorizonsCloudMixin")
             || mixinClassName.endsWith(".compat.DistantHorizonsChatMixin")
-            || mixinClassName.endsWith(".compat.DistantHorizonsDepthMixin")) {
+            || mixinClassName.endsWith(".compat.DistantHorizonsDepthMixin")
+            || mixinClassName.endsWith(".compat.DistantHorizonsSkyMixin")
+            || mixinClassName.endsWith(".compat.DistantHorizonsFadeMixin")) {
             return io.github.imcinq.puremetal.backend.DistantHorizonsExperiment.enabled();
         }
         if (mixinClassName.endsWith(".perf.sodium.FluidDefaultContextMixin")) {
@@ -107,6 +110,13 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         if (mixinClassName.endsWith(".perf.SectionRenderDispatcherPacerMixin")) {
             return !SODIUM && !Boolean.getBoolean("puremetal.disableChunkBuildPacer") && isChunkBuildPacerSupported(targetClassName);
         }
+        if (mixinClassName.endsWith(".perf.UberGpuBufferSizeMixin")) {
+            return !SODIUM && io.github.imcinq.puremetal.perf.TerrainHeapSize.ENABLED;
+        }
+        if (mixinClassName.endsWith(".perf.LevelRendererDrawListMixin") || mixinClassName.endsWith(".perf.UberGpuBufferSlotsMixin")) {
+            return !SODIUM && io.github.imcinq.puremetal.perf.TerrainFaceCulling.ENABLED
+                && !"false".equalsIgnoreCase(System.getProperty("puremetal.terrainList"));
+        }
         if (mixinClassName.endsWith(".perf.LevelRendererEarlyUploadMixin")
             || mixinClassName.endsWith(".perf.LevelExtractorEarlyUploadMixin")) {
             return !SODIUM && !Boolean.getBoolean("puremetal.disableEarlyTerrainUpload");
@@ -125,7 +135,8 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
         // Terrain LOD hooks the mesher that is actually in use: Sodium's when it is installed, vanilla's otherwise.
         if (mixinClassName.endsWith(".lod.LodTextureShaderMixin")) {
             return Boolean.parseBoolean(System.getProperty("puremetal.experimentalLodTextures", "true"))
-                || Boolean.parseBoolean(System.getProperty("puremetal.rgssEarlyOut", "true"));
+                || Boolean.parseBoolean(System.getProperty("puremetal.rgssEarlyOut", "true"))
+                || Boolean.parseBoolean(System.getProperty("puremetal.skyClip", "true"));
         }
         if (mixinClassName.contains(".lod.sodium.DefaultFluidRenderer")) {
             // Water tops are only merged when a hook is there to skip them. Sodium 0.9.2 tests the top face with
@@ -139,9 +150,22 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
             }
             return supported;
         }
+        if (mixinClassName.endsWith(".lod.sodium.BlockRendererFacesMixin")) {
+            // Without it far blocks merge as 2x2x2 cells.
+            return SODIUM && isSodiumLodSupported() && isSodiumFacesSupported();
+        }
         if (mixinClassName.contains(".lod.sodium.")) {
             // The state interfaces, mesher and manager hooks only work together; one shared shape check skips all of them.
             return SODIUM && isSodiumLodSupported();
+        }
+        if (mixinClassName.contains(".hidden.sodium.")) {
+            // HiddenTerrain.ENABLED, read here: loading that class now would load game classes before other mods' mixins are ready.
+            return SODIUM && Boolean.parseBoolean(System.getProperty("puremetal.hiddenTerrain", "true")) && isSodiumHiddenSupported();
+        }
+        if (mixinClassName.contains(".hidden.")) {
+            if (!Boolean.parseBoolean(System.getProperty("puremetal.hiddenTerrain", "true"))) return false;
+            if (mixinClassName.endsWith(".RenderSectionRegionMixin") || mixinClassName.endsWith(".SectionCompilerMixin")) return !SODIUM;
+            return true;
         }
         if (mixinClassName.contains(".visual.sodium.")) {
             return SODIUM;
@@ -181,7 +205,46 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
                 && io.github.imcinq.puremetal.lod.sodium.SodiumLodSupport.renderContext(inspectClass(
                     "net.caffeinemc.mods.sodium.client.world.cloned.ChunkRenderContext"))
                 && io.github.imcinq.puremetal.lod.sodium.SodiumLodSupport.renderCache(inspectClass(
-                    "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderCache"));
+                    "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderCache"))
+                && linksToSodium("Terrain LOD", io.github.imcinq.puremetal.lod.sodium.SodiumLodSupport.CORE_CLASSES);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    /** Leaving out hidden terrain needs the mesher, the section lists and the manager together, or none of them. */
+    private static synchronized boolean isSodiumHiddenSupported() {
+        if (sodiumHiddenSupported == null) {
+            try {
+                String chunk = "net.caffeinemc.mods.sodium.client.render.chunk.";
+                sodiumHiddenSupported = io.github.imcinq.puremetal.perf.sodium.SodiumHiddenSupport.fits(
+                        inspectClass(chunk + "compile.tasks.ChunkBuilderMeshingTask"), inspectClass(chunk + "lists.ChunkRenderList"),
+                        inspectClass(chunk + "RenderSectionManager"), inspectClass(chunk + "DefaultChunkRenderer"))
+                    && linksToSodium("Hidden terrain", io.github.imcinq.puremetal.perf.sodium.SodiumHiddenSupport.CLASSES);
+            } catch (Throwable unavailable) {
+                sodiumHiddenSupported = false;
+            }
+            if (!sodiumHiddenSupported) LOGGER.info("Pure Metal: hidden terrain is drawn, this Sodium version is not supported");
+        }
+        return sodiumHiddenSupported;
+    }
+
+    /** Does the installed Sodium have every member that these classes of ours use? */
+    private static boolean linksToSodium(final String what, final java.util.List<String> classes) {
+        final String refusal = io.github.imcinq.puremetal.scale.SodiumUiShape.linkRefusal(PureMetalMixinPlugin::readClassOrNull, classes);
+        if (refusal != null) LOGGER.info("Pure Metal: {} does not fit this Sodium: {}", what, refusal);
+        return refusal == null;
+    }
+
+    private static boolean isSodiumFacesSupported() {
+        try {
+            boolean supported = io.github.imcinq.puremetal.lod.sodium.SodiumLodSupport.blockRenderer(inspectClass(
+                "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer"))
+                && linksToSodium("Merging far faces", io.github.imcinq.puremetal.lod.sodium.SodiumLodSupport.FACE_CLASSES);
+            if (!supported) {
+                LOGGER.info("Pure Metal: Terrain LOD merges far blocks in groups of eight only, this Sodium version is not supported");
+            }
+            return supported;
         } catch (Throwable unavailable) {
             return false;
         }
@@ -491,6 +554,9 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
                 if (beginEnd && methodHasTargetCall(m, "net/minecraft/client/renderer/block/ModelBlockRenderer", "tesselateBlock", blockDesc)) {
                     compilerOk = true;
                 }
+                if (beginEnd && methodHasWovenCall(targetClass, m, "puremetal$flushFaces")) {
+                    MixinHooks.confirm(MixinHooks.VLOD_FACES);
+                }
                 if (beginEnd && methodHasTargetCall(m, "net/minecraft/client/renderer/block/FluidRenderer", "tesselate", fluidDesc)) {
                     waterOk = true;
                 }
@@ -538,6 +604,19 @@ public final class PureMetalMixinPlugin implements IMixinConfigPlugin {
                 && hasTargetCall(targetClass, "execute", "net/caffeinemc/mods/sodium/client/render/chunk/compile/pipeline/FluidRenderer", "render",
                     "(Lnet/caffeinemc/mods/sodium/client/world/LevelSlice;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/BlockPos;Lnet/caffeinemc/mods/sodium/client/render/chunk/translucent_sorting/TranslucentGeometryCollector;Lnet/caffeinemc/mods/sodium/client/render/chunk/compile/ChunkBuildBuffers;)V")) {
                 MixinHooks.confirm(MixinHooks.SLOD_WATER_EMIT);
+            }
+            if (hasWovenCall(targetClass, "puremetal$flushFaces")) {
+                MixinHooks.confirm(MixinHooks.SLOD_FACES_FLUSH);
+            }
+        } else if (mixinClassName.endsWith(".hidden.ClientChunkCacheMixin")) {
+            // Ground that turned to air has to be noticed, or terrain behind it would stay hidden: without these hooks nothing is recorded.
+            if (hasWovenCall(targetClass, "puremetal$emptied") && hasWovenCall(targetClass, "puremetal$arrived") && hasWovenCall(targetClass, "puremetal$left")) {
+                MixinHooks.confirm(MixinHooks.HIDDEN_CHUNKS);
+            }
+        } else if (mixinClassName.endsWith(".lod.sodium.BlockRendererFacesMixin")) {
+            if (implementsInterface(targetClass, "io/github/imcinq/puremetal/lod/sodium/FaceMergeHost")
+                && hasMethodContaining(targetClass, "puremetal$collectFace")) {
+                MixinHooks.confirm(MixinHooks.SLOD_FACES_COLLECT);
             }
         } else if (mixinClassName.contains(".lod.sodium.DefaultFluidRenderer")) {
             boolean sideVisible = mixinClassName.endsWith("SideVisibleMixin");

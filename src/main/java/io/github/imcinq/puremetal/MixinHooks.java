@@ -7,6 +7,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * JDK types only so {@code PureMetalMixinPlugin} can update it during transformation without loading target classes early.
  */
 public final class MixinHooks {
+    /** SectionCompiler's compile method, and the overload that has its body on NeoForge. */
+    public static final String COMPILE = "compile(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;";
+    public static final String COMPILE_NEOFORGE = "compile(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;Ljava/util/List;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;";
+
     public static final int VLOD_COMPILER = 1 << 0;
     public static final int VLOD_WATER_EMIT = 1 << 1;
     public static final int VLOD_WATER_SKIP = 1 << 2;
@@ -15,6 +19,8 @@ public final class MixinHooks {
     public static final int VLOD_EXTRACTOR = 1 << 5;
     /** 26.4: the SectionBufferBuilder hook that keeps per-corner light on the merged water top (FluidCornerLight). */
     public static final int VLOD_WATER_CORNERS = 1 << 16;
+    /** The section compiler hook that writes the merged faces (FaceMerger) before the layers are built. */
+    public static final int VLOD_FACES = 1 << 17;
     private static final int VLOD_CORE = VLOD_COMPILER | VLOD_RESULTS | VLOD_MESH | VLOD_EXTRACTOR;
     private static final int VLOD_WATER = VLOD_CORE | VLOD_WATER_EMIT | VLOD_WATER_SKIP | VLOD_WATER_CORNERS;
 
@@ -24,6 +30,11 @@ public final class MixinHooks {
     public static final int SLOD_OUTPUT = 1 << 9;
     public static final int SLOD_SECTION = 1 << 10;
     public static final int SLOD_MANAGER = 1 << 11;
+    /** The Sodium hooks that collect block faces (SodiumFaceMerger) and write the merged ones before the section's meshes are built. */
+    public static final int SLOD_FACES_COLLECT = 1 << 18;
+    public static final int SLOD_FACES_FLUSH = 1 << 19;
+    /** Hidden terrain: the hooks that notice ground going away. */
+    public static final int HIDDEN_CHUNKS = 1 << 20;
     private static final int SLOD_CORE = SLOD_TASK | SLOD_OUTPUT | SLOD_SECTION | SLOD_MANAGER;
     private static final int SLOD_WATER = SLOD_CORE | SLOD_WATER_EMIT | SLOD_WATER_SKIP;
 
@@ -59,8 +70,20 @@ public final class MixinHooks {
         return has(VLOD_WATER);
     }
 
+    public static boolean vanillaFacesReady() {
+        return has(VLOD_CORE | VLOD_FACES);
+    }
+
     public static boolean sodiumLodReady() {
         return has(SLOD_CORE);
+    }
+
+    public static boolean hiddenChunksReady() {
+        return has(HIDDEN_CHUNKS);
+    }
+
+    public static boolean sodiumFacesReady() {
+        return has(SLOD_CORE | SLOD_FACES_COLLECT | SLOD_FACES_FLUSH);
     }
 
     public static boolean sodiumWaterReady() {

@@ -167,9 +167,27 @@ public final class TerrainShaderProof implements AutoCloseable {
             return current;
         }
     }
+
+    private static volatile boolean stockTerrain;
+
+    /** Only use tight CPU bounds while the current vanilla terrain family has a verified transform. */
+    public static boolean stockTerrain() {
+        return stockTerrain;
+    }
+
     /** Called once per frame on the render thread, before any pass: publishes pending family switches (see {@link FamilyState}). */
     public static void frameBoundary() {
-        for(FamilyState state:ACTIVE) state.poll();
+        boolean verified = false;
+        boolean ambiguous = false;
+        for (FamilyState state : ACTIVE) {
+            state.poll();
+            if (!state.retired && "minecraft:core/terrain".equals(state.shader)) {
+                // Multiple generations can coexist during a resource reload. Fail open until all agree.
+                if (state.requested() || state.relaxedMembers() == 0) ambiguous = true;
+                else verified = true;
+            }
+        }
+        stockTerrain = verified && !ambiguous;
     }
     /** The family states of the current resource generation, for the status line. */
     public static java.util.List<FamilyState> currentStates() {
