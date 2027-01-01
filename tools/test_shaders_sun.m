@@ -2600,7 +2600,7 @@ static int terrace_lit(const double P[3], const double N[3], const double L[3]) 
         double t;
         if (tx < tz) { t = tx; cx += sx; tx += ddx; } else { t = tz; cz += sz; tz += ddz; }
         double y = o[1] + L[1] * t;
-        if (y > 200.0) return 1;
+        if (y >= 158.0) return 1; // above the highest column (terrace_h_at: 128 + 25 + 4, and its top)
         if (y < terrace_h(cx, cz) + 1.0) return 0;
     }
     return 1;
@@ -3520,10 +3520,16 @@ static void test_terrain_peaks(PMDevice *d, uint64_t *seq) {
     }
     free_scene(&scene);
 }
+// PM_SUN_PART=1..5 runs one part of the full run, so that several processes can share it (tools/run_shader_tests.py): 1 and 2 the jitter flicker test, 3 the far
+// terraces, 5 four other slow ones, 4 everything else. Without it all of them run.
+static int in_part(int part) {
+    const char *only = getenv("PM_SUN_PART");
+    return !only || atoi(only) == part;
+}
 static void test_jitter_flicker(PMDevice *d, uint64_t *seq) {
-    test_terrain_peaks(d, seq);
+    if (in_part(1)) test_terrain_peaks(d, seq);
     const int divs[2] = { 4, 2 }, fl[2] = { 4, 7 };
-    for (int m = 0; m < 2; m++) for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {
+    for (int m = 0; in_part(1) && m < 2; m++) for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {
         if (getenv("PM_SUN_JFLICKER_CASE") && atoi(getenv("PM_SUN_JFLICKER_CASE")) != m * 4 + a * 2 + b) continue;
         JfStats s = run_jflicker(d, seq, divs[a], fl[b], m, false, false);
         printf("  %s flicker, %s, %s, %s: %.2f %% of %ld matched pixels change luminance by more than 10 %%\n", mode_name(d), m ? "camera moving, no jitter" : "still camera, Halton jitter",
@@ -3531,7 +3537,7 @@ static void test_jitter_flicker(PMDevice *d, uint64_t *seq) {
         // Before the fix (texel face at block edges) the relight alone flipped 2.36 % (Medium, jitter), 1.82 % (High), 0.51 % / 0.27 % (moving); after it 0.09 % or less.
         if (fl[b] == 4) CHECK(s.flips * 200 < s.n, "relight face flicker: %.2f %% of %ld pixels", 100.0 * s.flips / s.n, s.n);
     }
-    if (!getenv("PM_SUN_JFLICKER_CASE")) {
+    if (in_part(2) && !getenv("PM_SUN_JFLICKER_CASE")) {
         int saved = g_aoMode;
         g_aoMode = 1;
         JfStats s = run_jflicker(d, seq, 4, 7, 0, true, false);
@@ -4471,6 +4477,19 @@ int main(void) {
                 pm_device_destroy(d);
                 continue;
             }
+            if (getenv("PM_SUN_PART") && !in_part(4)) {
+                if (in_part(3)) test_far_terraces(d, &seq);
+                else if (in_part(1) || in_part(2)) test_jitter_flicker(d, &seq);
+                else if (in_part(5)) {
+                    test_temporal_picture(d, &seq);
+                    test_moving_shadow_flicker(d, &seq);
+                    test_lone_leaf_shadow(d, &seq);
+                    test_window_cross(d, &seq);
+                } else CHECK(0, "PM_SUN_PART is 1 to 5");
+                printf("%s shaders sun (%s), %d checks\n", g_failed ? "FAILED" : "PASS", d->m4 ? "Metal 4" : "Metal 3", g_checks);
+                pm_device_destroy(d);
+                continue;
+            }
             test_glass(d, &seq);
             if (getenv("PM_SUN_GLASS_ONLY")) { pm_device_destroy(d); continue; }
             test_blade_motion(d, &seq);
@@ -4485,13 +4504,13 @@ int main(void) {
             test_unknown(d, &seq);
             test_heightmap(d, &seq);
             test_heightmap_top(d, &seq);
-            test_far_terraces(d, &seq);
-            test_jitter_flicker(d, &seq);
-            test_temporal_picture(d, &seq);
+            if (in_part(3)) test_far_terraces(d, &seq);
+            if (in_part(1)) test_jitter_flicker(d, &seq);
+            if (in_part(5)) test_temporal_picture(d, &seq);
             test_snow_shade(d, &seq);
             test_high_tree_shadow(d, &seq);
             test_leaf_snow_light(d, &seq);
-            test_moving_shadow_flicker(d, &seq);
+            if (in_part(5)) test_moving_shadow_flicker(d, &seq);
             build_stage();
             free_scene(&scene);
             scene = upload_scene(d, &seq);
@@ -4506,7 +4525,7 @@ int main(void) {
             test_fog(d, &seq, &scene);
             test_thin(d, &seq);
             test_plant_roof(d, &seq);
-            test_lone_leaf_shadow(d, &seq);
+            if (in_part(5)) test_lone_leaf_shadow(d, &seq);
             test_leaf_behind_solid(d, &seq);
             test_leaf_texture(d, &seq);
             test_leaf_wind(d, &seq);
@@ -4519,7 +4538,7 @@ int main(void) {
             test_window_edge(d, &seq);
             test_plant_window_edge(d, &seq);
             test_loading_strip(d, &seq);
-            test_window_cross(d, &seq);
+            if (in_part(5)) test_window_cross(d, &seq);
             test_horizon_shadow(d, &seq);
             test_canopy_step(d, &seq);
             test_low_sun_lines(d, &seq);
