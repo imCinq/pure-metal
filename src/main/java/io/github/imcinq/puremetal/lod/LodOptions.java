@@ -4,6 +4,7 @@ import io.github.imcinq.puremetal.Lang;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.OptionInstance;
 import net.minecraft.client.Options;
+import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
@@ -72,8 +73,15 @@ public final class LodOptions {
         }
     }
 
+    /** Gives the distance slider the text for the current settings: by itself it only looks again when it is moved. */
+    public static void refreshRatio(final AbstractWidget slider) {
+        int percent = TerrainLodConfig.ratioPercent();
+        slider.setMessage(Options.genericValueLabel(ratioName(), ratioLabel(percent, TerrainLodConfig.enabled(), renderDistance())));
+        slider.setTooltip(Tooltip.create(ratioTooltip(percent, TerrainLodConfig.enabled(), renderDistance())));
+    }
+
     /** Entries for the Terrain section of the Pure Metal screen. Built on each call so the values are read from the live config. */
-    public static OptionInstance<?>[] vanilla() {
+    public static OptionInstance<?>[] vanilla(final Runnable enabledChanged) {
         return new OptionInstance<?>[]{
             Lang.withCaption(OptionInstance.createBoolean(
                 "puremetal.options.terrainLod",
@@ -83,6 +91,7 @@ public final class LodOptions {
                 value -> {
                     if (TerrainLodConfig.setEnabled(value)) {
                         reloadChunks();
+                        enabledChanged.run();
                     }
                 }
             ), enabledName()),

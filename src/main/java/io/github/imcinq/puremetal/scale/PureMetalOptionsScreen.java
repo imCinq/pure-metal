@@ -15,6 +15,8 @@ import net.minecraft.network.chat.Component;
 
 /** Pure Metal's own screen, opened from Video Settings: Resolution, Terrain, a button to the Shaders page, Display, Performance and Advanced (Sodium's pages group the same options). */
 public final class PureMetalOptionsScreen extends OptionsSubScreen {
+    private OptionInstance<?>[] lodOptions = {};
+
     public PureMetalOptionsScreen(final Screen lastScreen, final Options options) {
         super(lastScreen, options, Component.literal("Pure Metal"));
     }
@@ -33,7 +35,8 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         this.list.addSmall(ScaleOptions.vanillaResolution());
         this.list.addHeader(Lang.text("puremetal.options.section.terrain"));
         // One per row: the distance label needs the width.
-        for (var option : LodOptions.vanilla()) {
+        this.lodOptions = LodOptions.vanilla(this::refreshLodDistance);
+        for (var option : this.lodOptions) {
             this.list.addBig(option);
         }
         this.list.addHeader(Lang.text("puremetal.options.shaders"));
@@ -50,6 +53,14 @@ public final class PureMetalOptionsScreen extends OptionsSubScreen {
         var metalApi = ScaleOptions.vanillaMetalApi();
         this.list.addSmall(metalApi);
         this.lock(metalApi, !Metal4Config.supported());
+    }
+
+    /** Full Detail Distance shows whether Terrain LOD is on, in its label and its tooltip. */
+    private void refreshLodDistance() {
+        var slider = this.list == null ? null : this.list.findOption(this.lodOptions[1]);
+        if (slider != null) {
+            LodOptions.refreshRatio(slider);
+        }
     }
 
     /** Greys an option out when it cannot be changed here. */
