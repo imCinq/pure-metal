@@ -10,6 +10,9 @@
 - Fixed shadows of thin blocks and pillars fading when you look along the ground.
 - Slightly improved flickering of tree shadows as you move.
 
+**Miscellaneous**
+- Removed a copied Sodium shader file from the mod.
+
 ## 1.5.0
 
 <img src="docs/gallery/11-water-ripples-1.5.0.webp" width="400" alt="Pure Metal 1.5.0 Shaders: water ripples from a boat, a swimmer, a dive, animals, and from underwater">
