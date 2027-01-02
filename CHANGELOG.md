@@ -9,6 +9,7 @@
 - Fixed block shadows flickering as you move ([#46](https://github.com/imCinq/pure-metal/issues/46)).
 - Fixed shadows of thin blocks and pillars fading when you look along the ground.
 - Slightly improved flickering of tree shadows as you move.
+- Fixed Xaero's World Map showing a black screen ([#47](https://github.com/imCinq/pure-metal/issues/47)).
 
 **Miscellaneous**
 - Removed copied Sodium shader code from the mod.

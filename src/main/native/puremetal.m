@@ -6370,6 +6370,10 @@ PM_EXPORT void pm_pass_set_pipeline(PMDevice *d, void *pipeline, void *depthStat
             d->passOrigPipeline = pipeline;
             pipeline = pm_pipeline_for_depth(d, pipeline, MTLPixelFormatDepth32Float);
             depthState = pm_no_depth_state(d);
+        } else if (!d->passDepth) {
+            // Metal still runs the pipeline's depth test without a depth attachment and can reject every pixel (#47).
+            // Vulkan passes the test there, and mods such as Xaero's World Map rely on that.
+            depthState = pm_no_depth_state(d);
         }
         if (d->bindings.pipeline != pipeline) {
             [e setRenderPipelineState:PM_OBJ(id<MTLRenderPipelineState>, pipeline)];

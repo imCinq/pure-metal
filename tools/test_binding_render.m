@@ -54,6 +54,56 @@ static void check_depthless_split(PMDevice *d, uint64_t seq) {
     printf("PASS depthless split (%s): inline bytes re-emitted\n", d->m4 ? "Metal 4" : "Metal 3");
 }
 
+// A pipeline that tests depth still draws in a pass without a depth attachment, merged into a parked D32 pass or not (#47).
+static void check_depth_test_without_depth(PMDevice *d, uint64_t seq, bool merged) {
+    char err[512] = {0};
+    const char *src = "#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 v(uint i [[vertex_id]]) { float2 p[3] = {float2(-1,-1),float2(3,-1),float2(-1,3)}; return float4(p[i],0,1); }\n"
+        "fragment float4 f(constant float4 &c [[buffer(0)]]) { return c; }\n";
+    void *lib = pm_library_create(d, src, err, sizeof(err), 0);
+    assert(lib);
+    void *vs = pm_library_function(lib, "v"), *fs = pm_library_function(lib, "f");
+    int desc[5 + 9] = {0, -1, 0, 0, 1, 6, 15, 0, 0, 0, 0, 0, 0, 0};
+    void *pipeline = pm_pipeline_create(d, vs, fs, desc, "depth test without depth", err, sizeof(err));
+    assert(pipeline);
+    MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+    ds.depthCompareFunction = MTLCompareFunctionGreaterEqual;
+    id<MTLDepthStencilState> greaterEqual = [DEV_MTL(d) newDepthStencilStateWithDescriptor:ds];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:1 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> color = [DEV_MTL(d) newTextureWithDescriptor:td];
+    td.pixelFormat = MTLPixelFormatDepth32Float;
+    id<MTLTexture> depth = [DEV_MTL(d) newTextureWithDescriptor:td];
+    void *readback = pm_buffer_create(d, 16);
+    assert(greaterEqual && color && depth && readback);
+    float clearColor[4] = {0, 0, 0, 1}, green[4] = {0, 1, 0, 1};
+    int load = 1, keep = 0;
+    void *colors[] = {(__bridge void *)color};
+    if (merged) {
+        assert(pm_pass_begin(d, 1, colors, &load, clearColor, (__bridge void *)depth, 1, 1.0, 4, 1, 0, 0, 4, 1, "world"));
+        pm_pass_end(d);
+    }
+    assert(pm_pass_begin(d, 1, colors, merged ? &keep : &load, clearColor, NULL, 0, 0.0, 4, 1, 0, 0, 4, 1, "gui"));
+    assert(d->passDepthless == merged);
+    pm_pass_set_pipeline(d, pipeline, (__bridge void *)greaterEqual, 0, 0, 0, 0);
+    pm_pass_set_bytes(d, green, sizeof(green), 0);
+    pm_pass_draw(d, 0, 3, 1, 0, 0);
+    pm_pass_end(d);
+    pm_copy_texture_to_buffer(d, (__bridge void *)color, 0, 0, 0, 0, 4, 1, readback, 0, 16);
+    pm_submit(d, seq);
+    assert(pm_wait(d, seq, 5000000000LL) && !pm_device_failed(d));
+    const uint8_t expected[4] = {0, 255, 0, 255};
+    const uint8_t *px = pm_buffer_contents(readback);
+    if (memcmp(px, expected, 4) != 0 || memcmp(px + 12, expected, 4) != 0) {
+        fprintf(stderr, "FAIL depth test without depth (%s, %s)\n", d->m4 ? "Metal 4" : "Metal 3", merged ? "merged" : "separate");
+        abort();
+    }
+    pm_release(readback);
+    pm_release(pipeline); pm_release(vs); pm_release(fs); pm_release(lib);
+    printf("PASS depth test without depth (%s, %s)\n", d->m4 ? "Metal 4" : "Metal 3", merged ? "merged" : "separate");
+}
+
 int main(int argc, char **argv) {
     (void)argv;
     @autoreleasepool {
@@ -170,6 +220,8 @@ int main(int argc, char **argv) {
             pm_release(b);
         }
         check_depthless_split(d, profiling ? 3 : 2);
+        check_depth_test_without_depth(d, profiling ? 4 : 3, true);
+        check_depth_test_without_depth(d, profiling ? 5 : 4, false);
         pm_device_destroy(d);
         pm_release(uniform);
         pm_release(readback);
@@ -179,6 +231,8 @@ int main(int argc, char **argv) {
         PMDevice *m4d = pm_device_create(0, 1);
         if (m4d && m4d->m4) {
             check_depthless_split(m4d, 1);
+            check_depth_test_without_depth(m4d, 2, true);
+            check_depth_test_without_depth(m4d, 3, false);
             pm_device_destroy(m4d);
         } else if (m4d) {
             pm_device_destroy(m4d);
