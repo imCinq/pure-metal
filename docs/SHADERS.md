@@ -287,7 +287,8 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
   12 taps at quarter and half resolution respectively, Ultra 16 taps at half resolution, all in two passes. With a single pass the soft edge of
   a leaf shadow shook as the camera moved (issue #46). The second pass costs about 0.16 ms on Medium and 0.5 ms on High at 2560x1440.
   Ground seen at a low angle traces four pixel rows per texel, and a leaf shadow takes their mean: a texel covers over a block of ground at 20 blocks, and with a
-  single ray a gap of light between two trees came and went as the camera moved. Leaf shadows on the ground use this filtered light at any distance.
+  single ray a gap of light between two trees came and went as the camera moved. Leaf shadows on the ground use this filtered light at any distance;
+  beyond 26 blocks the pixel's own ray still adds the solid blocks in the way, so trunk shadows stay dark in the shade of leaves.
 - Moving shadows (2026-12-12). When the four filtered solid texels disagree, sun_refine_edge checks a short voxel ray from the pixel's own unjittered
   block plane. Solid blockers keep a sharp edge at any distance (see below).
   No visibility history. The filter estimates missing lit samples on the bright side of a penumbra and skips offscreen taps. Clamping them to the

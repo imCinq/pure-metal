@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.0.1
 
 **Shaders**
 - Shadows of solid blocks now have sharp edges at any distance, instead of turning blurry partway along.
@@ -11,7 +11,7 @@
 - Slightly improved flickering of tree shadows as you move.
 
 **Miscellaneous**
-- Removed a copied Sodium shader file from the mod.
+- Removed copied Sodium shader code from the mod.
 
 ## 1.5.0
 
