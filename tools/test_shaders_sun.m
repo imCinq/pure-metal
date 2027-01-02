@@ -585,7 +585,7 @@ static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, P
     sp->amb[0] = 0.80f * 0.42f; sp->amb[1] = 0.96f * 0.42f; sp->amb[2] = 1.22f * 0.42f; sp->amb[3] = 0.16f * c->dayness;
     sp->shape[0] = 0.85f; sp->shape[1] = 0.60f; sp->shape[2] = 0.15f; sp->shape[3] = 0.5f;
     sp->pen[0] = c->tangent;
-    sp->pen[1] = (0.5f * f->H * fabsf(f->vp[5])) / (float)c->div;
+    sp->pen[1] = (0.5f * f->H * sqrtf(f->vp[1] * f->vp[1] + f->vp[5] * f->vp[5] + f->vp[9] * f->vp[9])) / (float)c->div;
     sp->pen[2] = 24.0f / (float)c->div;
     sp->res[0] = (float)c->div;
     sp->res[1] = getenv("PM_SUN_MIP") ? 1.0f : 0.0f;
@@ -842,16 +842,16 @@ static void test_glass(PMDevice *d, uint64_t *seq) {
         if (x > 4 || z > 5 || (x < 2 && z < 3)) continue;
         const float *dark = roof[0].rgba + 4*i, *red = roof[1].rgba + 4*i, *clear = roof[2].rgba + 4*i;
         float dr = clear[0] - dark[0], dg = clear[1] - dark[1];
-        if (dr < .005f || dg < .005f || dr > .18f) continue;
+        if (dr < .005f || dg < .005f) continue; // (every lit pixel along the window's edge: the edge is the pixel's own, without a soft rim)
         ring++;
         // At 45 degrees a ray can cross two tinted blocks (0.16 squared).
         if (dr > .05f && roof[3].rgba[4*i] - dark[0] < .01f * dr) black++;
         if (red[1] - dark[1] > .65f * dg && red[0] - dark[0] > .65f * dr) white++;
     }
-    printf("  %s red window: %d near-white of %d penumbra pixels\n", mode_name(d), white, ring);
+    printf("  %s red window: %d near-white of %d lit edge pixels\n", mode_name(d), white, ring);
     printf("  %s tinted window: %d black edge pixels\n", mode_name(d), black);
     CHECK(!black, "tinted glass blocked the edge retrace");
-    CHECK(ring > 10 && !white, "white fringe or missing penumbra");
+    CHECK(ring > 10 && !white, "white fringe or missing window edge");
     for (int k = 0; k < 4; k++) free_out(&roof[k]);
     // Send rays along X through the north and south halves of a pane.
     // Adding the west arm to a north arm must not create a south arm.
@@ -4055,6 +4055,232 @@ static void test_moving_shadow_flicker(PMDevice *d, uint64_t *seq) {
     }
 }
 
+// A thin pillar's shadow on ground seen at a low angle (issue #46): its middle stays dark and keeps its darkness while the camera walks. The round filter disc mixes in
+// sunlit ground many blocks away there, about half as dark and another mix with every step, so the pixel's own ray has to decide (sun_refine_edge).
+static void test_thin_pillar_shadow(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    for (int y = 64; y < 94; y++) put(-2, y, 6, 1);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    enum { STEPS = 6, SPOTS = 40 };
+    for (int preset = 1; preset <= 3; preset++) {
+        double last[SPOTS], sum = 0.0, move = 0.0, lit = 0.0;
+        long n = 0, moves = 0, litN = 0;
+        for (int k = 0; k < STEPS; k++) {
+            Cam cam = { { -14.0 + 0.1 * k, 66.5, -10.0 + 0.4 * k }, 100.0, -10.0, 80.0 };
+            Frame f;
+            make_frame(&f, 1200, 750, &cam, 0, 0);
+            SunCfg c = default_cfg();
+            set_light_elevation(&c, 52.0, 20.0);
+            c.div = preset >= 2 ? 2 : 4; c.taps = preset == 3 ? 16 : 12; c.passes = preset == 3 ? 2 : 1; c.top = 110; c.debug = 1;
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "sun pass result %d", r);
+            for (int j = 0; j < SPOTS * 2; j++) {
+                // Middle of the shadow 16 to 26 blocks along the ray from the pillar, and as many spots on sunlit ground 3 blocks beside it.
+                double t = 16.0 + 10.0 * (j % SPOTS) / SPOTS;
+                double p[3] = { -1.5 - c.light[0] * t + (j >= SPOTS ? 3.0 : 0.0) - cam.pos[0], 64.0 - cam.pos[1], 6.5 - c.light[2] * t - cam.pos[2] }, clip[4];
+                for (int q = 0; q < 4; q++) clip[q] = f.vp[q] * p[0] + f.vp[4 + q] * p[1] + f.vp[8 + q] * p[2] + f.vp[12 + q];
+                int x = (int)floor((clip[0] / clip[3] + 1.0) * 0.5 * f.W), y = (int)floor((clip[1] / clip[3] + 1.0) * 0.5 * f.H);
+                int in = clip[3] > 0.1 && x >= 0 && y >= 0 && x < f.W && y < f.H && is_floor(&f, y * f.W + x);
+                double v = in ? o.rgba[(y * f.W + x) * 4] : -1.0;
+                if (j >= SPOTS) { if (in) { lit += v; litN++; } continue; }
+                if (in) { sum += v; n++; }
+                if (in && k > 0 && last[j] >= 0.0) { move += fabs(v - last[j]); moves++; }
+                last[j] = v;
+            }
+            free_out(&o);
+            free_frame(&f);
+        }
+        sum /= fmax(n, 1); move /= fmax(moves, 1); lit /= fmax(litN, 1);
+        printf("  %s thin pillar shadow, preset %d: light in its middle %.3f, change per step %.4f (%ld spots), sunlit ground beside it %.3f\n", mode_name(d), preset, sum, move, n, lit);
+        CHECK(n > 100 && litN > 100, "too few spots (%ld, %ld)", n, litN);
+        CHECK(sum < 0.25, "the thin shadow fades into the ground around it (preset %d: %.3f)", preset, sum);
+        CHECK(move < 0.05, "the thin shadow changes as the camera moves (preset %d: %.4f)", preset, move);
+        CHECK(lit > 0.95, "sunlit ground is shaded (preset %d: %.3f)", preset, lit);
+    }
+    free_scene(&scene);
+}
+
+// The edge of a pillar's shadow seen from above (issue #46) looks the same along its whole length. The handover from the pixel's own edge to the filtered shadow used to
+// cut it off along a line, 12 to 15 blocks from the blocker and again 26 to 34 blocks from the camera, with specks and torn edges there.
+static void test_pillar_shadow_softness(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    for (int y = 64; y < 94; y++) put(-2, y, 6, 1);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    static const double view[4][3] = { { 21, -67, 4 }, { 21, -45, 12 }, { 29, -67, 5 }, { 36, -67, 8 } }; // height above the floor, pitch, z
+    enum { BINS = 44 };
+    for (int preset = 1; preset <= 3; preset++) for (int w = 0; w < 4; w++) {
+        Cam cam = { { -3.0, 64.0 + view[w][0], view[w][2] }, 350.0, view[w][1], 70.0 };
+        Frame f;
+        make_frame(&f, 1600, 1004, &cam, 0, 0);
+        SunCfg c = default_cfg();
+        set_light_elevation(&c, 52.0, 20.0);
+        c.div = preset >= 2 ? 2 : 4; c.taps = preset == 3 ? 16 : 12; c.passes = preset == 3 ? 2 : 1; c.top = 110; c.debug = 1;
+        int r = 0;
+        Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+        CHECK(r == 1, "sun pass result %d", r);
+        // Softness of a stretch of the shadow: the partly lit area on both sides, per block of its length.
+        double soft[BINS], jump = 0.0;
+        int seen = 0;
+        long wrong = 0, sure = 0; // points at least 0.06 blocks from the exact edge, and those of them on the wrong side
+        for (int b = 0; b < BINS; b++) {
+            double sum = 0.0;
+            int all = 1;
+            for (int i = 0; i < 20 && all; i++) for (int j = -60; j <= 60 && all; j++) {
+                double t = 6.0 + 0.5 * (b + (i + 0.5) / 20.0); // blocks along the ray from the pillar's middle
+                double p[3] = { -1.5 - c.light[0] * t + j * 0.03 - cam.pos[0], 64.0 - cam.pos[1], 6.5 - c.light[2] * t - cam.pos[2] }, clip[4];
+                for (int q = 0; q < 4; q++) clip[q] = f.vp[q] * p[0] + f.vp[4 + q] * p[1] + f.vp[8 + q] * p[2] + f.vp[12 + q];
+                int x = (int)floor((clip[0] / clip[3] + 1.0) * 0.5 * f.W), y = (int)floor((clip[1] / clip[3] + 1.0) * 0.5 * f.H);
+                if (!(clip[3] > 0.1 && x >= 0 && y >= 0 && x < f.W && y < f.H && is_floor(&f, y * f.W + x))) { all = 0; break; }
+                double v = o.rgba[(y * f.W + x) * 4];
+                sum += fmin(v, 1.0 - v) * 0.03 / 20.0;
+                int hit[2];
+                for (int g = 0; g < 2; g++) { // the ray against the pillar, 0.06 blocks narrower and wider
+                    double e = g ? 0.06 : -0.06, t0 = 0.0, t1 = (30.0 + e) / c.light[1];
+                    double o3[2] = { p[0] + cam.pos[0], p[2] + cam.pos[2] }, l3[2] = { c.light[0], c.light[2] }, lo[2] = { -2.0 - e, 6.0 - e }, hi[2] = { -1.0 + e, 7.0 + e };
+                    for (int a = 0; a < 2; a++) { t0 = fmax(t0, (lo[a] - o3[a]) / l3[a]); t1 = fmin(t1, (hi[a] - o3[a]) / l3[a]); }
+                    hit[g] = t0 < t1;
+                }
+                if (hit[0] == hit[1]) { sure++; wrong += hit[0] ? v > 0.1 : v < 0.9; }
+            }
+            soft[b] = all ? sum : -1.0;
+            seen += all;
+            if (b >= 2 && all && soft[b - 2] >= 0.0) jump = fmax(jump, fabs(soft[b] - soft[b - 2])); // over one block
+        }
+        printf("  %s pillar shadow from above, preset %d view %d: largest change of softness per block %.4f (%d stretches), %ld of %ld points on the wrong side of the edge\n", mode_name(d), preset, w, jump, seen, wrong, sure);
+        CHECK(sure > 10000 && wrong * 1000 < sure, "the shadow is displaced or has holes (preset %d view %d: %ld of %ld)", preset, w, wrong, sure);
+        CHECK(seen >= 20, "too little of the shadow in view (%d)", seen);
+        CHECK(jump < 0.02, "the shadow edge changes along a line (preset %d view %d: %.4f)", preset, w, jump);
+        free_out(&o);
+        free_frame(&f);
+    }
+    free_scene(&scene);
+}
+
+// The soft edge of a tree's shadow while the camera walks past (issue #46), wind off: how often the light of a point on the ground hops, that is, does not follow the
+// straight line between its values one step before and after. With a single filter pass it hopped at 2 to 5 % of the points and the edge shook.
+static void test_leaf_shadow_shake(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    for (int y = 64; y < 69; y++) put(-9, y, -4, 1);
+    for (int x = -12; x <= -6; x++) for (int z = -7; z <= -1; z++) for (int y = 68; y < 72; y++)
+        if (!get(x, y, z) && abs(x + 9) + abs(z + 4) + (y > 70 ? 2 : 0) < 6) put(x, y, z, 2);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    enum { STEPS = 8, NX = 200, NZ = 160 };
+    float *val = malloc(sizeof(float) * STEPS * NX * NZ);
+    for (int preset = 1; preset <= 3; preset++) {
+        for (int k = 0; k < STEPS; k++) {
+            Cam cam = { { -8.0 + 0.03 * k, 65.62, -15.0 + 0.02 * k }, 172.0, -20.0, 70.0 };
+            Frame f;
+            make_frame(&f, 1470, 923, &cam, 0, 0);
+            SunCfg c = default_cfg();
+            set_light_elevation(&c, 52.0, 20.0);
+            c.div = preset >= 2 ? 2 : 4; c.taps = preset == 3 ? 16 : 12; c.passes = getenv("PM_SUN_PASSES") ? atoi(getenv("PM_SUN_PASSES")) : 2; c.top = 110; c.debug = 1;
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "sun pass result %d", r);
+            for (int j = 0; j < NX * NZ; j++) {
+                double p[3] = { -13.0 + 0.04 * (j % NX) - cam.pos[0], 64.0 - cam.pos[1], -12.0 + 0.04 * (j / NX) - cam.pos[2] }, clip[4];
+                for (int q = 0; q < 4; q++) clip[q] = f.vp[q] * p[0] + f.vp[4 + q] * p[1] + f.vp[8 + q] * p[2] + f.vp[12 + q];
+                double x = (clip[0] / clip[3] + 1.0) * 0.5 * f.W - 0.5, y = (clip[1] / clip[3] + 1.0) * 0.5 * f.H - 0.5, v = 0.0;
+                int X = (int)floor(x), Y = (int)floor(y), ok = clip[3] > 0.1 && X >= 0 && Y >= 0 && X + 1 < f.W && Y + 1 < f.H;
+                for (int b = 0; b < 4 && ok; b++) {
+                    int i = (Y + (b >> 1)) * f.W + X + (b & 1);
+                    if (!is_floor(&f, i)) ok = 0;
+                    else v += ((b & 1) ? x - X : 1.0 - (x - X)) * ((b >> 1) ? y - Y : 1.0 - (y - Y)) * o.rgba[i * 4];
+                }
+                val[k * NX * NZ + j] = ok ? (float)v : -1.0f;
+            }
+            free_out(&o);
+            free_frame(&f);
+        }
+        long n = 0, hops = 0, shade = 0;
+        for (int k = 1; k < STEPS - 1; k++) for (int j = 0; j < NX * NZ; j++) {
+            float a = val[(k - 1) * NX * NZ + j], b = val[k * NX * NZ + j], c = val[(k + 1) * NX * NZ + j];
+            if (a < 0.0f || b < 0.0f || c < 0.0f) continue;
+            n++;
+            shade += b < 0.5f;
+            hops += fabsf(a - 2.0f * b + c) > 0.1f;
+        }
+        printf("  %s leaf shadow while walking, preset %d: %.3f %% of %ld points hop, %.0f %% in shade\n", mode_name(d), preset, 100.0 * hops / fmax(n, 1), n, 100.0 * shade / fmax(n, 1));
+        CHECK(n > 50000 && shade * 10 > n, "the leaf shadow is not in view (%ld points, %ld in shade)", n, shade);
+        CHECK(hops * 1000 < n * 15, "the edge of a leaf shadow shakes (preset %d: %.3f %%)", preset, 100.0 * hops / fmax(n, 1));
+    }
+    free(val);
+    free_scene(&scene);
+}
+
+// Gaps of light between tree shadows in a forest while the camera walks (issue #46): the mean light of a patch of ground, 1 x 1 block, may not snap from one step to
+// the next. With one ray per shadow texel it did in about 1 % of the patches up to 26 blocks and 7 % beyond.
+static void test_forest_light_snaps(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    for (int a = -4; a <= 4; a++) for (int b = 0; b < 7; b++) {
+        int tx = -8 + a * 9 + (b & 1) * 4, tz = -9 + b * 8, h = 67 + ((a * 7 + b * 3) & 3);
+        for (int y = 64; y < h; y++) put(tx, y, tz, 1);
+        for (int x = tx - 3; x <= tx + 3; x++) for (int z = tz - 3; z <= tz + 3; z++) for (int y = h; y < h + 4; y++)
+            if (!get(x, y, z) && abs(x - tx) + abs(z - tz) + (y > h + 2 ? 2 : 0) < 6) put(x, y, z, 2);
+    }
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    enum { STEPS = 14, NX = 56, NZ = 46 };
+    static float mean[STEPS][NZ][NX], away[NZ][NX];
+    for (int preset = 1; preset <= 3; preset++) {
+        for (int k = 0; k < STEPS; k++) {
+            Cam cam = { { -6.0 + 0.02 * k, 65.62 + 0.05 * sin(k * 0.35), -16.0 + 0.05 * k }, 180.0, -12.0, 70.0 };
+            Frame f;
+            make_frame(&f, 1470, 923, &cam, 0, 0);
+            SunCfg c = default_cfg();
+            set_light_elevation(&c, 52.0, 20.0);
+            c.div = preset >= 2 ? 2 : 4; c.taps = preset == 3 ? 16 : 12; c.passes = 2; c.top = 110; c.debug = 1;
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "sun pass result %d", r);
+            for (int jz = 0; jz < NZ; jz++) for (int jx = 0; jx < NX; jx++) {
+                double sum = 0.0;
+                int ok = 1;
+                for (int t = 0; t < 20 && ok; t++) {
+                    double p[3] = { -34.0 + jx + 0.2 * (t % 5) + 0.1 - cam.pos[0], 64.0 - cam.pos[1], -12.0 + jz + 0.25 * (t / 5) + 0.125 - cam.pos[2] }, clip[4];
+                    for (int q = 0; q < 4; q++) clip[q] = f.vp[q] * p[0] + f.vp[4 + q] * p[1] + f.vp[8 + q] * p[2] + f.vp[12 + q];
+                    double x = (clip[0] / clip[3] + 1.0) * 0.5 * f.W - 0.5, y = (clip[1] / clip[3] + 1.0) * 0.5 * f.H - 0.5;
+                    int X = (int)floor(x), Y = (int)floor(y);
+                    if (!(clip[3] > 0.1 && X >= 0 && Y >= 0 && X + 1 < f.W && Y + 1 < f.H)) { ok = 0; break; }
+                    for (int b = 0; b < 4 && ok; b++) {
+                        int i = (Y + (b >> 1)) * f.W + X + (b & 1);
+                        if (!is_floor(&f, i) || fabs(f.view[i] - clip[3]) > fmax(0.6, 0.003 * clip[3] * clip[3])) ok = 0; // (a trunk or canopy in front)
+                        else sum += ((b & 1) ? x - X : 1.0 - (x - X)) * ((b >> 1) ? y - Y : 1.0 - (y - Y)) * o.rgba[i * 4] / 20.0;
+                    }
+                    away[jz][jx] = (float)clip[3];
+                }
+                mean[k][jz][jx] = ok ? (float)sum : -1.0f;
+            }
+            free_out(&o);
+            free_frame(&f);
+        }
+        long n[2] = { 0 }, snaps[2] = { 0 }, gaps = 0;
+        double worst[2] = { 0 };
+        for (int k = 1; k < STEPS; k++) for (int jz = 0; jz < NZ; jz++) for (int jx = 0; jx < NX; jx++) {
+            float a = mean[k - 1][jz][jx], b = mean[k][jz][jx];
+            if (a < 0.0f || b < 0.0f) continue;
+            int far = away[jz][jx] > 26.0f;
+            n[far]++;
+            gaps += b > 0.3f;
+            snaps[far] += fabsf(a - b) > 0.12f;
+            worst[far] = fmax(worst[far], fabsf(a - b));
+        }
+        printf("  %s forest floor while walking, preset %d: light snaps at %ld of %ld patches up to 26 blocks (largest %.3f), %ld of %ld beyond (largest %.3f), %ld lit\n", mode_name(d),
+               preset, snaps[0], n[0], worst[0], snaps[1], n[1], worst[1], gaps);
+        CHECK(n[0] > 2000 && n[1] > 2000 && gaps > 200, "the forest floor is not in view (%ld, %ld, %ld lit)", n[0], n[1], gaps);
+        CHECK(snaps[0] * 500 < n[0] && snaps[1] * 50 < n[1], "light between tree shadows snaps (preset %d: %ld of %ld, beyond 26 blocks %ld of %ld)", preset, snaps[0], n[0], snaps[1], n[1]);
+    }
+    free_scene(&scene);
+}
+
 // A crossed tuft at the foot of a one-block step. The first light grazes the top from the
 // centre anchor, the second puts the offset anchor just short of the wall. Both rays should
 // stay blocked. A slightly higher first light clears the step from the centre only.
@@ -4449,6 +4675,7 @@ int main(void) {
             if (getenv("PM_SUN_SNOWSHADE_ONLY")) { test_snow_shade(d, &seq); test_high_tree_shadow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_LEAFSNOW_ONLY")) { test_leaf_snow_light(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_TX_ONLY")) { test_temporal_picture(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_PILLAR_ONLY")) { test_thin_pillar_shadow(d, &seq); test_pillar_shadow_softness(d, &seq); test_leaf_shadow_shake(d, &seq); test_forest_light_snaps(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SFLICKER_ONLY")) { test_moving_shadow_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_JFLICKER_ONLY")) { test_jitter_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_STRIP_ONLY")) { test_loading_strip(d, &seq); pm_device_destroy(d); continue; }
@@ -4509,6 +4736,7 @@ int main(void) {
             if (in_part(5)) test_temporal_picture(d, &seq);
             test_snow_shade(d, &seq);
             test_high_tree_shadow(d, &seq);
+            test_thin_pillar_shadow(d, &seq); test_pillar_shadow_softness(d, &seq); test_leaf_shadow_shake(d, &seq); test_forest_light_snaps(d, &seq);
             test_leaf_snow_light(d, &seq);
             if (in_part(5)) test_moving_shadow_flicker(d, &seq);
             build_stage();

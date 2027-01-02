@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+**Shaders**
+- Shadows of solid blocks now have sharp edges at any distance, instead of turning blurry partway along.
+
+**Fixes**
+- Fixed block shadows flickering as you move ([#46](https://github.com/imCinq/pure-metal/issues/46)).
+- Fixed shadows of thin blocks and pillars fading when you look along the ground.
+- Slightly improved flickering of tree shadows as you move.
+
 ## 1.5.0
 
 <img src="docs/gallery/11-water-ripples-1.5.0.webp" width="400" alt="Pure Metal 1.5.0 Shaders: water ripples from a boat, a swimmer, a dive, animals, and from underwater">

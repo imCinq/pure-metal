@@ -518,13 +518,13 @@ public final class ShaderPasses {
             p.ambient[i] = aoOnly ? 0.0F : (float)SUN_LIGHT.ambient[i];
         }
         p.bounce = aoOnly ? 0.0F : (float)SUN_LIGHT.bounce;
-        // Quality tiers (docs/SHADERS.md, Presets): Medium quarter resolution shadows, 12 taps, 1 pass; High half resolution, 12 taps, 1 pass (sharper, cheaper than
-        // Ultra); Ultra half resolution, 16 taps, 2 passes. The AO is the high one from High up.
+        // Quality tiers (docs/SHADERS.md, Presets): Medium quarter resolution shadows, 12 taps; High half resolution, 12 taps (sharper, cheaper than
+        // Ultra); Ultra half resolution, 16 taps. All 2 passes: with one, the soft edge of a leaf shadow shook as the camera moved. The AO is the high one from High up.
         int quality = Shaders.quality();
         boolean high = quality >= 2;
         p.divisor = high ? 2 : 4;
         p.taps = quality >= 3 ? 16 : 12;
-        p.passes = quality >= 3 ? 2 : 1;
+        p.passes = 2;
         p.aoMode = !Shaders.gtao() ? SunPass.AO_OFF : high ? SunPass.AO_HIGH : SunPass.AO_MEDIUM;
         LeafMasks.fill(p.masks);
         p.fog[0] = camera.fogData.environmentalStart;
