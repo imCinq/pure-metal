@@ -4055,8 +4055,8 @@ static void test_moving_shadow_flicker(PMDevice *d, uint64_t *seq) {
     }
 }
 
-// A thin pillar's shadow on ground seen at a low angle (issue #46): the filter disc lies on the ground, so the middle of the shadow stays dark and keeps its darkness
-// while the camera walks. Round on the screen, the disc mixed in sunlit ground many blocks away: about half as dark, another mix with every step.
+// A thin pillar's shadow on ground seen at a low angle (issue #46): its middle stays dark and keeps its darkness while the camera walks. The round filter disc mixes in
+// sunlit ground many blocks away there, about half as dark and another mix with every step, so the pixel's own ray has to decide (sun_refine_edge).
 static void test_thin_pillar_shadow(PMDevice *d, uint64_t *seq) {
     build_flat_floor();
     for (int y = 64; y < 94; y++) put(-2, y, 6, 1);
