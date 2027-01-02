@@ -11267,17 +11267,20 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
         // Ground seen at a low angle: one texel covers a long strip of it, over a block at 20 blocks, and with a single ray per texel a gap of light between two trees
         // came and went with every step of the camera (issue #46). Four pixel rows get their own ray there, and a leaf shadow takes the mean.
         float rowV = 0.0, rowB = 0.0, rowN = 0.0, rowH = 0.0;
-        bool rowLeaf = false;
+        float3 rowG = 0.0;
+        bool rowLeaf = false, rowSaw = false;
         int rows = cl.face == 2u && !cl.leaf && tFar <= 0.0 && c0.w * length(c0.p) > 0.25 * s.pen.y * abs(c0.p.y) ? 4 : 1;
         for (int j = 1; j < rows; j++) {
             int2 fj = int2(f.x, f.y + (s.res.x < 4.0 && j == 3 ? -1 : j)); // (at half resolution a texel is two rows high: one more on either side)
             if (fj.y < 0 || fj.y >= int(s.dims.y)) continue;
             Surf cj = sun_surf(s, depth, fj);
             if (!cj.ok || abs(cj.p.y - c0.p.y) > 0.02 + 0.0005 * c0.w) continue;
+            float3 oj = o + float3(cj.p.x - c0.p.x, 0.0, cj.p.z - c0.p.z);
+            if (sun_probe(p, vol, oj + cl.n * 0.02) == 1u) continue; // (inside a wall beside the ground its ray would walk out of the block)
             float3 gj = 1.0;
-            bool sj = false;
-            float2 sh = sun_shadow(p, s, vol, coarse, hmap, hmap4, o + float3(cj.p.x - c0.p.x, 0.0, cj.p.z - c0.p.z), nS, L, c0.w, false, false, wind, gj, sj);
+            float2 sh = sun_shadow(p, s, vol, coarse, hmap, hmap4, oj, nS, L, c0.w, false, false, wind, gj, rowSaw);
             rowV += sh.x;
+            if (sun_glass_c) rowG += gj * sh.x;
             rowN += 1.0;
             if (sh.y != 0.0) { rowB += abs(sh.y); rowH += 1.0; }
             rowLeaf = rowLeaf || (sh.x > 0.0 && sh.y > 0.0);
@@ -11299,6 +11302,8 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
             }
         }
         if (rowLeaf || (movingShadow && rowN > 0.0)) {
+            if (sun_glass_c && vis + rowV * tread > 0.0) glass = (glass * vis + rowG * tread) / (vis + rowV * tread);
+            sawGlass = sawGlass || rowSaw;
             vis = (vis + rowV * tread) / (1.0 + rowN);
             if (blocker > 0.0) { rowB += blocker; rowH += 1.0; }
             blocker = rowH > 0.0 ? rowB / rowH : 0.0;
@@ -12239,7 +12244,8 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     bool mixed = any(uz >= 128u) || !all(solidT || plantT);
     if (mixed && own <= 0.0) return vis;
     // Leaf shadows on the ground keep the filtered light at any distance: its texels hold the mean of several rays (sun_trace_core), a single pixel's ray jumps.
-    if (n.y > 0.5 && !layer && !onLeaves && any(leafS)) return vis;
+    // Only the solid blocks in the way are the pixel's own: in the mean alone the shadow of a distant trunk faded into the shade of the leaves around it.
+    bool leafGround = n.y > 0.5 && !layer && !onLeaves && any(leafS);
     uint4 uw = uint4(u0.w, u1.w, u2.w, u3.w);
     float4 bw = float4((1.0 - fr.x) * (1.0 - fr.y), fr.x * (1.0 - fr.y), (1.0 - fr.x) * fr.y, fr.x * fr.y);
     // At distance the jittered grid can alternate between zero and several
@@ -12250,6 +12256,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     float fullRay = s.res.x == 4.0 ? (any(plantT) ? 1.0 : (solidEdge ? reachWeight : max(own, reachWeight))) : 0.0;
     // (snow on leaves: the full ray follows the leaves in the wind, and the snow flickered with them)
     // Under leaves this high the filtered shadow is the steadier one, as on High below: the pixel's own ray drew every leaf block with a hard, grainy edge.
+    if (leafGround) fullRay = 0.0;
     if (fullRay > 0.0 && any(leafS && uint4(u0.y, u1.y, u2.y, u3.y) >= 240u)) return vis;
     if (fullRay > 0.0 && !onLeaves && !any(uw >= 16u)) {
         float3 glass = 1.0;
@@ -12333,7 +12340,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     for (int k = 0; k < steps; k++) {
         float t = min(next.x, min(next.y, next.z));
         if (t >= limit) {
-            if (highLeaf) return vis; // (ended below the leaves or among them)
+            if (highLeaf || leafGround) return vis; // (ended below the leaves or among them)
             if (farEdge) { // (the short ray first: it alone sees what touches the surface)
                 float3 glass = 1.0;
                 bool sawGlass = false;
@@ -12362,7 +12369,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
         else {
             // No voxels here: the column's height decides, for the sides of blocks (the trace already blends the light of far block tops).
             int2 hc = q.xz + p.winMin.xz - s.hMin.xz;
-            if (!farOk || s.hMin.y == 0 || any(uint2(hc) >= 512u)) return vis;
+            if (leafGround || !farOk || s.hMin.y == 0 || any(uint2(hc) >= 512u)) return vis; // (there a tree is a solid column)
             uint raw = hmap.read(as_type<uint2>(q.xz + p.winMin.xz) & 511u).x & 0x7fffu;
             if (raw == 0u) return vis;
             if (skip < 0.0) {

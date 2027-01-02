@@ -775,7 +775,7 @@ static void test_glass(PMDevice *d, uint64_t *seq) {
         SunCfg c = default_cfg();
         set_light_elevation(&c, 45, 90);
         c.taps = ultra ? 16 : 12;
-        c.passes = ultra ? 2 : 1;
+        c.passes = 2;
         int a, b;
         Out base = run_sun(d, seq, &clear, &f, &c, NULL, &a, NULL);
         Out lit = run_sun(d, seq, &window, &f, &c, NULL, &b, NULL);
@@ -1947,7 +1947,7 @@ static void test_leaf_behind_solid(PMDevice *d, uint64_t *seq) {
     free_out(&o); free_frame(&f); free_scene(&scene);
 }
 
-// Medium (quarter resolution, 12 taps, one filter pass) and High (half resolution, 16 taps, two passes) must have the same tone: the mean relight factor of the lit,
+// Medium (quarter resolution, 12 taps) and Ultra (half resolution, 16 taps) must have the same tone: the mean relight factor of the lit,
 // penumbra and shadowed pixels agrees (the filter only moves edges, it must not lift or darken a class).
 static void test_tone_presets(PMDevice *d, uint64_t *seq, Scene *scene) {
     build_stage();
@@ -1959,7 +1959,7 @@ static void test_tone_presets(PMDevice *d, uint64_t *seq, Scene *scene) {
     for (int preset = 0; preset < 2; preset++) {
         SunCfg c = default_cfg();
         set_light_elevation(&c, 40.0, 30.0);
-        c.div = preset == 0 ? 4 : 2; c.taps = preset == 0 ? 12 : 16; c.passes = preset == 0 ? 1 : 2;
+        c.div = preset == 0 ? 4 : 2; c.taps = preset == 0 ? 12 : 16; c.passes = 2;
         int r = 0;
         c.debug = 1;
         Out ov = run_sun(d, seq, scene, &f, &c, NULL, &r, NULL);
@@ -2169,8 +2169,8 @@ static void test_perf(PMDevice *d, uint64_t *seq) {
     }
     SunCfg c = default_cfg();
     const char *preset = getenv("PM_SUN_PRESET"); // medium or high: the game's settings (and AO mode) for that preset
-    if (preset && !strcmp(preset, "medium")) { c.div = 4; c.taps = 12; c.passes = 1; }
-    if (preset && !strcmp(preset, "high")) { c.div = 2; c.taps = 12; c.passes = 1; }  // High: half resolution, 12 taps, one pass
+    if (preset && !strcmp(preset, "medium")) { c.div = 4; c.taps = 12; c.passes = 2; }
+    if (preset && !strcmp(preset, "high")) { c.div = 2; c.taps = 12; c.passes = 2; }  // High: half resolution, 12 taps
     if (preset && !strcmp(preset, "ultra")) { c.div = 2; c.taps = 16; c.passes = 2; } // Ultra: today's old High
     if (getenv("PM_SUN_TAPS")) c.taps = atoi(getenv("PM_SUN_TAPS"));
     if (getenv("PM_SUN_DIV")) c.div = atoi(getenv("PM_SUN_DIV"));
@@ -2644,7 +2644,7 @@ static TerraceStats run_terraces(PMDevice *d, uint64_t *seq, double elev, int ji
     const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0 / zoom) * 180.0 / M_PI;
     SunCfg c = default_cfg();
     c.div = 2; c.taps = 16; c.passes = 2; // Ultra
-    if (g_terrSlide == 1) { c.div = 4; c.taps = 12; c.passes = 1; }
+    if (g_terrSlide == 1) { c.div = 4; c.taps = 12; c.passes = 2; }
     if (getenv("PM_SUN_DIV")) c.div = atoi(getenv("PM_SUN_DIV"));
     if (getenv("PM_SUN_PASSES")) c.passes = atoi(getenv("PM_SUN_PASSES"));
     if (getenv("PM_SUN_TAPS")) c.taps = atoi(getenv("PM_SUN_TAPS"));
@@ -3382,7 +3382,7 @@ static JfStats run_jflicker(PMDevice *d, uint64_t *seq, int div, int flags, int 
     const double fovy = lowScale ? 70.0 : 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
     const double pxAng = 2.0 * tan(fovy * M_PI / 360.0) / H;
     SunCfg c = default_cfg();
-    c.div = div; c.taps = 12; c.passes = 1; c.top = 190; c.htop = 190;
+    c.div = div; c.taps = 12; c.passes = 2; c.top = 190; c.htop = 190;
     c.debug = 0; c.flags = flags;
     if (grass) set_light_elevation(&c, 8.0, 85.35);
     else set_light_elevation(&c, lowScale ? 12.0 : 35.0, 150.0);
@@ -3495,7 +3495,7 @@ static void test_terrain_peaks(PMDevice *d, uint64_t *seq) {
     finish_scene();
     fill_heightmap();
     SunCfg c = default_cfg();
-    c.flags = 7; c.debug = 0; c.div = 4; c.taps = 12; c.passes = 1; c.sixteen = 1;
+    c.flags = 7; c.debug = 0; c.div = 4; c.taps = 12; c.passes = 2; c.sixteen = 1;
     Scene scene = upload_scene(d, seq);
     float rgb[W*H*3];
     for (int dist = 12; dist <= 72; dist += 60) {
@@ -3593,7 +3593,7 @@ static SfStats run_sflicker(PMDevice *d, uint64_t *seq, int div, int jitter, int
     const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
     const double pxAng = 2.0 * tan(fovy * M_PI / 360.0) / H;
     SunCfg c = default_cfg();
-    c.div = div; c.taps = 12; c.passes = 1; c.top = 190; c.htop = 190;
+    c.div = div; c.taps = 12; c.passes = 2; c.top = 190; c.htop = 190;
     c.debug = 1; c.flags = 3;
     set_light_elevation(&c, 35.0, 150.0);
     double L[3] = { c.light[0], c.light[1], c.light[2] };
@@ -3778,7 +3778,7 @@ static double run_tx(PMDevice *d, uint64_t *seq, int div, double elev, double az
     const int W = 960, H = 600; enum { PH = 8 };
     const double fovy = 2.0 * atan(tan(35.0 * M_PI / 180.0) * H / 1846.0) * 180.0 / M_PI;
     SunCfg c = default_cfg();
-    c.div = div; c.taps = 12; c.passes = 1; c.top = 190; c.htop = 190; c.debug = 0; c.flags = 7;
+    c.div = div; c.taps = 12; c.passes = 2; c.top = 190; c.htop = 190; c.debug = 0; c.flags = 7;
     set_light_elevation(&c, elev, az);
     g_terrTrees = 1;
     terrace_volume(-128, -200);
@@ -3848,7 +3848,7 @@ static void test_snow_shade(PMDevice *d, uint64_t *seq) {
         Scene scene = upload_scene(d, seq);
         for (int preset = 0; preset < 3; preset++) for (int j = 0; j < 2; j++) {
             SunCfg c = default_cfg();
-            c.div = preset ? 2 : 4; c.taps = preset == 2 ? 16 : 12; c.passes = preset == 2 ? 2 : 1; c.flags = 7; c.debug = 1;
+            c.div = preset ? 2 : 4; c.taps = preset == 2 ? 16 : 12; c.passes = 2; c.flags = 7; c.debug = 1;
             set_light_elevation(&c, 50.0, 150.0);
             // Looks at the middle of the shadow.
             const double away = (base - 65) / (double)c.light[1];
@@ -3919,7 +3919,7 @@ static void test_high_tree_shadow(PMDevice *d, uint64_t *seq) {
     Scene scene = upload_scene(d, seq);
     for (int preset = 0; preset < 3; preset++) {
         SunCfg c = default_cfg();
-        c.div = preset ? 2 : 4; c.taps = preset == 2 ? 16 : 12; c.passes = preset == 2 ? 2 : 1; c.flags = 7; c.debug = 1;
+        c.div = preset ? 2 : 4; c.taps = preset == 2 ? 16 : 12; c.passes = 2; c.flags = 7; c.debug = 1;
         set_light_elevation(&c, 50.0, 150.0);
         const double away = 35 / (double)c.light[1];
         float *prev = calloc((size_t)W * H, sizeof(float));
@@ -4007,7 +4007,7 @@ static void test_leaf_snow_light(PMDevice *d, uint64_t *seq) {
                 const float wind[12] = { 1.7f * t, 2.3f * t + 1, 3.1f * t + 2, 0.7f * t, kind ? 1.09f : 0, 1, 0, 0, (float)cam.pos[0], 1.62f, (float)cam.pos[2], 1.8f };
                 CHECK(pm_wave_grid(d, &leaf, 1, 1) && pm_wave_params(d, wind), "snow on leaves: wind");
                 SunCfg c = default_cfg();
-                c.div = div; c.taps = 12; c.passes = 1; c.flags = kind ? 23 : 7;
+                c.div = div; c.taps = 12; c.passes = 2; c.flags = kind ? 23 : 7;
                 set_light_elevation(&c, 40.0, 150.0);
                 int r = 0;
                 Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
@@ -4073,7 +4073,7 @@ static void test_thin_pillar_shadow(PMDevice *d, uint64_t *seq) {
             make_frame(&f, 1200, 750, &cam, 0, 0);
             SunCfg c = default_cfg();
             set_light_elevation(&c, 52.0, 20.0);
-            c.div = preset >= 2 ? 2 : 4; c.taps = preset == 3 ? 16 : 12; c.passes = preset == 3 ? 2 : 1; c.top = 110; c.debug = 1;
+            c.div = preset >= 2 ? 2 : 4; c.taps = preset == 3 ? 16 : 12; c.passes = 2; c.top = 110; c.debug = 1;
             int r = 0;
             Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
             CHECK(r == 1, "sun pass result %d", r);
@@ -4119,7 +4119,7 @@ static void test_pillar_shadow_softness(PMDevice *d, uint64_t *seq) {
         make_frame(&f, 1600, 1004, &cam, 0, 0);
         SunCfg c = default_cfg();
         set_light_elevation(&c, 52.0, 20.0);
-        c.div = preset >= 2 ? 2 : 4; c.taps = preset == 3 ? 16 : 12; c.passes = preset == 3 ? 2 : 1; c.top = 110; c.debug = 1;
+        c.div = preset >= 2 ? 2 : 4; c.taps = preset == 3 ? 16 : 12; c.passes = 2; c.top = 110; c.debug = 1;
         int r = 0;
         Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
         CHECK(r == 1, "sun pass result %d", r);
@@ -4199,16 +4199,17 @@ static void test_leaf_shadow_shake(PMDevice *d, uint64_t *seq) {
             free_out(&o);
             free_frame(&f);
         }
-        long n = 0, hops = 0, shade = 0;
+        long n = 0, hops = 0, shade = 0, sun = 0;
         for (int k = 1; k < STEPS - 1; k++) for (int j = 0; j < NX * NZ; j++) {
             float a = val[(k - 1) * NX * NZ + j], b = val[k * NX * NZ + j], c = val[(k + 1) * NX * NZ + j];
             if (a < 0.0f || b < 0.0f || c < 0.0f) continue;
             n++;
             shade += b < 0.5f;
+            sun += b > 0.95f;
             hops += fabsf(a - 2.0f * b + c) > 0.1f;
         }
         printf("  %s leaf shadow while walking, preset %d: %.3f %% of %ld points hop, %.0f %% in shade\n", mode_name(d), preset, 100.0 * hops / fmax(n, 1), n, 100.0 * shade / fmax(n, 1));
-        CHECK(n > 50000 && shade * 10 > n, "the leaf shadow is not in view (%ld points, %ld in shade)", n, shade);
+        CHECK(n > 50000 && shade * 10 > n && sun * 20 > n, "the leaf shadow or the sunlit ground around it is missing (%ld points, %ld in shade, %ld in full sun)", n, shade, sun);
         CHECK(hops * 1000 < n * 15, "the edge of a leaf shadow shakes (preset %d: %.3f %%)", preset, 100.0 * hops / fmax(n, 1));
     }
     free(val);
@@ -4231,6 +4232,8 @@ static void test_forest_light_snaps(PMDevice *d, uint64_t *seq) {
     enum { STEPS = 14, NX = 56, NZ = 46 };
     static float mean[STEPS][NZ][NX], away[NZ][NX];
     for (int preset = 1; preset <= 3; preset++) {
+        double trunk[2] = { 0 }, shade = 0.0; // light in the shadow of the trunks up to 26 blocks and beyond, and in the shade of leaves
+        long trunkN[2] = { 0 }, shadeN = 0, full = 0;
         for (int k = 0; k < STEPS; k++) {
             Cam cam = { { -6.0 + 0.02 * k, 65.62 + 0.05 * sin(k * 0.35), -16.0 + 0.05 * k }, 180.0, -12.0, 70.0 };
             Frame f;
@@ -4259,9 +4262,31 @@ static void test_forest_light_snaps(PMDevice *d, uint64_t *seq) {
                 }
                 mean[k][jz][jx] = ok ? (float)sum : -1.0f;
             }
+            if (k == 0) for (double z = -14.0; z < 45.0; z += 0.07) for (double x = -34.0; x < 22.0; x += 0.07) {
+                double p[3] = { x - cam.pos[0], 64.0 - cam.pos[1], z - cam.pos[2] }, clip[4];
+                for (int q = 0; q < 4; q++) clip[q] = f.vp[q] * p[0] + f.vp[4 + q] * p[1] + f.vp[8 + q] * p[2] + f.vp[12 + q];
+                int X = (int)floor((clip[0] / clip[3] + 1.0) * 0.5 * f.W), Y = (int)floor((clip[1] / clip[3] + 1.0) * 0.5 * f.H);
+                if (!(clip[3] > 0.1 && X >= 0 && Y >= 0 && X < f.W && Y < f.H) || !is_floor(&f, Y * f.W + X) || fabs(f.view[Y * f.W + X] - clip[3]) > fmax(0.6, 0.003 * clip[3] * clip[3])) continue;
+                double v = o.rgba[(Y * f.W + X) * 4];
+                full += v > 0.95;
+                int in = 0; // well inside the shadow of a trunk
+                for (int a = -4; a <= 4 && !in; a++) for (int b = 0; b < 7 && !in; b++) {
+                    double t0 = 0.0, t1 = (3 + ((a * 7 + b * 3) & 3)) / c.light[1], lo[2] = { -8 + a * 9 + (b & 1) * 4 + 0.12, -9 + b * 8 + 0.12 }, at[2] = { x, z }, dir[2] = { c.light[0], c.light[2] };
+                    for (int q = 0; q < 2; q++) { double u = (lo[q] - at[q]) / dir[q], w = (lo[q] + 0.76 - at[q]) / dir[q]; t0 = fmax(t0, fmin(u, w)); t1 = fmin(t1, fmax(u, w)); }
+                    in = t0 < t1;
+                }
+                if (in) { trunk[clip[3] > 26.0] += v; trunkN[clip[3] > 26.0]++; }
+                else if (v < 0.5) { shade += v; shadeN++; }
+            }
             free_out(&o);
             free_frame(&f);
         }
+        shade /= fmax(shadeN, 1);
+        for (int q = 0; q < 2; q++) trunk[q] /= fmax(trunkN[q], 1);
+        printf("  %s forest floor, preset %d: light %.3f in trunk shadows up to 26 blocks, %.3f beyond (%ld, %ld points), %.3f in leaf shade, %ld points in full sun\n", mode_name(d), preset,
+               trunk[0], trunk[1], trunkN[0], trunkN[1], shade, full);
+        CHECK(trunkN[0] > 1000 && trunkN[1] > 1000 && full > 300, "no trunk shadows or sunlit gaps in view");
+        CHECK(trunk[0] < 0.6 * shade && trunk[1] < 0.6 * shade, "trunk shadows fade into the shade of the leaves (preset %d: %.3f, %.3f of %.3f)", preset, trunk[0], trunk[1], shade);
         long n[2] = { 0 }, snaps[2] = { 0 }, gaps = 0;
         double worst[2] = { 0 };
         for (int k = 1; k < STEPS; k++) for (int jz = 0; jz < NZ; jz++) for (int jx = 0; jx < NX; jx++) {
@@ -4384,7 +4409,7 @@ static void test_blade_strip(PMDevice *d, uint64_t *seq, int edge, bool medium, 
     Scene scene = upload_scene(d, seq);
     SunCfg c = default_cfg();
     c.debug = 1; c.passes = 2; c.top = c.htop = 90;
-    if (medium) { c.div = 4; c.taps = 12; c.passes = 1; }
+    if (medium) { c.div = 4; c.taps = 12; c.passes = 2; }
     uint8_t sprite = 127;
     CHECK(pm_wave_grid(d, &sprite, 1, 1), "blade grid");
     // The offset cross ends 0.003 blocks inside an open Z boundary.
