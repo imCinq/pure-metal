@@ -4126,6 +4126,7 @@ static void test_pillar_shadow_softness(PMDevice *d, uint64_t *seq) {
         // Softness of a stretch of the shadow: the partly lit area on both sides, per block of its length.
         double soft[BINS], jump = 0.0;
         int seen = 0;
+        long wrong = 0, sure = 0; // points at least 0.06 blocks from the exact edge, and those of them on the wrong side
         for (int b = 0; b < BINS; b++) {
             double sum = 0.0;
             int all = 1;
@@ -4137,12 +4138,21 @@ static void test_pillar_shadow_softness(PMDevice *d, uint64_t *seq) {
                 if (!(clip[3] > 0.1 && x >= 0 && y >= 0 && x < f.W && y < f.H && is_floor(&f, y * f.W + x))) { all = 0; break; }
                 double v = o.rgba[(y * f.W + x) * 4];
                 sum += fmin(v, 1.0 - v) * 0.03 / 20.0;
+                int hit[2];
+                for (int g = 0; g < 2; g++) { // the ray against the pillar, 0.06 blocks narrower and wider
+                    double e = g ? 0.06 : -0.06, t0 = 0.0, t1 = (30.0 + e) / c.light[1];
+                    double o3[2] = { p[0] + cam.pos[0], p[2] + cam.pos[2] }, l3[2] = { c.light[0], c.light[2] }, lo[2] = { -2.0 - e, 6.0 - e }, hi[2] = { -1.0 + e, 7.0 + e };
+                    for (int a = 0; a < 2; a++) { t0 = fmax(t0, (lo[a] - o3[a]) / l3[a]); t1 = fmin(t1, (hi[a] - o3[a]) / l3[a]); }
+                    hit[g] = t0 < t1;
+                }
+                if (hit[0] == hit[1]) { sure++; wrong += hit[0] ? v > 0.1 : v < 0.9; }
             }
             soft[b] = all ? sum : -1.0;
             seen += all;
             if (b >= 2 && all && soft[b - 2] >= 0.0) jump = fmax(jump, fabs(soft[b] - soft[b - 2])); // over one block
         }
-        printf("  %s pillar shadow from above, preset %d view %d: largest change of softness per block %.4f (%d stretches)\n", mode_name(d), preset, w, jump, seen);
+        printf("  %s pillar shadow from above, preset %d view %d: largest change of softness per block %.4f (%d stretches), %ld of %ld points on the wrong side of the edge\n", mode_name(d), preset, w, jump, seen, wrong, sure);
+        CHECK(sure > 10000 && wrong * 1000 < sure, "the shadow is displaced or has holes (preset %d view %d: %ld of %ld)", preset, w, wrong, sure);
         CHECK(seen >= 20, "too little of the shadow in view (%d)", seen);
         CHECK(jump < 0.02, "the shadow edge changes along a line (preset %d view %d: %.4f)", preset, w, jump);
         free_out(&o);

@@ -12175,7 +12175,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
                       texture2d<uint, access::read> pk, int2 f, Surf c0, float3 vb, float3 n, float vis, texture3d<uint, access::read> coarse, constant SunWind &wind) {
     // Only pixels on the block plane itself: a wider tolerance let pixels at block corners retrace from the neighbouring face
     // and drew thin lit lines along the edges of shaded faces.
-    bool layer = false, onLeaves = false;
+    bool layer = false, onLeaves = false, part = false; // part: the top of a snow layer or slab, at any distance
     float plane = dot(round(vb) - vb, n);
     float planeTol = 0.003 + 0.0001 * max(c0.w - 32.0, 0.0);
     if (abs(plane) >= planeTol) {
@@ -12189,6 +12189,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
         if (abs(plane) >= planeTol && !onLeaves) return vis;
         // (there only a snow layer: the heightmap skips it, while a slab in it looks like a full block that would shade its own top)
         if (top == 255u ? abs(vb.y - floor(vb.y) - 0.125) > planeTol : (top < 3u || top > 10u)) return vis;
+        part = true;
         layer = c0.w < 26.0 || s.jit.x != 0.0 || s.jit.y != 0.0;
     }
     float2 hp = float2(f) / s.res.x;
@@ -12233,8 +12234,8 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     // plant taps. Both cases must trace far enough to see the same blocker.
     // Edges of solid blocks' shadows are the pixel's own at any blocker distance. They used to fade into the filtered shadow 12 to 15 blocks from the blocker, which cut the
     // shadow off along a line there, and the filtered edge shimmers as the coarse texels slide over the ground. Beyond the short ray's reach the whole ray is traced.
-    bool solidEdge = !mixed && !layer && !any(leafS);
-    float fullRay = s.res.x == 4.0 ? (any(plantT) || (solidEdge && own > 0.0) ? 1.0 : max(own, reachWeight)) : 0.0;
+    bool solidEdge = !mixed && !part && !any(leafS);
+    float fullRay = s.res.x == 4.0 ? (any(plantT) ? 1.0 : (solidEdge ? reachWeight : max(own, reachWeight))) : 0.0;
     // (snow on leaves: the full ray follows the leaves in the wind, and the snow flickered with them)
     // Under leaves this high the filtered shadow is the steadier one, as on High below: the pixel's own ray drew every leaf block with a hard, grainy edge.
     if (fullRay > 0.0 && any(leafS && uint4(u0.y, u1.y, u2.y, u3.y) >= 240u)) return vis;
@@ -12253,7 +12254,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     float gateW = mixed || nonPlant <= 1.0e-3 ? 0.0 : saturate((okW.x + okW.y + okW.z + okW.w) / nonPlant);
     gateW = lowSun && any(uw >= 16u) ? gateW : mix(gateW, 1.0, own);
     if (gateW <= 0.001) return vis;
-    bool farEdge = solidEdge && any(solidT && uint4(u0.y, u1.y, u2.y, u3.y) >= 192u);
+    bool farEdge = solidEdge && ((s.res.x == 4.0 && own > 0.0) || any(solidT && uint4(u0.y, u1.y, u2.y, u3.y) >= 192u));
     uint4 uy = select(uint4(0u), uint4(u0.y, u1.y, u2.y, u3.y), solidT);
     // Far away: what the texels know about the shadows of distant hills, which the short retrace below cannot see. Texels facing away from the sun store it (see
     // the trace), sunlit ones are free of them, and a distant blocker's texel holds it as its visibility. The nearby blocker distances are kept apart from it.
@@ -12315,7 +12316,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     // The heightmap cannot tell a slab from a full block. Where no texel found a shadow, the height is taken between the two.
     float topOff = (u0.x & u1.x & u2.x & u3.x) == 255u ? 1.2 : 1.0;
     uint idIn = 0u;
-    int steps = leafReach > 0.0 ? 64 : 32;
+    int steps = leafReach > 0.0 ? 64 : 36; // (a ray of 18 blocks crosses at most 35 block planes)
     float nearW = sun_leaf_near(q.xz, camV);
     for (int k = 0; k < steps; k++) {
         float t = min(next.x, min(next.y, next.z));
