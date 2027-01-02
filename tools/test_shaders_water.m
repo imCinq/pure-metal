@@ -719,6 +719,35 @@ static void test_player(PMDevice *d, uint64_t *seq, Ctx *x) {
 }
 
 // ---- 2, 3: untouched pixels and OIT ------------------------------------------------------------------------------------------------------------------------
+// A GPU may round the depth a fragment sees a little differently from the depth buffer's (#47). With the marks a few steps off, the water has to stay whole.
+static void test_rounding(PMDevice *d, uint64_t *seq, Ctx *x) {
+    const int W = 480, H = 270;
+    NSString *keep = helper, *from = @"float z = clamp(fc.z, 1e-30, 1.0);";
+    CHECK([helper containsString:from], "the mark's depth line");
+    helper = [helper stringByReplacingOccurrencesOfString:from withString:
+        @"float z = clamp(fc.z, 1e-30, 1.0); z = as_type<float>(as_type<uint>(z) + uint(fract(sin(dot(floor(fc.xy), float2(12.9898, 78.233))) * 43758.5) * 8.0) - 4u);"];
+    NSError *err = nil;
+    Ctx r = *x;
+    r.lib = pm_new_library(d, scene_source(), shaders_sun_options(), &err);
+    helper = keep;
+    CHECK(r.lib, "rounding scene: %s", err.localizedDescription.UTF8String);
+    r.water = pipeline(d, r.lib, @"water_fs", true);
+    Img a, b;
+    img_init(d, &a, W, H); img_init(d, &b, W, H);
+    Look L = BASE;
+    Frame f;
+    setup(&L, W, H, 0, 0, 1234.5, &f);
+    CHECK(frame(d, seq, x, &L, &f, a.color, a.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, true, false) == 1, "exact water");
+    CHECK(frame(d, seq, &r, &L, &f, b.color, b.depth, W, H, MODE_CLASSIC, 1, 0, NULL, NULL, true, false) == 1, "rounded water");
+    img_read(d, seq, &a); img_read(d, seq, &b);
+    int lost = 0;
+    for (int i = 0; i < W * H; i++) lost += fabsf(a.px[i * 4] - b.px[i * 4]) + fabsf(a.px[i * 4 + 2] - b.px[i * 4 + 2]) > 0.02f;
+    printf("  %s rounding: %d of %d pixels differ\n", d->m4 ? "Metal 4" : "Metal 3", lost, W * H);
+    CHECK(lost == 0, "water lost to depth rounding (%d pixels)", lost);
+    checks++;
+    img_free(&a); img_free(&b);
+}
+
 static void test_front(PMDevice *d, uint64_t *seq, Ctx *x) {
     const int W = 480, H = 270;
     Img van, cls, oit, bare;
@@ -771,7 +800,7 @@ static void test_front(PMDevice *d, uint64_t *seq, Ctx *x) {
                     }
                 }
                 bool glassNearest = zg > 0.0f && fabsf(van.z[i] - zg) < 1e-6f * zg + 1e-9f;
-                bool waterBehind = tw < 500.0f && fabsf(bare.z[i] - zw) < 1e-6f * fmaxf(zw, 1e-6f) + 1e-9f;
+                bool waterBehind = tw < 500.0f && fabsf(bare.z[i] - zw) < 1e-5f * fmaxf(zw, 1e-6f) + 1e-9f;
                 for (int k = 0; k < 3; k++) {
                     if (glassNearest && waterBehind) {
                         float gc = k == 0 ? 0.80f : k == 1 ? 0.90f : 0.95f;
@@ -790,7 +819,7 @@ static void test_front(PMDevice *d, uint64_t *seq, Ctx *x) {
                     if (dd > 0.01 && k == 0 && getenv("PM_WATER_VERBOSE")) printf("    oit diff %d,%d k%d %f vs %f (vanilla %f) z %g zw %g oitz %g\n", px, py, k, b[k], c[k], a[k], van.z[i], zw, oit.z[i]);
                     oitDiff = fmax(oitDiff, dd);
                 }
-                CHECK(fabsf(oit.z[i] - zw) <= 1e-6f * zw + 1e-9f, "OIT water depth %d,%d: %g vs %g", px, py, oit.z[i], zw);
+                CHECK(fabsf(oit.z[i] - zw) <= 1e-5f * zw + 1e-9f, "OIT water depth %d,%d: %g vs %g", px, py, oit.z[i], zw);
             }
         }
         CHECK(water > W * H / 4 && glassFront > 500, "coverage (water %d, in front of water %d)", water, glassFront);
@@ -2650,6 +2679,7 @@ int main(void) {
             CHECK(pm_shaders_clouds_ready(d), "cloud noise");
             if (!only || strstr(only, "mark")) test_mark_patch(d, msl);
             if (!only || strstr(only, "front")) test_front(d, &seq, &x);
+            if (!only || strstr(only, "rounding")) test_rounding(d, &seq, &x);
             if (!only || strstr(only, "player")) test_player(d, &seq, &x);
             if (!only || strstr(only, "stab")) test_stability(d, &seq, &x);
             if (!only || strstr(only, "contact")) test_contact(d, &seq, &x);

@@ -16933,6 +16933,9 @@ bool wa_upright(constant WaterP &w, texture2d<float, access::read> snapD, uint2 
     return abs(n[axis]) > 0.99 * length(n) && any(n != 0.0);
 }
 struct WaShade { float4 color; float depth; bool keep; };
+// The depth the shaded water is tested with. The mark holds the depth the water fragment saw, which Metal does not promise to be bit for bit what the depth buffer
+// kept: on a GPU where small triangles round another way, pixels lost the test and showed vanilla's water (#47). A hair nearer, under a millimetre at 100 blocks.
+float wa_test_depth(float z) { return min(as_type<float>(as_type<uint>(z) + 64u), 1.0); }
 // Shades one pixel: keep = false leaves it as it was (no water, or something in front of the water).
 WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst, device uint *mark, uint idx, uint key, bool rejectHidden,
                  texture2d<float> snapC, texture2d<float, access::read> snapD, texture2d<float> hemi, texture2d<float> tile,
@@ -17285,7 +17288,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         }
         if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
         o.color = float4(clamp(rgb, 0.0, 60000.0), dst.a);
-        o.depth = zW;
+        o.depth = wa_test_depth(zW);
         o.keep = true;
         return o;
     }
@@ -17571,7 +17574,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         alpha = max(dst.a, saturate(F * 1.5 + gl * 0.25) * w.misc.y);
     }
     o.color = float4(clamp(rgb, 0.0, 60000.0), alpha);
-    o.depth = zW;
+    o.depth = wa_test_depth(zW);
     o.keep = true;
     return o;
 }
