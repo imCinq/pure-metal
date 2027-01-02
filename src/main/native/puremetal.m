@@ -12231,7 +12231,10 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     float4 bw = float4((1.0 - fr.x) * (1.0 - fr.y), fr.x * (1.0 - fr.y), (1.0 - fr.x) * fr.y, fr.x * fr.y);
     // At distance the jittered grid can alternate between zero and several
     // plant taps. Both cases must trace far enough to see the same blocker.
-    float fullRay = s.res.x == 4.0 ? (any(plantT) ? 1.0 : max(own, reachWeight)) : 0.0;
+    // Edges of solid blocks' shadows are the pixel's own at any blocker distance. They used to fade into the filtered shadow 12 to 15 blocks from the blocker, which cut the
+    // shadow off along a line there, and the filtered edge shimmers as the coarse texels slide over the ground. Beyond the short ray's reach the whole ray is traced.
+    bool solidEdge = !mixed && !layer && !any(leafS);
+    float fullRay = s.res.x == 4.0 ? (any(plantT) || (solidEdge && own > 0.0) ? 1.0 : max(own, reachWeight)) : 0.0;
     // (snow on leaves: the full ray follows the leaves in the wind, and the snow flickered with them)
     // Under leaves this high the filtered shadow is the steadier one, as on High below: the pixel's own ray drew every leaf block with a hard, grainy edge.
     if (fullRay > 0.0 && any(leafS && uint4(u0.y, u1.y, u2.y, u3.y) >= 240u)) return vis;
@@ -12250,6 +12253,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     float gateW = mixed || nonPlant <= 1.0e-3 ? 0.0 : saturate((okW.x + okW.y + okW.z + okW.w) / nonPlant);
     gateW = lowSun && any(uw >= 16u) ? gateW : mix(gateW, 1.0, own);
     if (gateW <= 0.001) return vis;
+    bool farEdge = solidEdge && any(solidT && uint4(u0.y, u1.y, u2.y, u3.y) >= 192u);
     uint4 uy = select(uint4(0u), uint4(u0.y, u1.y, u2.y, u3.y), solidT);
     // Far away: what the texels know about the shadows of distant hills, which the short retrace below cannot see. Texels facing away from the sun store it (see
     // the trace), sunlit ones are free of them, and a distant blocker's texel holds it as its visibility. The nearby blocker distances are kept apart from it.
@@ -12266,7 +12270,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
         float fs = fw.x + fw.y + fw.z + fw.w;
         if (fs > 0.0) farLit = saturate(dot(fl, fw) / fs);
         // The inside of a distant shadow on one surface: nothing to retrace.
-        if (all(farT) && all(fc == fc.x) && all(ux == ux.x)) return vis;
+        if (all(farT) && all(fc == fc.x) && all(ux == ux.x) && (!farEdge || ux.x == 0u)) return vis;
         uy = select(uy, uint4(0u), farT);
     }
     uy = select(uy, uint4(0u), back);
@@ -12284,7 +12288,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     float bWSum = bW.x + bW.y + bW.z + bW.w;
     float bAvg = bWSum > 1.0e-4 ? dot(float4(uy), bW) / bWSum : 0.0;
     // Temporal frames follow the same rules as still ones: their own, stricter rules changed more from frame to frame.
-    if (bAvg >= 240.0 && own <= 0.0) return vis;
+    if (bAvg >= 240.0 && own <= 0.0 && !farEdge) return vis;
     float baseW = gateW;
     // From the jittered point on purpose: MetalFX Temporal expects every edge to move with the jitter. A shadow edge that stays put crawls.
     float3 origin = vb + n * (plane + 0.0002);
@@ -12317,7 +12321,12 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
         float t = min(next.x, min(next.y, next.z));
         if (t >= limit) {
             if (highLeaf) return vis; // (ended below the leaves or among them)
-            float blend = mix((1.0 - smoothstep(192.0, 240.0, bAvg)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bAvg)), 1.0, own);
+            if (farEdge) { // (the short ray first: it alone sees what touches the surface)
+                float3 glass = 1.0;
+                bool sawGlass = false;
+                return mix(vis, sun_shadow(p, s, vol, coarse, hmap, hmap4, vb + n * plane, n, s.light.xyz, c0.w, false, false, wind, glass, sawGlass).x, baseW);
+            }
+            float blend = mix((solidEdge ? 1.0 : (1.0 - smoothstep(192.0, 240.0, bAvg)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bAvg))), 1.0, own);
             blend *= baseW;
             // Even the brightest tap can be on the wrong side of an edge, so use the clear ray itself.
             if ((any(leafS) || trans < 1.0) && !onLeaves) blend *= smoothstep(26.0, 34.0, c0.w);
@@ -12356,7 +12365,7 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
         if (id == 1u) {
             // The exact hit distance is anchored to the world, unlike the filtered blocker estimate.
             float bHit = clamp(t * (255.0 / 16.0), 0.0, 255.0);
-            float blend = mix((1.0 - smoothstep(192.0, 240.0, bHit)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bHit)), 1.0, own);
+            float blend = mix((solidEdge ? 1.0 : (1.0 - smoothstep(192.0, 240.0, bHit)) * (1.0 - 0.20 * smoothstep(32.0, 144.0, bHit))), 1.0, own);
             return vis * (1.0 - blend * baseW);
         }
         if (farOk && sun_is_leaf(id)) {
@@ -13337,13 +13346,16 @@ fragment SunHalf pm_sh_sun_relight_q_fs(SunRelightV in [[stage_in]], texture2d<f
     uint4 ux = uint4(u[0].x, u[1].x, u[2].x, u[3].x);
     uint lo = min(min(ux.x, ux.y), min(ux.z, ux.w)), hi = max(max(ux.x, ux.y), max(ux.z, ux.w));
     bool same = hi - lo <= (c0.w >= 26.0 ? 24u : 0u);
-    bool refine = !same || (u[0].x > 0u && u[0].x < 255u);
+    // The soft rim of a solid block's shadow: never the filtered value, however alike the texels are (sun_refine_edge).
+    uint4 uzAll = uint4(u[0].z, u[1].z, u[2].z, u[3].z);
+    bool rim = metal::any(ux > 0u && ux < 255u) && metal::all(uzAll < 128u && (uzAll & 15u) < 6u);
+    bool refine = !same || rim || (u[0].x > 0u && u[0].x < 255u);
     if (!refine && c0.w >= 26.0)
         refine = (u[0].x > 0u && u[0].x < 255u) || sum < 0.5 || c0.w >= 96.0 || c0.w * length(c0.p) > 0.2 * s.pen.y * max(abs(cp), 1.0e-3);
     // MetalFX Temporal: the texels move with the jitter, so in some of its steps all four miss a small shadow beside the pixel and in others not. Look for one up close too.
     bool nearJit = (s.jit.x != 0.0 || s.jit.y != 0.0) && c0.w < 26.0 && !refine && lo >= 128u;
     if (nearJit && (flag & 8u) == 0u && face < 6u) refine = true;
-    if (refine && same && (flag & 8u) == 0u && face < 6u && (c0.w >= 34.0 || nearJit)) {
+    if (refine && same && !rim && (flag & 8u) == 0u && face < 6u && (c0.w >= 34.0 || nearJit)) {
         if (lo >= 128u) {
             // Four sunlit texels: what can have slipped between them is a block right beside the pixel. Its own ray only has to run where there is one.
             float3 L = s.light.xyz, o = vb + sun_face_n(face) * 0.002;

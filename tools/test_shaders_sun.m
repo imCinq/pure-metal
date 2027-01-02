@@ -585,7 +585,7 @@ static void fill_params(const Frame *f, const SunCfg *c, PMVoxDebugParams *vp, P
     sp->amb[0] = 0.80f * 0.42f; sp->amb[1] = 0.96f * 0.42f; sp->amb[2] = 1.22f * 0.42f; sp->amb[3] = 0.16f * c->dayness;
     sp->shape[0] = 0.85f; sp->shape[1] = 0.60f; sp->shape[2] = 0.15f; sp->shape[3] = 0.5f;
     sp->pen[0] = c->tangent;
-    sp->pen[1] = (0.5f * f->H * fabsf(f->vp[5])) / (float)c->div;
+    sp->pen[1] = (0.5f * f->H * sqrtf(f->vp[1] * f->vp[1] + f->vp[5] * f->vp[5] + f->vp[9] * f->vp[9])) / (float)c->div;
     sp->pen[2] = 24.0f / (float)c->div;
     sp->res[0] = (float)c->div;
     sp->res[1] = getenv("PM_SUN_MIP") ? 1.0f : 0.0f;
@@ -842,16 +842,16 @@ static void test_glass(PMDevice *d, uint64_t *seq) {
         if (x > 4 || z > 5 || (x < 2 && z < 3)) continue;
         const float *dark = roof[0].rgba + 4*i, *red = roof[1].rgba + 4*i, *clear = roof[2].rgba + 4*i;
         float dr = clear[0] - dark[0], dg = clear[1] - dark[1];
-        if (dr < .005f || dg < .005f || dr > .18f) continue;
+        if (dr < .005f || dg < .005f) continue; // (every lit pixel along the window's edge: the edge is the pixel's own, without a soft rim)
         ring++;
         // At 45 degrees a ray can cross two tinted blocks (0.16 squared).
         if (dr > .05f && roof[3].rgba[4*i] - dark[0] < .01f * dr) black++;
         if (red[1] - dark[1] > .65f * dg && red[0] - dark[0] > .65f * dr) white++;
     }
-    printf("  %s red window: %d near-white of %d penumbra pixels\n", mode_name(d), white, ring);
+    printf("  %s red window: %d near-white of %d lit edge pixels\n", mode_name(d), white, ring);
     printf("  %s tinted window: %d black edge pixels\n", mode_name(d), black);
     CHECK(!black, "tinted glass blocked the edge retrace");
-    CHECK(ring > 10 && !white, "white fringe or missing penumbra");
+    CHECK(ring > 10 && !white, "white fringe or missing window edge");
     for (int k = 0; k < 4; k++) free_out(&roof[k]);
     // Send rays along X through the north and south halves of a pane.
     // Adding the west arm to a north arm must not create a south arm.
@@ -4103,6 +4103,54 @@ static void test_thin_pillar_shadow(PMDevice *d, uint64_t *seq) {
     free_scene(&scene);
 }
 
+// The edge of a pillar's shadow seen from above (issue #46) looks the same along its whole length. The handover from the pixel's own edge to the filtered shadow used to
+// cut it off along a line, 12 to 15 blocks from the blocker and again 26 to 34 blocks from the camera, with specks and torn edges there.
+static void test_pillar_shadow_softness(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    for (int y = 64; y < 94; y++) put(-2, y, 6, 1);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    static const double view[4][3] = { { 21, -67, 4 }, { 21, -45, 12 }, { 29, -67, 5 }, { 36, -67, 8 } }; // height above the floor, pitch, z
+    enum { BINS = 44 };
+    for (int preset = 1; preset <= 3; preset++) for (int w = 0; w < 4; w++) {
+        Cam cam = { { -3.0, 64.0 + view[w][0], view[w][2] }, 350.0, view[w][1], 70.0 };
+        Frame f;
+        make_frame(&f, 1600, 1004, &cam, 0, 0);
+        SunCfg c = default_cfg();
+        set_light_elevation(&c, 52.0, 20.0);
+        c.div = preset >= 2 ? 2 : 4; c.taps = preset == 3 ? 16 : 12; c.passes = preset == 3 ? 2 : 1; c.top = 110; c.debug = 1;
+        int r = 0;
+        Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+        CHECK(r == 1, "sun pass result %d", r);
+        // Softness of a stretch of the shadow: the partly lit area on both sides, per block of its length.
+        double soft[BINS], jump = 0.0;
+        int seen = 0;
+        for (int b = 0; b < BINS; b++) {
+            double sum = 0.0;
+            int all = 1;
+            for (int i = 0; i < 20 && all; i++) for (int j = -60; j <= 60 && all; j++) {
+                double t = 6.0 + 0.5 * (b + (i + 0.5) / 20.0); // blocks along the ray from the pillar's middle
+                double p[3] = { -1.5 - c.light[0] * t + j * 0.03 - cam.pos[0], 64.0 - cam.pos[1], 6.5 - c.light[2] * t - cam.pos[2] }, clip[4];
+                for (int q = 0; q < 4; q++) clip[q] = f.vp[q] * p[0] + f.vp[4 + q] * p[1] + f.vp[8 + q] * p[2] + f.vp[12 + q];
+                int x = (int)floor((clip[0] / clip[3] + 1.0) * 0.5 * f.W), y = (int)floor((clip[1] / clip[3] + 1.0) * 0.5 * f.H);
+                if (!(clip[3] > 0.1 && x >= 0 && y >= 0 && x < f.W && y < f.H && is_floor(&f, y * f.W + x))) { all = 0; break; }
+                double v = o.rgba[(y * f.W + x) * 4];
+                sum += fmin(v, 1.0 - v) * 0.03 / 20.0;
+            }
+            soft[b] = all ? sum : -1.0;
+            seen += all;
+            if (b >= 2 && all && soft[b - 2] >= 0.0) jump = fmax(jump, fabs(soft[b] - soft[b - 2])); // over one block
+        }
+        printf("  %s pillar shadow from above, preset %d view %d: largest change of softness per block %.4f (%d stretches)\n", mode_name(d), preset, w, jump, seen);
+        CHECK(seen >= 20, "too little of the shadow in view (%d)", seen);
+        CHECK(jump < 0.02, "the shadow edge changes along a line (preset %d view %d: %.4f)", preset, w, jump);
+        free_out(&o);
+        free_frame(&f);
+    }
+    free_scene(&scene);
+}
+
 // A crossed tuft at the foot of a one-block step. The first light grazes the top from the
 // centre anchor, the second puts the offset anchor just short of the wall. Both rays should
 // stay blocked. A slightly higher first light clears the step from the centre only.
@@ -4497,7 +4545,7 @@ int main(void) {
             if (getenv("PM_SUN_SNOWSHADE_ONLY")) { test_snow_shade(d, &seq); test_high_tree_shadow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_LEAFSNOW_ONLY")) { test_leaf_snow_light(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_TX_ONLY")) { test_temporal_picture(d, &seq); pm_device_destroy(d); continue; }
-            if (getenv("PM_SUN_PILLAR_ONLY")) { test_thin_pillar_shadow(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_PILLAR_ONLY")) { test_thin_pillar_shadow(d, &seq); test_pillar_shadow_softness(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SFLICKER_ONLY")) { test_moving_shadow_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_JFLICKER_ONLY")) { test_jitter_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_STRIP_ONLY")) { test_loading_strip(d, &seq); pm_device_destroy(d); continue; }
@@ -4558,7 +4606,7 @@ int main(void) {
             if (in_part(5)) test_temporal_picture(d, &seq);
             test_snow_shade(d, &seq);
             test_high_tree_shadow(d, &seq);
-            test_thin_pillar_shadow(d, &seq);
+            test_thin_pillar_shadow(d, &seq); test_pillar_shadow_softness(d, &seq);
             test_leaf_snow_light(d, &seq);
             if (in_part(5)) test_moving_shadow_flicker(d, &seq);
             build_stage();

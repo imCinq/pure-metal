@@ -286,7 +286,7 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
   pixels at any resolution divisor), a golden angle disc rotated once per pass and weighted by plane distance, face and sky light. Medium and High use
   12 taps in one pass at quarter and half resolution respectively. Ultra uses 16 taps in two passes at half resolution.
 - Moving shadows (2026-12-12). When the four filtered solid texels disagree, sun_refine_edge checks a short voxel ray from the pixel's own unjittered
-  block plane. Nearby blockers keep sharp contact. The correction weakens with distance and leaves blockers beyond eight blocks to the filter.
+  block plane. Solid blockers keep a sharp edge at any distance (see below).
   No visibility history. The filter estimates missing lit samples on the bright side of a penumbra and skips offscreen taps. Clamping them to the
   last row had made a shadow crossing the screen edge flip a whole strip at once.
   PM_SUN_SFLICKER_ONLY=1, 17 frames forward and back, percentages of matched pixels changing visibility by more than 0.25 (no jitter / Halton jitter)
@@ -301,7 +301,9 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
   Metal 3 / 4 added time was 0.05 / 0.11 ms on High and 0.09 / 0.09 ms on Medium. Offline only.
 - Without projection jitter, the relight also checks equal partial samples and, from 32 blocks, fully shaded cells that can miss a sunlit tread.
   The minimum ray length grows to 14 blocks at 64 blocks of view depth. A clear ray can restore light beyond the brightest tap.
-  This sharpens solid canopy edges. The correction fades out for blockers 12 to 15 blocks away. No history is stored.
+  This sharpens solid canopy edges. No history is stored.
+  Edges of solid blocks' shadows always use the pixel's own ray, at any blocker distance (issue #46). They used to fade into the filtered
+  shadow for blockers 12 to 15 blocks away, which cut the shadow off along a line and let the far part shimmer. Leaf shadows keep the filtered edge.
   Against 10a8bf3, 17-frame visibility flips (%) for the whole hillside / 72+ blocks / near ground fell from
   0.4279 / 0.8288 / 0.0138 to 0.1622 / 0.4021 / 0.0018 on Medium and from 0.3927 / 0.8115 / 0.0573 to
   0.1617 / 0.4267 / 0.0018 on High. Halton results were unchanged. Offline 2940 x 1846 summed GPU spans, Metal 3 / 4,
