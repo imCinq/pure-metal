@@ -51,7 +51,12 @@ public final class TestWaterMarkPatch {
                     String out = WaterMarkPatch.fragment(text, discard, discard);
                     check(out != null && out.contains("[[early_fragment_tests]] fragment main0_out main0(") == discard, "early tests: " + p);
                     check(out.contains("[[buffer(" + WaterMarkPatch.MARK_INDEX + "), raster_order_group(0)]]") && out.contains("pm_wm_mark("), "fragment mark: " + p);
-                    check(out.contains("discard_fragment();\n    return out;") == discard || text.contains("discard_fragment();\n    return out;"), "discard: " + p);
+                    check(out.contains("if (pmWater) discard_fragment();\n") == discard || text.contains("discard_fragment();\n    return out;"), "discard: " + p);
+                    // a fragment the stock body discards (the boat water mask) never marks: not every GPU drops buffer writes after a discard
+                    if (p.getFileName().toString().contains("-mask")) {
+                        int gone = out.indexOf("pmWaterGone = true; discard_fragment();"), guard = out.indexOf("if (!pmWaterGone)"), mark = out.indexOf("bool pmWater = pm_wm_mark(");
+                        check(gone > 0 && guard > gone && mark > guard, "a discarded fragment marks: " + p);
+                    }
                     check(WaterMarkPatch.fragment(out, discard) == null, "a patched fragment text must be refused: " + p);
                     Files.writeString(Path.of(base + (discard ? "-water-discard.metal" : "-water.metal")), out);
                 }

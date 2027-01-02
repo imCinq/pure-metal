@@ -210,6 +210,11 @@ static void test_mark_patch(PMDevice *d, const char *mslDir) {
             for (int y = 1; y < H - 1; y++) for (int x = 1; x < W - 1; x++) {
                 if (x == W / 2 - 1 || x == W / 2) continue;
                 uint32_t key = m[(y * W + x) * 3], inf = m[(y * W + x) * 3 + 1];
+                if ([name containsString:@"-mask"]) { // the mask is white and 16 x 16: a boat covers that corner
+                    CHECK(x >= 16 || y >= 16 || (key == 0u && inf == 0u), "%s: a pixel inside a boat is marked as water", name.UTF8String);
+                    water++; glass++;
+                    continue;
+                }
                 float cr = half_to_float(c[(y * W + x) * 4]);
                 if (x < W / 2) {
                     float z; memcpy(&z, &key, 4);
@@ -312,6 +317,8 @@ static NSString *scene_source(void) {
      "      if (g > 0.0 && g < tt && abs(h.x - 4.5) < 0.45 && h.y < 62.88 && h.y > 59.0 && fract(floor(h.x * 16.0) * 0.5) < 0.25) { tt = g; col = float3(0.12, 0.30, 0.05); } }\n"
      "    float2 b = box_hit(dir, float3(5.6, 62.7, 13.7) - s.c.xyz, float3(7.1, 63.3, 14.8) - s.c.xyz);\n"
      "    if (s.f.y < 0.0 && b.x > 0.0 && b.x < b.y && b.x < tt) { tt = b.x; col = float3(0.30, 0.20, 0.10); }\n"
+     // a boat under the water line: its floor crosses block edges
+     "    float fl = (62.6 - s.c.y) / dir.y; float2 fq = s.c.xz + dir.xz * fl; if (s.f.y < -1.5 && fl > 0.0 && fl < tt && all(fq > float2(6.3, 5.3)) && all(fq < float2(8.7, 7.7))) { tt = fl; col = float3(0.5, 0.4, 0.2); }\n"
      "  }\n"
      "  if (s.c.w > 0.0) {\n"
      "    float2 h = box_hit(dir, s.c.xyz - s.c.w, s.c.xyz + s.c.w);\n"
@@ -2107,14 +2114,14 @@ static void test_shoreline(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) 
 // PM_WATER_OUT writes strip-<n>.png.
 static void test_strip(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
     const int W = 960, H = 540;
-    static const float VIEW[4][6] = { { 7.4f, 64.6f, 3.4f, 2.0f, 62.6f, 2.6f }, { 1.7f, 64.4f, 4.4f, 4.6f, 62.7f, 4.4f }, { 5.6f, 64.9f, 6.6f, 2.6f, 62.7f, 1.2f }, { 6.3f, 65.6f, 4.2f, 10.0f, 62.5f, 11.0f } };
+    static const float VIEW[5][6] = { { 7.4f, 64.6f, 3.4f, 2.0f, 62.6f, 2.6f }, { 1.7f, 64.4f, 4.4f, 4.6f, 62.7f, 4.4f }, { 5.6f, 64.9f, 6.6f, 2.6f, 62.7f, 1.2f }, { 6.3f, 65.6f, 4.2f, 10.0f, 62.5f, 11.0f }, { 7.2f, 64.4f, 4.6f, 7.5f, 62.6f, 6.4f } };
     Img a;
     img_init(d, &a, W, H);
     void *out8 = pm_retain(make_tex(d, MTLPixelFormatRGBA8Unorm, W, H));
     uint8_t *row = malloc((size_t)W * H * 4);
-    long n[3] = { 0, 0, 0 }, on[3] = { 0, 0, 0 }; // the bank's wall, a bed, a plant
+    long n[4] = { 0 }, on[4] = { 0 }; // the bank's wall, a bed, a plant, the floor of a boat
     float most = 0.0f;
-    for (int v = 0; v < 4; v++) {
+    for (int v = 0; v < 5; v++) {
         Look L = BASE;
         L.scene = NOON; L.glass = 0; L.floater = 0; L.pillar = 0; L.clouds = 1; L.high = 1; L.flowing = 0;
         const float *V = VIEW[v];
@@ -2124,7 +2131,7 @@ static void test_strip(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
         L.yaw = atan2f(f3.z, f3.x) - atan2f(sb[L.scene].sky.sun[2], sb[L.scene].sky.sun[0]);
         Frame f;
         setup(&L, W, H, 0, 0, 1234.5, &f);
-        f.s.g[3] = 9.0f; f.s.f[1] = 0.0f;
+        f.s.g[3] = 9.0f; f.s.f[1] = v == 4 ? -2.0f : 0.0f;
         for (int k = 0; k < 3; k++) { f.s.c[k] = e[k]; f.w.cam[k] = e[k]; }
         f.w.cam[0] += 1.0f; f.w.cam[2] += 1024.0f - 32.0f;
         simd_float4x4 inv; memcpy(&inv, f.w.invViewProj, 64);
@@ -2151,7 +2158,12 @@ static void test_strip(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
                 else if (top > 62.9f) kind = t < 0.5f ? 0 : 3;
                 else if (p.y < top) kind = 1;
             }
-            if (kind < 0 || kind > 2) continue;
+            if (v == 4) {
+                simd_float3 p = e + dir * ((62.6f - e.y) / dir.y);
+                kind = p.x > 6.35f && p.x < 8.65f && p.z > 5.35f && p.z < 7.65f ? 4 : -1;
+            }
+            if (kind == 3 || kind < 0) continue;
+            if (kind == 4) kind = 3;
             n[kind]++; on[kind] += c[0] > 0.02f;
             if (kind == 0) most = fmaxf(most, c[1]);
         }
@@ -2161,7 +2173,9 @@ static void test_strip(PMDevice *d, uint64_t *seq, Ctx *x, const char *out) {
     CHECK(n[0] > 1000 && on[0] > 0.97 * n[0], "a bank without the water's color (%ld of %ld)", n[0] - on[0], n[0]);
     CHECK(n[1] > 1000 && on[1] < 0.02 * n[1], "the bank's water color on a shallow bed (%ld of %ld)", on[1], n[1]);
     CHECK(n[2] > 200 && on[2] < 0.05 * n[2], "the bank's water color on a plant (%ld of %ld)", on[2], n[2]);
-    checks += 3;
+    printf("    on %ld of %ld pixels of a boat's floor\n", on[3], n[3]);
+    CHECK(n[3] > 1000 && on[3] == 0, "the bank's water color on the floor of a boat (%ld of %ld)", on[3], n[3]);
+    checks += 4;
     free(row);
     pm_release(out8);
     img_free(&a);

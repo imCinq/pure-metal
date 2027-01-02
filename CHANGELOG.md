@@ -10,6 +10,7 @@
 - Fixed shadows of thin blocks and pillars fading when you look along the ground.
 - Slightly improved flickering of tree shadows as you move.
 - Fixed Xaero's World Map showing a black screen ([#47](https://github.com/imCinq/pure-metal/issues/47)).
+- Fixed blue lines on boats in water with Water Effects on ([#49](https://github.com/imCinq/pure-metal/issues/49)).
 
 **Miscellaneous**
 - Removed copied Sodium shader code from the mod.

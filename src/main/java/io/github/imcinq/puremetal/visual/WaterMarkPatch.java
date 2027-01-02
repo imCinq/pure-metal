@@ -343,13 +343,19 @@ public final class WaterMarkPatch {
         // The classic path blends the other translucent blocks into the scene before P1.5 shades the water over them (the OIT composite draws them itself).
         Matcher color = COLOR_OUT.matcher(msl.substring(0, fn));
         String under = color.find() ? "    if (!pmWater) pm_wm_under(pmWaterMark, pmWaterInfo, " + coord + ", out." + color.group(1) + ");\n" : "    (void)pmWater;\n";
-        String epilogue = "    bool pmWater = pm_wm_mark(pmWaterMark, pmWaterInfo, " + coord + ", " + uv
+        // The boat water mask discards in the stock body. Not every GPU drops buffer writes after that, so a discarded fragment never marks (#49).
+        String body = msl.substring(open + ")\n{\n".length(), ret);
+        boolean discards = body.contains("discard_fragment();");
+        if (discards) {
+            body = body.replace("discard_fragment();", "{ pmWaterGone = true; discard_fragment(); }");
+            prologue += "    bool pmWaterGone = false;\n";
+        }
+        String epilogue = (discards ? "    if (!pmWaterGone)\n    {\n" : "") + "    bool pmWater = pm_wm_mark(pmWaterMark, pmWaterInfo, " + coord + ", " + uv
             + ", in.pmWaterTint, in.pmWaterLight, in.pmWaterPos, pmWaterDx, pmWaterDy);\n"
-            + (discard ? "    if (pmWater) discard_fragment();\n" : under);
-        int bodyStart = open + ")\n{\n".length();
+            + (discard ? "    if (pmWater) discard_fragment();\n" : under) + (discards ? "    }\n" : "");
         return msl.substring(0, inEnd) + members + msl.substring(inEnd, fn) + HELPER + "\n" + (earlyTests ? "[[early_fragment_tests]] " : "")
             + msl.substring(fn, open) + extra + ")\n{\n" + prologue
-            + msl.substring(bodyStart, ret) + epilogue + msl.substring(ret);
+            + body + epilogue + msl.substring(ret);
     }
 
     /** Index of the closing "};" of the struct that starts with {@code head}, or -1. */

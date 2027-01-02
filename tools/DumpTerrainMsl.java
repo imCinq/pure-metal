@@ -48,6 +48,8 @@ public final class DumpTerrainMsl {
             new Variant("vcutout", def(flags + ",ALPHA_CUTOUT=0.5"), false), new Variant("vcutout-eo", def(flags + ",ALPHA_CUTOUT=0.5"), true),
             // the translucent shapes that draw water: classic, and the three OIT stages (RenderPipelines.OIT_*_SNIPPET defines)
             new Variant("vtrans", def(flags + ",ALPHA_CUTOUT=0.1"), false),
+            new Variant("vtrans-mask", def(flags + ",ALPHA_CUTOUT=0.1,CHECK_WATER_MASK"), false), // the boat water mask
+            new Variant("voit-acc-mask", def(flags + ",ALPHA_CUTOUT=0.1" + oit + ",OIT_ACCUMULATE,CHECK_WATER_MASK"), false),
             new Variant("voit-bounds", def(flags + ",ALPHA_CUTOUT=0.1" + oit + ",OIT_ALPHA_ONLY,OIT_DEPTH_BOUNDS"), false),
             new Variant("voit-trans", def(flags + ",ALPHA_CUTOUT=0.1" + oit + ",OIT_ALPHA_ONLY,OIT_TRANSMITTANCE"), false),
             new Variant("voit-acc", def(flags + ",ALPHA_CUTOUT=0.1" + oit + ",OIT_ACCUMULATE"), false));
@@ -89,6 +91,7 @@ public final class DumpTerrainMsl {
             new Variant("cutout-fog-eo", def(flags + ",USE_FOG,ALPHA_CUTOUT=0.5"), true),
             new Variant("cutout01-fog", def(flags + ",USE_FOG,ALPHA_CUTOUT=0.1"), false),
             new Variant("trans-fog", def(flags + ",USE_FOG"), false),
+            new Variant("trans-fog-mask", def(flags + ",USE_FOG,CHECK_WATER_MASK"), false), // the boat water mask
             new Variant("oit-bounds", def(flags + ",USE_FOG,OIT,OIT_NUMBER_OF_DEPTH_BINS=8,OIT_TRANSMITTANCE_TARGET_COUNT=2,OIT_ALPHA_ONLY,OIT_DEPTH_BOUNDS"), false),
             new Variant("oit-trans", def(flags + ",USE_FOG,OIT,OIT_NUMBER_OF_DEPTH_BINS=8,OIT_TRANSMITTANCE_TARGET_COUNT=2,OIT_ALPHA_ONLY,OIT_TRANSMITTANCE"), false),
             new Variant("oit-acc", def(flags + ",USE_FOG,OIT,OIT_NUMBER_OF_DEPTH_BINS=8,OIT_TRANSMITTANCE_TARGET_COUNT=2,OIT_ACCUMULATE"), false));
@@ -205,7 +208,7 @@ public final class DumpTerrainMsl {
                     int glslangBinding = Spvc.spvc_compiler_get_decoration(compiler, r.id(), 33);
                     if (vanilla) {
                         System.out.println("  " + (fragment ? "fragment" : "vertex") + " resource " + name + " glslang binding " + glslangBinding);
-                    } else if (ORDER.indexOf(name) < 0 && !name.startsWith("Oit") && !name.startsWith("Coeff") && !name.contains("Depth") && !name.equals("Projection")) {
+                    } else if (ORDER.indexOf(name) < 0 && !name.startsWith("Oit") && !name.startsWith("Coeff") && !name.contains("Depth") && !name.equals("WaterMaskSampler") && !name.equals("Projection")) {
                         throw new IllegalStateException("unexpected resource " + name);
                     }
                     // Counters like MetalPipeline.Bindings.of: buffers, textures (incl. texel buffers) and samplers count separately.

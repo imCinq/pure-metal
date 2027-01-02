@@ -16913,6 +16913,25 @@ float wa_shoreline(constant WaterP &w, texture2d<float, access::read> snapD, flo
     float line = nearFade > 0.0 ? wa_bank_line(w, snapD, top, nearX, any(nearX), y0, wd, wide, nearFade, tol) : 0.0;
     return max(line, wa_bank_line(w, snapD, x, farX, all(farX), y0, wd, wide, fade, tol));
 }
+// Whether the scene at px is the upright side of a block across this axis (0 x, 2 z). Being near a block edge is not enough: the floor of a boat or a mob
+// crosses block edges too. Each direction on the screen takes the neighbour nearer in depth, the other one may lie on something else.
+bool wa_upright(constant WaterP &w, texture2d<float, access::read> snapD, uint2 px, float3 S, int axis) {
+    float3 d[2];
+    for (int i = 0; i < 2; i++) {
+        float best = 1e30;
+        d[i] = float3(0.0);
+        for (int k = -1; k <= 1; k += 2) {
+            int2 q = int2(px) + (i == 0 ? int2(k, 0) : int2(0, k));
+            if (any(q < 0) || any(q >= int2(w.size.xy))) continue;
+            float z = snapD.read(uint2(q)).x;
+            if (!(z > 0.0) || z > 1.0) continue;
+            float3 e = (wa_unproject(w, (float2(q) + 0.5) * w.size.zw * 2.0 - 1.0, z) - S) * float(k);
+            if (dot(e, e) < best) { best = dot(e, e); d[i] = e; }
+        }
+    }
+    float3 n = cross(d[0], d[1]);
+    return abs(n[axis]) > 0.99 * length(n) && any(n != 0.0);
+}
 struct WaShade { float4 color; float depth; bool keep; };
 // Shades one pixel: keep = false leaves it as it was (no water, or something in front of the water).
 WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst, device uint *mark, uint idx, uint key, bool rejectHidden,
@@ -17508,7 +17527,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     if (flat && th0 < 1.6) {
         float down = P.y - S0.y, tol = 0.006 + 0.0004 * dist;
         float2 sw = S0.xz + w.cam.xz, side2 = abs(sw - round(sw));
-        if (min(side2.x, side2.y) < tol && down < 0.88) {
+        if (min(side2.x, side2.y) < tol && down < 0.88 && wa_upright(w, snapD, px, S0, side2.x < side2.y ? 0 : 2)) {
             float3 hue = pow(max(tint, float3(0.02)), float3(0.45));
             float l = dot(rgb, LW);
             edge = (1.0 - smoothstep(0.0, 1.6, th0)) * (1.0 - smoothstep(0.55, 0.88, down)) * (1.0 - smoothstep(24.0, 44.0, dist)) * (flow ? 0.6 : 1.0);
