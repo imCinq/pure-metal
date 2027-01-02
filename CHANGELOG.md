@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.0.1
 
 **Shaders**
 - Shadows of solid blocks now have sharp edges at any distance, instead of turning blurry partway along.
