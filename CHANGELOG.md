@@ -4,8 +4,11 @@
 
 **Shaders**
 - Shadows of solid blocks now have sharp edges at any distance, instead of turning blurry partway along.
-- Slightly improved flickering of block and tree shadows as you move ([#46](https://github.com/imCinq/pure-metal/issues/46)).
-- Shadows of thin blocks and pillars stay dark when you look along the ground.
+
+**Fixes**
+- Fixed block shadows flickering as you move ([#46](https://github.com/imCinq/pure-metal/issues/46)).
+- Fixed shadows of thin blocks and pillars fading when you look along the ground.
+- Slightly improved flickering of tree shadows as you move.
 
 ## 1.5.0
 
