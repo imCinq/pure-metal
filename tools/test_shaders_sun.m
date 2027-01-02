@@ -4055,6 +4055,54 @@ static void test_moving_shadow_flicker(PMDevice *d, uint64_t *seq) {
     }
 }
 
+// A thin pillar's shadow on ground seen at a low angle (issue #46): the filter disc lies on the ground, so the middle of the shadow stays dark and keeps its darkness
+// while the camera walks. Round on the screen, the disc mixed in sunlit ground many blocks away: about half as dark, another mix with every step.
+static void test_thin_pillar_shadow(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    for (int y = 64; y < 94; y++) put(-2, y, 6, 1);
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    enum { STEPS = 6, SPOTS = 40 };
+    for (int preset = 1; preset <= 3; preset++) {
+        double last[SPOTS], sum = 0.0, move = 0.0, lit = 0.0;
+        long n = 0, moves = 0, litN = 0;
+        for (int k = 0; k < STEPS; k++) {
+            Cam cam = { { -14.0 + 0.1 * k, 66.5, -10.0 + 0.4 * k }, 100.0, -10.0, 80.0 };
+            Frame f;
+            make_frame(&f, 1200, 750, &cam, 0, 0);
+            SunCfg c = default_cfg();
+            set_light_elevation(&c, 52.0, 20.0);
+            c.div = preset >= 2 ? 2 : 4; c.taps = preset == 3 ? 16 : 12; c.passes = preset == 3 ? 2 : 1; c.top = 110; c.debug = 1;
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "sun pass result %d", r);
+            for (int j = 0; j < SPOTS * 2; j++) {
+                // Middle of the shadow 16 to 26 blocks along the ray from the pillar, and as many spots on sunlit ground 3 blocks beside it.
+                double t = 16.0 + 10.0 * (j % SPOTS) / SPOTS;
+                double p[3] = { -1.5 - c.light[0] * t + (j >= SPOTS ? 3.0 : 0.0) - cam.pos[0], 64.0 - cam.pos[1], 6.5 - c.light[2] * t - cam.pos[2] }, clip[4];
+                for (int q = 0; q < 4; q++) clip[q] = f.vp[q] * p[0] + f.vp[4 + q] * p[1] + f.vp[8 + q] * p[2] + f.vp[12 + q];
+                int x = (int)floor((clip[0] / clip[3] + 1.0) * 0.5 * f.W), y = (int)floor((clip[1] / clip[3] + 1.0) * 0.5 * f.H);
+                int in = clip[3] > 0.1 && x >= 0 && y >= 0 && x < f.W && y < f.H && is_floor(&f, y * f.W + x);
+                double v = in ? o.rgba[(y * f.W + x) * 4] : -1.0;
+                if (j >= SPOTS) { if (in) { lit += v; litN++; } continue; }
+                if (in) { sum += v; n++; }
+                if (in && k > 0 && last[j] >= 0.0) { move += fabs(v - last[j]); moves++; }
+                last[j] = v;
+            }
+            free_out(&o);
+            free_frame(&f);
+        }
+        sum /= fmax(n, 1); move /= fmax(moves, 1); lit /= fmax(litN, 1);
+        printf("  %s thin pillar shadow, preset %d: light in its middle %.3f, change per step %.4f (%ld spots), sunlit ground beside it %.3f\n", mode_name(d), preset, sum, move, n, lit);
+        CHECK(n > 100 && litN > 100, "too few spots (%ld, %ld)", n, litN);
+        CHECK(sum < 0.25, "the thin shadow fades into the ground around it (preset %d: %.3f)", preset, sum);
+        CHECK(move < 0.05, "the thin shadow changes as the camera moves (preset %d: %.4f)", preset, move);
+        CHECK(lit > 0.95, "sunlit ground is shaded (preset %d: %.3f)", preset, lit);
+    }
+    free_scene(&scene);
+}
+
 // A crossed tuft at the foot of a one-block step. The first light grazes the top from the
 // centre anchor, the second puts the offset anchor just short of the wall. Both rays should
 // stay blocked. A slightly higher first light clears the step from the centre only.
@@ -4449,6 +4497,7 @@ int main(void) {
             if (getenv("PM_SUN_SNOWSHADE_ONLY")) { test_snow_shade(d, &seq); test_high_tree_shadow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_LEAFSNOW_ONLY")) { test_leaf_snow_light(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_TX_ONLY")) { test_temporal_picture(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_PILLAR_ONLY")) { test_thin_pillar_shadow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SFLICKER_ONLY")) { test_moving_shadow_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_JFLICKER_ONLY")) { test_jitter_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_STRIP_ONLY")) { test_loading_strip(d, &seq); pm_device_destroy(d); continue; }
@@ -4509,6 +4558,7 @@ int main(void) {
             if (in_part(5)) test_temporal_picture(d, &seq);
             test_snow_shade(d, &seq);
             test_high_tree_shadow(d, &seq);
+            test_thin_pillar_shadow(d, &seq);
             test_leaf_snow_light(d, &seq);
             if (in_part(5)) test_moving_shadow_flicker(d, &seq);
             build_stage();

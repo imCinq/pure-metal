@@ -11450,11 +11450,25 @@ fragment SunFilterOut pm_sh_sun_filter_fs(SunV in [[stage_in]], texture2d<uint, 
     uint rotIdx = (pIdx * 3u) & 7u;
     float invTaps = 1.0 / float(tapsP);
     uint cTag = c.z & 79u;
+    // The disc lies on the surface, not on the screen. Round on the screen it reached many blocks along ground seen at a low angle: the shadow of a thin pillar
+    // faded into the sunlit ground around it and changed with every step of the camera. 1 / depth is linear on a plane, so its slope gives the tilt.
+    float2 tilt = float2(0.0), tiltDir = float2(0.0);
+    if (face < 6u && (c.z & 8u) == 0u) {
+        uint ax = face >> 1;
+        float2 res = float2(float(s.dims.x), float(s.dims.y));
+        float2 ndc = (float2(h) * s.res.x + 0.5) * 2.0 / res - 1.0;
+        float ray = s.invViewProj[0][ax] * ndc.x + s.invViewProj[1][ax] * ndc.y + s.invViewProj[3][ax];
+        tiltDir = float2(s.invViewProj[0][ax], s.invViewProj[1][ax]) * (2.0 * s.res.x / res);
+        float g2 = dot(tiltDir, tiltDir);
+        // Along the tilt the disc is shorter by 1 / sqrt(1 + slope^2).
+        if (g2 > 1.0e-16) tilt = tiltDir * ((1.0 - abs(ray) / sqrt(ray * ray + g2 * s.pen.y * s.pen.y)) / g2);
+    }
     float cSky = float(c.w & 15u);
     for (uint k = 0u; k < taps; k++) {
         float rk = sqrt((float(k) + 0.5) * invTaps);
         float d = rk * rSearch;
         float2 offf = sun_golden[rotIdx * 32u + (k & 31u)] * d;
+        offf -= tilt * dot(offf, tiltDir);
         int2 off = int2(round(offf));
         // Clamping repeats the last row or column across the disc. A single entering shadow then flips the whole strip.
         int2 t = h + off;
