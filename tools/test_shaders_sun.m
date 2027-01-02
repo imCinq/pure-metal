@@ -4215,6 +4215,72 @@ static void test_leaf_shadow_shake(PMDevice *d, uint64_t *seq) {
     free_scene(&scene);
 }
 
+// Gaps of light between tree shadows in a forest while the camera walks (issue #46): the mean light of a patch of ground, 1 x 1 block, may not snap from one step to
+// the next. With one ray per shadow texel it did in about 1 % of the patches up to 26 blocks and 7 % beyond.
+static void test_forest_light_snaps(PMDevice *d, uint64_t *seq) {
+    build_flat_floor();
+    for (int a = -4; a <= 4; a++) for (int b = 0; b < 7; b++) {
+        int tx = -8 + a * 9 + (b & 1) * 4, tz = -9 + b * 8, h = 67 + ((a * 7 + b * 3) & 3);
+        for (int y = 64; y < h; y++) put(tx, y, tz, 1);
+        for (int x = tx - 3; x <= tx + 3; x++) for (int z = tz - 3; z <= tz + 3; z++) for (int y = h; y < h + 4; y++)
+            if (!get(x, y, z) && abs(x - tx) + abs(z - tz) + (y > h + 2 ? 2 : 0) < 6) put(x, y, z, 2);
+    }
+    finish_scene();
+    fill_heightmap();
+    Scene scene = upload_scene(d, seq);
+    enum { STEPS = 14, NX = 56, NZ = 46 };
+    static float mean[STEPS][NZ][NX], away[NZ][NX];
+    for (int preset = 1; preset <= 3; preset++) {
+        for (int k = 0; k < STEPS; k++) {
+            Cam cam = { { -6.0 + 0.02 * k, 65.62 + 0.05 * sin(k * 0.35), -16.0 + 0.05 * k }, 180.0, -12.0, 70.0 };
+            Frame f;
+            make_frame(&f, 1470, 923, &cam, 0, 0);
+            SunCfg c = default_cfg();
+            set_light_elevation(&c, 52.0, 20.0);
+            c.div = preset >= 2 ? 2 : 4; c.taps = preset == 3 ? 16 : 12; c.passes = 2; c.top = 110; c.debug = 1;
+            int r = 0;
+            Out o = run_sun(d, seq, &scene, &f, &c, NULL, &r, NULL);
+            CHECK(r == 1, "sun pass result %d", r);
+            for (int jz = 0; jz < NZ; jz++) for (int jx = 0; jx < NX; jx++) {
+                double sum = 0.0;
+                int ok = 1;
+                for (int t = 0; t < 20 && ok; t++) {
+                    double p[3] = { -34.0 + jx + 0.2 * (t % 5) + 0.1 - cam.pos[0], 64.0 - cam.pos[1], -12.0 + jz + 0.25 * (t / 5) + 0.125 - cam.pos[2] }, clip[4];
+                    for (int q = 0; q < 4; q++) clip[q] = f.vp[q] * p[0] + f.vp[4 + q] * p[1] + f.vp[8 + q] * p[2] + f.vp[12 + q];
+                    double x = (clip[0] / clip[3] + 1.0) * 0.5 * f.W - 0.5, y = (clip[1] / clip[3] + 1.0) * 0.5 * f.H - 0.5;
+                    int X = (int)floor(x), Y = (int)floor(y);
+                    if (!(clip[3] > 0.1 && X >= 0 && Y >= 0 && X + 1 < f.W && Y + 1 < f.H)) { ok = 0; break; }
+                    for (int b = 0; b < 4 && ok; b++) {
+                        int i = (Y + (b >> 1)) * f.W + X + (b & 1);
+                        if (!is_floor(&f, i) || fabs(f.view[i] - clip[3]) > fmax(0.6, 0.003 * clip[3] * clip[3])) ok = 0; // (a trunk or canopy in front)
+                        else sum += ((b & 1) ? x - X : 1.0 - (x - X)) * ((b >> 1) ? y - Y : 1.0 - (y - Y)) * o.rgba[i * 4] / 20.0;
+                    }
+                    away[jz][jx] = (float)clip[3];
+                }
+                mean[k][jz][jx] = ok ? (float)sum : -1.0f;
+            }
+            free_out(&o);
+            free_frame(&f);
+        }
+        long n[2] = { 0 }, snaps[2] = { 0 }, gaps = 0;
+        double worst[2] = { 0 };
+        for (int k = 1; k < STEPS; k++) for (int jz = 0; jz < NZ; jz++) for (int jx = 0; jx < NX; jx++) {
+            float a = mean[k - 1][jz][jx], b = mean[k][jz][jx];
+            if (a < 0.0f || b < 0.0f) continue;
+            int far = away[jz][jx] > 26.0f;
+            n[far]++;
+            gaps += b > 0.3f;
+            snaps[far] += fabsf(a - b) > 0.12f;
+            worst[far] = fmax(worst[far], fabsf(a - b));
+        }
+        printf("  %s forest floor while walking, preset %d: light snaps at %ld of %ld patches up to 26 blocks (largest %.3f), %ld of %ld beyond (largest %.3f), %ld lit\n", mode_name(d),
+               preset, snaps[0], n[0], worst[0], snaps[1], n[1], worst[1], gaps);
+        CHECK(n[0] > 2000 && n[1] > 2000 && gaps > 200, "the forest floor is not in view (%ld, %ld, %ld lit)", n[0], n[1], gaps);
+        CHECK(snaps[0] * 500 < n[0] && snaps[1] * 50 < n[1], "light between tree shadows snaps (preset %d: %ld of %ld, beyond 26 blocks %ld of %ld)", preset, snaps[0], n[0], snaps[1], n[1]);
+    }
+    free_scene(&scene);
+}
+
 // A crossed tuft at the foot of a one-block step. The first light grazes the top from the
 // centre anchor, the second puts the offset anchor just short of the wall. Both rays should
 // stay blocked. A slightly higher first light clears the step from the centre only.
@@ -4609,7 +4675,7 @@ int main(void) {
             if (getenv("PM_SUN_SNOWSHADE_ONLY")) { test_snow_shade(d, &seq); test_high_tree_shadow(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_LEAFSNOW_ONLY")) { test_leaf_snow_light(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_TX_ONLY")) { test_temporal_picture(d, &seq); pm_device_destroy(d); continue; }
-            if (getenv("PM_SUN_PILLAR_ONLY")) { test_thin_pillar_shadow(d, &seq); test_pillar_shadow_softness(d, &seq); test_leaf_shadow_shake(d, &seq); pm_device_destroy(d); continue; }
+            if (getenv("PM_SUN_PILLAR_ONLY")) { test_thin_pillar_shadow(d, &seq); test_pillar_shadow_softness(d, &seq); test_leaf_shadow_shake(d, &seq); test_forest_light_snaps(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_SFLICKER_ONLY")) { test_moving_shadow_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_JFLICKER_ONLY")) { test_jitter_flicker(d, &seq); pm_device_destroy(d); continue; }
             if (getenv("PM_SUN_STRIP_ONLY")) { test_loading_strip(d, &seq); pm_device_destroy(d); continue; }
@@ -4670,7 +4736,7 @@ int main(void) {
             if (in_part(5)) test_temporal_picture(d, &seq);
             test_snow_shade(d, &seq);
             test_high_tree_shadow(d, &seq);
-            test_thin_pillar_shadow(d, &seq); test_pillar_shadow_softness(d, &seq); test_leaf_shadow_shake(d, &seq);
+            test_thin_pillar_shadow(d, &seq); test_pillar_shadow_softness(d, &seq); test_leaf_shadow_shake(d, &seq); test_forest_light_snaps(d, &seq);
             test_leaf_snow_light(d, &seq);
             if (in_part(5)) test_moving_shadow_flicker(d, &seq);
             build_stage();

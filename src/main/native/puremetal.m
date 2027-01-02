@@ -11264,6 +11264,24 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
             float3 vbS2 = vbS + float3(L.x, 0.0, L.z) * (0.5 / max(length(L.xz), 0.3));
             if (vbS2.y >= 0.0 && vbS2.y < 384.0 && sun_probe(p, vol, vbS2) != 1u) rays = 2;
         }
+        // Ground seen at a low angle: one texel covers a long strip of it, over a block at 20 blocks, and with a single ray per texel a gap of light between two trees
+        // came and went with every step of the camera (issue #46). Four pixel rows get their own ray there, and a leaf shadow takes the mean.
+        float rowV = 0.0, rowB = 0.0, rowN = 0.0, rowH = 0.0;
+        bool rowLeaf = false;
+        int rows = cl.face == 2u && !cl.leaf && tFar <= 0.0 && c0.w * length(c0.p) > 0.25 * s.pen.y * abs(c0.p.y) ? 4 : 1;
+        for (int j = 1; j < rows; j++) {
+            int2 fj = int2(f.x, f.y + (s.res.x < 4.0 && j == 3 ? -1 : j)); // (at half resolution a texel is two rows high: one more on either side)
+            if (fj.y < 0 || fj.y >= int(s.dims.y)) continue;
+            Surf cj = sun_surf(s, depth, fj);
+            if (!cj.ok || abs(cj.p.y - c0.p.y) > 0.02 + 0.0005 * c0.w) continue;
+            float3 gj = 1.0;
+            bool sj = false;
+            float2 sh = sun_shadow(p, s, vol, coarse, hmap, hmap4, o + float3(cj.p.x - c0.p.x, 0.0, cj.p.z - c0.p.z), nS, L, c0.w, false, false, wind, gj, sj);
+            rowV += sh.x;
+            rowN += 1.0;
+            if (sh.y != 0.0) { rowB += abs(sh.y); rowH += 1.0; }
+            rowLeaf = rowLeaf || (sh.x > 0.0 && sh.y > 0.0);
+        }
         for (int j = 0; j < rays; j++) {
             float3 gj = 1.0;
             float2 sh = sun_shadow(p, s, vol, coarse, hmap, hmap4, o, j == 0 ? nS : cl.n, L, c0.w, j == 0 && (cl.leaf || tFar > 0.0), plant, wind, gj, sawGlass);
@@ -11279,6 +11297,12 @@ SunTraceOut sun_trace_core(int2 h, texture2d<float, access::read> depth, texture
                 vis = 0.5 * (vis + sh.x);
                 blocker = max(blocker, abs(sh.y));
             }
+        }
+        if (rowLeaf || (movingShadow && rowN > 0.0)) {
+            vis = (vis + rowV * tread) / (1.0 + rowN);
+            if (blocker > 0.0) { rowB += blocker; rowH += 1.0; }
+            blocker = rowH > 0.0 ? rowB / rowH : 0.0;
+            movingShadow = true;
         }
         if (sawGlass) glassFlag[0] = 1u;
         if (sun_contact_c && (flags & 2u) != 0u && cl.face != 6u && !cl.leaf && tFar <= 0.0 && c0.w < 24.0) {
@@ -12214,6 +12238,8 @@ float sun_refine_edge(constant VoxP &p, constant SunP &s, texture3d<uint, access
     if (layer) own = 1.0;
     bool mixed = any(uz >= 128u) || !all(solidT || plantT);
     if (mixed && own <= 0.0) return vis;
+    // Leaf shadows on the ground keep the filtered light at any distance: its texels hold the mean of several rays (sun_trace_core), a single pixel's ray jumps.
+    if (n.y > 0.5 && !layer && !onLeaves && any(leafS)) return vis;
     uint4 uw = uint4(u0.w, u1.w, u2.w, u3.w);
     float4 bw = float4((1.0 - fr.x) * (1.0 - fr.y), fr.x * (1.0 - fr.y), (1.0 - fr.x) * fr.y, fr.x * fr.y);
     // At distance the jittered grid can alternate between zero and several
