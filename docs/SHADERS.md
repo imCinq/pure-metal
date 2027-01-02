@@ -84,7 +84,7 @@ Shaders.quality(): 1 Medium, 2 High, 3 Ultra. Each toggle stays On/Off; the pres
 
 | Feature | Medium | High | Ultra |
 |---|---|---|---|
-| Sun shadows | quarter res, 12 taps, 1 pass | half res, 12 taps, 1 pass | half res, 16 taps, 2 passes |
+| Sun shadows | quarter res, 12 taps, 2 passes | half res, 12 taps, 2 passes | half res, 16 taps, 2 passes |
 | AO | standard | high | high |
 | Clouds | quarter res trace, 48 steps, 4 light steps, reach 300 | half res trace, 48 steps, 4 light steps, reach 300 | half res trace, 64 steps, 6 light steps, reach 400 |
 | Water reflections | sky and clouds | + screen space, march from 2x2 cells | + screen space, full resolution march |
@@ -284,7 +284,8 @@ native call, the sky mixin reads one flag and Shaders.shadows(), so Off and Low 
   over 1 block toward the sun, soft (penetration smoothstep), faded out between 16 and 24 blocks, strength 0.85, no binary drop.
 - Penumbra and filter: radius from the blocker distance (world units) x tangent 0.033 x pixels per unit / distance, clamped to 0.5..12 half resolution pixels (24 full
   pixels at any resolution divisor), a golden angle disc rotated once per pass and weighted by plane distance, face and sky light. Medium and High use
-  12 taps in one pass at quarter and half resolution respectively. Ultra uses 16 taps in two passes at half resolution.
+  12 taps at quarter and half resolution respectively, Ultra 16 taps at half resolution, all in two passes. With a single pass the soft edge of
+  a leaf shadow shook as the camera moved (issue #46). The second pass costs about 0.16 ms on Medium and 0.5 ms on High at 2560x1440.
 - Moving shadows (2026-12-12). When the four filtered solid texels disagree, sun_refine_edge checks a short voxel ray from the pixel's own unjittered
   block plane. Solid blockers keep a sharp edge at any distance (see below).
   No visibility history. The filter estimates missing lit samples on the bright side of a penumbra and skips offscreen taps. Clamping them to the
