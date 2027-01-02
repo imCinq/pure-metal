@@ -70,6 +70,11 @@ public final class TestSodiumLodShape {
                     expect("sample expression copy in a comment", false, s.fsh(t -> "// u_UseRGSS ? sampleRGSS(u_BlockTex, v_TexCoord, u_TexelSize) : sampleNearest(u_BlockTex, v_TexCoord, u_TexelSize)\n" + t));
                     expect("sample expression inside #ifdef", false, s.fsh(t -> once(t, "    vec4 color = u_UseRGSS", "#ifdef FOO\n    vec4 color = u_UseRGSS").replace("color *= v_Color;", "\n#else\n    vec4 color = vec4(1.0);\n#endif\n    color *= v_Color;")));
                     expect("macro defined", false, s.fsh(t -> "#define textureLod textureGrad\n" + t));
+                    expect("macro defined with a space after the hash sign", false, s.fsh(t -> once(t, "void main() {", "# define sampleRGSS sampleNearest\nvoid main() {")));
+                    expect("macro defined with a tab and indent", false, s.cv(t -> "  #\tdefine VERTEX_SCALE 1.0\n" + t));
+                    expect("main inside # ifdef", false, s.fsh(t -> once(t, "void main() {", "# ifdef FOO\nvoid main() {") + "\n# endif\n"));
+                    expect("position unpacking changed", false, s.cv(t -> once(t, "(hi << 10u) | lo", "(lo << 10u) | hi")));
+                    expect("position assignment changed", false, s.cv(t -> once(t, "* VERTEX_SCALE) + VERTEX_OFFSET;", "* VERTEX_SCALE) - VERTEX_OFFSET;")));
                     expect("CRLF line endings", false, s.fsh(t -> t.replace("\n", "\r\n")));
                     expect("varying location 4 and 5 used (Sodium Extra) accepted", true, s.vsh(t -> once(t, "void main() {",
                         "layout(location = 4) out float v_PlanarDistance;\nlayout(location = 5) out vec2 v_SodiumExtraCylindricalDistance;\nvoid main() {")));

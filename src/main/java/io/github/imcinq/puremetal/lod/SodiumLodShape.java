@@ -29,19 +29,19 @@ public final class SodiumLodShape {
         "const float VERTEX_OFFSET = -8.0;",
         "layout(location = 0) in uvec2 a_Position;",
         "layout(location = 3) in uvec4 a_LightAndData;",
-        "uvec3 _deinterleave_u20x3(uvec2 data) {\n"
-            + "    uvec3 hi = (uvec3(data.x) >> uvec3(0u, 10u, 20u)) & 0x3FFu;\n"
-            + "    uvec3 lo = (uvec3(data.y) >> uvec3(0u, 10u, 20u)) & 0x3FFu;\n"
-            + "\n"
-            + "    return (hi << 10u) | lo;\n"
-            + "}",
-        "void _vert_init() {\n    _vert_position = (_deinterleave_u20x3(a_Position) * VERTEX_SCALE) + VERTEX_OFFSET;",
         "    _material_params = a_LightAndData[2];",
     };
     private static final Pattern LOCATION = Pattern.compile("location\\s*=\\s*([0-9]+)(?![0-9])");
     private static final Pattern INCLUDE = Pattern.compile("^\\s*#\\s*include\\s*[<\"]([^>\"]+)[>\"]", Pattern.MULTILINE);
     private static final Pattern ASSIGN_POSITION = Pattern.compile("_vert_position\\s*([-+*/%&|^]|<<|>>)?=(?!=)");
     private static final Pattern ASSIGN_MATERIAL = Pattern.compile("_material_params\\s*([-+*/%&|^]|<<|>>)?=(?!=)");
+    /** A preprocessor line that could rename what the checks read literally; spaces around the hash sign are allowed there. */
+    private static final Pattern MACRO = Pattern.compile("^\\s*#\\s*(define|undef)\\b", Pattern.MULTILINE);
+    /** How the position is unpacked (function) and assigned (start of _vert_init), by length and SHA-256: Sodium's code is never shipped. */
+    private static final String UNPACK_START = "uvec3 _deinterleave_u20x3(", INIT_START = "void _vert_init() {";
+    private static final int UNPACK_LENGTH = 199, INIT_LENGTH = 106;
+    private static final String UNPACK_HASH = "e6bd8c9bf807d4c614056dce1e677de38713cfa9cc6431bf699a369c1085301c";
+    private static final String INIT_HASH = "10614609a03bc2dbeba61ea002a5198716966c5551df9e14b78139120622c28d";
     private static final String SAMPLING_START = "vec4 sampleNearest(";
     /** Length and SHA-256 of the sampling functions the early-out relies on; the same in Sodium 0.9.2 to 0.9.4. */
     private static final int SAMPLING_LENGTH = 2226;
@@ -49,11 +49,11 @@ public final class SodiumLodShape {
 
     private SodiumLodShape() {}
 
-    /** Where Sodium's sampling functions (sampleNearest, both overloads, then sampleRGSS) start, or -1 unless exactly one unchanged copy is present. */
-    private static int stockSampling(String fragment) {
+    /** Where the text that begins with {@code start} and has this length and SHA-256 is, or -1 unless exactly one unchanged copy is present. */
+    private static int find(String text, String start, int length, String hash) {
         int found = -1;
-        for (int i = fragment.indexOf(SAMPLING_START); i >= 0; i = fragment.indexOf(SAMPLING_START, i + 1)) {
-            if (i + SAMPLING_LENGTH > fragment.length() || !sha256(fragment.substring(i, i + SAMPLING_LENGTH)).equals(SAMPLING_HASH)) continue;
+        for (int i = text.indexOf(start); i >= 0; i = text.indexOf(start, i + 1)) {
+            if (i + length > text.length() || !sha256(text.substring(i, i + length)).equals(hash)) continue;
             if (found >= 0) return -1;
             found = i;
         }
@@ -75,7 +75,7 @@ public final class SodiumLodShape {
         String[] all = {vertex, fragment, chunkVertex, globals};
         for (String text : all) {
             // A macro could rename anything the checks below read literally.
-            if (text.contains("#define") || text.contains("#undef")) return "a macro is defined";
+            if (text.contains("#define") || text.contains("#undef") || MACRO.matcher(code(text)).find()) return "a macro is defined";
             if (text.contains("\r")) return "unexpected line endings";
             if (text.contains("pmLocalPos") || text.contains("pmRepeatFace") || text.contains("pmSample") || text.contains("PM_RGSS")) return "a Pure Metal name is already used";
             // The patch adds two varyings; pick two free locations dynamically (e.g. 4, 5 for stock Sodium; 6, 8 when Sodium Extra uses 4, 5).
@@ -88,13 +88,14 @@ public final class SodiumLodShape {
         // Vertex: one main, Sodium's vertex init inside it (never in a comment or a preprocessor branch), and the vertex format the LOD varyings read.
         if (!once(vertex, vc, MAIN) || !once(vertex, vc, INIT) || vc.indexOf(INIT) < vc.indexOf(MAIN)) return "vertex main or _vert_init call changed";
         for (String line : VERTEX_FORMAT) if (count(cc, line) != 1) return "vertex format changed";
+        if (find(cc, UNPACK_START, UNPACK_LENGTH, UNPACK_HASH) < 0 || find(cc, INIT_START, INIT_LENGTH, INIT_HASH) < 0) return "vertex format changed";
         if (matches(ASSIGN_POSITION, vc) + matches(ASSIGN_POSITION, cc) != 1) return "_vert_position is assigned elsewhere";
         if (matches(ASSIGN_MATERIAL, vc) + matches(ASSIGN_MATERIAL, cc) != 1) return "_material_params is assigned elsewhere";
         // Material bit 7 marks LOD repeat faces; the stock shaders must not read the material byte themselves.
         if (vertex.contains("_material_params") || fragment.contains("_material_params")) return "the shader reads the material bits";
         // Fragment: one main, the exact sample expression the patch replaces, and the stock sampling functions the early-out is bit-identical to.
         if (!once(fragment, fc, MAIN) || !once(fragment, fc, SAMPLE) || fc.indexOf(SAMPLE) < fc.indexOf(MAIN)) return "fragment main or sample expression changed";
-        int at = stockSampling(fragment);
+        int at = find(fragment, SAMPLING_START, SAMPLING_LENGTH, SAMPLING_HASH);
         if (at < 0 || !fc.startsWith(SAMPLING_START, at) || depth(fc, at) != 0 || at > fc.indexOf(MAIN)) return "sampleRGSS or sampleNearest changed";
         if (count(fc, "uniform sampler2D u_BlockTex;") != 1 || count(fc, "in vec2 v_TexCoord;") != 1) return "block texture or texture coordinate declaration changed";
         if (count(gc, "vec2 u_TexelSize;") != 1 || count(gc, "bool u_UseRGSS;") != 1) return "u_TexelSize or u_UseRGSS declaration changed";
@@ -127,7 +128,7 @@ public final class SodiumLodShape {
         if (position < 0) return -1;
         int depth = 0;
         for (String line : code.substring(0, position).split("\n", -1)) {
-            String t = line.strip();
+            String t = line.strip().replaceFirst("^#\\s+", "#");
             if (t.startsWith("#if")) depth++;
             else if (t.startsWith("#endif")) depth--;
             else if (depth == 0 && (t.startsWith("#else") || t.startsWith("#elif"))) return -1;
