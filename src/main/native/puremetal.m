@@ -16934,7 +16934,8 @@ bool wa_upright(constant WaterP &w, texture2d<float, access::read> snapD, uint2 
 }
 struct WaShade { float4 color; float depth; bool keep; };
 // The depth the shaded water is tested with. The mark holds the depth the water fragment saw, which Metal does not promise to be bit for bit what the depth buffer
-// kept: on a GPU where small triangles round another way, pixels lost the test and showed vanilla's water (#47). A hair nearer, under a millimetre at 100 blocks.
+// kept: on a GPU where small triangles round another way, pixels lost the test and showed vanilla's water (#47). A hair nearer, under a millimetre at 100 blocks. Only on the
+// classic path (lv.z): with OIT no vanilla water is in the depth buffer.
 float wa_test_depth(float z) { return min(as_type<float>(as_type<uint>(z) + 64u), 1.0); }
 // Shades one pixel: keep = false leaves it as it was (no water, or something in front of the water).
 WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst, device uint *mark, uint idx, uint key, bool rejectHidden,
@@ -17288,7 +17289,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         }
         if (!cl_fin4(float4(rgb, 1.0))) rgb = dst.rgb;
         o.color = float4(clamp(rgb, 0.0, 60000.0), dst.a);
-        o.depth = wa_test_depth(zW);
+        o.depth = zW;
         o.keep = true;
         return o;
     }
@@ -17530,7 +17531,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
     if (flat && th0 < 1.6) {
         float down = P.y - S0.y, tol = 0.006 + 0.0004 * dist;
         float2 sw = S0.xz + w.cam.xz, side2 = abs(sw - round(sw));
-        if (min(side2.x, side2.y) < tol && down < 0.88 && wa_upright(w, snapD, px, S0, side2.x < side2.y ? 0 : 2)) {
+        if (dist < 44.0 && min(side2.x, side2.y) < tol && down < 0.88 && wa_upright(w, snapD, px, S0, side2.x < side2.y ? 0 : 2)) {
             float3 hue = pow(max(tint, float3(0.02)), float3(0.45));
             float l = dot(rgb, LW);
             edge = (1.0 - smoothstep(0.0, 1.6, th0)) * (1.0 - smoothstep(0.55, 0.88, down)) * (1.0 - smoothstep(24.0, 44.0, dist)) * (flow ? 0.6 : 1.0);
@@ -17574,7 +17575,7 @@ WaShade wa_shade(constant WaterP &w, constant PMSky &k, float2 fpos, float4 dst,
         alpha = max(dst.a, saturate(F * 1.5 + gl * 0.25) * w.misc.y);
     }
     o.color = float4(clamp(rgb, 0.0, 60000.0), alpha);
-    o.depth = wa_test_depth(zW);
+    o.depth = zW;
     o.keep = true;
     return o;
 }
@@ -17702,7 +17703,7 @@ fragment WaOut pm_wa_shade_fs(WaV in [[stage_in]], float4 dst [[color(0)]], devi
     if (!s.keep) discard_fragment();
     WaOut o;
     o.color = s.color;
-    o.depth = s.depth;
+    o.depth = lv.z != 0u ? wa_test_depth(s.depth) : s.depth;
     return o;
 }
 );
@@ -18591,7 +18592,7 @@ PM_EXPORT int pm_shaders_water_inpass(PMDevice *d, int flags) {
         }
         if (!m4Bound) [e setFragmentBuffer:mark offset:0 atIndex:3];
         bool rejectHidden = !under && d->shWaterDepthSource == d->passDepth && d->shWaterDepthRoot == tex_key(depth);
-        uint32_t lv[4] = { (uint32_t)(ssr ? d->shWaterHizLevels : 1), rejectHidden, 0, 0 };
+        uint32_t lv[4] = { (uint32_t)(ssr ? d->shWaterHizLevels : 1), rejectHidden, !(flags & 4), 0 };
         id<MTLBuffer> gate = PM_OBJ(id<MTLBuffer>, d->shWaterGate);
         bool m4Gate = false;
         PM_IF_M4(d) {

@@ -725,7 +725,7 @@ static void test_rounding(PMDevice *d, uint64_t *seq, Ctx *x) {
     NSString *keep = helper, *from = @"float z = clamp(fc.z, 1e-30, 1.0);";
     CHECK([helper containsString:from], "the mark's depth line");
     helper = [helper stringByReplacingOccurrencesOfString:from withString:
-        @"float z = clamp(fc.z, 1e-30, 1.0); z = as_type<float>(as_type<uint>(z) + uint(fract(sin(dot(floor(fc.xy), float2(12.9898, 78.233))) * 43758.5) * 8.0) - 4u);"];
+        @"float z = clamp(fc.z, 1e-30, 1.0); z = as_type<float>(as_type<uint>(z) + uint(fract(sin(dot(floor(fc.xy), float2(12.9898, 78.233))) * 43758.5) * 96.0) - 48u);"];
     NSError *err = nil;
     Ctx r = *x;
     r.lib = pm_new_library(d, scene_source(), shaders_sun_options(), &err);
@@ -819,7 +819,7 @@ static void test_front(PMDevice *d, uint64_t *seq, Ctx *x) {
                     if (dd > 0.01 && k == 0 && getenv("PM_WATER_VERBOSE")) printf("    oit diff %d,%d k%d %f vs %f (vanilla %f) z %g zw %g oitz %g\n", px, py, k, b[k], c[k], a[k], van.z[i], zw, oit.z[i]);
                     oitDiff = fmax(oitDiff, dd);
                 }
-                CHECK(fabsf(oit.z[i] - zw) <= 1e-5f * zw + 1e-9f, "OIT water depth %d,%d: %g vs %g", px, py, oit.z[i], zw);
+                CHECK(fabsf(oit.z[i] - zw) <= 1e-6f * zw + 1e-9f, "OIT water depth %d,%d: %g vs %g", px, py, oit.z[i], zw);
             }
         }
         CHECK(water > W * H / 4 && glassFront > 500, "coverage (water %d, in front of water %d)", water, glassFront);
